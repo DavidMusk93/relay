@@ -18,7 +18,9 @@ make docs-format   # canonically format tables and declared boxes
 ```
 
 - Do not hand-align tables. Let `md-lint format --write` produce canonical layout.
-- ASCII diagrams live in fenced `text` blocks with ASCII-only connectors. Run `md-lint check` after editing them.
+- ASCII diagrams live in fenced `text` blocks and are governed by md-lint (box alignment, connector columns, trailing spaces). Run `md-lint check` after editing them.
+- Diagram policy: every entity is wrapped in a box (`+---+` borders) and the diagram is layered/hierarchical (outer tier boxes containing inner entity boxes, aligned connectors between tiers). Do not use flat bracket chains such as `[A] --> [B] --> [C]`.
+- Privacy: documentation, comments, tests, and committed configuration must not contain personal information: real domains, public or private host IP addresses, personal hostnames, account names, email addresses, or operator-specific home paths. Use placeholders such as `mailbox.example.com`, `node-1`, `node-2`, `node-3`, RFC 5737 documentation IPs (`192.0.2.0/24`), and relative paths. Deployment values stay in untracked local configuration (`/root/.crew-deploy.conf` or `.tmp/`).
 
 ## Build and verification gates
 

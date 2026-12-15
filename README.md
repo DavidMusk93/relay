@@ -2,7 +2,7 @@
 
 A small, reviewable system for composing agents into a team over plain HTTP:
 
-- **Mailbox (cc)** — one Raft-replicated mailbox process per host; agents in any environment register with a client certificate, poll tasks, post results, and ack.
+- **Mailbox host** — one Raft-replicated mailbox process per host; agents in any environment register with a client certificate, poll tasks, post results, and ack.
 - **Three C libraries** — `raft` (consensus core + runtime), `mailbox` (state machine, HTTP(S) API, sessions), and `mbproto` (mTLS client).
 - **Rust agent loop** — `crew-loop` binds an agent CLI (`agy` / `pi`) through a harness manifest and nmem context.
 - **Web control plane** — TOTP login; send messages, inspect agents/harness/online state, and close agents.
@@ -11,13 +11,36 @@ A small, reviewable system for composing agents into a team over plain HTTP:
 All user-facing text (UI, API errors, docs, scripts) is English.
 
 ```text
-[Web browser with TOTP session cookie] --> [cloudflared TLS xyz69.top/team]
-[cloudflared TLS xyz69.top/team] --> [web listener 127.0.0.1:8790]
-[Agent runtime: crew-loop + harness] --> [mTLS API 0.0.0.0:8791 CN=agent]
-[web listener + mTLS API] --> [crewd: libmailbox state machine + libraft runtime]
-[libraft runtime] --> [mTLS raft 0.0.0.0:9790] --> [3-node cluster cc, cc2, rn]
-[libraft store] --> [per-host ostore: meta + log + snap]
-[crew-loop] --> [libmbproto mTLS client] --> [mTLS API]
++--------------------------------------------------------------------------------------------------------+
+| Clients                                                                                                |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | Web browser                                |        | Agent runtime                              |  |
+|  | TOTP cookie via TLS terminator             |        | crew-loop + harness, mTLS :8791            |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  arrows below show transport into the node tier                                                        |
++--------------------------------------------------------------------------------------------------------+
+                           |                                                     |
+                           |                                                     |
+                           v                                                     v
++--------------------------------------------------------------------------------------------------------+
+| crewd (one process per node)                                                                           |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | libmailbox                                 |        | libraft                                    |  |
+|  | state machine, routing, sessions           |        | deterministic core + runtime               |  |
+|  | snapshots, HTTP/API listeners              |        | PreVote, ReadIndex, raft :9790             |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  node certificate CN = node-<id>                                                                       |
++--------------------------------------------------------------------------------------------------------+
+                                                                                 |
+                                                                                 v
++--------------------------------------------------------------------------------------------------------+
+| Storage and cluster                                                                                    |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | per-host ostore                            |        | three voters                               |  |
+|  | meta + log/%010d + snap                    |        | node-1, node-2, node-3                     |  |
+|  | file or HTTP object store                  |        | quorum 2 of 3                              |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
++--------------------------------------------------------------------------------------------------------+
 ```
 
 ## Naming
@@ -67,13 +90,31 @@ v1 used the names `oar`, `mbox`, and `mproto`; they were renamed in v2 for clari
 `tests/dst_raft.c` runs the production consensus core in one thread with a seeded event heap:
 
 ```text
-seed -> [event heap]
-          | tick | deliver | client propose | crash | restart | partition | final
-          | network : 1-8 ms random delay (reorder), 3% drop, 2% duplicate, partition matrix
-          | storage : per-node object map (survives crash), volatile state machine reset
-          | checks  : election safety, state-machine safety, commit durability, convergence
-          v
-      digest (FNV-1a of the apply stream) -- same seed must reproduce the same digest
++--------------------------------------------------------------------------------------------------------+
+| Simulation driver                                                                                      |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | Seeded event heap                          |        | Simulated clock                            |  |
+|  | ticks, messages, chaos                     |        | deterministic scheduling                   |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
++--------------------------------------------------------------------------------------------------------+
+                           |                                                     |
+                           v                                                     v
++--------------------------------------------------------------------------------------------------------+
+| Faults and storage                                                                                     |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | Fault injector                             |        | In-memory object store                     |  |
+|  | drop, duplicate, reorder, partition        |        | crash keeps persisted objects              |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
++--------------------------------------------------------------------------------------------------------+
+                                                     |
+                                                     v
++--------------------------------------------------------------------------------------------------------+
+| raft core (production code, single thread)                                                             |
+|  +--------------------------------------------+        +--------------------------------------------+  |
+|  | Consensus state machine                    |        | Apply + snapshot                           |  |
+|  | PreVote, AppendEntries, commit             |        | FNV-1a digest of applied ops               |  |
+|  +--------------------------------------------+        +--------------------------------------------+  |
++--------------------------------------------------------------------------------------------------------+
 ```
 
 Coverage: 3 and 5 node clusters, random crashes (including long outages that force `InstallSnapshot` catch-up), partitions, loss/duplication/reordering, client writes, snapshot compaction and restore, and final convergence to identical key/value state.
@@ -82,7 +123,7 @@ Coverage: 3 and 5 node clusters, random crashes (including long outages that for
 make dst     # defaults: --seeds 64 --events 5000
 ```
 
-Measured: 64 seeds in about 0.26 s on cc; 14,744 commits, 234 snapshots, 147 restores; the first three seeds are replayed twice and produce identical digests.
+Measured: 64 seeds in about 0.26 s on a 4-core test host; 14,744 commits, 234 snapshots, 147 restores; the first three seeds are replayed twice and produce identical digests.
 
 Additional deterministic tests:
 
@@ -125,7 +166,7 @@ Boundaries:
 
 ## HTTP API
 
-Base URL is `https://xyz69.top/team` for the web (OTP session) or `https://<cc>:8791/team` for mTLS agents. Web paths use `/api/...`; agent paths use `/v1/...`; semantics are identical.
+Base URL is `https://mailbox.example.com/team` for the web (OTP session) or `https://<mailbox-host>:8791/team` for mTLS agents. Web paths use `/api/...`; agent paths use `/v1/...`; semantics are identical.
 
 | Method | Path                                      | Description                                                                                                              |
 | ------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -154,18 +195,18 @@ Validation and limits:
 
 ## Web control plane
 
-`https://xyz69.top/team` shows the login card (six OTP boxes, paste supported, auto-submit). After sign-in it shows cluster badges, agent cards (online dot, harness, capability/group/topic chips, pending count, close action), groups, the activity feed, and a composer. The UI refreshes every 2 seconds, uses `textContent`-style escaping for all user text, and supports light and dark color schemes.
+`https://mailbox.example.com/team` shows the login card (six OTP boxes, paste supported, auto-submit). After sign-in it shows cluster badges, agent cards (online dot, harness, capability/group/topic chips, pending count, close action), groups, the activity feed, and a composer. The UI refreshes every 2 seconds, uses `textContent`-style escaping for all user text, and supports light and dark color schemes.
 
 ## Deployment
 
 | Item           | Value                                                                                                                                                                                                                                                                                                                                           |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ports          | Raft `0.0.0.0:9790` (mTLS); API `0.0.0.0:8791` (mTLS); web `127.0.0.1:8790` (cloudflared ingress `https://xyz69.top/team`).                                                                                                                                                                                                                     |
+| Ports          | Raft `0.0.0.0:9790` (mTLS); API `0.0.0.0:8791` (mTLS); web `127.0.0.1:8790` (cloudflared ingress `https://mailbox.example.com/team`).                                                                                                                                                                                                           |
 | Files          | `/opt/crew/bin/{crewd,crew-ctl}`, `/opt/crew/web/index.html`, `/etc/crew.env` (0600), `/etc/crew/totp.secret` (0600), `/etc/crew/pki/*` (0600), `/var/lib/crew/sessions`; systemd `crewd.service` (`Restart=always`, `LimitCORE=infinity`).                                                                                                     |
-| Storage        | Per-node local ostore: cc `127.0.0.1:8781`, cc2/rn `127.0.0.1:8783`; prefix `crew/v2/nodeN`. v1 JSON logs are incompatible and use the new prefix.                                                                                                                                                                                              |
+| Storage        | Per-node local ostore: node-1 `127.0.0.1:8781`; node-2 and node-3 `127.0.0.1:8783`; prefix `crew/v2/nodeN`. v1 JSON logs are incompatible and use the new prefix.                                                                                                                                                                               |
 | Deploy script  | `deploy/deploy.sh`: atomic binary replacement (`.new` + `mv`), idempotent CA/certificate/TOTP provisioning, env files, restart, port 9790 whitelist, cluster health summary. `deploy/add-tunnel-path.sh '<regex>' <url>` adds cloudflared ingress (backup, validate, restart, verify connector; cloudflared graceful restart takes about 90 s). |
-| OTP enrollment | First deploy writes `/root/.crew-otp/otpauth.txt` (0600); add the `otpauth://` URI to an Authenticator app. Secret lives at `/etc/crew/totp.secret`.                                                                                                                                                                                            |
-| New agent      | `crew-ctl issue-agent --dir /etc/crew/pki --name NAME`; copy `ca.crt`, `NAME.crt`, `NAME.key` to the agent environment; `crew-loop` connects to `https://<cc>:8791/team`.                                                                                                                                                                       |
+| OTP enrollment | First deploy prints and stores an operator-only enrollment file (0600, path shown by the deploy script); add its `otpauth://` URI to an Authenticator app. The shared secret lives at `/etc/crew/totp.secret` (0600).                                                                                                                           |
+| New agent      | `crew-ctl issue-agent --dir /etc/crew/pki --name NAME`; copy `ca.crt`, `NAME.crt`, `NAME.key` to the agent environment; `crew-loop` connects to `https://<mailbox-host>:8791/team`.                                                                                                                                                             |
 | Size           | Zig release: `crewd` 462 KB, `crew-ctl` 89 KB, `crew-loop` 499 KB; live `crewd` resident memory about 7.6 MB.                                                                                                                                                                                                                                   |
 
 ## Verification evidence
@@ -183,8 +224,8 @@ make docs-check    # md-lint table/layout check on all Markdown
 | DST (Fil-C 0.686 build) | `make verify-filc`: 64 seeds, OTP vectors, mailbox model tests pass.                                                                                                                                                                                                                                              |
 | Zig release             | `make release`: zig sha256 `7c61539a...f82272`, LLVM 22.1.8, OpenSSL 3.0.22, glibc 2.36; Zig-built `dst_raft` 64/64 and `otp_test` pass.                                                                                                                                                                          |
 | Local mTLS integration  | 3-node election, CN identity binding (bob as alice returns 403), group/direct/topic routing, long-poll wake, follower forwarding, client-certificate failure without cert, OTP login/401/429, close -> shutdown -> 410, idempotent close, validation errors (400/404/405), security headers, snapshot compaction. |
-| Live three-host         | cc/cc2/rn share term/commit on `/healthz`; `https://xyz69.top/team` requires OTP; mTLS `/v1/state` succeeds with an agent cert and fails without one.                                                                                                                                                             |
-| Live failover           | Stopping leader cc2: cc becomes leader in one poll interval; `/api/state` over the tunnel stays 200; cc2 catches up after restart.                                                                                                                                                                                |
+| Live three-host         | node-1/node-2/node-3 share term/commit on `/healthz`; `https://mailbox.example.com/team` requires OTP; mTLS `/v1/state` succeeds with an agent cert and fails without one.                                                                                                                                        |
+| Live failover           | Stopping the leader: another node becomes leader within one poll interval; `/api/state` over the tunnel stays 200; the restarted node catches up.                                                                                                                                                                 |
 | Live agent loop         | `live-agent` with mTLS certificate and harness: task -> pi replies `PONG-LIVE` in 11 s -> report stored -> web close -> shutdown message -> loop exits.                                                                                                                                                           |
 
 ## Repository layout
@@ -204,15 +245,15 @@ make docs-check    # md-lint table/layout check on all Markdown
 
 ## Known boundaries and roadmap
 
-| Boundary                 | Explanation                                                                                                            | Evolution condition                                                                                  |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Snapshot size            | InstallSnapshot is a single frame capped at 64 MiB; snapshots include the full message log with no pruning.            | Add message retention and chunked snapshot transfer when state grows to megabytes.                   |
-| Event loop               | HTTP uses one thread per connection; Raft tick is 10 ms with a single IO thread. Suited to tens of agents.             | Move to an event loop and batched IO for hundreds of agents.                                         |
-| Web ingress single point | cloudflared runs only on cc; if cc is down the Raft cluster survives but public web ingress is unavailable.            | Add a second connector or DNS failover.                                                              |
-| Certificate lifecycle    | Certificates are valid for 10 years with no CRL or rotation workflow; CA key and TOTP secret live in 0600 files on cc. | Add short-lived certificates, rotation scripts, and revocation; move keys to an HSM/TPM if required. |
-| Sessions                 | Web sessions are a node-local file (cc is the only web entry).                                                         | Share or replicate sessions behind multiple web entries.                                             |
-| iptables persistence     | The 9790 whitelist is not persisted across reboots.                                                                    | Run `deploy/deploy.sh` after reboot or persist firewall rules.                                       |
-| Zig target               | Release targets glibc 2.36 because system OpenSSL 3 requires newer glibc.                                              | Vendor a static TLS library for older targets.                                                       |
+| Boundary                 | Explanation                                                                                                                          | Evolution condition                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| Snapshot size            | InstallSnapshot is a single frame capped at 64 MiB; snapshots include the full message log with no pruning.                          | Add message retention and chunked snapshot transfer when state grows to megabytes.                   |
+| Event loop               | HTTP uses one thread per connection; Raft tick is 10 ms with a single IO thread. Suited to tens of agents.                           | Move to an event loop and batched IO for hundreds of agents.                                         |
+| Web ingress single point | cloudflared runs only on one node; if that node is down the Raft cluster survives but public web ingress is unavailable.             | Add a second connector or DNS failover.                                                              |
+| Certificate lifecycle    | Certificates are valid for 10 years with no CRL or rotation workflow; CA key and TOTP secret live in 0600 files on the mailbox host. | Add short-lived certificates, rotation scripts, and revocation; move keys to an HSM/TPM if required. |
+| Sessions                 | Web sessions are a node-local file (only the web host serves the UI).                                                                | Share or replicate sessions behind multiple web entries.                                             |
+| iptables persistence     | The 9790 whitelist is not persisted across reboots.                                                                                  | Run `deploy/deploy.sh` after reboot or persist firewall rules.                                       |
+| Zig target               | Release targets glibc 2.36 because system OpenSSL 3 requires newer glibc.                                                            | Vendor a static TLS library for older targets.                                                       |
 
 ## Examples
 

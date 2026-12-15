@@ -4,7 +4,7 @@ A single-room, no-login web chat: Python 3 stdlib backend + one self-contained `
 (vanilla HTML/CSS/JS, no CDN, no build step, no external dependencies).
 
 - Local: <http://127.0.0.1:8795/chat/>
-- Public (via cloudflared, wired by the lead): <https://xyz69.top/chat/>
+- Public (behind the configured TLS tunnel): <https://mailbox.example.com/chat/>
 
 ## Files
 
@@ -20,7 +20,7 @@ A single-room, no-login web chat: Python 3 stdlib backend + one self-contained `
 ## Run
 
 ```bash
-cd /root/crew/.tmp/chatroom
+cd .tmp/chatroom
 ./run.sh start      # or ./run.sh restart
 ./run.sh status     # pid + /chat/api/health
 ./run.sh stop
@@ -33,7 +33,7 @@ Port/host/db can be overridden with `CHAT_PORT`, `CHAT_HOST`, `CHAT_DB`
 ## Test
 
 ```bash
-cd /root/crew/.tmp/chatroom
+cd .tmp/chatroom
 ./test.sh                       # backend smoke test, curl + python3 only
 curl -s http://127.0.0.1:8795/chat/api/health
 ```
@@ -61,7 +61,7 @@ other methods → 405. Responses set `Cache-Control: no-store` and `X-Content-Ty
 | Persistence                                     | `./run.sh restart` keeps message count identical (SQLite WAL)                                                                                                                                       |
 | Browser E2E (Playwright/Chromium, live service) | 25 checks pass: render, day divider, Enter-to-send, counter, localStorage nickname, 2 s polling picks up other clients, no duplicate rows, offline banner + retry recovery, mobile/dark-mode layout |
 | Isolated empty-room instance (`CHAT_PORT=8796`) | 24 checks pass: empty state, first message, Shift+Enter newline, maxlength 4000, send-failure keeps draft, jump-pill/unread badge                                                                   |
-| Public URL E2E through the tunnel               | 6 checks pass: `https://xyz69.top/chat/` serves the same HTML (md5 identical), health/POST/GET work over HTTPS, two browsers see each other's messages in ≤2 s                                      |
+| Public URL E2E through the tunnel               | 6 checks pass: the public HTTPS URL serves the same HTML (md5 identical), health/POST/GET work over HTTPS, two browsers see each other's messages in ≤2 s                                           |
 | XSS                                             | `innerHTML` is never used; `<img src=x onerror=...><b>` renders as literal text, no handler fires                                                                                                   |
 | Layout                                          | no horizontal overflow at 390 px and 1280 px; long unbroken strings wrap; dark mode + `prefers-reduced-motion` supported                                                                            |
 | Self-contained                                  | only same-origin requests; the single `http://www.w3.org/2000/svg` string is the SVG XML namespace, not a fetch                                                                                     |

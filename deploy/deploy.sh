@@ -1,17 +1,38 @@
 #!/usr/bin/env bash
-# Deploy crewd v2 (oar: mTLS raft, mTLS agent API on :8791, OTP web on 127.0.0.1:8790)
-# to cc (local), cc2 and rn. Idempotent: certs, OTP secret, ostore tokens and
-# zero-downtime binary replace (.new + mv) are all reused/atomic.
+# Deploy crewd over mTLS (Raft 9790, API 8791, web 127.0.0.1:8790) to three hosts.
+# Deployment-specific values are kept outside git; see deploy/nodes.conf for keys.
+# Idempotent: certificates, OTP secret, ostore tokens and binary replacement are reused.
+# Usage: deploy/deploy.sh [--skip-firewall]
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-. "$HERE/nodes.conf"
+LOCAL_CONF=${CREW_DEPLOY_CONF:-}
+if [ -z "$LOCAL_CONF" ]; then
+  if [ -f "$ROOT/.tmp/deploy.local.conf" ]; then LOCAL_CONF="$ROOT/.tmp/deploy.local.conf"
+  elif [ -f /root/.crew-deploy.conf ]; then LOCAL_CONF=/root/.crew-deploy.conf
+  fi
+fi
+if [ -n "$LOCAL_CONF" ] && [ -f "$LOCAL_CONF" ]; then . "$LOCAL_CONF"; else . "$HERE/nodes.conf"; fi
+: "${NODES_SPEC:?NODES_SPEC is required; copy deploy/nodes.conf to a local config file}"
+SKIP_FW=0
+[ "${1:-}" = "--skip-firewall" ] && SKIP_FW=1
+
 BIN_DIR=${BIN_DIR:-$ROOT/build/zig}
 [ -x "$BIN_DIR/crewd" ] && [ -x "$BIN_DIR/crew-ctl" ] || { echo "missing zig release binaries in $BIN_DIR (run make release)"; exit 1; }
 
+SSH_NODE2=${SSH_NODE2:-node-2}
+SSH_NODE3=${SSH_NODE3:-node-3}
+OTPDIR=${OTPDIR:-/var/lib/crew/otp-enroll}
+SAN="DNS:mailbox,DNS:localhost,IP:127.0.0.1${SAN_EXTRA:+,$SAN_EXTRA}"
+NODE1_OSTORE_URL=${NODE1_OSTORE_URL:-http://127.0.0.1:8781}
+NODE2_OSTORE_URL=${NODE2_OSTORE_URL:-http://127.0.0.1:8783}
+NODE3_OSTORE_URL=${NODE3_OSTORE_URL:-http://127.0.0.1:8783}
+NODE1_OSTORE_ENV_FILE=${NODE1_OSTORE_ENV_FILE:-/etc/ostore.env}
+NODE2_OSTORE_ENV_FILE=${NODE2_OSTORE_ENV_FILE:-/etc/ostore-worker.env}
+NODE3_OSTORE_ENV_FILE=${NODE3_OSTORE_ENV_FILE:-/etc/ostore-worker.env}
+CLUSTER_IPS=${CLUSTER_IPS:-}
+
 PKI=/etc/crew/pki
-OTPDIR=/root/.crew-otp
-SAN="DNS:mailbox,DNS:localhost,IP:127.0.0.1,IP:203.88.122.188,IP:113.20.5.130,IP:192.129.240.103"
 umask 077
 mkdir -p "$PKI" "$OTPDIR" /var/lib/crew
 [ -f "$PKI/ca.crt" ] || "$BIN_DIR/crew-ctl" ca --dir "$PKI"
@@ -25,12 +46,9 @@ fi
 chmod 700 "$PKI" "$OTPDIR"; chmod 600 "$PKI"/*.key "$OTPDIR/secret" "$OTPDIR/otpauth.txt"
 umask 022
 
-CC_OSTORE_URL=http://127.0.0.1:8781
-CC_OSTORE_TOKEN=$(grep -oP '^OSTORE_TOKEN=\K.*' /etc/ostore.env)
-CC2_OSTORE_URL=http://127.0.0.1:8783
-CC2_OSTORE_TOKEN=$(ssh -o BatchMode=yes cc2 "grep -oP '^OSTORE_TOKEN=\K.*' /etc/ostore-worker.env")
-RN_OSTORE_URL=http://127.0.0.1:8783
-RN_OSTORE_TOKEN=$(ssh -o BatchMode=yes rn "grep -oP '^OSTORE_TOKEN=\K.*' /etc/ostore-worker.env")
+NODE1_OSTORE_TOKEN=$(grep -oP '^OSTORE_TOKEN=\K.*' "$NODE1_OSTORE_ENV_FILE")
+NODE2_OSTORE_TOKEN=$(ssh -o BatchMode=yes "$SSH_NODE2" "grep -oP '^OSTORE_TOKEN=\K.*' '$NODE2_OSTORE_ENV_FILE'")
+NODE3_OSTORE_TOKEN=$(ssh -o BatchMode=yes "$SSH_NODE3" "grep -oP '^OSTORE_TOKEN=\K.*' '$NODE3_OSTORE_ENV_FILE'")
 PREFIX_BASE="crew/v2"
 
 write_env() { # id url token
@@ -80,7 +98,7 @@ install_remote() {
     scp -q -o BatchMode=yes "$PKI/$f" "$host:/etc/crew/pki/$f"
   done
   scp -q -o BatchMode=yes "$OTPDIR/secret" "$host:/etc/crew/totp.secret"
-  umask 077; write_env "$id" "$url" "$tok" > /tmp/crew.env.$id; umask 022
+  umask 077; write_env "$id" "$url" "$tok" > "/tmp/crew.env.$id"; umask 022
   scp -q -o BatchMode=yes "/tmp/crew.env.$id" "$host:/etc/crew.env"; rm -f "/tmp/crew.env.$id"
   ssh -o BatchMode=yes "$host" "chmod 755 /opt/crew/bin/crewd.new /opt/crew/bin/crew-ctl.new /opt/crew/bin/run-crewd.sh.new; \
 mv -f /opt/crew/bin/crewd.new /opt/crew/bin/crewd; mv -f /opt/crew/bin/crew-ctl.new /opt/crew/bin/crew-ctl; mv -f /opt/crew/bin/run-crewd.sh.new /opt/crew/bin/run-crewd.sh; \
@@ -89,32 +107,33 @@ systemctl is-active --quiet crewd && echo 'remote $host node $id: crewd active'"
 }
 
 setup_firewall() {
-  for host in cc2 rn; do
-    ssh -o BatchMode=yes "$host" 'set -e
+  [ -n "$CLUSTER_IPS" ] || { echo "CLUSTER_IPS empty; skipping firewall rules"; return 0; }
+  for host in "$SSH_NODE2" "$SSH_NODE3"; do
+    ssh -o BatchMode=yes "$host" "set -e
 for port in 9790; do
-  iptables -C INPUT -s 127.0.0.1/32 -p tcp --dport $port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s 127.0.0.1/32 -p tcp --dport $port -j ACCEPT
-  for ip in 203.88.122.188 113.20.5.130 192.129.240.103; do
-    iptables -C INPUT -s $ip -p tcp --dport $port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s $ip -p tcp --dport $port -j ACCEPT
+  iptables -C INPUT -s 127.0.0.1/32 -p tcp --dport \$port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s 127.0.0.1/32 -p tcp --dport \$port -j ACCEPT
+  for ip in $CLUSTER_IPS; do
+    iptables -C INPUT -s \$ip -p tcp --dport \$port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s \$ip -p tcp --dport \$port -j ACCEPT
   done
-  iptables -C INPUT -p tcp --dport $port -j DROP 2>/dev/null || iptables -A INPUT -p tcp --dport $port -j DROP
-done' >/dev/null
+  iptables -C INPUT -p tcp --dport \$port -j DROP 2>/dev/null || iptables -A INPUT -p tcp --dport \$port -j DROP
+done" >/dev/null
   done
   for port in 9790; do
-    iptables -C INPUT -s 127.0.0.1/32 -p tcp --dport $port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s 127.0.0.1/32 -p tcp --dport $port -j ACCEPT
-    for ip in 203.88.122.188 113.20.5.130 192.129.240.103; do
-      iptables -C INPUT -s $ip -p tcp --dport $port -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s $ip -p tcp --dport $port -j ACCEPT
+    iptables -C INPUT -s 127.0.0.1/32 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s 127.0.0.1/32 -p tcp --dport "$port" -j ACCEPT
+    for ip in $CLUSTER_IPS; do
+      iptables -C INPUT -s "$ip" -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s "$ip" -p tcp --dport "$port" -j ACCEPT
     done
-    iptables -C INPUT -p tcp --dport $port -j DROP 2>/dev/null || iptables -A INPUT -p tcp --dport $port -j DROP
+    iptables -C INPUT -p tcp --dport "$port" -j DROP 2>/dev/null || iptables -A INPUT -p tcp --dport "$port" -j DROP
   done
 }
 
-install_local 1 "$CC_OSTORE_URL" "$CC_OSTORE_TOKEN"
-install_remote cc2 2 "$CC2_OSTORE_URL" "$CC2_OSTORE_TOKEN"
-install_remote rn 3 "$RN_OSTORE_URL" "$RN_OSTORE_TOKEN"
-setup_firewall
+install_local 1 "$NODE1_OSTORE_URL" "$NODE1_OSTORE_TOKEN"
+install_remote "$SSH_NODE2" 2 "$NODE2_OSTORE_URL" "$NODE2_OSTORE_TOKEN"
+install_remote "$SSH_NODE3" 3 "$NODE3_OSTORE_URL" "$NODE3_OSTORE_TOKEN"
+[ "$SKIP_FW" = 1 ] || setup_firewall
 sleep 3
 echo "--- cluster health (web listener on 127.0.0.1:8790)"
-echo "cc : $(curl -s -m 3 http://127.0.0.1:8790/team/healthz)"
-echo "cc2: $(ssh -o BatchMode=yes cc2 'curl -s -m 3 http://127.0.0.1:8790/team/healthz')"
-echo "rn : $(ssh -o BatchMode=yes rn 'curl -s -m 3 http://127.0.0.1:8790/team/healthz')"
-echo "OTP enrollment file: $OTPDIR/otpauth.txt (0600, root only)"
+echo "node-1: $(curl -s -m 3 http://127.0.0.1:8790/team/healthz)"
+echo "node-2: $(ssh -o BatchMode=yes "$SSH_NODE2" 'curl -s -m 3 http://127.0.0.1:8790/team/healthz')"
+echo "node-3: $(ssh -o BatchMode=yes "$SSH_NODE3" 'curl -s -m 3 http://127.0.0.1:8790/team/healthz')"
+echo "OTP enrollment file: $OTPDIR/otpauth.txt (0600, operator only)"

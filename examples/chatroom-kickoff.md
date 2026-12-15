@@ -1,8 +1,8 @@
 [TASK] Build a temporary web chatroom together (single room) and verify it end to end.
 
-Public URL (the lead wires cloudflared; do NOT touch tunnel/system config): https://xyz69.top/chat/
+Public URL (the lead wires the tunnel; do NOT touch tunnel/system config): https://<mailbox-host>/chat/
 Local service: bind 127.0.0.1:8795, path prefix /chat.
-Shared workdir: /root/crew/.tmp/chatroom  (all files go here; do not create files outside it)
+Shared workdir: .tmp/chatroom under the repository root  (all files go here; do not create files outside it)
 
 Constraints:
 - Python3 stdlib + vanilla HTML/CSS/JS only. No external deps, no CDN.

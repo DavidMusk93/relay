@@ -74,7 +74,7 @@ Use this checklist when reviewing crew changes, especially from another agent. E
 
 - Snapshot single-frame limit and unpruned message log.
 - One thread per HTTP connection; single Raft IO thread.
-- Web ingress single point on cc.
+- Web ingress single point on one node.
 - Ten-year certificates without CRL or rotation.
 - Node-local web session file.
 - Non-persistent iptables rule for port 9790.

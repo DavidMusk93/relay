@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
-# Add a path-based ingress to the xyz69.top cloudflared tunnel (idempotent, validated, backed up).
-# Usage: deploy/add-tunnel-path.sh '<path-regex>' <service-url>
+# Add a path-based ingress to a cloudflared tunnel configuration (idempotent,
+# validated, backed up). Usage:
+#   TUNNEL_HOST=mailbox.example.com deploy/add-tunnel-path.sh '<path-regex>' <service-url>
+# Optional: TUNNEL_WWW (default www.$TUNNEL_HOST), TUNNEL_CONFIG, TUNNEL_UNIT.
 set -euo pipefail
+TUNNEL_HOST="${TUNNEL_HOST:?set TUNNEL_HOST to the public hostname}"
+TUNNEL_WWW="${TUNNEL_WWW:-www.$TUNNEL_HOST}"
+CONF="${TUNNEL_CONFIG:-/root/.cloudflared/config.yml}"
+UNIT="${TUNNEL_UNIT:-cloudflared-nmem}"
 REGEX="${1:?usage: add-tunnel-path.sh '<path-regex>' <service-url>}"
 SERVICE="${2:?usage: add-tunnel-path.sh '<path-regex>' <service-url>}"
-CONF=/root/.cloudflared/config.yml
-UNIT=cloudflared-nmem
-
 if grep -q "path: ${REGEX}$" "$CONF"; then echo "ingress path $REGEX already present"; exit 0; fi
 BACKUP="$CONF.bak.$(date +%Y%m%d-%H%M%S)"
 cp -p "$CONF" "$BACKUP"
 CAND=$(mktemp); trap 'rm -f "$CAND"' EXIT
-python3 - "$CONF" "$CAND" "$REGEX" "$SERVICE" <<'PY'
+python3 - "$CONF" "$CAND" "$REGEX" "$SERVICE" "$TUNNEL_HOST" "$TUNNEL_WWW" <<'PY'
 import sys
-src, dst, rx, svc = sys.argv[1:5]
+src, dst, rx, svc, host, www = sys.argv[1:7]
 lines = open(src).read().splitlines()
 idx = None
 for i, ln in enumerate(lines):
-    if ln.strip() == '- hostname: xyz69.top' and i + 1 < len(lines) and '18080' in lines[i + 1]:
-        idx = i
-        break
+    if ln.strip() == f'- hostname: {host}' and i + 1 < len(lines):
+        nxt = lines[i + 1].strip()
+        if nxt.startswith('service:') and 'path:' not in nxt:
+            idx = i
+            break
 if idx is None:
-    sys.stderr.write("cannot find xyz69.top catch-all ingress block\n"); sys.exit(2)
-block = [f'  - hostname: xyz69.top', f'    path: {rx}', f'    service: {svc}',
-         f'  - hostname: www.xyz69.top', f'    path: {rx}', f'    service: {svc}']
+    sys.stderr.write(f"cannot find hostname catch-all ingress block for {host}\n"); sys.exit(2)
+block = [f'  - hostname: {host}', f'    path: {rx}', f'    service: {svc}',
+         f'  - hostname: {www}', f'    path: {rx}', f'    service: {svc}']
 lines[idx:idx] = block
 open(dst, 'w').write('\n'.join(lines) + '\n')
-print(f"inserted before catch-all at line {idx+1}")
+print(f"inserted before catch-all at line {idx + 1}")
 PY
 VOUT=$(cloudflared tunnel --config "$CAND" ingress validate 2>&1) || { printf '%s\n' "$VOUT" >&2; echo "candidate INVALID — aborted" >&2; exit 1; }
 printf '%s\n' "$VOUT" | grep -q '^OK$' || { printf '%s\n' "$VOUT" >&2; echo "unexpected validate output" >&2; exit 1; }

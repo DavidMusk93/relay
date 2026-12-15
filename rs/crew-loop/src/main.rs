@@ -206,8 +206,8 @@ fn parse_args() -> Config {
         let g = cfg.groups.split(',').next().unwrap_or("general").trim().to_string();
         cfg.reply_to = format!("#{}", if g.is_empty() { "general".to_string() } else { g });
     }
-    if cfg.workdir.is_empty() { cfg.workdir = format!("/root/crew/.tmp/agents/{}", cfg.name); }
-    if cfg.session_dir.is_empty() { cfg.session_dir = format!("/root/crew/.tmp/sessions/{}", cfg.name); }
+    if cfg.workdir.is_empty() { cfg.workdir = format!(".tmp/agents/{}", cfg.name); }
+    if cfg.session_dir.is_empty() { cfg.session_dir = format!(".tmp/sessions/{}", cfg.name); }
     cfg
 }
 
