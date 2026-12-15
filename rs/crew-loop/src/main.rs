@@ -239,12 +239,38 @@ fn retry_ack(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
 
 struct RunResult { output: String, succeeded: bool }
 
+fn full_preamble(cfg: &Config) -> String {
+    let p = cfg.preamble.trim();
+    let h = cfg.nmem_hint.trim();
+    match (p.is_empty(), h.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => p.to_string(),
+        (true, false) => h.to_string(),
+        (false, false) => format!("{}\n{}", p, h),
+    }
+}
+
+fn build_agy_prompt(cfg: &Config, prompt: &str) -> String {
+    let pre = full_preamble(cfg);
+    if pre.is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
+}
+
+fn truncate_reply(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes { return s.to_string(); }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    let mut out = s[..end].to_string();
+    out.push_str("\n...[truncated by crew-loop]");
+    out
+}
+
 fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
     let mut cmd = if cfg.runner == "agy" {
         let mut c = Command::new("agy");
         c.arg("--dangerously-skip-permissions");
         if !cfg.model.is_empty() { c.arg("--model").arg(&cfg.model); }
-        c.arg("-c").arg("-p").arg(prompt);
+        let agy_prompt = build_agy_prompt(cfg, prompt);
+        c.arg("-c").arg("-p").arg(agy_prompt);
         c
     } else {
         let mut c = Command::new("pi");
@@ -253,8 +279,8 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         c.arg("--session-id").arg(format!("crew-{}", cfg.name));
         c.arg("--session-dir").arg(&cfg.session_dir);
         c.arg("--approve");
-        let full_preamble = format!("{}\n{}", cfg.preamble, cfg.nmem_hint);
-        if !full_preamble.trim().is_empty() { c.arg("--append-system-prompt").arg(&full_preamble); }
+        let pre = full_preamble(cfg);
+        if !pre.is_empty() { c.arg("--append-system-prompt").arg(&pre); }
         c.arg("--").arg(prompt);
         c
     };
@@ -270,11 +296,30 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => { return RunResult { output: String::new(), succeeded: false }; }
+        Err(e) => {
+            log.log(&format!("cli spawn failed ({}): {}", cfg.runner, e));
+            return RunResult { output: String::new(), succeeded: false };
+        }
     };
     let mut out_pipe = child.stdout.take().unwrap();
-    let mut err_pipe = child.stderr.take().unwrap();
-    let out_thread = thread::spawn(move || { let mut b = Vec::new(); let _ = out_pipe.read_to_end(&mut b); b });
+    let err_pipe = child.stderr.take().unwrap();
+    let out_thread = thread::spawn(move || {
+        let mut b = Vec::new();
+        let mut chunk = [0u8; 8192];
+        const MAX_OUT: usize = 256 * 1024;
+        loop {
+            match out_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if b.len() < MAX_OUT {
+                        let take = n.min(MAX_OUT - b.len());
+                        b.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        b
+    });
     let err_thread = thread::spawn(move || {
         let mut b = Vec::new(); let mut r = BufReader::new(err_pipe); let mut line = String::new();
         while r.read_line(&mut line).unwrap_or(0) > 0 { if b.len() < 16 * 1024 { b.extend_from_slice(line.as_bytes()); } line.clear(); }
@@ -365,10 +410,9 @@ fn main() {
         let t0 = Instant::now();
         let result = run_cli(&cfg, &prompt, &mut log);
         log.log(&format!("turn {} done in {}s succeeded={} out_bytes={}", turns + 1, t0.elapsed().as_secs(), result.succeeded, result.output.len()));
-        let mut reply = if result.output.trim().is_empty() {
+        let reply = if result.output.trim().is_empty() {
             format!("(agent {} produced no output; succeeded={})", cfg.name, result.succeeded)
-        } else { result.output.trim().to_string() };
-        if reply.len() > 12000 { reply.truncate(12000); reply.push_str("\n...[truncated by crew-loop]"); }
+        } else { truncate_reply(result.output.trim(), 12000) };
         match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", id, &mut log) {
             Some(rid) => { log.log(&format!("posted report #{} replying to #{}", rid, id)); retry_ack(c, &cfg.name, id, &mut log); turns += 1; last_activity = Instant::now(); }
             None => { log.log("could not post report; leaving message unacked"); thread::sleep(Duration::from_secs(2)); }
@@ -380,6 +424,44 @@ fn main() {
 
 impl Config {
     fn trigger_kinds_vec(&self) -> Vec<String> {
-        self.trigger_kinds.split(',').map(|s| s.trim().to_string()).collect()
+        self.trigger_kinds.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_reply_respects_utf8_boundaries() {
+        // 3-byte UTF-8 character ('—') straddling byte 10
+        let s = "123456789——tail";
+        let out = truncate_reply(s, 10);
+        assert!(out.starts_with("123456789\n...[truncated by crew-loop]"));
+        assert!(truncate_reply("short", 12000) == "short");
+    }
+
+    #[test]
+    fn agy_prompt_includes_preamble_and_nmem_hint() {
+        let mut cfg = Config::default();
+        cfg.preamble = "Team rule one.".into();
+        cfg.nmem_hint = "Use nmem.".into();
+        let p = build_agy_prompt(&cfg, "Do task");
+        assert!(p.contains("Team rule one."));
+        assert!(p.contains("Use nmem."));
+        assert!(p.ends_with("\n\nDo task"));
+    }
+
+    #[test]
+    fn apply_kv_parses_and_overrides() {
+        let mut cfg = Config::default();
+        apply_kv(&mut cfg, "name", "\"alice\"");
+        apply_kv(&mut cfg, "runner", "agy");
+        apply_kv(&mut cfg, "max_turns", "12");
+        apply_kv(&mut cfg, "trigger_kinds", "task, review , ");
+        assert_eq!(cfg.name, "alice");
+        assert_eq!(cfg.runner, "agy");
+        assert_eq!(cfg.max_turns, 12);
+        assert_eq!(cfg.trigger_kinds_vec(), vec!["task", "review"]);
     }
 }

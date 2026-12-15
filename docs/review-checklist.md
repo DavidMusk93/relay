@@ -34,14 +34,14 @@ Use this checklist when reviewing crew changes, especially from another agent. E
 
 ## 4. Mailbox and API (`src/mailbox/mailbox.c`)
 
-| Area          | What to verify                                                                                                                                                                     |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity      | Agent certificate CN must match the agent name for register, send, poll, and ack. Forwarded requests from node certificates preserve `X-Crew-Admin` and never gain admin silently. |
-| Routing       | Group/topic/broadcast fan-out excludes the sender and closed agents; direct messages to closed agents are skipped; close queues one shutdown message and is idempotent.            |
-| Validation    | Names, kinds, topics, targets, body size, list sizes, and request size are bounded with 400/413 responses.                                                                         |
-| HTTP behavior | Wrong method returns 405 with `Allow`; unknown route 404; malformed JSON 400; closed empty queue 410; security headers present.                                                    |
-| Auth          | TOTP replay counter, +/-1 window, failure rate limit, session expiry, HttpOnly/Lax/Secure cookie, logout removal.                                                                  |
-| Snapshots     | Mailbox snapshot and restore preserve agents, queues, groups, closed flags, and messages; restoring twice is stable.                                                               |
+| Area          | What to verify                                                                                                                                                                                                                                                                                                                                       |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity      | Agent certificate CN must match the agent name for register, send, poll, and ack; `crew-ctl issue-agent` rejects reserved `mailbox` and `node-*` CNs. Forwarded requests only trust exact `node-<id>` CNs belonging to known cluster peers, preserve `X-Crew-Admin`, and never gain admin silently. Non-admin agents cannot send `kind: "shutdown"`. |
+| Routing       | Group/topic/broadcast fan-out excludes the sender and closed agents; direct messages to closed agents are skipped; close queues one shutdown message and is idempotent.                                                                                                                                                                              |
+| Validation    | Names, kinds, topics, targets, body size, list sizes, and request size are bounded with 400/413 responses.                                                                                                                                                                                                                                           |
+| HTTP behavior | Wrong method returns 405 with `Allow`; unknown route 404; malformed JSON 400; closed empty queue 410; security headers present.                                                                                                                                                                                                                      |
+| Auth          | TOTP replay counter, +/-1 window, failure rate limit, session expiry, HttpOnly/Lax/Secure cookie, logout removal.                                                                                                                                                                                                                                    |
+| Snapshots     | Mailbox snapshot and restore preserve agents, queues, groups, closed flags, and messages; restoring twice is stable.                                                                                                                                                                                                                                 |
 
 ## 5. Web control plane (`web/index.html`)
 
@@ -55,12 +55,12 @@ Use this checklist when reviewing crew changes, especially from another agent. E
 
 ## 6. Loop and harness (`rs/crew-loop/src/main.rs`)
 
-| Area     | What to verify                                                                                               |
-| -------- | ------------------------------------------------------------------------------------------------------------ |
-| Identity | Uses the agent certificate and registers with CN name and harness name.                                      |
-| Polling  | Long poll, ack only after posting the report, retries bounded, exits on 410 or `shutdown`.                   |
-| Harness  | Manifest parsing with CLI overrides; environment variables; system preamble and nmem hint passed to the CLI. |
-| Limits   | Reply truncated at 12 KB; process timeout and max turns enforced.                                            |
+| Area     | What to verify                                                                                                   |
+| -------- | ---------------------------------------------------------------------------------------------------------------- |
+| Identity | Uses the agent certificate and registers with CN name and harness name.                                          |
+| Polling  | Long poll, ack only after posting the report, retries bounded, exits on 410 or `shutdown`.                       |
+| Harness  | Manifest parsing with CLI overrides; environment variables; system preamble and nmem hint passed to the CLI.     |
+| Limits   | Reply truncated at 12 KB on valid UTF-8 boundaries; stdout read bounded; process timeout and max turns enforced. |
 
 ## 7. Documentation and security hygiene
 

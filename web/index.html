@@ -75,6 +75,11 @@
   .avatar.lead-av { background: linear-gradient(145deg, #0a84ff, #64b5ff); }
   .avatar.system-av { background: linear-gradient(145deg, #ff9f0a, #ffd60a); color: #3a2c00; }
   .a-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.link-btn { background: transparent; border: 0; padding: 0; color: inherit; font: inherit; font-weight: 600; cursor: pointer; text-align: left; }
+  button.link-btn:hover { color: var(--accent); text-decoration: underline; }
+  .over { color: var(--danger); font-weight: 600; }
+  .jump-btn { display: none; }
+  .jump-btn.show { display: inline-block; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); display: inline-block; flex: 0 0 auto; }
   .dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -174,7 +179,7 @@
     </section>
   </div>
   <section class="card" aria-label="Messages">
-    <div class="card-head"><h2>Activity</h2><span class="count" id="msgCount">0</span></div>
+    <div class="card-head"><h2>Activity</h2><span class="count" id="msgCount">0</span><span class="spacer"></span><button class="ghost small jump-btn" id="jumpLatest" type="button">Jump to latest</button></div>
     <div class="feed-wrap" id="feedWrap"><div id="feed"><div class="empty">No messages yet.</div></div></div>
     <div class="err" id="err" role="alert"></div>
     <div class="composer">
@@ -186,7 +191,7 @@
       </div>
       <datalist id="toList"></datalist>
       <textarea id="c-body" aria-label="Message" placeholder="Write a message…"></textarea>
-      <div class="hint"><span>Enter to send · Shift+Enter for a new line</span><span id="c-len">0 / 16384</span></div>
+      <div class="hint"><span>Enter to send · Shift+Enter for a new line</span><span id="c-len">0 / 16384 bytes</span></div>
     </div>
   </section>
 </main>
@@ -198,7 +203,10 @@
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const initials = name => String(name || '?').split(/[-_.\s]+/).filter(Boolean).slice(0, 2).map(p => p[0]).join('').toUpperCase().slice(0, 2) || '?';
+  const enc = new TextEncoder();
+  const utf8Bytes = s => enc.encode(String(s || '')).length;
   let authenticated = false, timer = null, busy = false, firstLoad = true;
+  let lastAgentsKey = '', lastGroupsKey = '', lastFeedKey = '', lastMsgs = [];
 
   async function api(path, opts = {}) {
     const r = await fetch(base + '/api' + path, {
@@ -227,6 +235,7 @@
   function showApp() {
     authenticated = true;
     firstLoad = true;
+    lastAgentsKey = ''; lastGroupsKey = ''; lastFeedKey = '';
     $('login').classList.remove('show');
     $('app').classList.remove('hide');
     if (!timer) timer = setInterval(load, 2000);
@@ -295,6 +304,37 @@
   function avatar(name, extra) {
     return `<span class="avatar ${extra || 'agent-av'}" aria-hidden="true">${esc(initials(name))}</span>`;
   }
+  function setTarget(t) {
+    $('c-to').value = t;
+    $('c-body').focus();
+  }
+  function renderFeed(msgs, forceScroll) {
+    const feed = $('feed');
+    const wrap = $('feedWrap');
+    feed.innerHTML = msgs.length ? msgs.map(m => {
+      const av = m.from === 'lead' ? avatar('lead', 'lead-av') : (m.from === 'system' ? avatar('system', 'system-av') : avatar(m.from));
+      const kindClass = ['task', 'report', 'shutdown'].includes(m.kind) ? m.kind : '';
+      return `<div class="msg">
+        ${av}
+        <div class="body-col">
+          <div class="meta">
+            <span class="who">${esc(m.from)}</span>
+            <span class="kind ${kindClass}">${esc(m.kind)}</span>
+            <span class="to">${(m.to || []).map(esc).join(' ')}</span>
+            ${m.reply_to ? `<span>reply #${esc(m.reply_to)}</span>` : ''}
+            <span>#${esc(m.id)}</span>
+            <span>${m.ts ? new Date(m.ts).toLocaleTimeString() : ''}</span>
+          </div>
+          <div class="body">${esc(m.body)}</div>
+        </div>
+      </div>`;
+    }).join('') : '<div class="empty">No messages yet.</div>';
+    if (forceScroll) wrap.scrollTop = wrap.scrollHeight;
+  }
+  $('jumpLatest').onclick = () => {
+    renderFeed(lastMsgs, true);
+    $('jumpLatest').classList.remove('show');
+  };
   function renderState(s) {
     const c = s.cluster || {};
     if (s.version) $('verTag').textContent = 'v' + s.version;
@@ -308,71 +348,78 @@
 
     const agents = s.agents || [];
     $('agentCount').textContent = String(agents.length);
-    $('agents').innerHTML = agents.length ? agents.map(a => {
-      const chips = [];
-      (a.caps || []).forEach(x => chips.push(`<span class="chip">${esc(x)}</span>`));
-      (a.groups || []).forEach(x => chips.push(`<span class="chip">#${esc(x)}</span>`));
-      (a.topics || []).forEach(x => chips.push(`<span class="chip">topic:${esc(x)}</span>`));
-      if (a.pending) chips.push(`<span class="chip pending">pending ${esc(a.pending)}</span>`);
-      if (a.closed) chips.push('<span class="chip closed">closed</span>');
-      return `<div class="agent ${a.closed ? 'closed' : ''}">
-        <div class="top">
-          <span class="dot ${a.online ? 'on' : ''}" title="${a.online ? 'online' : 'offline'}"></span>
-          ${avatar(a.name)}
-          <span class="a-name">${esc(a.name)}</span>
-          <span class="spacer"></span>
-          ${a.closed ? '' : `<button class="small danger" data-close="${esc(a.name)}" aria-label="Close agent ${esc(a.name)}">Close</button>`}
-        </div>
-        ${a.harness ? `<div class="harness-line" title="harness">harness: ${esc(a.harness)}</div>` : ''}
-        <div class="chips">${chips.join('')}</div>
-      </div>`;
-    }).join('') : '<div class="empty">No agents registered yet.</div>';
+    const agentsKey = JSON.stringify(agents);
+    const agentsChanged = agentsKey !== lastAgentsKey;
+    if (agentsChanged) {
+      lastAgentsKey = agentsKey;
+      $('agents').innerHTML = agents.length ? agents.map(a => {
+        const chips = [];
+        (a.caps || []).forEach(x => chips.push(`<span class="chip">${esc(x)}</span>`));
+        (a.groups || []).forEach(x => chips.push(`<span class="chip">#${esc(x)}</span>`));
+        (a.topics || []).forEach(x => chips.push(`<span class="chip">topic:${esc(x)}</span>`));
+        if (a.pending) chips.push(`<span class="chip pending">pending ${esc(a.pending)}</span>`);
+        if (a.closed) chips.push('<span class="chip closed">closed</span>');
+        return `<div class="agent ${a.closed ? 'closed' : ''}">
+          <div class="top">
+            <span class="dot ${a.online ? 'on' : ''}" title="${a.online ? 'online' : 'offline'}"></span>
+            ${avatar(a.name)}
+            <button type="button" class="link-btn a-name" data-target="@${esc(a.name)}" title="Send message to @${esc(a.name)}">${esc(a.name)}</button>
+            <span class="spacer"></span>
+            ${a.closed ? '' : `<button type="button" class="small danger" data-close="${esc(a.name)}" aria-label="Close agent ${esc(a.name)}">Close</button>`}
+          </div>
+          ${a.harness ? `<div class="harness-line" title="harness">harness: ${esc(a.harness)}</div>` : ''}
+          <div class="chips">${chips.join('')}</div>
+        </div>`;
+      }).join('') : '<div class="empty">No agents registered yet.</div>';
 
-    document.querySelectorAll('[data-close]').forEach(btn => {
-      btn.onclick = async () => {
-        const name = btn.getAttribute('data-close');
-        if (!confirm(`Close agent "${name}"? It will receive a shutdown message and exit.`)) return;
-        btn.disabled = true;
-        try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); await load(); }
-        catch (e) { $('err').textContent = e.message; btn.disabled = false; }
-      };
-    });
+      document.querySelectorAll('[data-close]').forEach(btn => {
+        btn.onclick = async () => {
+          const name = btn.getAttribute('data-close');
+          if (!confirm(`Close agent "${name}"? It will receive a shutdown message and exit.`)) return;
+          btn.disabled = true;
+          try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); await load(); }
+          catch (e) { $('err').textContent = e.message; btn.disabled = false; }
+        };
+      });
+      document.querySelectorAll('#agents [data-target]').forEach(btn => {
+        btn.onclick = () => setTarget(btn.getAttribute('data-target'));
+      });
+    }
 
     const groups = s.groups || [];
     $('groupCount').textContent = String(groups.length);
-    $('groups').innerHTML = groups.length ? groups.map(g => `
-      <div class="group"><span class="gname">#${esc(g.name)}</span><span class="muted" style="font-size:12px">${(g.members || []).map(esc).join(', ') || 'no members'}</span></div>`).join('')
-      : '<div class="empty">No groups yet.</div>';
-
-    const dl = $('toList');
-    dl.innerHTML = groups.map(g => `<option value="#${esc(g.name)}"></option>`).join('') +
-      agents.map(a => `<option value="@${esc(a.name)}"></option>`).join('');
+    const groupsKey = JSON.stringify(groups);
+    const groupsChanged = groupsKey !== lastGroupsKey;
+    if (groupsChanged) {
+      lastGroupsKey = groupsKey;
+      $('groups').innerHTML = groups.length ? groups.map(g => `
+        <div class="group"><button type="button" class="link-btn gname" data-target="#${esc(g.name)}" title="Send message to #${esc(g.name)}">#${esc(g.name)}</button><span class="muted" style="font-size:12px">${(g.members || []).map(esc).join(', ') || 'no members'}</span></div>`).join('')
+        : '<div class="empty">No groups yet.</div>';
+      document.querySelectorAll('#groups [data-target]').forEach(btn => {
+        btn.onclick = () => setTarget(btn.getAttribute('data-target'));
+      });
+    }
+    if (agentsChanged || groupsChanged) {
+      const dl = $('toList');
+      dl.innerHTML = groups.map(g => `<option value="#${esc(g.name)}"></option>`).join('') +
+        agents.map(a => `<option value="@${esc(a.name)}"></option>`).join('') +
+        '<option value="*"></option>';
+    }
 
     const msgs = (s.messages || []).slice(-150);
+    lastMsgs = msgs;
     $('msgCount').textContent = String(s.messages ? s.messages.length : 0);
-    const feed = $('feed');
+    const feedKey = msgs.length ? (msgs.length + ':' + msgs[msgs.length - 1].id) : '0';
     const wrap = $('feedWrap');
     const atBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 80;
-    if (firstLoad || atBottom) {
-      feed.innerHTML = msgs.length ? msgs.map(m => {
-        const av = m.from === 'lead' ? avatar('lead', 'lead-av') : (m.from === 'system' ? avatar('system', 'system-av') : avatar(m.from));
-        const kindClass = ['task', 'report', 'shutdown'].includes(m.kind) ? m.kind : '';
-        return `<div class="msg">
-          ${av}
-          <div class="body-col">
-            <div class="meta">
-              <span class="who">${esc(m.from)}</span>
-              <span class="kind ${kindClass}">${esc(m.kind)}</span>
-              <span class="to">${(m.to || []).map(esc).join(' ')}</span>
-              ${m.reply_to ? `<span>reply #${esc(m.reply_to)}</span>` : ''}
-              <span>#${esc(m.id)}</span>
-              <span>${m.ts ? new Date(m.ts).toLocaleTimeString() : ''}</span>
-            </div>
-            <div class="body">${esc(m.body)}</div>
-          </div>
-        </div>`;
-      }).join('') : '<div class="empty">No messages yet.</div>';
-      if (firstLoad || atBottom) wrap.scrollTop = wrap.scrollHeight;
+    if (firstLoad || feedKey !== lastFeedKey) {
+      if (firstLoad || atBottom) {
+        lastFeedKey = feedKey;
+        renderFeed(msgs, true);
+        $('jumpLatest').classList.remove('show');
+      } else {
+        $('jumpLatest').classList.add('show');
+      }
     }
     firstLoad = false;
   }
@@ -387,7 +434,12 @@
   }
 
   const bodyEl = $('c-body');
-  bodyEl.addEventListener('input', () => { $('c-len').textContent = bodyEl.value.length + ' / 16384'; });
+  bodyEl.addEventListener('input', () => {
+    const n = utf8Bytes(bodyEl.value);
+    const lenEl = $('c-len');
+    lenEl.textContent = n + ' / 16384 bytes';
+    lenEl.classList.toggle('over', n > 16384);
+  });
   bodyEl.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
@@ -396,11 +448,14 @@
     const to = $('c-to').value.trim().split(/[\s,]+/).filter(Boolean);
     const kind = $('c-kind').value.trim() || 'msg';
     const body = bodyEl.value;
-    if (!from || !to.length || !body.trim()) return;
+    if (!from) { $('err').textContent = 'Sender (from) is required.'; $('c-from').focus(); return; }
+    if (!to.length) { $('err').textContent = 'At least one target is required.'; $('c-to').focus(); return; }
+    if (!body.trim()) { $('err').textContent = 'Message body is required.'; bodyEl.focus(); return; }
+    if (utf8Bytes(body) > 16384) { $('err').textContent = 'Message exceeds 16384 bytes.'; return; }
     $('c-send').disabled = true;
     try {
       await api('/messages', { method: 'POST', body: JSON.stringify({ from, to, kind, body }) });
-      bodyEl.value = ''; $('c-len').textContent = '0 / 16384'; $('err').textContent = '';
+      bodyEl.value = ''; $('c-len').textContent = '0 / 16384 bytes'; $('c-len').classList.remove('over'); $('err').textContent = '';
       await load();
     } catch (e) { $('err').textContent = e.message; }
     finally { $('c-send').disabled = false; }
@@ -410,7 +465,10 @@
   /* ---- boot: check existing session ---- */
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
-    .then(st => { if (st.authenticated) { showApp(); load(); } else showLogin(''); })
+    .then(st => {
+      if (st.authenticated) { showApp(); load(); }
+      else showLogin(st.otp_configured ? '' : 'OTP is not configured on this server.');
+    })
     .catch(() => showLogin('Control plane unreachable.'));
 })();
 </script>
