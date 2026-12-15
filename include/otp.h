@@ -1,6 +1,6 @@
 /* RFC 6238 TOTP (HMAC-SHA1, 30s, 6 digits) + base32 + random tokens. */
-#ifndef CREW_OTP_H
-#define CREW_OTP_H
+#ifndef RELAY_OTP_H
+#define RELAY_OTP_H
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>

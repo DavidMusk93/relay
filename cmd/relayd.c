@@ -1,4 +1,4 @@
-/* crewd — Raft-replicated agent mailbox daemon (mTLS raft + mTLS API + OTP web). */
+/* relayd — Raft-replicated agent mailbox daemon (mTLS raft + mTLS API + OTP web). */
 #define _GNU_SOURCE
 #include "raft.h"
 #include "mailbox.h"
@@ -16,28 +16,28 @@ static void on_sig(int sig) { (void)sig; g_stop = 1; }
 static void on_crash(int sig) {
     void *bt[40];
     int n = backtrace(bt, 40);
-    fprintf(stderr, "[crewd] CRASH signal=%d backtrace:\n", sig);
+    fprintf(stderr, "[relayd] CRASH signal=%d backtrace:\n", sig);
     backtrace_symbols_fd(bt, n, 2);
     _exit(128 + sig);
 }
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: crewd --id N --node ID,RAFT_HOST:PORT,API_HOST:PORT [--node ...]\n"
+        "usage: relayd --id N --node ID,RAFT_HOST:PORT,API_HOST:PORT [--node ...]\n"
         "  --ca FILE --raft-cert FILE --raft-key FILE --api-cert FILE --api-key FILE\n"
         "  --totp-secret-file FILE [--session-file FILE] [--cookie-secure]\n"
         "  --store file --data-dir DIR | --store ostore --ostore-url URL --ostore-token T --ostore-prefix P\n"
         "  [--web-bind 127.0.0.1:8790] [--api-bind 0.0.0.0:8791] [--base-path /team]\n"
-        "  [--web-root /opt/crew/web] [--snapshot-entries 256] [--verbose]\n");
+        "  [--web-root /opt/relay/web] [--snapshot-entries 256] [--verbose]\n");
 }
 
 int main(int argc, char **argv) {
     int self_id = 0, snapshot_entries = 256, verbose = 0, cookie_secure = 0;
     raft_node nodes[16]; int n_nodes = 0; memset(nodes, 0, sizeof(nodes));
-    const char *store_kind = "file", *data_dir = NULL, *ostore_url = NULL, *ostore_token = NULL, *ostore_prefix = "crew/raft";
+    const char *store_kind = "file", *data_dir = NULL, *ostore_url = NULL, *ostore_token = NULL, *ostore_prefix = "relay/raft";
     const char *ca = NULL, *raft_cert = NULL, *raft_key = NULL, *api_cert = NULL, *api_key = NULL;
     const char *totp_secret_file = NULL, *session_file = NULL;
-    const char *web_bind = "127.0.0.1:8790", *api_bind = "0.0.0.0:8791", *base_path = "/team", *web_root = "/opt/crew/web";
+    const char *web_bind = "127.0.0.1:8790", *api_bind = "0.0.0.0:8791", *base_path = "/team", *web_root = "/opt/relay/web";
     const char *listen = "0.0.0.0:9790";
 
     static struct option lopts[] = {
@@ -109,18 +109,18 @@ int main(int argc, char **argv) {
                             .snapshot_entries = snapshot_entries, .verbose = verbose,
                             .app = { .ctx = mb, .apply = mb_apply_cb, .snapshot = mb_snapshot_cb, .restore = mb_restore_cb } };
     raft_runtime *rt = raft_rt_start(&rcfg);
-    if (!rt) { fprintf(stderr, "[crewd] raft_rt_start failed\n"); return 1; }
+    if (!rt) { fprintf(stderr, "[relayd] raft_rt_start failed\n"); return 1; }
     mailbox_set_raft(mb, rt);
-    if (mailbox_start(mb) != 0) { fprintf(stderr, "[crewd] mailbox_start failed\n"); raft_rt_stop(rt); return 1; }
+    if (mailbox_start(mb) != 0) { fprintf(stderr, "[relayd] mailbox_start failed\n"); raft_rt_stop(rt); return 1; }
 
     struct sigaction sa; memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sig; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
     struct sigaction sc; memset(&sc, 0, sizeof(sc)); sc.sa_handler = on_crash; sc.sa_flags = SA_NODEFER;
     sigaction(SIGSEGV, &sc, NULL); sigaction(SIGABRT, &sc, NULL); sigaction(SIGBUS, &sc, NULL);
-    fprintf(stderr, "[crewd] crew v%s node=%d web=%s api=%s base=%s store=%s snapshot_entries=%d\n",
-            CREW_VERSION, self_id, web_bind, api_bind, base_path, store_kind, snapshot_entries);
+    fprintf(stderr, "[relayd] relay v%s node=%d web=%s api=%s base=%s store=%s snapshot_entries=%d\n",
+            RELAY_VERSION, self_id, web_bind, api_bind, base_path, store_kind, snapshot_entries);
     while (!g_stop) sleep(1);
-    fprintf(stderr, "[crewd] shutting down...\n");
+    fprintf(stderr, "[relayd] shutting down...\n");
     mailbox_stop(mb);
     raft_rt_stop(rt);
     raft_rt_free(rt);

@@ -28,7 +28,7 @@ int httpc_request(const httpc_opts *opts, const char *method, const char *url,
     tls_conn *c = tls_connect(ctx, host, port, opts->server_cn, timeout);
     if (!c) { tls_ctx_free(ctx); free(hostport); return -1; }
     sb req; sb_init(&req);
-    sb_printf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: crew/2.0\r\nConnection: close\r\n", method, path, host);
+    sb_printf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: relay/2.0\r\nConnection: close\r\n", method, path, host);
     if (extra_headers) {
         for (const char *q = extra_headers; *q; q++) {
             if (*q == '\n' && (q == extra_headers || q[-1] != '\r')) sb_puts(&req, "\r\n");

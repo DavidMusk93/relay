@@ -20,7 +20,7 @@ typedef struct mailbox_config {
     const char *web_bind;        /* "127.0.0.1:8790" */
     const char *api_bind;        /* "0.0.0.0:8791" */
     const char *web_root;        /* directory containing index.html */
-    const char *tls_ca;          /* crew CA (verifies agent/node certs) */
+    const char *tls_ca;          /* relay CA (verifies agent/node certs) */
     const char *api_cert;        /* CN=mailbox (API listener cert) */
     const char *api_key;
     const char *node_cert;       /* CN=node-<id> (forwarding client cert) */

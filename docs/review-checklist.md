@@ -1,6 +1,6 @@
 # Review checklist
 
-Use this checklist when reviewing crew changes, especially from another agent. Every item should be checked against the actual diff and real command output.
+Use this checklist when reviewing Relay changes, especially from another agent. Every item should be checked against the actual diff and real command output.
 
 ## 1. Gates
 
@@ -34,14 +34,14 @@ Use this checklist when reviewing crew changes, especially from another agent. E
 
 ## 4. Mailbox and API (`src/mailbox/mailbox.c`)
 
-| Area          | What to verify                                                                                                                                                                                                                                                                                                                                       |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity      | Agent certificate CN must match the agent name for register, send, poll, and ack; `crew-ctl issue-agent` rejects reserved `mailbox` and `node-*` CNs. Forwarded requests only trust exact `node-<id>` CNs belonging to known cluster peers, preserve `X-Crew-Admin`, and never gain admin silently. Non-admin agents cannot send `kind: "shutdown"`. |
-| Routing       | Group/topic/broadcast fan-out excludes the sender and closed agents; direct messages to closed agents are skipped; close queues one shutdown message and is idempotent.                                                                                                                                                                              |
-| Validation    | Names, kinds, topics, targets, body size, list sizes, and request size are bounded with 400/413 responses.                                                                                                                                                                                                                                           |
-| HTTP behavior | Wrong method returns 405 with `Allow`; unknown route 404; malformed JSON 400; closed empty queue 410; security headers present.                                                                                                                                                                                                                      |
-| Auth          | TOTP replay counter, +/-1 window, failure rate limit, session expiry, HttpOnly/Lax/Secure cookie, logout removal.                                                                                                                                                                                                                                    |
-| Snapshots     | Mailbox snapshot and restore preserve agents, queues, groups, closed flags, and messages; restoring twice is stable.                                                                                                                                                                                                                                 |
+| Area          | What to verify                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Identity      | Agent certificate CN must match the agent name for register, send, poll, and ack; `relay-ctl issue-agent` rejects reserved `mailbox` and `node-*` CNs. Forwarded requests only trust exact `node-<id>` CNs belonging to known cluster peers, preserve `X-Relay-Admin`, and never gain admin silently. Non-admin agents cannot send `kind: "shutdown"`. |
+| Routing       | Group/topic/broadcast fan-out excludes the sender and closed agents; direct messages to closed agents are skipped; close queues one shutdown message and is idempotent.                                                                                                                                                                                |
+| Validation    | Names, kinds, topics, targets, body size, list sizes, and request size are bounded with 400/413 responses.                                                                                                                                                                                                                                             |
+| HTTP behavior | Wrong method returns 405 with `Allow`; unknown route 404; malformed JSON 400; closed empty queue 410; security headers present.                                                                                                                                                                                                                        |
+| Auth          | TOTP replay counter, +/-1 window, failure rate limit, session expiry, HttpOnly/Lax/Secure cookie, logout removal.                                                                                                                                                                                                                                      |
+| Snapshots     | Mailbox snapshot and restore preserve agents, queues, groups, closed flags, and messages; restoring twice is stable.                                                                                                                                                                                                                                   |
 
 ## 5. Web control plane (`web/index.html`)
 
@@ -53,7 +53,7 @@ Use this checklist when reviewing crew changes, especially from another agent. E
 | Accessibility | Labels on inputs, keyboard navigation, reduced-motion support, focus-visible styling.                         |
 | UI languages  | All visible strings are English.                                                                              |
 
-## 6. Loop and harness (`rs/crew-loop/src/main.rs`)
+## 6. Loop and harness (`rs/relay-loop/src/main.rs`)
 
 | Area     | What to verify                                                                                                   |
 | -------- | ---------------------------------------------------------------------------------------------------------------- |

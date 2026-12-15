@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Three-node crewd with mTLS raft + mTLS agent API + OTP web API (file store).
+# Three-node relayd with mTLS raft + mTLS agent API + OTP web API (file store).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 B=$ROOT/build
 T=$ROOT/.tmp/mailbox-test
 rm -rf "$T"; mkdir -p "$T"
-OUT=$( { "$B/crew-ctl" ca --dir "$T/ca"; for n in node-1 node-2 node-3; do "$B/crew-ctl" issue-node --dir "$T/ca" --name $n; "$B/crew-ctl" issue-mailbox --dir "$T/ca" --name $n --san "DNS:mailbox,DNS:localhost,IP:127.0.0.1"; done; for a in alice bob carol; do "$B/crew-ctl" issue-agent --dir "$T/ca" --name $a; done; } 2>&1 ) || { echo "$OUT"; exit 1; }
-OTP=$("$B/crew-ctl" otp-init --secret-file "$T/totp.secret" | sed -n 's/^secret: //p')
+OUT=$( { "$B/relay-ctl" ca --dir "$T/ca"; for n in node-1 node-2 node-3; do "$B/relay-ctl" issue-node --dir "$T/ca" --name $n; "$B/relay-ctl" issue-mailbox --dir "$T/ca" --name $n --san "DNS:mailbox,DNS:localhost,IP:127.0.0.1"; done; for a in alice bob carol; do "$B/relay-ctl" issue-agent --dir "$T/ca" --name $a; done; } 2>&1 ) || { echo "$OUT"; exit 1; }
+OTP=$("$B/relay-ctl" otp-init --secret-file "$T/totp.secret" | sed -n 's/^secret: //p')
 [ -n "$OTP" ] || { echo "otp-init failed"; exit 1; }
 NODES="--node 1,127.0.0.1:19801,127.0.0.1:18811 --node 2,127.0.0.1:19802,127.0.0.1:18812 --node 3,127.0.0.1:19803,127.0.0.1:18813"
 PIDS=(); cleanup(){ for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }; trap cleanup EXIT
 for n in 1 2 3; do
-  "$B/crewd" --id $n $NODES \
+  "$B/relayd" --id $n $NODES \
     --ca "$T/ca/ca.crt" --raft-cert "$T/ca/node-$n.crt" --raft-key "$T/ca/node-$n.key" \
     --api-cert "$T/ca/node-$n-api.crt" --api-key "$T/ca/node-$n-api.key" \
     --totp-secret-file "$T/totp.secret" --session-file "$T/sessions.$n" \
@@ -34,7 +34,7 @@ if [ "$LEADER" = 0 ]; then echo "no leader elected"; for n in 1 2 3; do echo "--
 echo "leader node=$LEADER"
 # healthz/version and security headers
 H=$(curl -s -m 3 "http://127.0.0.1:$((18800 + LEADER))/team/healthz")
-case "$H" in *'"version":"2.1.0"'*) ;; *) echo "FAIL: healthz missing version: $H"; exit 1;; esac
+case "$H" in *'"version":"2.2.0"'*) ;; *) echo "FAIL: healthz missing version: $H"; exit 1;; esac
 HDR=$(curl -s -m 3 -D - -o /dev/null "http://127.0.0.1:$((18800 + LEADER))/team/")
 case "$HDR" in *"X-Content-Type-Options: nosniff"*) ;; *) echo "FAIL: missing nosniff header"; exit 1;; esac
 case "$HDR" in *"Content-Security-Policy:"*) ;; *) echo "FAIL: missing CSP header"; exit 1;; esac
@@ -45,11 +45,11 @@ WEB="http://127.0.0.1:$((18800 + ((LEADER % 3) + 1)))/team"
 JAR="$T/cookies.txt"
 st=$(curl -s -m 3 "$WEB/api/auth/status")
 case "$st" in *'"otp_configured":true'*) ;; *) echo "FAIL: otp status $st"; exit 1;; esac
-code=$("$B/crew-ctl" otp-code --secret-file "$T/totp.secret")
+code=$("$B/relay-ctl" otp-code --secret-file "$T/totp.secret")
 # wrong code first
 rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"000000"}' "$WEB/api/auth/login")
 [ "$rc" = "401" ] || { echo "FAIL: bad OTP expected 401 got $rc"; exit 1; }
-code=$("$B/crew-ctl" otp-code --secret-file "$T/totp.secret")
+code=$("$B/relay-ctl" otp-code --secret-file "$T/totp.secret")
 rc=$(curl -s -m 3 -c "$JAR" -o /dev/null -w '%{http_code}' -X POST -d "{\"code\":\"$code\"}" "$WEB/api/auth/login")
 [ "$rc" = "200" ] || { echo "FAIL: OTP login expected 200 got $rc"; exit 1; }
 echo "OTP login ok (follower $WEB forwarded to leader)"
@@ -87,10 +87,10 @@ AFTER=$(curl -s -m 3 -b "$JAR" "$WEB/api/state" | python3 -c 'import json,sys; p
 if curl -s -m 4 --cacert "$T/ca/ca.crt" -o /dev/null "https://127.0.0.1:18811/team/v1/state" 2>/dev/null; then
   echo "FAIL: mTLS API accepted connection without client cert"; exit 1
 fi
-# reserved agent CNs must be rejected by crew-ctl issue-agent
+# reserved agent CNs must be rejected by relay-ctl issue-agent
 for bad_cn in node-1 node-2-evil mailbox; do
-  if "$B/crew-ctl" issue-agent --dir "$T/ca" --name "$bad_cn" >/dev/null 2>&1; then
-    echo "FAIL: crew-ctl issue-agent accepted reserved name $bad_cn"; exit 1
+  if "$B/relay-ctl" issue-agent --dir "$T/ca" --name "$bad_cn" >/dev/null 2>&1; then
+    echo "FAIL: relay-ctl issue-agent accepted reserved name $bad_cn"; exit 1
   fi
 done
 # mint forged node-prefix and unknown-node certs directly from test CA to verify server rejects spoofing
@@ -103,7 +103,7 @@ done
 LEADER_API="https://127.0.0.1:$((18810 + LEADER))/team"
 for spoof in node-2-evil node-99; do
   rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/$spoof.crt" --key "$T/ca/$spoof.key" \
-    -H 'X-Crew-Principal: lead' -H 'X-Crew-Admin: 1' -X POST -d '{}' "$LEADER_API/v1/agents/alice/close")
+    -H 'X-Relay-Principal: lead' -H 'X-Relay-Admin: 1' -X POST -d '{}' "$LEADER_API/v1/agents/alice/close")
   [ "$rc" = "403" ] || { echo "FAIL: spoofed node CN $spoof expected 403 on close got $rc"; exit 1; }
 done
 # non-admin agent cannot send kind=shutdown

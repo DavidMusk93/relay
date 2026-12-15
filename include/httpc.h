@@ -1,6 +1,6 @@
 /* Minimal HTTPS + mTLS HTTP/1.1 client (OpenSSL), Connection: close. */
-#ifndef CREW_HTTPC_H
-#define CREW_HTTPC_H
+#ifndef RELAY_HTTPC_H
+#define RELAY_HTTPC_H
 #include <stddef.h>
 
 typedef struct httpc_opts {

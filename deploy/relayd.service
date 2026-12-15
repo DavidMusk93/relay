@@ -1,14 +1,14 @@
 [Unit]
-Description=crew agent mailbox (Raft over ostore, mTLS, OTP web)
+Description=Relay agent mailbox (Raft over ostore, mTLS, OTP web)
 After=network-online.target ostore.service ostore-worker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/opt/crew/bin/run-crewd.sh
+ExecStart=/opt/relay/bin/run-relayd.sh
 Restart=always
 RestartSec=2
-WorkingDirectory=/var/lib/crew
+WorkingDirectory=/var/lib/relay
 LimitCORE=infinity
 LimitNOFILE=65536
 

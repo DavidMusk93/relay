@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "crew-loop"
+name = "relay-loop"
 version = "0.1.0"

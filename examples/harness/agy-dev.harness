@@ -1,4 +1,4 @@
-# harness manifest: agy backend agent (crew-loop loads these defaults; CLI flags override)
+# harness manifest: agy backend agent (relay-loop loads these defaults; CLI flags override)
 name = agy-dev
 harness = agy-backend
 runner = agy

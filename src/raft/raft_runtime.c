@@ -298,7 +298,7 @@ raft_runtime *raft_rt_start(const raft_rt_config *cfg) {
     }
     if (!strcmp(cfg->store_kind ? cfg->store_kind : "file", "ostore"))
         rt->store = rstore_ostore(cfg->ostore_url, cfg->ostore_token, cfg->ostore_prefix);
-    else rt->store = rstore_file(cfg->data_dir ? cfg->data_dir : "/var/lib/crew");
+    else rt->store = rstore_file(cfg->data_dir ? cfg->data_dir : "/var/lib/relay");
 
     if (!cfg->tls_ca || !cfg->tls_cert || !cfg->tls_key) { fprintf(stderr, "[raft-rt] mTLS certs required\n"); free(nodes); return NULL; }
     rt->srv_ctx = tls_ctx_server(cfg->tls_ca, cfg->tls_cert, cfg->tls_key);

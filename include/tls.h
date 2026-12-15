@@ -1,6 +1,6 @@
 /* OpenSSL helpers: mTLS contexts, server accept with peer CN, client connect. */
-#ifndef CREW_TLS_H
-#define CREW_TLS_H
+#ifndef RELAY_TLS_H
+#define RELAY_TLS_H
 #include <stddef.h>
 #include <sys/types.h>
 

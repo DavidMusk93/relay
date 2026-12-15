@@ -147,5 +147,5 @@ int otp_verify(const char *secret_b32, uint32_t code, time_t now, int window, ui
     return 0;
 }
 void otp_uri(const char *secret_b32, const char *account, char *out, size_t out_len) {
-    snprintf(out, out_len, "otpauth://totp/crew:%s?secret=%s&issuer=crew&algorithm=SHA1&digits=6&period=30", account, secret_b32);
+    snprintf(out, out_len, "otpauth://totp/relay:%s?secret=%s&issuer=relay&algorithm=SHA1&digits=6&period=30", account, secret_b32);
 }

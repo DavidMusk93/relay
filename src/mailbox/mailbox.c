@@ -668,8 +668,8 @@ static int read_hreq(hconn *c, hreq *r) {
     }
     header_value(hdr.s, "Content-Type", r->content_type, sizeof(r->content_type));
     header_value(hdr.s, "Cookie", r->cookie, sizeof(r->cookie));
-    header_value(hdr.s, "X-Crew-Principal", r->x_principal, sizeof(r->x_principal));
-    header_value(hdr.s, "X-Crew-Admin", r->x_admin, sizeof(r->x_admin));
+    header_value(hdr.s, "X-Relay-Principal", r->x_principal, sizeof(r->x_principal));
+    header_value(hdr.s, "X-Relay-Admin", r->x_admin, sizeof(r->x_admin));
     char clbuf[64] = {0};
     header_value(hdr.s, "Content-Length", clbuf, sizeof(clbuf));
     size_t clen = 0;
@@ -727,8 +727,8 @@ static int cookie_token(const hreq *r, char *out, size_t n) {
     const char *p = r->cookie;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == ';') p++;
-        if (!strncmp(p, "crew_sess=", 10)) {
-            p += 10;
+        if (!strncmp(p, "relay_sess=", 11)) {
+            p += 11;
             size_t j = 0;
             while (*p && *p != ';' && *p != ' ' && *p != '\t' && j + 1 < n) out[j++] = *p++;
             out[j] = 0;
@@ -751,7 +751,7 @@ static int forward_to_leader(mailbox *m, hconn *c, hreq *r, const char *rest, co
     sb_printf(&url, "https://%s%s%s", lh, m->base_path, rest);
     if (r->query[0]) { sb_putc(&url, '?'); sb_puts(&url, r->query); }
     sb hdr; sb_init(&hdr);
-    sb_printf(&hdr, "X-Crew-Principal: %s\nX-Crew-Admin: %d\n", principal, is_admin ? 1 : 0);
+    sb_printf(&hdr, "X-Relay-Principal: %s\nX-Relay-Admin: %d\n", principal, is_admin ? 1 : 0);
     httpc_opts opts = { .ca_file = m->cfg.tls_ca, .cert_file = m->cfg.node_cert, .key_file = m->cfg.node_key,
                         .server_cn = "mailbox", .timeout_ms = timeout_ms };
     int status = 0; char *body = NULL; size_t blen = 0;
@@ -792,7 +792,7 @@ static void handle_health(mailbox *m, hconn *c) {
     if (uptime_s < 0) uptime_s = 0;
     sb out; sb_init(&out);
     sb_printf(&out, "{\"status\":\"ok\",\"version\":\"%s\",\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
-              CREW_VERSION, m->node_id, raft_role_name(role), lid, term, commit, snap, uptime_s);
+              RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, snap, uptime_s);
     send_json(c, 200, out.s); sb_free(&out);
 }
 
@@ -994,7 +994,7 @@ static void handle_state(hctx *x) {
     long long uptime_s = (now_ms() - m->started_ms) / 1000;
     if (uptime_s < 0) uptime_s = 0;
     sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
-              CREW_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
+              RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     pthread_mutex_lock(&m->mu);
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
@@ -1065,7 +1065,7 @@ static void handle_log(hctx *x) {
     send_json(x->c, 200, out.s); sb_free(&out);
 }
 static void serve_static(mailbox *m, hconn *c) {
-    const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/crew/web";
+    const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/relay/web";
     sb path; sb_init(&path); sb_printf(&path, "%s/index.html", root);
     FILE *f = fopen(path.s, "rb");
     sb_free(&path);
@@ -1137,7 +1137,7 @@ static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
         pthread_mutex_unlock(&m->mu);
         json_free(b);
         char cookie[256];
-        snprintf(cookie, sizeof(cookie), "crew_sess=%s; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=1209600%s",
+        snprintf(cookie, sizeof(cookie), "relay_sess=%s; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=1209600%s",
                  token, m->base_path, m->cfg.cookie_secure ? "; Secure" : "");
         send_auth_cookie(m, c, 200, cookie);
         return;
@@ -1150,7 +1150,7 @@ static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
             pthread_mutex_unlock(&m->mu);
         }
         char cookie[256];
-        snprintf(cookie, sizeof(cookie), "crew_sess=; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=0%s",
+        snprintf(cookie, sizeof(cookie), "relay_sess=; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=0%s",
                  m->base_path, m->cfg.cookie_secure ? "; Secure" : "");
         send_auth_cookie(m, c, 200, cookie);
         return;
@@ -1241,7 +1241,7 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         snprintf(x.principal, sizeof(x.principal), "lead");
         snprintf(x.rest, sizeof(x.rest), "%s", norm);
     } else {
-        /* API listener (mTLS): CN = node-<id> (known peer) with X-Crew-Principal = forwarded request */
+        /* API listener (mTLS): CN = node-<id> (known peer) with X-Relay-Principal = forwarded request */
         char principal[128] = {0};
         int is_admin = 0, is_node = 0;
         int nid = 0;

@@ -1,11 +1,11 @@
-# crew — agent team mailbox and control plane
+# Relay — multi-agent workspace and control plane
 
-A small, reviewable system for composing agents into a team over plain HTTP:
+A small, reviewable system for composing agents into an interactive team over plain HTTP:
 
 - **Mailbox host** — one Raft-replicated mailbox process per host; agents in any environment register with a client certificate, poll tasks, post results, and ack.
 - **Three C libraries** — `raft` (consensus core + runtime), `mailbox` (state machine, HTTP(S) API, sessions), and `mbproto` (mTLS client).
-- **Rust agent loop** — `crew-loop` binds an agent CLI (`agy` / `pi`) through a harness manifest and nmem context.
-- **Web control plane** — TOTP login; send messages, inspect agents/harness/online state, and close agents.
+- **Rust agent loop** — `relay-loop` binds an agent CLI (`agy` / `pi`) through a harness manifest and nmem context.
+- **Web workspace** — TOTP login; group-chat channels, direct agent messaging, threaded replies, channel creation, live agent roster, and agent close controls.
 - **Dual toolchain** — deterministic simulation testing (DST) as the correctness gate, Fil-C 0.686 for memory-safe validation, Zig 0.17.0 / LLVM 22.1.8 for release artifacts.
 
 All user-facing text (UI, API errors, docs, scripts) is English.
@@ -15,7 +15,7 @@ All user-facing text (UI, API errors, docs, scripts) is English.
 | Clients                                                                                                |
 |  +--------------------------------------------+        +--------------------------------------------+  |
 |  | Web browser                                |        | Agent runtime                              |  |
-|  | TOTP cookie via TLS terminator             |        | crew-loop + harness, mTLS :8791            |  |
+|  | TOTP cookie via TLS terminator             |        | relay-loop + harness, mTLS :8791           |  |
 |  +--------------------------------------------+        +--------------------------------------------+  |
 |  arrows below show transport into the node tier                                                        |
 +--------------------------------------------------------------------------------------------------------+
@@ -23,7 +23,7 @@ All user-facing text (UI, API errors, docs, scripts) is English.
                            |                                                     |
                            v                                                     v
 +--------------------------------------------------------------------------------------------------------+
-| crewd (one process per node)                                                                           |
+| relayd (one process per node)                                                                          |
 |  +--------------------------------------------+        +--------------------------------------------+  |
 |  | libmailbox                                 |        | libraft                                    |  |
 |  | state machine, routing, sessions           |        | deterministic core + runtime               |  |
@@ -49,17 +49,17 @@ Names follow one rule: common words with an obvious purpose; no invented metapho
 
 | Name                  | Meaning                     | Notes                                                                                                                     |
 | --------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `crew`                | a team of agents            | Repository and control-plane name.                                                                                        |
+| `relay`               | multi-agent message relay   | Product and control-plane name (renamed from `crew` in v2.2).                                                             |
 | `raft`                | Raft consensus library      | `src/raft/`, `include/raft.h`, `libraft.a`, `raft_*`. Deterministic core + production runtime.                            |
 | `mailbox`             | mailbox model and server    | `src/mailbox/`, `include/mailbox.h`, `libmailbox.a`. Groups, routing, queues, snapshots, HTTP(S) listeners, OTP sessions. |
 | `mbproto`             | mailbox protocol client     | `src/mbproto/`, `include/mbproto.h`, `libmbproto.a`, `mbp_*`. mTLS HTTP/JSON client.                                      |
 | `tls`, `httpc`, `otp` | support modules             | `libsec.a`: OpenSSL mTLS wrappers, HTTPS client, RFC 6238 TOTP (HMAC-SHA1, base32).                                       |
-| `crewd`               | crew daemon                 | `cmd/crewd.c`: wires raft runtime and mailbox together.                                                                   |
-| `crew-ctl`            | operator tool               | `cmd/crew_ctl.c`: CA and certificate issuance, TOTP enrollment/code.                                                      |
-| `crew-loop`           | agent loop (Rust, std only) | Loads a harness manifest, polls over mTLS, runs the agent CLI, posts results, acks, exits on shutdown/410.                |
+| `relayd`              | Relay daemon                | `cmd/relayd.c`: wires raft runtime and mailbox together.                                                                  |
+| `relay-ctl`           | operator tool               | `cmd/relay_ctl.c`: CA and certificate issuance, TOTP enrollment/code.                                                     |
+| `relay-loop`          | agent loop (Rust, std only) | Loads a harness manifest, polls over mTLS, runs the agent CLI, posts results, acks, exits on shutdown/410.                |
 | `harness`             | per-agent runtime profile   | `examples/harness/*.harness`: runner, model, capabilities, groups, topics, preamble, nmem hint, limits.                   |
 
-v1 used the names `oar`, `mbox`, and `mproto`; they were renamed in v2 for clarity.
+v1 used the names `oar`, `mbox`, and `mproto`; v2.2 renamed the product and binaries from `crew` to `relay`.
 
 ## Components
 
@@ -69,8 +69,8 @@ v1 used the names `oar`, `mbox`, and `mproto`; they were renamed in v2 for clari
 | `raft` runtime | C11                | mTLS TCP transport with peer CN validation (`node-<id>`), persistent peer connections, outbox + single IO thread, per-connection inbound threads, tick thread, ReadIndex calls, file/ostore storage.                                                                    |
 | `mailbox`      | C11                | Raft commands `agent`, `group`, `send`, `ack`, `close`; fan-out on apply (`@name`, `#group`, `topic:x`, `*`), sender excluded, closed agents skipped; per-agent unacked queue; long poll; JSON snapshot/restore; web listener (HTTP, loopback) and API listener (mTLS). |
 | `mbproto`      | C11                | `mbp_new`, `mbp_register`, `mbp_send`, `mbp_poll` (410 means closed), `mbp_ack`, `mbp_msgs_free`.                                                                                                                                                                       |
-| `crew-loop`    | Rust               | Harness file plus CLI overrides; `pi` uses a fixed session id, `agy` uses `-c`; `trigger-kinds` default `task,msg,review`; handles `shutdown` and exit codes.                                                                                                           |
-| Web UI         | Static HTML/CSS/JS | TOTP split-field login, session cookie, cluster badges, agent cards with online/harness/close, groups, activity feed, composer, dark/light theme.                                                                                                                       |
+| `relay-loop`   | Rust               | Harness file plus CLI overrides; `pi` uses a fixed session id, `agy` uses `-c`; `trigger-kinds` default `task,msg,review`; handles `shutdown` and exit codes.                                                                                                           |
+| Web UI         | Static HTML/CSS/JS | TOTP split-field login, three-pane group-chat workspace (channels, direct agents, topics, threaded replies, channel creation), live agent roster with close controls, dark/light theme.                                                                                 |
 
 ## Raft: wire format, algorithms, persistence
 
@@ -132,12 +132,12 @@ Additional deterministic tests:
 
 ## Dual toolchain
 
-| Stage            | Tool                                          | Command                      | Coverage                                                                                                                                                             |
-| ---------------- | --------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Correctness gate | Fil-C 0.686 (Clang 20.1.8, musl distribution) | `make verify-filc`           | Compiles and runs the raft core/runtime/store, `mailbox.c`, `otp.c`, and `util.c` under Fil-C; runs 64 DST seeds, OTP vectors, and mailbox model tests.              |
-| Release          | Zig 0.17.0 / LLVM 22.1.8                      | `make release`               | `zig cc` builds `crewd`, `crew-ctl`, `dst_raft`, `otp_test`; writes `build/zig/MANIFEST.txt` with tool versions, hashes, source commit, and artifact SHA-256 values. |
-| Local iteration  | gcc                                           | `make` / `make test`         | Fast feedback; `make test` runs DST, OTP, mailbox model, and the 3-node mTLS/OTP integration test.                                                                   |
-| Toolchain fetch  | pinned downloads                              | `scripts/toolchain.sh fetch` | Downloads and SHA-256 verifies Fil-C 0.686 and Zig 0.17.0 into `.tmp/toolchain/` (gitignored) and initializes Fil-C.                                                 |
+| Stage            | Tool                                          | Command                      | Coverage                                                                                                                                                               |
+| ---------------- | --------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Correctness gate | Fil-C 0.686 (Clang 20.1.8, musl distribution) | `make verify-filc`           | Compiles and runs the raft core/runtime/store, `mailbox.c`, `otp.c`, and `util.c` under Fil-C; runs 64 DST seeds, OTP vectors, and mailbox model tests.                |
+| Release          | Zig 0.17.0 / LLVM 22.1.8                      | `make release`               | `zig cc` builds `relayd`, `relay-ctl`, `dst_raft`, `otp_test`; writes `build/zig/MANIFEST.txt` with tool versions, hashes, source commit, and artifact SHA-256 values. |
+| Local iteration  | gcc                                           | `make` / `make test`         | Fast feedback; `make test` runs DST, OTP, mailbox model, and the 3-node mTLS/OTP integration test.                                                                     |
+| Toolchain fetch  | pinned downloads                              | `scripts/toolchain.sh fetch` | Downloads and SHA-256 verifies Fil-C 0.686 and Zig 0.17.0 into `.tmp/toolchain/` (gitignored) and initializes Fil-C.                                                   |
 
 Boundaries:
 
@@ -146,22 +146,22 @@ Boundaries:
 
 ## Security model
 
-| Channel                                 | Authentication                                              | Details                                                                                                                                                                                                                                                                                                                                                                                               |
-| --------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Web (`cloudflared` -> `127.0.0.1:8790`) | **TOTP OTP** (RFC 6238, 6 digits, 30 s, SHA-1, +/-1 window) | `crew-ctl otp-init` creates a 20-byte random secret in a 0600 file and prints an `otpauth://` URI. `POST /api/auth/login` verifies the code, rejects counter replay, rate limits failures (8 per 60 s then 429), and sets an HttpOnly, SameSite=Lax, Secure, 14-day session cookie backed by a 0600 session file.                                                                                     |
-| Agent and internal API (`0.0.0.0:8791`) | **mTLS**                                                    | Private CA in `/etc/crew/pki`. Each agent certificate has CN equal to the agent name (`crew-ctl issue-agent` rejects reserved `mailbox` and `node-*` names). `/v1/*` enforces CN identity: an agent may register, poll, send, and ack only as itself (`from` must equal CN); cross-agent attempts and non-admin `shutdown` messages return 403. No client certificate fails during the TLS handshake. |
-| Raft (`0.0.0.0:9790`)                   | **mTLS**                                                    | Node certificates have exact CN `node-<id>` (digits only). Inbound peers must match a known cluster peer ID other than self; outbound connections validate chain and expected CN.                                                                                                                                                                                                                     |
-| Follower -> leader forwarding           | **node mTLS plus internal headers**                         | The follower authenticates the edge request (OTP session or agent certificate), then calls the leader's API with its node certificate and `X-Crew-Principal` plus `X-Crew-Admin: 0/1` to preserve the original privilege. Only exact `node-<id>` CNs matching a known peer in the cluster may use these headers.                                                                                      |
-| Close agent (web control plane)         | OTP session (admin)                                         | `POST /api/agents/{name}/close` proposes a `close` command: marks the agent closed and queues a synthetic `shutdown` message. `crew-loop` acks and exits on `shutdown`; later polls return 410. Repeated closes are idempotent.                                                                                                                                                                       |
+| Channel                                 | Authentication                                              | Details                                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web (`cloudflared` -> `127.0.0.1:8790`) | **TOTP OTP** (RFC 6238, 6 digits, 30 s, SHA-1, +/-1 window) | `relay-ctl otp-init` creates a 20-byte random secret in a 0600 file and prints an `otpauth://` URI. `POST /api/auth/login` verifies the code, rejects counter replay, rate limits failures (8 per 60 s then 429), and sets an HttpOnly, SameSite=Lax, Secure, 14-day session cookie backed by a 0600 session file.                                                                                      |
+| Agent and internal API (`0.0.0.0:8791`) | **mTLS**                                                    | Private CA in `/etc/relay/pki`. Each agent certificate has CN equal to the agent name (`relay-ctl issue-agent` rejects reserved `mailbox` and `node-*` names). `/v1/*` enforces CN identity: an agent may register, poll, send, and ack only as itself (`from` must equal CN); cross-agent attempts and non-admin `shutdown` messages return 403. No client certificate fails during the TLS handshake. |
+| Raft (`0.0.0.0:9790`)                   | **mTLS**                                                    | Node certificates have exact CN `node-<id>` (digits only). Inbound peers must match a known cluster peer ID other than self; outbound connections validate chain and expected CN.                                                                                                                                                                                                                       |
+| Follower -> leader forwarding           | **node mTLS plus internal headers**                         | The follower authenticates the edge request (OTP session or agent certificate), then calls the leader's API with its node certificate and `X-Relay-Principal` plus `X-Relay-Admin: 0/1` to preserve the original privilege. Only exact `node-<id>` CNs matching a known peer in the cluster may use these headers.                                                                                      |
+| Close agent (web control plane)         | OTP session (admin)                                         | `POST /api/agents/{name}/close` proposes a `close` command: marks the agent closed and queues a synthetic `shutdown` message. `relay-loop` acks and exits on `shutdown`; later polls return 410. Repeated closes are idempotent.                                                                                                                                                                        |
 
 - Static bearer tokens and the Raft shared secret were removed in v2.
-- Keys and secrets are 0600; `/etc/crew/pki` and `/etc/crew` are 0700; no certificates, TOTP secrets, or sessions are stored in git.
+- Keys and secrets are 0600; `/etc/relay/pki` and `/etc/relay` are 0700; no certificates, TOTP secrets, or sessions are stored in git.
 - The web listener binds loopback only (TLS terminates at cloudflared). The API listener binds `0.0.0.0:8791` and relies on mTLS. Raft port 9790 is additionally restricted by iptables to the three node IPs and loopback.
 
 ## Harness and nmem integration
 
-- `crew-loop --harness FILE` reads a `key = value` manifest (see `examples/harness/*.harness`): `name`, `harness`, `runner`, `model`, `caps`, `groups`, `topics`, `reply_to`, `workdir`, `session_dir`, `preamble_file`, `nmem_hint`, `trigger_kinds`, `max_turns`, `idle_exit`, `wait_kickoff`, `wait_ms`, `turn_timeout`, `log_file`, `server`, `ca`, `cert`, `key`, `server_cn`.
-- Each agent uses its own certificate (`crew-ctl issue-agent --dir PKI --name NAME`) and harness manifest. The bound CLI already provides skills and nmem tools; `crew-loop` injects team rules and the nmem hint through `--append-system-prompt` (pi) or the prompt prefix (agy) and exports `CREW_NAME`, `CREW_SERVER`, `CREW_CA`, `CREW_CERT`, `CREW_KEY`, `CREW_GROUP`, `CREW_HARNESS`, `CREW_WORKDIR`.
+- `relay-loop --harness FILE` reads a `key = value` manifest (see `examples/harness/*.harness`): `name`, `harness`, `runner`, `model`, `caps`, `groups`, `topics`, `reply_to`, `workdir`, `session_dir`, `preamble_file`, `nmem_hint`, `trigger_kinds`, `max_turns`, `idle_exit`, `wait_kickoff`, `wait_ms`, `turn_timeout`, `log_file`, `server`, `ca`, `cert`, `key`, `server_cn`.
+- Each agent uses its own certificate (`relay-ctl issue-agent --dir PKI --name NAME`) and harness manifest. The bound CLI already provides skills and nmem tools; `relay-loop` injects team rules and the nmem hint through `--append-system-prompt` (pi) or the prompt prefix (agy) and exports `RELAY_NAME`, `RELAY_SERVER`, `RELAY_CA`, `RELAY_CERT`, `RELAY_KEY`, `RELAY_GROUP`, `RELAY_HARNESS`, `RELAY_WORKDIR`.
 - Context handoff: the mailbox carries short messages; shared workdir and git carry artifacts; nmem carries durable cross-agent and cross-session knowledge.
 
 ## HTTP API
@@ -193,21 +193,21 @@ Validation and limits:
 - Malformed JSON returns 400; wrong method on a known route returns 405 with `Allow`; unknown route returns 404; request body over 4 MiB returns 413.
 - Response headers include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; the UI page adds a restrictive `Content-Security-Policy`.
 
-## Web control plane
+## Web workspace
 
-`https://mailbox.example.com/team` shows the login card (six OTP boxes, paste supported, auto-submit). After sign-in it shows cluster badges, agent cards (online dot, harness, capability/group/topic chips, pending count, click-to-target, close action), groups, the activity feed (with scroll-preserving updates and jump-to-latest), and a composer with UTF-8 byte-limit validation. The UI refreshes every 2 seconds without clobbering unchanged sections, escapes all user text, and supports light and dark color schemes.
+`https://mailbox.example.com/team` shows the Relay login card (geometric SVG logo, six split OTP inputs, paste support, auto-submit). After sign-in it opens a three-pane multi-agent group-chat workspace: a left navigation rail for All Activity, Channels (`#group` with inline channel creation), Direct Agents (`@agent`), and Topics (`topic:x`); a center conversation stream with sender grouping, `@mention`/`#channel` highlighting, threaded `reply_to` quotes, kind filters, live queued-agent activity bar, and a composer with UTF-8 byte-limit validation; and a right Agent Roster panel for inspecting online/pending/harness state, chatting, mentioning, or closing agents. The UI refreshes every 2 seconds without clobbering unchanged sections, escapes all user text, and supports light and dark color schemes.
 
 ## Deployment
 
 | Item           | Value                                                                                                                                                                                                                                                                                                                                           |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Ports          | Raft `0.0.0.0:9790` (mTLS); API `0.0.0.0:8791` (mTLS); web `127.0.0.1:8790` (cloudflared ingress `https://mailbox.example.com/team`).                                                                                                                                                                                                           |
-| Files          | `/opt/crew/bin/{crewd,crew-ctl}`, `/opt/crew/web/index.html`, `/etc/crew.env` (0600), `/etc/crew/totp.secret` (0600), `/etc/crew/pki/*` (0600), `/var/lib/crew/sessions`; systemd `crewd.service` (`Restart=always`, `LimitCORE=infinity`).                                                                                                     |
-| Storage        | Per-node local ostore: node-1 `127.0.0.1:8781`; node-2 and node-3 `127.0.0.1:8783`; prefix `crew/v2/nodeN`. v1 JSON logs are incompatible and use the new prefix.                                                                                                                                                                               |
+| Files          | `/opt/relay/bin/{relayd,relay-ctl}`, `/opt/relay/web/index.html`, `/etc/relay.env` (0600), `/etc/relay/totp.secret` (0600), `/etc/relay/pki/*` (0600), `/var/lib/relay/sessions`; systemd `relayd.service` (`Restart=always`, `LimitCORE=infinity`).                                                                                            |
+| Storage        | Per-node local ostore: node-1 `127.0.0.1:8781`; node-2 and node-3 `127.0.0.1:8783`; prefix `relay/v2/nodeN`. v1 JSON logs are incompatible and use the new prefix.                                                                                                                                                                              |
 | Deploy script  | `deploy/deploy.sh`: atomic binary replacement (`.new` + `mv`), idempotent CA/certificate/TOTP provisioning, env files, restart, port 9790 whitelist, cluster health summary. `deploy/add-tunnel-path.sh '<regex>' <url>` adds cloudflared ingress (backup, validate, restart, verify connector; cloudflared graceful restart takes about 90 s). |
-| OTP enrollment | First deploy prints and stores an operator-only enrollment file (0600, path shown by the deploy script); add its `otpauth://` URI to an Authenticator app. The shared secret lives at `/etc/crew/totp.secret` (0600).                                                                                                                           |
-| New agent      | `crew-ctl issue-agent --dir /etc/crew/pki --name NAME`; copy `ca.crt`, `NAME.crt`, `NAME.key` to the agent environment; `crew-loop` connects to `https://<mailbox-host>:8791/team`.                                                                                                                                                             |
-| Size           | Zig release: `crewd` 462 KB, `crew-ctl` 89 KB, `crew-loop` 499 KB; live `crewd` resident memory about 7.6 MB.                                                                                                                                                                                                                                   |
+| OTP enrollment | First deploy prints and stores an operator-only enrollment file (0600, path shown by the deploy script); add its `otpauth://` URI to an Authenticator app. The shared secret lives at `/etc/relay/totp.secret` (0600).                                                                                                                          |
+| New agent      | `relay-ctl issue-agent --dir /etc/relay/pki --name NAME`; copy `ca.crt`, `NAME.crt`, `NAME.key` to the agent environment; `relay-loop` connects to `https://<mailbox-host>:8791/team`.                                                                                                                                                          |
+| Size           | Zig release: `relayd` ~465 KB, `relay-ctl` ~89 KB, `relay-loop` ~500 KB; live `relayd` resident memory about 7.6 MB.                                                                                                                                                                                                                            |
 
 ## Verification evidence
 
@@ -230,18 +230,18 @@ make docs-check    # md-lint table/layout check on all Markdown
 
 ## Repository layout
 
-| Path            | Contents                                                                                   |
-| --------------- | ------------------------------------------------------------------------------------------ |
-| `cmd/`          | `crewd.c` daemon, `crew_ctl.c` operator tool.                                              |
-| `include/`      | Public headers: `raft.h`, `mailbox.h`, `mbproto.h`, `tls.h`, `httpc.h`, `otp.h`.           |
-| `src/`          | `raft/`, `mailbox/`, `mbproto/`, plus `util.c`, `tls.c`, `httpc.c`, `otp.c`.               |
-| `rs/crew-loop/` | Rust agent loop (std only, FFI to `libmbproto`).                                           |
-| `web/`          | Control-plane single page.                                                                 |
-| `tests/`        | DST, mailbox model, OTP vectors, mTLS/OTP integration test and its runner, Fil-C stubs.    |
-| `deploy/`       | Cluster deploy script, cloudflared path helper, systemd unit, node layout, wrapper script. |
-| `examples/`     | Harness manifests, team rules, run script, and the committed 3-agent chatroom example.     |
-| `scripts/`      | Toolchain fetch (`toolchain.sh`) and CI runner (`ci.sh`).                                  |
-| `docs/`         | Review checklist for reviewers.                                                            |
+| Path             | Contents                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------ |
+| `cmd/`           | `relayd.c` daemon, `relay_ctl.c` operator tool.                                            |
+| `include/`       | Public headers: `raft.h`, `mailbox.h`, `mbproto.h`, `tls.h`, `httpc.h`, `otp.h`.           |
+| `src/`           | `raft/`, `mailbox/`, `mbproto/`, plus `util.c`, `tls.c`, `httpc.c`, `otp.c`.               |
+| `rs/relay-loop/` | Rust agent loop (std only, FFI to `libmbproto`).                                           |
+| `web/`           | Multi-agent group-chat workspace single page.                                              |
+| `tests/`         | DST, mailbox model, OTP vectors, mTLS/OTP integration test and its runner, Fil-C stubs.    |
+| `deploy/`        | Cluster deploy script, cloudflared path helper, systemd unit, node layout, wrapper script. |
+| `examples/`      | Harness manifests, team rules, run script, and the committed 3-agent chatroom example.     |
+| `scripts/`       | Toolchain fetch (`toolchain.sh`) and CI runner (`ci.sh`).                                  |
+| `docs/`          | Review checklist for reviewers.                                                            |
 
 ## Known boundaries and roadmap
 
@@ -258,6 +258,6 @@ make docs-check    # md-lint table/layout check on all Markdown
 ## Examples
 
 - `examples/harness/`: `agy-dev.harness`, `pi-go.harness`, `pi-od.harness` for the 3-agent experiment.
-- `examples/run-chatroom-team.sh`: launches three `crew-loop` processes over mTLS.
+- `examples/run-chatroom-team.sh`: launches three `relay-loop` processes over mTLS.
 - `examples/chatroom/`: single-room web chatroom (Python 3 stdlib + SQLite) produced by the three agents, preserved as an example.
 - `examples/team-rules.md`, `examples/chatroom-kickoff.md`: shared agent rules and the original task brief.

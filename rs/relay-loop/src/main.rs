@@ -1,4 +1,4 @@
-// crew-loop: business-side agent loop (mTLS mailbox client -> agent harness).
+// relay-loop: business-side agent loop (mTLS mailbox client -> agent harness).
 // Registers with a per-agent client certificate (CN = agent name), long-polls
 // the mailbox, invokes the bound agent harness CLI (agy / pi), posts the reply
 // back to the team group, acks. Stops on shutdown message or closed (410).
@@ -101,7 +101,7 @@ impl Logger {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: crew-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
+        "usage: relay-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
          config keys (file or flags): name, harness, runner(agy|pi), model, caps, groups, topics,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, log_file, server, ca, cert, key, server_cn\n\
@@ -260,7 +260,7 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) { end -= 1; }
     let mut out = s[..end].to_string();
-    out.push_str("\n...[truncated by crew-loop]");
+    out.push_str("\n...[truncated by relay-loop]");
     out
 }
 
@@ -276,7 +276,7 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         let mut c = Command::new("pi");
         c.arg("-p");
         if !cfg.model.is_empty() { c.arg("--model").arg(&cfg.model); }
-        c.arg("--session-id").arg(format!("crew-{}", cfg.name));
+        c.arg("--session-id").arg(format!("relay-{}", cfg.name));
         c.arg("--session-dir").arg(&cfg.session_dir);
         c.arg("--approve");
         let pre = full_preamble(cfg);
@@ -285,14 +285,14 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         c
     };
     cmd.current_dir(&cfg.workdir)
-        .env("CREW_NAME", &cfg.name)
-        .env("CREW_SERVER", &cfg.server)
-        .env("CREW_CA", &cfg.ca)
-        .env("CREW_CERT", &cfg.cert)
-        .env("CREW_KEY", &cfg.key)
-        .env("CREW_GROUP", &cfg.groups)
-        .env("CREW_WORKDIR", &cfg.workdir)
-        .env("CREW_HARNESS", &cfg.harness_name)
+        .env("RELAY_NAME", &cfg.name)
+        .env("RELAY_SERVER", &cfg.server)
+        .env("RELAY_CA", &cfg.ca)
+        .env("RELAY_CERT", &cfg.cert)
+        .env("RELAY_KEY", &cfg.key)
+        .env("RELAY_GROUP", &cfg.groups)
+        .env("RELAY_WORKDIR", &cfg.workdir)
+        .env("RELAY_HARNESS", &cfg.harness_name)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -404,7 +404,7 @@ fn main() {
             continue;
         }
         let prompt = format!(
-            "[crew mailbox message #{} from {} · kind {}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
+            "[relay mailbox message #{} from {} · kind {}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
             id, from, kind, body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
         );
         let t0 = Instant::now();
@@ -437,7 +437,7 @@ mod tests {
         // 3-byte UTF-8 character ('—') straddling byte 10
         let s = "123456789——tail";
         let out = truncate_reply(s, 10);
-        assert!(out.starts_with("123456789\n...[truncated by crew-loop]"));
+        assert!(out.starts_with("123456789\n...[truncated by relay-loop]"));
         assert!(truncate_reply("short", 12000) == "short");
     }
 

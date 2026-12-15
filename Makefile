@@ -1,4 +1,4 @@
-# crew — dual-toolchain C build.
+# relay — dual-toolchain C build.
 #   native gcc  : local dev / fast iterate (default)
 #   Fil-C 0.686 : correctness gate (make verify-filc / make verify)
 #   Zig 0.17.0  : release artifacts (make release)
@@ -24,7 +24,7 @@ OBJS_PROTO := $(OBJ)/mbproto.o
 OBJS_UTIL := $(OBJ)/util.o
 
 all: $(B)/libraft.a $(B)/libsec.a $(B)/libmailbox.a $(B)/libmbproto.a $(B)/libutil.a \
-     $(B)/crewd $(B)/crew-ctl $(B)/dst_raft $(B)/otp_test
+     $(B)/relayd $(B)/relay-ctl $(B)/dst_raft $(B)/otp_test
 
 $(OBJ):
 	mkdir -p $(OBJ)
@@ -48,9 +48,9 @@ $(OBJ)/httpc.o: src/httpc.c include/httpc.h include/tls.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OBJ)/otp.o: src/otp.c include/otp.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OBJ)/crewd.o: cmd/crewd.c include/mailbox.h include/raft.h | $(OBJ)
+$(OBJ)/relayd.o: cmd/relayd.c include/mailbox.h include/raft.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OBJ)/crew_ctl.o: cmd/crew_ctl.c include/otp.h | $(OBJ)
+$(OBJ)/relay_ctl.o: cmd/relay_ctl.c include/otp.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(B)/libraft.a: $(OBJS_RAFT)
@@ -65,9 +65,9 @@ $(B)/libutil.a: $(OBJS_UTIL)
 	$(AR) rcs $@ $^
 
 LIBS = -L$(B) -lmailbox -lraft -lmbproto -lsec -lutil $(LDLIBS)
-$(B)/crewd: $(OBJ)/crewd.o $(B)/libmailbox.a $(B)/libraft.a $(B)/libsec.a $(B)/libutil.a
+$(B)/relayd: $(OBJ)/relayd.o $(B)/libmailbox.a $(B)/libraft.a $(B)/libsec.a $(B)/libutil.a
 	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
-$(B)/crew-ctl: $(OBJ)/crew_ctl.o $(B)/libsec.a $(B)/libutil.a
+$(B)/relay-ctl: $(OBJ)/relay_ctl.o $(B)/libsec.a $(B)/libutil.a
 	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lsec -lutil $(LDLIBS)
 $(B)/dst_raft: tests/dst_raft.c $(B)/libraft.a $(B)/libutil.a
 	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lraft -lutil -pthread
@@ -121,11 +121,11 @@ ZIG_LINK := -L/usr/lib/x86_64-linux-gnu -lssl -lcrypto -lpthread
 RELEASE_SRCS := src/util.c src/tls.c src/httpc.c src/otp.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c src/mailbox/mailbox.c src/mbproto/mbproto.c
 release: toolchain
 	mkdir -p $(B)/zig
-	$(ZIG_CC) $(RELEASE_SRCS) cmd/crewd.c -o $(B)/zig/crewd $(ZIG_LINK) -Wl,--export-dynamic
-	$(ZIG_CC) src/otp.c src/util.c cmd/crew_ctl.c -o $(B)/zig/crew-ctl $(ZIG_LINK)
+	$(ZIG_CC) $(RELEASE_SRCS) cmd/relayd.c -o $(B)/zig/relayd $(ZIG_LINK) -Wl,--export-dynamic
+	$(ZIG_CC) src/otp.c src/util.c cmd/relay_ctl.c -o $(B)/zig/relay-ctl $(ZIG_LINK)
 	$(ZIG_CC) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $(B)/zig/dst_raft -lpthread
 	$(ZIG_CC) tests/otp_test.c src/otp.c src/util.c -o $(B)/zig/otp_test
-	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/crewd $(B)/zig/crew-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
+	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/relayd $(B)/zig/relay-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
 	cat $(B)/zig/MANIFEST.txt
 
 # ---- Markdown layout gate (Flowkit md-lint) ----

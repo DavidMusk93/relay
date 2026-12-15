@@ -20,7 +20,7 @@ make docs-format   # canonically format tables and declared boxes
 - Do not hand-align tables. Let `md-lint format --write` produce canonical layout.
 - ASCII diagrams live in fenced `text` blocks and are governed by md-lint (box alignment, connector columns, trailing spaces). Run `md-lint check` after editing them.
 - Diagram policy: every entity is wrapped in a box (`+---+` borders) and the diagram is layered/hierarchical (outer tier boxes containing inner entity boxes, aligned connectors between tiers). Do not use flat bracket chains such as `[A] --> [B] --> [C]`.
-- Privacy: documentation, comments, tests, and committed configuration must not contain personal information: real domains, public or private host IP addresses, personal hostnames, account names, email addresses, or operator-specific home paths. Use placeholders such as `mailbox.example.com`, `node-1`, `node-2`, `node-3`, RFC 5737 documentation IPs (`192.0.2.0/24`), and relative paths. Deployment values stay in untracked local configuration (`/root/.crew-deploy.conf` or `.tmp/`).
+- Privacy: documentation, comments, tests, and committed configuration must not contain personal information: real domains, public or private host IP addresses, personal hostnames, account names, email addresses, or operator-specific home paths. Use placeholders such as `mailbox.example.com`, `node-1`, `node-2`, `node-3`, RFC 5737 documentation IPs (`192.0.2.0/24`), and relative paths. Deployment values stay in untracked local configuration (`/root/.relay-deploy.conf` or `.tmp/`).
 
 ## Build and verification gates
 
@@ -41,7 +41,7 @@ make docs-check    # Markdown layout gate
 - C11 with `-Wall -Wextra` clean under gcc and Zig. Do not add warnings.
 - `raft_core.c` must stay deterministic: no clocks, threads, sockets, or syscalls. Put all I/O and threading in the runtime.
 - Lock order is raft runtime mutex -> mailbox mutex. Never call `raft_rt_*` while holding the mailbox mutex.
-- Rust (`rs/crew-loop`) uses the standard library only and links `libmbproto`, `libsec`, `libutil`, OpenSSL, and pthread through `build.rs`.
+- Rust (`rs/relay-loop`) uses the standard library only and links `libmbproto`, `libsec`, `libutil`, OpenSSL, and pthread through `build.rs`.
 - Keep public names obvious and short (`raft_*`, `mb_*`, `mbp_*`). Do not introduce metaphor-based names.
 
 ## Security rules

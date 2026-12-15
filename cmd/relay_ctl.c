@@ -1,4 +1,4 @@
-/* crew-ctl — CA/cert issuance (mTLS) and TOTP enrollment helper. */
+/* relay-ctl — CA/cert issuance (mTLS) and TOTP enrollment helper. */
 #define _GNU_SOURCE
 #include "otp.h"
 #include "util.h"
@@ -23,12 +23,12 @@ static int valid_name(const char *s) {
 static void usage(void) {
     fprintf(stderr,
         "usage:\n"
-        "  crew-ctl ca --dir DIR\n"
-        "  crew-ctl issue-node --dir DIR --name node-1\n"
-        "  crew-ctl issue-mailbox --dir DIR --name node-1\n"
-        "  crew-ctl issue-agent --dir DIR --name agy-dev\n"
-        "  crew-ctl otp-init --secret-file FILE [--account admin]\n"
-        "  crew-ctl otp-code --secret-file FILE\n");
+        "  relay-ctl ca --dir DIR\n"
+        "  relay-ctl issue-node --dir DIR --name node-1\n"
+        "  relay-ctl issue-mailbox --dir DIR --name node-1\n"
+        "  relay-ctl issue-agent --dir DIR --name agy-dev\n"
+        "  relay-ctl otp-init --secret-file FILE [--account admin]\n"
+        "  relay-ctl otp-code --secret-file FILE\n");
     exit(2);
 }
 int main(int argc, char **argv) {
@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
         if (run(c)) return 1;
         snprintf(c, sizeof(c),
                  "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 "
-                 "-subj '/CN=crew-ca' -keyout '%s/ca.key' -out '%s/ca.crt' >/dev/null 2>&1", dir, dir);
+                 "-subj '/CN=relay-ca' -keyout '%s/ca.key' -out '%s/ca.crt' >/dev/null 2>&1", dir, dir);
         if (run(c)) return 1;
         snprintf(c, sizeof(c), "chmod 600 '%s/ca.key'", dir);
         if (run(c)) return 1;

@@ -364,7 +364,7 @@ char *http_request(const char *method, const char *url, const char *content_type
     int fd = sock_connect(host, port, timeout_ms);
     if (fd < 0) { free(hostport); return NULL; }
     sb req; sb_init(&req);
-    sb_printf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: crew/1.0\r\nConnection: close\r\n",
+    sb_printf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: relay/1.0\r\nConnection: close\r\n",
               method, path, host);
     if (http_extra_headers) {
         for (const char *q = http_extra_headers; *q; q++) {

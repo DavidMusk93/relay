@@ -1,4 +1,4 @@
-/* mbproto — mTLS client protocol library for the crew mailbox. */
+/* mbproto — mTLS client protocol library for the Relay mailbox. */
 #ifndef MBPROTO_H
 #define MBPROTO_H
 #include <stddef.h>

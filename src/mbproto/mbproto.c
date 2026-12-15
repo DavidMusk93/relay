@@ -1,4 +1,4 @@
-/* mbproto: HTTPS + mTLS JSON client for the crew mailbox. */
+/* mbproto: HTTPS + mTLS JSON client for the relay mailbox. */
 #define _GNU_SOURCE
 #include "mbproto.h"
 #include "httpc.h"
