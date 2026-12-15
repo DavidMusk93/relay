@@ -1,54 +1,134 @@
+# crew — dual-toolchain C build.
+#   native gcc  : local dev / fast iterate (default)
+#   Fil-C 0.686 : correctness gate (make verify-filc / make verify)
+#   Zig 0.17.0  : release artifacts (make release)
 CC ?= cc
 AR ?= ar
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -pthread -Iinclude -Isrc
-LDFLAGS += -pthread
+LDLIBS := -pthread -lssl -lcrypto
 
 B := build
-UOBJ := $(B)/util.o
-OOBJ := $(B)/oar.o $(B)/oar_store.o
-MOBJ := $(B)/mbox.o
-POBJ := $(B)/mproto.o
+OBJ := $(B)/obj
+TOOLCHAIN := .tmp/toolchain
+ZIG := $(TOOLCHAIN)/zig-x86_64-linux-0.17.0/zig
+FILC := $(TOOLCHAIN)/filc-0.686-linux-x86_64/build/bin/clang
 
-all: $(B)/liboar.a $(B)/libmbox.a $(B)/libmproto.a $(B)/crewd
+SRCS_COMMON := src/util.c src/tls.c src/httpc.c src/otp.c \
+               src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c \
+               src/mailbox/mailbox.c src/mbproto/mbproto.c
+OBJS_RAFT := $(OBJ)/raft_core.o $(OBJ)/raft_store.o $(OBJ)/raft_runtime.o
+OBJS_SEC := $(OBJ)/tls.o $(OBJ)/httpc.o $(OBJ)/otp.o
+OBJS_MAIL := $(OBJ)/mailbox.o
+OBJS_PROTO := $(OBJ)/mbproto.o
+OBJS_UTIL := $(OBJ)/util.o
 
-$(B):
-	mkdir -p $(B)
+all: $(B)/libraft.a $(B)/libsec.a $(B)/libmailbox.a $(B)/libmbproto.a $(B)/libutil.a \
+     $(B)/crewd $(B)/crew-ctl $(B)/dst_raft $(B)/otp_test
 
-$(B)/util.o: src/util.c src/util.h | $(B)
+$(OBJ):
+	mkdir -p $(OBJ)
+$(OBJ)/%.o: src/% | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/oar.o: src/oar.c src/oar_internal.h include/oar.h | $(B)
+$(OBJ)/util.o: src/util.c src/util.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/oar_store.o: src/oar_store.c src/oar_internal.h include/oar.h | $(B)
+$(OBJ)/raft_core.o: src/raft/raft_core.c include/raft.h src/util.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/mbox.o: src/mbox.c include/mbox.h include/oar.h | $(B)
+$(OBJ)/raft_store.o: src/raft/raft_store.c src/raft/raft_internal.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/mproto.o: src/mproto.c include/mproto.h | $(B)
+$(OBJ)/raft_runtime.o: src/raft/raft_runtime.c include/raft.h src/raft/raft_internal.h include/tls.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/mailbox.o: src/mailbox/mailbox.c include/mailbox.h include/raft.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/mbproto.o: src/mbproto/mbproto.c include/mbproto.h include/httpc.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/tls.o: src/tls.c include/tls.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/httpc.o: src/httpc.c include/httpc.h include/tls.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/otp.o: src/otp.c include/otp.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/crewd.o: cmd/crewd.c include/mailbox.h include/raft.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/crew_ctl.o: cmd/crew_ctl.c include/otp.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/libutil.a: $(UOBJ)
+$(B)/libraft.a: $(OBJS_RAFT)
 	$(AR) rcs $@ $^
-$(B)/liboar.a: $(OOBJ)
+$(B)/libsec.a: $(OBJS_SEC)
 	$(AR) rcs $@ $^
-$(B)/libmbox.a: $(MOBJ)
+$(B)/libmailbox.a: $(OBJS_MAIL)
 	$(AR) rcs $@ $^
-$(B)/libmproto.a: $(POBJ)
+$(B)/libmbproto.a: $(OBJS_PROTO)
+	$(AR) rcs $@ $^
+$(B)/libutil.a: $(OBJS_UTIL)
 	$(AR) rcs $@ $^
 
-$(B)/crewd: src/crewd.c $(B)/libmbox.a $(B)/liboar.a $(B)/libutil.a | $(B)
-	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lmbox -loar -lutil $(LDFLAGS)
+LIBS = -L$(B) -lmailbox -lraft -lmbproto -lsec -lutil $(LDLIBS)
+$(B)/crewd: $(OBJ)/crewd.o $(B)/libmailbox.a $(B)/libraft.a $(B)/libsec.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
+$(B)/crew-ctl: $(OBJ)/crew_ctl.o $(B)/libsec.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lsec -lutil $(LDLIBS)
+$(B)/dst_raft: tests/dst_raft.c $(B)/libraft.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lraft -lutil -pthread
+$(B)/otp_test: tests/otp_test.c $(B)/libsec.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lsec -lutil $(LDLIBS)
+$(B)/mailbox_model_test: tests/mailbox_model_test.c $(B)/libmailbox.a $(B)/libraft.a $(B)/libsec.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
+$(B)/test_mailbox: tests/test_mailbox.c $(B)/libmbproto.a $(B)/libsec.a $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lmbproto -lsec -lutil $(LDLIBS)
 
-$(B)/test_oar: tests/test_oar.c $(B)/liboar.a $(B)/libutil.a | $(B)
-	$(CC) $(CFLAGS) $< -o $@ -L$(B) -loar -lutil $(LDFLAGS)
+DST_SEEDS ?= 64
+DST_EVENTS ?= 5000
+dst: $(B)/dst_raft
+	./$(B)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
 
-$(B)/test_mbox: tests/test_mbox.c $(B)/libmproto.a $(B)/libutil.a $(B)/libmbox.a $(B)/liboar.a | $(B)
-	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lmproto -lmbox -loar -lutil $(LDFLAGS)
+test: all $(B)/test_mailbox $(B)/mailbox_model_test
+	./$(B)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
+	./$(B)/otp_test
+	./$(B)/mailbox_model_test
+	./tests/run_mailbox_test.sh
 
-test: $(B)/test_oar $(B)/test_mbox
-	./$(B)/test_oar
-	./tests/run_mbox_test.sh
+# ---- toolchain (pinned downloads into .tmp/toolchain) ----
+toolchain:
+	./scripts/toolchain.sh fetch
+
+# ---- Fil-C validation gate: pure-C logic + DST under Fil-C 0.686 ----
+# TLS transport uses OpenSSL (uninstrumented third-party lib), so the Fil-C gate
+# covers raft core, DST, mailbox state machine/snapshot, OTP and protocol util;
+# TLS/mTLS transport is exercised by native tests and the Zig release build.
+FILC_FLAGS := -O2 -g -pthread -Iinclude -Isrc
+FILC_BIN := $(B)/filc
+$(FILC_BIN)/dst_raft: tests/dst_raft.c src/raft/raft_core.c src/util.c | $(OBJ)
+	mkdir -p $(FILC_BIN)
+	$(FILC) $(FILC_FLAGS) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $@
+$(FILC_BIN)/otp_test: tests/otp_test.c src/otp.c src/util.c | $(OBJ)
+	mkdir -p $(FILC_BIN)
+	$(FILC) $(FILC_FLAGS) tests/otp_test.c src/otp.c src/util.c -o $@
+$(FILC_BIN)/mailbox_model_test: tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c | $(OBJ)
+	mkdir -p $(FILC_BIN)
+	$(FILC) $(FILC_FLAGS) tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c -o $@
+
+verify-filc: $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model_test
+	./$(FILC_BIN)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
+	./$(FILC_BIN)/otp_test
+	./$(FILC_BIN)/mailbox_model_test
+	@echo "Fil-C gate passed: DST + OTP + mailbox model (raft core, mailbox.c, otp.c, util.c)"
+
+# ---- Zig/LLVM release build (pinned Zig 0.17.0, system glibc 2.36 + OpenSSL 3) ----
+ZIG_CC := $(ZIG) cc -O2 -g -std=gnu11 -pthread -Iinclude -Isrc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu
+ZIG_LINK := -L/usr/lib/x86_64-linux-gnu -lssl -lcrypto -lpthread
+RELEASE_SRCS := src/util.c src/tls.c src/httpc.c src/otp.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c src/mailbox/mailbox.c src/mbproto/mbproto.c
+release: toolchain
+	mkdir -p $(B)/zig
+	$(ZIG_CC) $(RELEASE_SRCS) cmd/crewd.c -o $(B)/zig/crewd $(ZIG_LINK) -Wl,--export-dynamic
+	$(ZIG_CC) src/otp.c src/util.c cmd/crew_ctl.c -o $(B)/zig/crew-ctl $(ZIG_LINK)
+	$(ZIG_CC) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $(B)/zig/dst_raft -lpthread
+	$(ZIG_CC) tests/otp_test.c src/otp.c src/util.c -o $(B)/zig/otp_test
+	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/crewd $(B)/zig/crew-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
+	cat $(B)/zig/MANIFEST.txt
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all test clean
+.PHONY: all dst test toolchain verify-filc release clean

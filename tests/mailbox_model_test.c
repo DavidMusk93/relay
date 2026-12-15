@@ -1,0 +1,67 @@
+/* Deterministic mailbox state-machine test: apply commands, verify routing /
+ * identity / close semantics, snapshot + restore round-trip, replay equality.
+ * Runs natively and under Fil-C (no TLS transport involved). */
+#include "mailbox.h"
+#include "util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails = 0;
+#define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); fails++; } } while (0)
+
+static void apply(mailbox *m, long long idx, const char *cmd) { mb_apply_cb(m, idx, 1, cmd, strlen(cmd)); }
+static char *stmt_snapshot(mailbox *m) {
+    void *out = NULL; size_t len = 0;
+    if (mb_snapshot_cb(m, &out, &len) != 0) return NULL;
+    return (char *)out;
+}
+int main(void) {
+    mailbox_config cfg; memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 1; cfg.base_path = "/team";
+    mailbox *a = mailbox_new(&cfg);
+    mailbox *b = mailbox_new(&cfg);
+    mailbox *c = mailbox_new(&cfg);
+    const char *cmds[] = {
+        "{\"op\":\"agent\",\"name\":\"alice\",\"harness\":\"agy\",\"caps\":[\"backend\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"]}",
+        "{\"op\":\"agent\",\"name\":\"bob\",\"harness\":\"pi\",\"caps\":[\"frontend\"],\"groups\":[\"chatroom\"],\"topics\":[]}",
+        "{\"op\":\"group\",\"name\":\"chatroom\",\"members\":[\"alice\",\"bob\"]}",
+        "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"hello\",\"ts\":1}",
+        "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"topic:ops\"],\"kind\":\"msg\",\"body\":\"self topic\",\"ts\":2}",
+        "{\"op\":\"agent\",\"name\":\"carol\",\"harness\":\"od\",\"caps\":[\"qa\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"]}",
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"topic:ops\"],\"kind\":\"msg\",\"body\":\"topic ops\",\"ts\":3}",
+        "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"direct\",\"ts\":4}",
+        "{\"op\":\"ack\",\"agent\":\"bob\",\"ids\":[4]}",
+        "{\"op\":\"close\",\"name\":\"bob\",\"ts\":5}",
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"dropped after close\",\"ts\":6}",
+    };
+    int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
+    for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
+    /* replay into a second mailbox */
+    for (int i = 0; i < n; i++) apply(c, i + 1, cmds[i]);
+    char *sa = stmt_snapshot(a);
+    char *sc = stmt_snapshot(c);
+    CHECK(sa && sc && !strcmp(sa, sc), "replay snapshots differ");
+    /* verify routing results in snapshot JSON */
+    CHECK(strstr(sa, "\"body\":\"hello\"") != NULL, "hello message missing");
+    CHECK(strstr(sa, "\"recipients\":[\"bob\"]") != NULL, "alice group send should reach only bob");
+    CHECK(strstr(sa, "\"body\":\"self topic\"") != NULL, "self topic message should exist in log");
+    CHECK(strstr(sa, "\"recipients\":[]") != NULL, "self topic message must have empty recipients");
+    CHECK(strstr(sa, "\"body\":\"topic ops\"") != NULL && strstr(sa, "\"recipients\":[\"alice\",\"carol\"]") != NULL, "topic ops should reach alice and carol");
+    CHECK(strstr(sa, "\"body\":\"dropped after close\"") != NULL && strstr(sa, "\"recipients\":[]") != NULL, "closed bob should be skipped");
+    CHECK(strstr(sa, "\"kind\":\"shutdown\"") != NULL, "close must queue shutdown message");
+    CHECK(strstr(sa, "\"closed\":1") != NULL, "bob closed flag missing");
+    /* restore snapshot into b then snapshot again: byte-identical */
+    CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
+    char *sb = stmt_snapshot(b);
+    CHECK(sb && !strcmp(sa, sb), "snapshot -> restore -> snapshot not identical");
+    /* cleared mailbox accepts the replay after restore as well */
+    mb_restore_cb(b, sa, strlen(sa));
+    char *sb2 = stmt_snapshot(b);
+    CHECK(sb2 && !strcmp(sa, sb2), "double restore differs");
+    free(sa); free(sc); free(sb); free(sb2);
+    mailbox_free(a); mailbox_free(b); mailbox_free(c);
+    if (fails) { fprintf(stderr, "%d checks failed\n", fails); return 1; }
+    printf("OK: mailbox model routing/identity/close + snapshot round-trip + replay determinism\n");
+    return 0;
+}

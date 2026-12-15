@@ -1,0 +1,15 @@
+name = pi-go
+harness = pi-opencode-go-frontend
+runner = pi
+model = opencode-go/deepseek-v4.1-flash
+caps = frontend
+groups = chatroom
+topics = chatroom
+reply_to = #chatroom
+workdir = /root/crew/.tmp/chatroom
+preamble_file = /root/crew/examples/team-rules.md
+max_turns = 6
+idle_exit = 120
+wait_kickoff = 300
+wait_ms = 15000
+turn_timeout = 900

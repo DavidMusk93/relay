@@ -1,5 +1,5 @@
 [Unit]
-Description=crew agent mailbox (oar raft over ostore)
+Description=crew agent mailbox (Raft over ostore, mTLS, OTP web)
 After=network-online.target ostore.service ostore-worker.service
 Wants=network-online.target
 
@@ -8,6 +8,8 @@ Type=simple
 ExecStart=/opt/crew/bin/run-crewd.sh
 Restart=always
 RestartSec=2
+WorkingDirectory=/var/lib/crew
+LimitCORE=infinity
 LimitNOFILE=65536
 
 [Install]

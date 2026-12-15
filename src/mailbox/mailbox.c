@@ -1,0 +1,1310 @@
+/* mailbox: Raft-backed model + HTTP(S) web/API listeners + OTP sessions.
+ *
+ * Lock order: raft runtime mutex -> mailbox mutex (apply callback). HTTP
+ * handlers therefore never call raft_rt_* while holding mailbox mutex.
+ */
+#define _GNU_SOURCE
+#include "mailbox.h"
+#include "raft.h"
+#include "tls.h"
+#include "httpc.h"
+#include "otp.h"
+#include "util.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+
+#define MAX_BODY (4u * 1024 * 1024)
+#define SESSION_TTL_MS (14LL * 24 * 3600 * 1000)
+#define ONLINE_WINDOW_MS 45000
+
+typedef struct { char **v; int n; } strlist;
+
+typedef struct {
+    char *name;
+    char *harness;
+    strlist caps, groups, topics;
+    long long *q;
+    int qn, qcap;
+    long long reg_idx;
+    int closed;
+    long long last_seen_ms;
+} agent_t;
+
+typedef struct { char *name; strlist members; long long idx; } group_t;
+
+typedef struct {
+    long long id;
+    char *from;
+    strlist to, recipients;
+    char *kind, *body;
+    long long ts, reply_to;
+} message_t;
+
+typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
+
+struct mailbox {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    raft_runtime *rt;
+    mailbox_config cfg;
+    char *base_path;
+    int node_id;
+
+    agent_t *agents; int n_agents;
+    group_t *groups; int n_groups;
+    message_t **msgs; int n_msgs, cap_msgs;
+
+    session_t *sessions;
+    char totp_secret[64];
+    int otp_configured;
+    uint64_t otp_last_counter;
+    long long login_window_ms;
+    int login_fails;
+
+    int web_fd, api_fd;
+    pthread_t web_tid, api_tid;
+    tls_ctx *api_srv_ctx;
+    int stop, started;
+    int active_conns;
+};
+
+static long long now_ms(void) { return now_mono_ms(); }
+static long long wall_ms(void) { return now_wall_ms(); }
+static void logmsg(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "[mailbox] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+/* ---------------- strlist ---------------- */
+static void sl_free(strlist *l) {
+    for (int i = 0; i < l->n; i++) free(l->v[i]);
+    free(l->v); l->v = NULL; l->n = 0;
+}
+static void sl_push(strlist *l, const char *s) {
+    l->v = xrealloc(l->v, sizeof(char *) * (size_t)(l->n + 1));
+    l->v[l->n++] = xstrdup(s);
+}
+static int sl_has(const strlist *l, const char *s) {
+    for (int i = 0; i < l->n; i++) if (!strcmp(l->v[i], s)) return 1;
+    return 0;
+}
+static void sl_from_jval(strlist *l, const jval *v) {
+    sl_free(l);
+    if (!v) return;
+    if (j_type(v) == J_ARR) {
+        for (int i = 0; i < j_len(v); i++) {
+            const char *s = j_str(j_at(v, i), NULL);
+            if (s && *s) sl_push(l, s);
+        }
+    } else if (j_type(v) == J_STR) {
+        const char *s = j_str(v, "");
+        while (*s) {
+            const char *c = strchr(s, ',');
+            size_t n = c ? (size_t)(c - s) : strlen(s);
+            while (n > 0 && isspace((unsigned char)*s)) { s++; n--; }
+            while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+            if (n > 0) { char *t = xstrndup(s, n); sl_push(l, t); free(t); }
+            if (!c) break;
+            s = c + 1;
+        }
+    }
+}
+static void sb_strlist(sb *b, const strlist *l) {
+    sb_putc(b, '[');
+    for (int i = 0; i < l->n; i++) { if (i) sb_putc(b, ','); sb_json_str(b, l->v[i], strlen(l->v[i])); }
+    sb_putc(b, ']');
+}
+
+/* ---------------- model helpers (mu held) ---------------- */
+static agent_t *find_agent(mailbox *m, const char *name) {
+    for (int i = 0; i < m->n_agents; i++) if (!strcmp(m->agents[i].name, name)) return &m->agents[i];
+    return NULL;
+}
+static agent_t *ensure_agent(mailbox *m, const char *name) {
+    agent_t *a = find_agent(m, name);
+    if (a) return a;
+    m->agents = xrealloc(m->agents, sizeof(agent_t) * (size_t)(m->n_agents + 1));
+    a = &m->agents[m->n_agents++];
+    memset(a, 0, sizeof(*a));
+    a->name = xstrdup(name);
+    a->harness = xstrdup("");
+    return a;
+}
+static group_t *find_group(mailbox *m, const char *name) {
+    for (int i = 0; i < m->n_groups; i++) if (!strcmp(m->groups[i].name, name)) return &m->groups[i];
+    return NULL;
+}
+static group_t *ensure_group(mailbox *m, const char *name) {
+    group_t *g = find_group(m, name);
+    if (g) return g;
+    m->groups = xrealloc(m->groups, sizeof(group_t) * (size_t)(m->n_groups + 1));
+    g = &m->groups[m->n_groups++];
+    memset(g, 0, sizeof(*g));
+    g->name = xstrdup(name);
+    return g;
+}
+static void agent_queue_push(agent_t *a, long long id) {
+    if (a->qn == a->qcap) {
+        a->qcap = a->qcap ? a->qcap * 2 : 16;
+        a->q = xrealloc(a->q, sizeof(long long) * (size_t)a->qcap);
+    }
+    a->q[a->qn++] = id;
+}
+static void agent_queue_remove(agent_t *a, long long id) {
+    int j = 0;
+    for (int i = 0; i < a->qn; i++) if (a->q[i] != id) a->q[j++] = a->q[i];
+    a->qn = j;
+}
+static message_t *find_msg(mailbox *m, long long id) {
+    for (int i = m->n_msgs - 1; i >= 0; i--) if (m->msgs[i]->id == id) return m->msgs[i];
+    return NULL;
+}
+static void add_recipient(strlist *rec, const char *name) {
+    if (!name || !*name) return;
+    if (!sl_has(rec, name)) sl_push(rec, name);
+}
+static void message_free(message_t *msg) {
+    free(msg->from); free(msg->kind); free(msg->body);
+    sl_free(&msg->to); sl_free(&msg->recipients);
+    free(msg);
+}
+static void clear_state(mailbox *m) {
+    for (int i = 0; i < m->n_agents; i++) {
+        free(m->agents[i].name); free(m->agents[i].harness);
+        sl_free(&m->agents[i].caps); sl_free(&m->agents[i].groups); sl_free(&m->agents[i].topics);
+        free(m->agents[i].q);
+    }
+    free(m->agents); m->agents = NULL; m->n_agents = 0;
+    for (int i = 0; i < m->n_groups; i++) { free(m->groups[i].name); sl_free(&m->groups[i].members); }
+    free(m->groups); m->groups = NULL; m->n_groups = 0;
+    for (int i = 0; i < m->n_msgs; i++) message_free(m->msgs[i]);
+    free(m->msgs); m->msgs = NULL; m->n_msgs = 0; m->cap_msgs = 0;
+}
+
+static void apply_command(mailbox *m, long long index, const char *data, size_t len) {
+    char *tmp = xstrndup(data, len);
+    jval *cmd = json_parse(tmp);
+    free(tmp);
+    if (!cmd) return;
+    const char *op = j_str(j_get(cmd, "op"), "");
+    if (!strcmp(op, "agent")) {
+        const char *name = j_str(j_get(cmd, "name"), "");
+        if (*name) {
+            agent_t *a = ensure_agent(m, name);
+            free(a->harness);
+            a->harness = xstrdup(j_str(j_get(cmd, "harness"), ""));
+            sl_from_jval(&a->caps, j_get(cmd, "caps"));
+            sl_from_jval(&a->groups, j_get(cmd, "groups"));
+            sl_from_jval(&a->topics, j_get(cmd, "topics"));
+            a->closed = 0;
+            a->reg_idx = index;
+            a->last_seen_ms = now_mono_ms();
+        }
+    } else if (!strcmp(op, "group")) {
+        const char *name = j_str(j_get(cmd, "name"), "");
+        if (*name) {
+            group_t *g = ensure_group(m, name);
+            sl_from_jval(&g->members, j_get(cmd, "members"));
+            g->idx = index;
+        }
+    } else if (!strcmp(op, "send")) {
+        const char *from = j_str(j_get(cmd, "from"), "");
+        const char *kind = j_str(j_get(cmd, "kind"), "msg");
+        const char *body = j_str(j_get(cmd, "body"), "");
+        long long ts = j_int(j_get(cmd, "ts"), 0);
+        long long reply_to = j_int(j_get(cmd, "reply_to"), 0);
+        message_t *msg = xcalloc(1, sizeof(*msg));
+        msg->id = index;
+        msg->from = xstrdup(from);
+        msg->kind = xstrdup(kind);
+        msg->body = xstrdup(body);
+        msg->ts = ts;
+        msg->reply_to = reply_to;
+        sl_from_jval(&msg->to, j_get(cmd, "to"));
+        int is_shutdown = !strcmp(kind, "shutdown");
+        for (int i = 0; i < msg->to.n; i++) {
+            const char *t = msg->to.v[i];
+            if (t[0] == '#') {
+                group_t *g = find_group(m, t + 1);
+                if (g) {
+                    for (int k = 0; k < g->members.n; k++) {
+                        if (!strcmp(g->members.v[k], from)) continue;
+                        agent_t *a = find_agent(m, g->members.v[k]);
+                        if (a && a->closed && !is_shutdown) continue;
+                        add_recipient(&msg->recipients, g->members.v[k]);
+                    }
+                } else {
+                    for (int ai = 0; ai < m->n_agents; ai++) {
+                        agent_t *a = &m->agents[ai];
+                        if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                        if (sl_has(&a->groups, t + 1)) add_recipient(&msg->recipients, a->name);
+                    }
+                }
+            } else if (!strncmp(t, "topic:", 6)) {
+                const char *topic = t + 6;
+                for (int ai = 0; ai < m->n_agents; ai++) {
+                    agent_t *a = &m->agents[ai];
+                    if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                    if (sl_has(&a->topics, topic)) add_recipient(&msg->recipients, a->name);
+                }
+            } else if (!strcmp(t, "*") || !strcmp(t, "all")) {
+                for (int ai = 0; ai < m->n_agents; ai++) {
+                    agent_t *a = &m->agents[ai];
+                    if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                    add_recipient(&msg->recipients, a->name);
+                }
+            } else {
+                const char *name = t[0] == '@' ? t + 1 : t;
+                agent_t *a = find_agent(m, name);
+                if (a && a->closed && !is_shutdown) continue;
+                add_recipient(&msg->recipients, name);
+            }
+        }
+        if (m->n_msgs == m->cap_msgs) {
+            m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
+            m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
+        }
+        m->msgs[m->n_msgs++] = msg;
+        for (int i = 0; i < msg->recipients.n; i++) {
+            agent_t *a = ensure_agent(m, msg->recipients.v[i]);
+            agent_queue_push(a, msg->id);
+        }
+    } else if (!strcmp(op, "ack")) {
+        const char *name = j_str(j_get(cmd, "agent"), "");
+        agent_t *a = find_agent(m, name);
+        if (a) {
+            const jval *ids = j_get(cmd, "ids");
+            for (int i = 0; i < j_len(ids); i++) {
+                long long id = j_int(j_at(ids, i), 0);
+                if (id > 0) agent_queue_remove(a, id);
+            }
+        }
+    } else if (!strcmp(op, "close")) {
+        const char *name = j_str(j_get(cmd, "name"), "");
+        if (*name) {
+            agent_t *a = ensure_agent(m, name);
+            a->closed = 1;
+            /* queue a synthetic shutdown message (id = log index) */
+            message_t *msg = xcalloc(1, sizeof(*msg));
+            msg->id = index;
+            msg->from = xstrdup("system");
+            msg->kind = xstrdup("shutdown");
+            msg->body = xstrdup("agent closed via control plane");
+            msg->ts = j_int(j_get(cmd, "ts"), 0);
+            sl_push(&msg->to, name);
+            sl_push(&msg->recipients, name);
+            if (m->n_msgs == m->cap_msgs) {
+                m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
+                m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
+            }
+            m->msgs[m->n_msgs++] = msg;
+            agent_queue_push(a, msg->id);
+        }
+    }
+    json_free(cmd);
+    pthread_cond_broadcast(&m->cv);
+}
+
+void mb_apply_cb(void *ctx, long long index, long long term, const void *data, size_t len) {
+    (void)term;
+    mailbox *m = ctx;
+    pthread_mutex_lock(&m->mu);
+    apply_command(m, index, data, len);
+    pthread_mutex_unlock(&m->mu);
+}
+
+/* ---------------- snapshot / restore ---------------- */
+static void sb_message(sb *b, const message_t *msg) {
+    sb_printf(b, "{\"id\":%lld,\"from\":", msg->id);
+    sb_json_str(b, msg->from, strlen(msg->from));
+    sb_puts(b, ",\"kind\":"); sb_json_str(b, msg->kind, strlen(msg->kind));
+    sb_puts(b, ",\"to\":"); sb_strlist(b, &msg->to);
+    sb_puts(b, ",\"recipients\":"); sb_strlist(b, &msg->recipients);
+    sb_puts(b, ",\"body\":"); sb_json_str(b, msg->body, strlen(msg->body));
+    sb_printf(b, ",\"ts\":%lld,\"reply_to\":%lld}", msg->ts, msg->reply_to);
+}
+static void sb_agent(sb *b, const agent_t *a) {
+    sb_puts(b, "{\"name\":"); sb_json_str(b, a->name, strlen(a->name));
+    sb_puts(b, ",\"harness\":"); sb_json_str(b, a->harness ? a->harness : "", strlen(a->harness ? a->harness : ""));
+    sb_puts(b, ",\"caps\":"); sb_strlist(b, &a->caps);
+    sb_puts(b, ",\"groups\":"); sb_strlist(b, &a->groups);
+    sb_puts(b, ",\"topics\":"); sb_strlist(b, &a->topics);
+    sb_printf(b, ",\"closed\":%d,\"reg_idx\":%lld,\"q\":[", a->closed, a->reg_idx);
+    for (int i = 0; i < a->qn; i++) { if (i) sb_putc(b, ','); sb_printf(b, "%lld", a->q[i]); }
+    sb_puts(b, "]}");
+}
+static void sb_group(sb *b, const group_t *g) {
+    sb_puts(b, "{\"name\":"); sb_json_str(b, g->name, strlen(g->name));
+    sb_puts(b, ",\"members\":"); sb_strlist(b, &g->members);
+    sb_printf(b, ",\"idx\":%lld}", g->idx);
+}
+
+int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
+    mailbox *m = ctx;
+    sb b; sb_init(&b);
+    sb_puts(&b, "{\"agents\":[");
+    pthread_mutex_lock(&m->mu);
+    for (int i = 0; i < m->n_agents; i++) { if (i) sb_putc(&b, ','); sb_agent(&b, &m->agents[i]); }
+    sb_puts(&b, "],\"groups\":[");
+    for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&b, ','); sb_group(&b, &m->groups[i]); }
+    sb_puts(&b, "],\"messages\":[");
+    for (int i = 0; i < m->n_msgs; i++) { if (i) sb_putc(&b, ','); sb_message(&b, m->msgs[i]); }
+    sb_puts(&b, "]}");
+    pthread_mutex_unlock(&m->mu);
+    *out = b.s; *out_len = b.len;
+    return 0;
+}
+
+int mb_restore_cb(void *ctx, const void *data, size_t len) {
+    mailbox *m = ctx;
+    char *tmp = xstrndup(data, len);
+    jval *root = json_parse(tmp);
+    free(tmp);
+    if (!root) return -1;
+    pthread_mutex_lock(&m->mu);
+    clear_state(m);
+    const jval *msgs = j_get(root, "messages");
+    for (int i = 0; i < j_len(msgs); i++) {
+        const jval *jm = j_at(msgs, i);
+        message_t *msg = xcalloc(1, sizeof(*msg));
+        msg->id = j_int(j_get(jm, "id"), 0);
+        msg->from = xstrdup(j_str(j_get(jm, "from"), ""));
+        msg->kind = xstrdup(j_str(j_get(jm, "kind"), "msg"));
+        msg->body = xstrdup(j_str(j_get(jm, "body"), ""));
+        msg->ts = j_int(j_get(jm, "ts"), 0);
+        msg->reply_to = j_int(j_get(jm, "reply_to"), 0);
+        sl_from_jval(&msg->to, j_get(jm, "to"));
+        sl_from_jval(&msg->recipients, j_get(jm, "recipients"));
+        if (m->n_msgs == m->cap_msgs) {
+            m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
+            m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
+        }
+        m->msgs[m->n_msgs++] = msg;
+    }
+    const jval *ag = j_get(root, "agents");
+    for (int i = 0; i < j_len(ag); i++) {
+        const jval *ja = j_at(ag, i);
+        const char *name = j_str(j_get(ja, "name"), "");
+        agent_t *a = ensure_agent(m, name);
+        free(a->harness);
+        a->harness = xstrdup(j_str(j_get(ja, "harness"), ""));
+        sl_from_jval(&a->caps, j_get(ja, "caps"));
+        sl_from_jval(&a->groups, j_get(ja, "groups"));
+        sl_from_jval(&a->topics, j_get(ja, "topics"));
+        a->closed = (int)j_int(j_get(ja, "closed"), 0);
+        a->reg_idx = j_int(j_get(ja, "reg_idx"), 0);
+        a->qn = 0;
+        const jval *q = j_get(ja, "q");
+        for (int k = 0; k < j_len(q); k++) agent_queue_push(a, j_int(j_at(q, k), 0));
+    }
+    const jval *gr = j_get(root, "groups");
+    for (int i = 0; i < j_len(gr); i++) {
+        const jval *jg = j_at(gr, i);
+        group_t *g = ensure_group(m, j_str(j_get(jg, "name"), ""));
+        sl_from_jval(&g->members, j_get(jg, "members"));
+        g->idx = j_int(j_get(jg, "idx"), 0);
+    }
+    pthread_mutex_unlock(&m->mu);
+    json_free(root);
+    return 0;
+}
+
+/* ---------------- auth: sessions + TOTP ---------------- */
+static int session_valid_locked(mailbox *m, const char *token) {
+    if (!token || !*token) return 0;
+    long long now = wall_ms();
+    for (session_t *s = m->sessions; s; s = s->next) {
+        if (!strcmp(s->token, token) && s->expires_ms > now) return 1;
+    }
+    return 0;
+}
+static void sessions_save_locked(mailbox *m) {
+    if (!m->cfg.session_file || !*m->cfg.session_file) return;
+    sb b; sb_init(&b);
+    long long now = wall_ms();
+    for (session_t *s = m->sessions; s; s = s->next) {
+        if (s->expires_ms > now) sb_printf(&b, "%s %lld\n", s->token, s->expires_ms);
+    }
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", m->cfg.session_file, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        ssize_t w = write(fd, b.s, b.len);
+        (void)w;
+        close(fd);
+        rename(tmp, m->cfg.session_file);
+    }
+    sb_free(&b);
+}
+static void sessions_load(mailbox *m) {
+    if (!m->cfg.session_file || !*m->cfg.session_file) return;
+    FILE *f = fopen(m->cfg.session_file, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char tok[128]; long long exp = 0;
+        if (sscanf(line, "%127s %lld", tok, &exp) == 2 && strlen(tok) == 64) {
+            if (exp <= wall_ms()) continue;
+            session_t *s = xcalloc(1, sizeof(*s));
+            snprintf(s->token, sizeof(s->token), "%s", tok);
+            s->expires_ms = exp;
+            s->next = m->sessions;
+            m->sessions = s;
+        }
+    }
+    fclose(f);
+}
+static void session_add_locked(mailbox *m, const char *token) {
+    session_t *s = xcalloc(1, sizeof(*s));
+    snprintf(s->token, sizeof(s->token), "%s", token);
+    s->expires_ms = wall_ms() + SESSION_TTL_MS;
+    s->next = m->sessions;
+    m->sessions = s;
+    sessions_save_locked(m);
+}
+static void session_remove_locked(mailbox *m, const char *token) {
+    session_t **pp = &m->sessions;
+    while (*pp) {
+        if (!strcmp((*pp)->token, token)) {
+            session_t *s = *pp;
+            *pp = s->next;
+            free(s);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    sessions_save_locked(m);
+}
+static void totp_load(mailbox *m) {
+    m->otp_configured = 0;
+    if (!m->cfg.totp_secret_file || !*m->cfg.totp_secret_file) return;
+    FILE *f = fopen(m->cfg.totp_secret_file, "r");
+    if (!f) return;
+    char buf[128] = {0};
+    if (fgets(buf, sizeof(buf), f)) {
+        char *p = buf;
+        while (*p && isspace((unsigned char)*p)) p++;
+        size_t n = strlen(p);
+        while (n > 0 && isspace((unsigned char)p[n - 1])) p[--n] = 0;
+        if (n >= 16 && n < sizeof(m->totp_secret)) {
+            snprintf(m->totp_secret, sizeof(m->totp_secret), "%s", p);
+            unsigned char tmp[64];
+            if (otp_base32_decode(m->totp_secret, tmp, sizeof(tmp)) > 0) m->otp_configured = 1;
+        }
+    }
+    fclose(f);
+}
+
+/* ---------------- HTTP connection abstraction ---------------- */
+typedef struct { int fd; tls_conn *tls; } hconn;
+static ssize_t hc_read(hconn *c, void *buf, size_t n) {
+    if (c->tls) return tls_read(c->tls, buf, n);
+    for (;;) {
+        ssize_t r = recv(c->fd, buf, n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
+static int hc_write_all(hconn *c, const void *buf, size_t n) {
+    if (c->tls) return tls_write_all(c->tls, buf, n);
+    return sock_write_all(c->fd, buf, n);
+}
+
+typedef struct {
+    char method[16];
+    char target[4096];
+    char path[2048];
+    char query[1024];
+    char *body;
+    size_t body_len;
+    char content_type[128];
+    char cookie[512];
+    char x_principal[128];
+    char x_admin[16];
+} hreq;
+
+static const char *http_reason(int s) {
+    switch (s) {
+    case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request";
+    case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found";
+    case 405: return "Method Not Allowed"; case 410: return "Gone"; case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests"; case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway"; case 503: return "Service Unavailable"; default: return "Status";
+    }
+}
+static void send_full(hconn *c, int status, const char *ctype, const char *extra_hdrs, const char *body, size_t blen) {
+    sb h; sb_init(&h);
+    sb_printf(&h, "HTTP/1.1 %d %s\r\n", status, http_reason(status));
+    sb_printf(&h, "Content-Type: %s\r\n", ctype);
+    sb_printf(&h, "Content-Length: %zu\r\n", blen);
+    sb_puts(&h, "Connection: close\r\nCache-Control: no-store\r\n");
+    if (extra_hdrs) sb_puts(&h, extra_hdrs);
+    sb_puts(&h, "\r\n");
+    hc_write_all(c, h.s, h.len);
+    if (blen) hc_write_all(c, body, blen);
+    sb_free(&h);
+}
+static void send_json(hconn *c, int status, const char *json) {
+    send_full(c, status, "application/json; charset=utf-8", NULL, json, json ? strlen(json) : 0);
+}
+static void send_err(hconn *c, int status, const char *msg) {
+    sb b; sb_init(&b); sb_puts(&b, "{\"error\":"); sb_json_str(&b, msg, strlen(msg)); sb_putc(&b, '}');
+    send_json(c, status, b.s); sb_free(&b);
+}
+static int header_value(const char *headers, const char *name, char *out, size_t n) {
+    size_t nl = strlen(name);
+    const char *p = headers;
+    while (p && *p) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol) break;
+        if ((size_t)(eol - p) > nl && !strncasecmp(p, name, nl) && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            size_t len = (size_t)(eol - v);
+            if (len >= n) len = n - 1;
+            memcpy(out, v, len); out[len] = 0;
+            return 1;
+        }
+        p = eol + 2;
+    }
+    return 0;
+}
+static int read_hreq(hconn *c, hreq *r) {
+    memset(r, 0, sizeof(*r));
+    sb hdr; sb_init(&hdr);
+    char buf[8192];
+    char *hend = NULL;
+    while (!(hend = strstr(hdr.s ? hdr.s : "", "\r\n\r\n"))) {
+        if (hdr.len > 65536) { sb_free(&hdr); return -2; }
+        ssize_t n = hc_read(c, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { sb_free(&hdr); return n == 0 ? -1 : -2; }
+        sb_putn(&hdr, buf, (size_t)n);
+    }
+    size_t hdrlen = (size_t)(hend - hdr.s) + 4;
+    char *line_end = strstr(hdr.s, "\r\n");
+    if (!line_end) { sb_free(&hdr); return -2; }
+    char *sp1 = strchr(hdr.s, ' '); if (!sp1 || sp1 > line_end) { sb_free(&hdr); return -2; }
+    char *sp2 = strchr(sp1 + 1, ' '); if (!sp2 || sp2 > line_end) { sb_free(&hdr); return -2; }
+    size_t mlen = (size_t)(sp1 - hdr.s); if (mlen >= sizeof(r->method)) mlen = sizeof(r->method) - 1;
+    memcpy(r->method, hdr.s, mlen); r->method[mlen] = 0;
+    size_t tlen = (size_t)(sp2 - sp1 - 1); if (tlen >= sizeof(r->target)) tlen = sizeof(r->target) - 1;
+    memcpy(r->target, sp1 + 1, tlen); r->target[tlen] = 0;
+    char *q = strchr(r->target, '?');
+    if (q) {
+        size_t plen = (size_t)(q - r->target); if (plen >= sizeof(r->path)) plen = sizeof(r->path) - 1;
+        memcpy(r->path, r->target, plen); r->path[plen] = 0;
+        snprintf(r->query, sizeof(r->query), "%s", q + 1);
+    } else {
+        size_t plen = strlen(r->target); if (plen >= sizeof(r->path)) plen = sizeof(r->path) - 1;
+        memcpy(r->path, r->target, plen); r->path[plen] = 0;
+    }
+    header_value(hdr.s, "Content-Type", r->content_type, sizeof(r->content_type));
+    header_value(hdr.s, "Cookie", r->cookie, sizeof(r->cookie));
+    header_value(hdr.s, "X-Crew-Principal", r->x_principal, sizeof(r->x_principal));
+    header_value(hdr.s, "X-Crew-Admin", r->x_admin, sizeof(r->x_admin));
+    char clbuf[64] = {0};
+    header_value(hdr.s, "Content-Length", clbuf, sizeof(clbuf));
+    size_t clen = clbuf[0] ? (size_t)strtoull(clbuf, NULL, 10) : 0;
+    if (clen > MAX_BODY) { sb_free(&hdr); return -3; }
+    r->body = xmalloc(clen + 1);
+    size_t have = hdr.len - hdrlen;
+    if (have > clen) have = clen;
+    memcpy(r->body, hdr.s + hdrlen, have);
+    sb_free(&hdr);
+    while (have < clen) {
+        ssize_t n = hc_read(c, r->body + have, clen - have);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(r->body); r->body = NULL; return -1; }
+        have += (size_t)n;
+    }
+    r->body[clen] = 0; r->body_len = clen;
+    return 0;
+}
+static int query_param(const char *qs, const char *key, char *out, size_t outsz) {
+    size_t kl = strlen(key);
+    const char *p = qs;
+    while (p && *p) {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg > kl && !strncmp(p, key, kl) && p[kl] == '=') {
+            size_t vlen = seg - kl - 1;
+            if (vlen >= outsz) vlen = outsz - 1;
+            memcpy(out, p + kl + 1, vlen); out[vlen] = 0;
+            return 1;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+static void url_decode(const char *in, char *out, size_t n) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < n; i++) {
+        if (in[i] == '%' && isxdigit((unsigned char)in[i + 1]) && isxdigit((unsigned char)in[i + 2])) {
+            char h[3] = { in[i + 1], in[i + 2], 0 };
+            out[j++] = (char)strtol(h, NULL, 16); i += 2;
+        } else out[j++] = in[i];
+    }
+    out[j] = 0;
+}
+static int cookie_token(const hreq *r, char *out, size_t n) {
+    const char *p = strstr(r->cookie, "crew_sess=");
+    if (!p) return 0;
+    p += 10;
+    size_t j = 0;
+    while (*p && *p != ';' && *p != ' ' && j + 1 < n) out[j++] = *p++;
+    out[j] = 0;
+    return j > 0;
+}
+
+/* ---------------- forwarding ---------------- */
+static int forward_to_leader(mailbox *m, hconn *c, hreq *r, const char *rest, const char *principal, int is_admin, int timeout_ms) {
+    if (!raft_rt_wait_leader(m->rt, 1500)) return 0;
+    if (raft_rt_is_leader(m->rt)) return 0;
+    const char *lh = raft_rt_leader_http(m->rt);
+    if (!lh || !*lh) return 0;
+    sb url; sb_init(&url);
+    sb_printf(&url, "https://%s%s%s", lh, m->base_path, rest);
+    if (r->query[0]) { sb_putc(&url, '?'); sb_puts(&url, r->query); }
+    sb hdr; sb_init(&hdr);
+    sb_printf(&hdr, "X-Crew-Principal: %s\nX-Crew-Admin: %d\n", principal, is_admin ? 1 : 0);
+    httpc_opts opts = { .ca_file = m->cfg.tls_ca, .cert_file = m->cfg.node_cert, .key_file = m->cfg.node_key,
+                        .server_cn = "mailbox", .timeout_ms = timeout_ms };
+    int status = 0; char *body = NULL; size_t blen = 0;
+    int rc = httpc_request(&opts, r->method, url.s, r->content_type[0] ? r->content_type : "application/json",
+                           r->body_len ? r->body : NULL, r->body_len, hdr.s, &status, &body, &blen);
+    sb_free(&url); sb_free(&hdr);
+    if (rc != 0) return 0;
+    send_full(c, status ? status : 502, "application/json; charset=utf-8", NULL, body, blen);
+    free(body);
+    return 1;
+}
+
+/* ---------------- raft propose helper ---------------- */
+static int propose(mailbox *m, sb *cmd, long long *idx_out) {
+    long long rc = raft_rt_propose(m->rt, cmd->s, cmd->len, 6000);
+    if (rc > 0) { if (idx_out) *idx_out = rc; return 0; }
+    return rc == -1 ? -1 : (rc == -3 ? -1 : -2);
+}
+
+/* ---------------- handlers ---------------- */
+typedef struct {
+    mailbox *m;
+    hconn *c;
+    hreq *r;
+    int is_api;
+    char principal[128];
+    int is_admin;
+    char rest[2048]; /* normalized path starting with /v1/... (web /api mapped) */
+} hctx;
+
+static void handle_health(mailbox *m, hconn *c) {
+    int role = raft_rt_role(m->rt);
+    int lid = raft_rt_leader_id(m->rt);
+    long long term = raft_rt_term(m->rt);
+    long long commit = raft_rt_commit(m->rt);
+    long long snap = raft_rt_snapshot_index(m->rt);
+    sb out; sb_init(&out);
+    sb_printf(&out, "{\"status\":\"ok\",\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"snapshot\":%lld}",
+              m->node_id, raft_role_name(role), lid, term, commit, snap);
+    send_json(c, 200, out.s); sb_free(&out);
+}
+
+static void handle_register(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    const char *name = j_str(j_get(b, "name"), "");
+    if (!*name) { send_err(x->c, 400, "name required"); return; }
+    if (!x->is_admin && strcmp(x->principal, name) != 0) { send_err(x->c, 403, "cert CN must match agent name"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"agent\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
+    const char *harness = j_str(j_get(b, "harness"), "");
+    sb_puts(&cmd, ",\"harness\":"); sb_json_str(&cmd, harness, strlen(harness));
+    strlist tmp = {0};
+    sb_puts(&cmd, ",\"caps\":"); sl_from_jval(&tmp, j_get(b, "caps")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_puts(&cmd, ",\"groups\":"); sl_from_jval(&tmp, j_get(b, "groups")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_puts(&cmd, ",\"topics\":"); sl_from_jval(&tmp, j_get(b, "topics")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_putc(&cmd, '}');
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) {
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"name\":"); sb_json_str(&out, name, strlen(name));
+        sb_printf(&out, ",\"index\":%lld}", idx);
+        send_json(x->c, 200, out.s); sb_free(&out);
+    } else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+static void handle_group(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    const char *name = j_str(j_get(b, "name"), "");
+    if (!*name) { send_err(x->c, 400, "name required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"group\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
+    strlist tmp = {0};
+    sb_puts(&cmd, ",\"members\":"); sl_from_jval(&tmp, j_get(b, "members")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_putc(&cmd, '}');
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) {
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"index\":"); sb_printf(&out, "%lld}", idx);
+        send_json(x->c, 200, out.s); sb_free(&out);
+    } else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+static void handle_send(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    const char *from = j_str(j_get(b, "from"), x->is_admin ? "lead" : x->principal);
+    const char *body = j_str(j_get(b, "body"), "");
+    const char *kind = j_str(j_get(b, "kind"), "msg");
+    long long reply_to = j_int(j_get(b, "reply_to"), 0);
+    if (!*from) { send_err(x->c, 400, "from required"); return; }
+    if (!x->is_admin && strcmp(from, x->principal) != 0) { send_err(x->c, 403, "from must match cert CN"); return; }
+    if (!*body) { send_err(x->c, 400, "body required"); return; }
+    strlist to = {0}; sl_from_jval(&to, j_get(b, "to"));
+    if (to.n == 0) { sl_free(&to); send_err(x->c, 400, "to required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"send\",\"from\":"); sb_json_str(&cmd, from, strlen(from));
+    sb_puts(&cmd, ",\"to\":"); sb_strlist(&cmd, &to);
+    sb_puts(&cmd, ",\"kind\":"); sb_json_str(&cmd, kind, strlen(kind));
+    sb_puts(&cmd, ",\"body\":"); sb_json_str(&cmd, body, strlen(body));
+    sb_printf(&cmd, ",\"ts\":%lld,\"reply_to\":%lld}", wall_ms(), reply_to);
+    sl_free(&to);
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) {
+        sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"id\":%lld}", idx);
+        send_json(x->c, 200, out.s); sb_free(&out);
+    } else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+static void handle_ack(hctx *x, const char *agent, const jval *ids) {
+    mailbox *m = x->m;
+    if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only ack own queue"); return; }
+    if (!*agent || !ids || j_type(ids) != J_ARR) { send_err(x->c, 400, "agent and ids required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"ack\",\"agent\":"); sb_json_str(&cmd, agent, strlen(agent));
+    sb_puts(&cmd, ",\"ids\":[");
+    for (int i = 0; i < j_len(ids); i++) { if (i) sb_putc(&cmd, ','); sb_printf(&cmd, "%lld", j_int(j_at(ids, i), 0)); }
+    sb_puts(&cmd, "]}");
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
+    else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+static void handle_close(hctx *x, const char *name) {
+    mailbox *m = x->m;
+    if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
+    if (!*name) { send_err(x->c, 400, "name required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"close\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
+    sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) {
+        sb out; sb_init(&out); sb_puts(&out, "{\"ok\":true,\"index\":"); sb_printf(&out, "}");
+        /* fix: build proper JSON */
+        sb_clear(&out);
+        sb_printf(&out, "{\"ok\":true,\"index\":%lld}", idx);
+        send_json(x->c, 200, out.s); sb_free(&out);
+    } else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+static void handle_poll(hctx *x, const char *name) {
+    mailbox *m = x->m;
+    if (!x->is_admin && strcmp(name, x->principal) != 0) { send_err(x->c, 403, "can only poll own queue"); return; }
+    char wbuf[32] = {0}, mbuf[32] = {0};
+    query_param(x->r->query, "wait", wbuf, sizeof(wbuf));
+    query_param(x->r->query, "max", mbuf, sizeof(mbuf));
+    long long wait_ms = wbuf[0] ? strtoll(wbuf, NULL, 10) * 1000 : 20000;
+    if (wait_ms < 0) wait_ms = 0;
+    if (wait_ms > 60000) wait_ms = 60000;
+    int max = mbuf[0] ? atoi(mbuf) : 10;
+    if (max < 1) max = 1;
+    if (max > 100) max = 100;
+    pthread_mutex_lock(&m->mu);
+    long long deadline = now_ms() + wait_ms;
+    int closed_empty = 0;
+    for (;;) {
+        agent_t *a = find_agent(m, name);
+        if (a) a->last_seen_ms = now_ms();
+        if (a && a->qn > 0) break;
+        if (a && a->closed) { closed_empty = 1; break; }
+        long long now = now_ms();
+        if (now >= deadline) break;
+        long long left = deadline - now;
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += left / 1000; ts.tv_nsec += (long)((left % 1000) * 1000000L);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&m->cv, &m->mu, &ts);
+    }
+    if (closed_empty) { pthread_mutex_unlock(&m->mu); send_err(x->c, 410, "agent closed"); return; }
+    sb out; sb_init(&out);
+    sb_puts(&out, "{\"agent\":"); sb_json_str(&out, name, strlen(name));
+    sb_puts(&out, ",\"messages\":[");
+    agent_t *a = find_agent(m, name);
+    int cnt = 0;
+    if (a) {
+        for (int i = 0; i < a->qn && cnt < max; i++) {
+            message_t *msg = find_msg(m, a->q[i]);
+            if (!msg) continue;
+            if (cnt) sb_putc(&out, ',');
+            sb_message(&out, msg);
+            cnt++;
+        }
+    }
+    sb_puts(&out, "]}");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void handle_state(hctx *x) {
+    mailbox *m = x->m;
+    if (raft_rt_read_index(m->rt, 2000) != 0) { send_err(x->c, 503, "read barrier failed"); return; }
+    int role = raft_rt_role(m->rt);
+    int lid = raft_rt_leader_id(m->rt);
+    long long term = raft_rt_term(m->rt);
+    long long commit = raft_rt_commit(m->rt);
+    long long last = raft_rt_last_index(m->rt);
+    long long snap = raft_rt_snapshot_index(m->rt);
+    sb out; sb_init(&out);
+    sb_printf(&out, "{\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld}",
+              m->node_id, raft_role_name(role), lid, term, commit, last, snap);
+    pthread_mutex_lock(&m->mu);
+    long long now = now_ms();
+    sb_puts(&out, ",\"agents\":[");
+    for (int i = 0; i < m->n_agents; i++) {
+        agent_t *a = &m->agents[i];
+        if (i) sb_putc(&out, ',');
+        sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
+        sb_puts(&out, ",\"harness\":"); sb_json_str(&out, a->harness ? a->harness : "", strlen(a->harness ? a->harness : ""));
+        sb_puts(&out, ",\"caps\":"); sb_strlist(&out, &a->caps);
+        sb_puts(&out, ",\"groups\":"); sb_strlist(&out, &a->groups);
+        sb_puts(&out, ",\"topics\":"); sb_strlist(&out, &a->topics);
+        int online = !a->closed && a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS;
+        sb_printf(&out, ",\"pending\":%d,\"closed\":%s,\"online\":%s,\"reg_idx\":%lld}",
+                  a->qn, a->closed ? "true" : "false", online ? "true" : "false", a->reg_idx);
+    }
+    sb_puts(&out, "],\"groups\":[");
+    for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
+    sb_puts(&out, "],\"messages\":[");
+    int start = m->n_msgs > 300 ? m->n_msgs - 300 : 0;
+    for (int i = start; i < m->n_msgs; i++) { if (i > start) sb_putc(&out, ','); sb_message(&out, m->msgs[i]); }
+    sb_puts(&out, "]}");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void handle_agents(hctx *x) {
+    mailbox *m = x->m;
+    sb out; sb_init(&out); sb_puts(&out, "{\"agents\":[");
+    pthread_mutex_lock(&m->mu);
+    for (int i = 0; i < m->n_agents; i++) {
+        agent_t *a = &m->agents[i];
+        if (i) sb_putc(&out, ',');
+        sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
+        sb_puts(&out, ",\"harness\":"); sb_json_str(&out, a->harness ? a->harness : "", strlen(a->harness ? a->harness : ""));
+        sb_puts(&out, ",\"caps\":"); sb_strlist(&out, &a->caps);
+        sb_puts(&out, ",\"groups\":"); sb_strlist(&out, &a->groups);
+        sb_puts(&out, ",\"topics\":"); sb_strlist(&out, &a->topics);
+        sb_printf(&out, ",\"pending\":%d,\"closed\":%d}", a->qn, a->closed);
+    }
+    pthread_mutex_unlock(&m->mu);
+    sb_puts(&out, "]}");
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void handle_groups(hctx *x) {
+    mailbox *m = x->m;
+    sb out; sb_init(&out); sb_puts(&out, "{\"groups\":[");
+    pthread_mutex_lock(&m->mu);
+    for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
+    pthread_mutex_unlock(&m->mu);
+    sb_puts(&out, "]}");
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void handle_log(hctx *x) {
+    mailbox *m = x->m;
+    char sbuf[32] = {0};
+    query_param(x->r->query, "since", sbuf, sizeof(sbuf));
+    long long since = sbuf[0] ? strtoll(sbuf, NULL, 10) : 0;
+    sb out; sb_init(&out); sb_puts(&out, "{\"messages\":[");
+    pthread_mutex_lock(&m->mu);
+    int first = 1;
+    for (int i = 0; i < m->n_msgs; i++) {
+        if (m->msgs[i]->id <= since) continue;
+        if (!first) sb_putc(&out, ',');
+        first = 0;
+        sb_message(&out, m->msgs[i]);
+    }
+    pthread_mutex_unlock(&m->mu);
+    sb_puts(&out, "]}");
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void serve_static(mailbox *m, hconn *c) {
+    const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/crew/web";
+    sb path; sb_init(&path); sb_printf(&path, "%s/index.html", root);
+    FILE *f = fopen(path.s, "rb");
+    sb_free(&path);
+    if (!f) { send_full(c, 404, "text/plain", NULL, "not found\n", 10); return; }
+    sb b; sb_init(&b); char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sb_putn(&b, buf, n);
+    fclose(f);
+    send_full(c, 200, "text/html; charset=utf-8", NULL, b.s, b.len);
+    sb_free(&b);
+}
+
+/* ---------------- web auth endpoints ---------------- */
+static void send_auth_cookie(mailbox *m, hconn *c, int status, const char *set_cookie) {
+    (void)m;
+    sb hdr; sb_init(&hdr);
+    if (set_cookie) sb_printf(&hdr, "Set-Cookie: %s\r\n", set_cookie);
+    const char *body = "{\"ok\":true}";
+    send_full(c, status, "application/json; charset=utf-8", hdr.s, body, strlen(body));
+    sb_free(&hdr);
+}
+static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
+    if (!strcmp(action, "status") && !strcmp(r->method, "GET")) {
+        char tok[128]; int authed = 0;
+        if (cookie_token(r, tok, sizeof(tok))) {
+            pthread_mutex_lock(&m->mu);
+            authed = session_valid_locked(m, tok);
+            pthread_mutex_unlock(&m->mu);
+        }
+        char body[160];
+        snprintf(body, sizeof(body), "{\"authenticated\":%s,\"otp_configured\":%s}", authed ? "true" : "false", m->otp_configured ? "true" : "false");
+        send_json(c, 200, body);
+        return;
+    }
+    if (!strcmp(action, "login") && !strcmp(r->method, "POST")) {
+        if (!m->otp_configured) { send_err(c, 503, "otp not configured"); return; }
+        jval *b = json_parse(r->body ? r->body : "");
+        const char *code = j_str(j_get(b, "code"), "");
+        char digits[8]; int dn = 0;
+        for (const char *p = code; *p && dn < 6; p++) if (isdigit((unsigned char)*p)) digits[dn++] = *p;
+        digits[dn] = 0;
+        pthread_mutex_lock(&m->mu);
+        long long now = wall_ms();
+        if (now - m->login_window_ms > 60000) { m->login_window_ms = now; m->login_fails = 0; }
+        if (m->login_fails >= 8) { pthread_mutex_unlock(&m->mu); json_free(b); send_err(c, 429, "too many attempts"); return; }
+        int okcode = (dn == 6) && (strlen(code) <= 12);
+        uint32_t num = (uint32_t)strtoul(digits, NULL, 10);
+        if (okcode) okcode = otp_verify(m->totp_secret, num, time(NULL), 1, &m->otp_last_counter);
+        if (!okcode) {
+            m->login_fails++;
+            pthread_mutex_unlock(&m->mu);
+            json_free(b);
+            send_err(c, 401, "invalid code");
+            return;
+        }
+        char token[65];
+        if (otp_random_hex(token, 32) != 0) { pthread_mutex_unlock(&m->mu); json_free(b); send_err(c, 500, "rng failed"); return; }
+        session_add_locked(m, token);
+        pthread_mutex_unlock(&m->mu);
+        json_free(b);
+        char cookie[256];
+        snprintf(cookie, sizeof(cookie), "crew_sess=%s; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=1209600%s",
+                 token, m->base_path, m->cfg.cookie_secure ? "; Secure" : "");
+        send_auth_cookie(m, c, 200, cookie);
+        return;
+    }
+    if (!strcmp(action, "logout") && !strcmp(r->method, "POST")) {
+        char tok[128];
+        if (cookie_token(r, tok, sizeof(tok))) {
+            pthread_mutex_lock(&m->mu);
+            session_remove_locked(m, tok);
+            pthread_mutex_unlock(&m->mu);
+        }
+        char cookie[256];
+        snprintf(cookie, sizeof(cookie), "crew_sess=; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=0", m->base_path);
+        send_auth_cookie(m, c, 200, cookie);
+        return;
+    }
+    send_err(c, 404, "not found");
+}
+
+/* ---------------- router ---------------- */
+static int path_strip_base(const char *path, const char *base, const char **rest) {
+    size_t bl = strlen(base);
+    if (bl == 0) { *rest = path; return 1; }
+    if (strncmp(path, base, bl) != 0) return 0;
+    if (path[bl] != 0 && path[bl] != '/') return 0;
+    *rest = path + bl;
+    return 1;
+}
+
+typedef struct { mailbox *m; int fd; int is_api; } conn_arg;
+
+static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *peer_cn) {
+    const char *rest_raw = NULL;
+    if (!path_strip_base(r->path, m->base_path, &rest_raw)) { send_err(c, 404, "not found"); return; }
+    if (!*rest_raw) rest_raw = "/";
+    if (!strcmp(r->method, "GET") && !strcmp(rest_raw, "/healthz")) { handle_health(m, c); return; }
+
+    hctx x;
+    memset(&x, 0, sizeof(x));
+    x.m = m; x.c = c; x.r = r;
+
+    if (!is_api) {
+        /* web listener: static UI + auth + /api/... session auth */
+        if (!strcmp(r->method, "GET") && (!strcmp(rest_raw, "/") || !strcmp(rest_raw, "/ui") || !strcmp(rest_raw, "/index.html"))) {
+            serve_static(m, c); return;
+        }
+        if (!strncmp(rest_raw, "/api/auth/", 10)) { handle_auth(m, c, r, rest_raw + 10); return; }
+        if (strncmp(rest_raw, "/api/", 5) != 0) { send_err(c, 404, "not found"); return; }
+        char tok[128]; int authed = 0;
+        if (cookie_token(r, tok, sizeof(tok))) {
+            pthread_mutex_lock(&m->mu);
+            authed = session_valid_locked(m, tok);
+            pthread_mutex_unlock(&m->mu);
+        }
+        if (!authed) { send_err(c, 401, "unauthorized"); return; }
+        char norm[2048];
+        snprintf(norm, sizeof(norm), "/v1/%s", rest_raw + 5);
+        if (!strcmp(norm, "/v1/")) { send_err(c, 404, "not found"); return; }
+        int wait_s = 0; char wb[32];
+        if (query_param(r->query, "wait", wb, sizeof(wb))) wait_s = atoi(wb);
+        int timeout_ms = (wait_s + 15) * 1000;
+        if (timeout_ms < 15000) timeout_ms = 15000;
+        if (forward_to_leader(m, c, r, norm, "lead", 1, timeout_ms)) return;
+        if (!raft_rt_is_leader(m->rt)) { send_err(c, 503, "no leader"); return; }
+        x.is_api = 0; x.is_admin = 1;
+        snprintf(x.principal, sizeof(x.principal), "lead");
+        snprintf(x.rest, sizeof(x.rest), "%s", norm);
+    } else {
+        /* API listener (mTLS): CN = node-<id> with X-Crew-Principal = forwarded request */
+        char principal[128] = {0};
+        int is_admin = 0, is_node = 0;
+        if (!strncmp(peer_cn, "node-", 5)) {
+            int nid = atoi(peer_cn + 5);
+            if (nid > 0 && nid != m->node_id) is_node = 1;
+        }
+        if (is_node && r->x_principal[0]) {
+            snprintf(principal, sizeof(principal), "%s", r->x_principal);
+            is_admin = (r->x_admin[0] == '1');
+        } else {
+            snprintf(principal, sizeof(principal), "%s", peer_cn);
+            is_admin = 0;
+        }
+        if (!principal[0]) { send_err(c, 401, "client certificate required"); return; }
+        if (strncmp(rest_raw, "/v1/", 4) != 0) { send_err(c, 404, "not found"); return; }
+        int wait_s = 0; char wb[32];
+        if (query_param(r->query, "wait", wb, sizeof(wb))) wait_s = atoi(wb);
+        int timeout_ms = (wait_s + 15) * 1000;
+        if (timeout_ms < 15000) timeout_ms = 15000;
+        if (forward_to_leader(m, c, r, rest_raw, principal, is_admin, timeout_ms)) return;
+        if (!raft_rt_is_leader(m->rt)) { send_err(c, 503, "no leader"); return; }
+        x.is_api = 1; x.is_admin = is_admin;
+        snprintf(x.principal, sizeof(x.principal), "%s", principal);
+        snprintf(x.rest, sizeof(x.rest), "%s", rest_raw);
+    }
+
+    const char *rest = x.rest;
+    if (!strcmp(rest, "/v1/state") && !strcmp(r->method, "GET")) { handle_state(&x); return; }
+    if (!strcmp(rest, "/v1/agents") && !strcmp(r->method, "GET")) { handle_agents(&x); return; }
+    if (!strcmp(rest, "/v1/groups") && !strcmp(r->method, "GET")) { handle_groups(&x); return; }
+    if (!strcmp(rest, "/v1/log") && !strcmp(r->method, "GET")) { handle_log(&x); return; }
+    if (!strcmp(rest, "/v1/agents") && !strcmp(r->method, "POST")) {
+        jval *b = json_parse(r->body ? r->body : "");
+        if (!b) { send_err(c, 400, "bad json"); return; }
+        handle_register(&x, b); json_free(b); return;
+    }
+    if (!strcmp(rest, "/v1/groups") && !strcmp(r->method, "POST")) {
+        jval *b = json_parse(r->body ? r->body : "");
+        if (!b) { send_err(c, 400, "bad json"); return; }
+        handle_group(&x, b); json_free(b); return;
+    }
+    if (!strcmp(rest, "/v1/messages") && !strcmp(r->method, "POST")) {
+        jval *b = json_parse(r->body ? r->body : "");
+        if (!b) { send_err(c, 400, "bad json"); return; }
+        handle_send(&x, b); json_free(b); return;
+    }
+    if (!strncmp(rest, "/v1/agents/", 11)) {
+        const char *p = rest + 11;
+        const char *slash = strchr(p, '/');
+        if (slash) {
+            char name[128]; size_t n = (size_t)(slash - p);
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            memcpy(name, p, n); name[n] = 0;
+            url_decode(name, name, sizeof(name));
+            if (!strcmp(slash, "/poll") && !strcmp(r->method, "GET")) { handle_poll(&x, name); return; }
+            if (!strcmp(slash, "/ack") && !strcmp(r->method, "POST")) {
+                jval *b = json_parse(r->body ? r->body : "");
+                if (!b) { send_err(c, 400, "bad json"); return; }
+                handle_ack(&x, name, j_get(b, "ids")); json_free(b); return;
+            }
+            if (!strcmp(slash, "/close") && !strcmp(r->method, "POST")) { handle_close(&x, name); return; }
+        }
+    }
+    if (!strncmp(rest, "/v1/messages/", 13) && !strcmp(r->method, "POST")) {
+        const char *p = rest + 13;
+        const char *slash = strchr(p, '/');
+        if (slash && !strcmp(slash, "/ack")) {
+            long long id = strtoll(p, NULL, 10);
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            const char *agent = j_str(j_get(b, "agent"), "");
+            sb ids; sb_init(&ids); sb_printf(&ids, "[%lld]", id);
+            jval *idsv = json_parse(ids.s);
+            handle_ack(&x, agent, idsv);
+            json_free(idsv); sb_free(&ids); json_free(b);
+            return;
+        }
+    }
+    send_err(c, 404, "not found");
+}
+
+static void *conn_thread(void *varg) {
+    conn_arg *a = varg;
+    mailbox *m = a->m; int fd = a->fd; int is_api = a->is_api; free(a);
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    hconn c = { .fd = fd, .tls = NULL };
+    char cn[128] = {0};
+    if (is_api) {
+        sock_set_timeout(fd, 5000);
+        c.tls = tls_accept(m->api_srv_ctx, fd, cn, sizeof(cn), 5000);
+        if (!c.tls) { close(fd); goto out; }
+        tls_set_timeout(c.tls, 120000);
+    } else {
+        sock_set_timeout(fd, 30000);
+    }
+    pthread_mutex_lock(&m->mu);
+    m->active_conns++;
+    pthread_mutex_unlock(&m->mu);
+    {
+        hreq r;
+        int rc = read_hreq(&c, &r);
+        if (rc == 0) route_conn(m, &c, &r, is_api, cn);
+        else if (rc == -2) send_err(&c, 400, "bad request");
+        else if (rc == -3) send_err(&c, 413, "body too large");
+        free(r.body);
+    }
+    if (c.tls) tls_close(c.tls); else close(fd);
+    pthread_mutex_lock(&m->mu);
+    m->active_conns--;
+    pthread_cond_broadcast(&m->cv);
+    pthread_mutex_unlock(&m->mu);
+    return NULL;
+out:
+    return NULL;
+}
+
+typedef struct { mailbox *m; int is_api; } listener_arg;
+static void *accept_thread(void *varg) {
+    listener_arg *a = varg;
+    mailbox *m = a->m; int is_api = a->is_api; free(a);
+    int lfd = is_api ? m->api_fd : m->web_fd;
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) { if (errno == EINTR) continue; break; }
+        conn_arg *ca = xmalloc(sizeof(*ca));
+        ca->m = m; ca->fd = fd; ca->is_api = is_api;
+        pthread_t t;
+        if (pthread_create(&t, NULL, conn_thread, ca) != 0) { close(fd); free(ca); }
+        else pthread_detach(t);
+    }
+    return NULL;
+}
+
+static int bind_listener(const char *addr) {
+    const char *c = strrchr(addr, ':');
+    if (!c) return -1;
+    int port = atoi(c + 1);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a; memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    char host[128]; size_t n = (size_t)(c - addr);
+    if (n >= sizeof(host)) { close(s); return -1; }
+    memcpy(host, addr, n); host[n] = 0;
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return -1; }
+    if (listen(s, 128) != 0) { close(s); return -1; }
+    return s;
+}
+
+/* ---------------- public API ---------------- */
+mailbox *mailbox_new(const mailbox_config *cfg) {
+    mailbox *m = xcalloc(1, sizeof(*m));
+    pthread_mutex_init(&m->mu, NULL);
+    pthread_cond_init(&m->cv, NULL);
+    m->cfg = *cfg;
+    m->node_id = cfg->node_id;
+    m->base_path = xstrdup(cfg->base_path && *cfg->base_path ? cfg->base_path : "/team");
+    size_t n = strlen(m->base_path);
+    while (n > 1 && m->base_path[n - 1] == '/') m->base_path[--n] = 0;
+    m->web_fd = m->api_fd = -1;
+    sessions_load(m);
+    totp_load(m);
+    return m;
+}
+void mailbox_free(mailbox *m) {
+    if (!m) return;
+    clear_state(m);
+    session_t *s = m->sessions;
+    while (s) { session_t *nx = s->next; free(s); s = nx; }
+    for (int i = 0; i < 128; i++) (void)i;
+    if (m->active_conns == 0 && m->api_srv_ctx) tls_ctx_free(m->api_srv_ctx);
+    free(m->base_path);
+    pthread_mutex_destroy(&m->mu);
+    pthread_cond_destroy(&m->cv);
+    free(m);
+}
+void mailbox_set_raft(mailbox *m, raft_runtime *rt) { m->rt = rt; }
+
+int mailbox_start(mailbox *m) {
+    if (!m) return -1;
+    m->api_srv_ctx = tls_ctx_server(m->cfg.tls_ca, m->cfg.api_cert, m->cfg.api_key);
+    if (!m->api_srv_ctx) { logmsg("api tls context failed"); return -1; }
+    m->web_fd = bind_listener(m->cfg.web_bind ? m->cfg.web_bind : "127.0.0.1:8790");
+    if (m->web_fd < 0) { logmsg("web bind failed"); return -1; }
+    m->api_fd = bind_listener(m->cfg.api_bind ? m->cfg.api_bind : "0.0.0.0:8791");
+    if (m->api_fd < 0) { logmsg("api bind failed"); return -1; }
+    signal(SIGPIPE, SIG_IGN);
+    listener_arg *wa = xmalloc(sizeof(*wa)); wa->m = m; wa->is_api = 0;
+    listener_arg *aa = xmalloc(sizeof(*aa)); aa->m = m; aa->is_api = 1;
+    if (pthread_create(&m->web_tid, NULL, accept_thread, wa) != 0) { logmsg("web thread failed"); return -1; }
+    if (pthread_create(&m->api_tid, NULL, accept_thread, aa) != 0) { logmsg("api thread failed"); return -1; }
+    m->started = 1;
+    return 0;
+}
+void mailbox_stop(mailbox *m) {
+    if (!m || !m->started) return;
+    m->stop = 1;
+    if (m->web_fd >= 0) shutdown(m->web_fd, SHUT_RDWR);
+    if (m->api_fd >= 0) shutdown(m->api_fd, SHUT_RDWR);
+    pthread_join(m->web_tid, NULL);
+    pthread_join(m->api_tid, NULL);
+    pthread_mutex_lock(&m->mu);
+    long long deadline = now_ms() + 1500;
+    while (m->active_conns > 0 && now_ms() < deadline) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 50 * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&m->cv, &m->mu, &ts);
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (m->web_fd >= 0) { close(m->web_fd); m->web_fd = -1; }
+    if (m->api_fd >= 0) { close(m->api_fd); m->api_fd = -1; }
+    m->started = 0;
+}

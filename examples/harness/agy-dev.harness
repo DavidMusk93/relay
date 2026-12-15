@@ -1,0 +1,16 @@
+# harness manifest: agy backend agent (crew-loop loads these defaults; CLI flags override)
+name = agy-dev
+harness = agy-backend
+runner = agy
+model =
+caps = backend
+groups = chatroom
+topics = chatroom
+reply_to = #chatroom
+workdir = /root/crew/.tmp/chatroom
+preamble_file = /root/crew/examples/team-rules.md
+max_turns = 6
+idle_exit = 120
+wait_kickoff = 300
+wait_ms = 15000
+turn_timeout = 900
