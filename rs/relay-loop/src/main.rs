@@ -64,6 +64,7 @@ struct Config {
     wait_kickoff_secs: u64,
     wait_ms: i64,
     turn_timeout_secs: u64,
+    turn_cap_secs: u64,
     progress_secs: u64,
     log_file: Option<String>,
 }
@@ -79,7 +80,7 @@ impl Default for Config {
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             max_turns: 6, idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 900, progress_secs: 15, log_file: None,
+            turn_timeout_secs: 300, turn_cap_secs: 3600, progress_secs: 15, log_file: None,
         }
     }
 }
@@ -106,8 +107,12 @@ fn usage() -> ! {
         "usage: relay-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
          config keys (file or flags): name, harness, runner(agy|pi), model, caps, groups, topics,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
-         wait_kickoff, wait_ms, turn_timeout, log_file, server, ca, cert, key, server_cn\n\
-         flags use dashes: --reply-to --workdir --session-dir --system-file --log-file --turn-timeout"
+         wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
+         server, ca, cert, key, server_cn\n\
+         turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
+         turn_cap is the hard wall-clock cap that kills the runner.\n\
+         flags use dashes: --reply-to --workdir --session-dir --system-file --log-file\n\
+         --turn-timeout --turn-cap --progress-secs"
     );
     std::process::exit(2);
 }
@@ -141,10 +146,23 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
+        "turn_cap" | "turn-cap" => cfg.turn_cap_secs = v.parse().unwrap_or(cfg.turn_cap_secs),
         "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
         "log_file" | "log-file" => cfg.log_file = Some(v),
         _ => {}
     }
+}
+
+/// Strip a trailing ` # comment` from a manifest value. A value that *starts*
+/// with `#` (e.g. `reply_to = #chatroom`) is kept as-is.
+fn strip_value_comment(v: &str) -> &str {
+    let bytes = v.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() && !v[..i].trim().is_empty() {
+            return v[..i].trim();
+        }
+    }
+    v.trim()
 }
 
 fn load_harness(cfg: &mut Config, path: &str) {
@@ -153,7 +171,7 @@ fn load_harness(cfg: &mut Config, path: &str) {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') || l.starts_with("//") { continue; }
             if let Some(eq) = l.find('=') {
-                apply_kv(cfg, &l[..eq], &l[eq + 1..]);
+                apply_kv(cfg, &l[..eq], strip_value_comment(&l[eq + 1..]));
             }
         }
         if cfg.harness_name.is_empty() {
@@ -194,7 +212,8 @@ fn parse_args() -> Config {
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
             "--key" => "key", "--server-cn" => "server-cn", "--max-turns" => "max-turns",
             "--idle-exit" => "idle-exit", "--wait-kickoff" => "wait-kickoff", "--wait-ms" => "wait-ms",
-            "--turn-timeout" => "turn-timeout", "--progress-secs" => "progress-secs", "--log-file" => "log-file",
+            "--turn-timeout" => "turn-timeout", "--turn-cap" => "turn-cap",
+            "--progress-secs" => "progress-secs", "--log-file" => "log-file",
             _ => { eprintln!("unknown arg: {}", k); usage(); }
         };
         let v = val();
@@ -240,12 +259,26 @@ fn retry_ack(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TurnState { Running, Stalled, CapExceeded }
+
+/// A turn is bounded by *silence*, not by wall-clock time: a long run that keeps
+/// emitting tool events or text stays alive. Only a genuinely silent runner is
+/// reported as stalled, and only the hard cap stops it.
+fn turn_state(start: Instant, last_event: Instant, idle: Duration, cap: Duration) -> TurnState {
+    let now = Instant::now();
+    if now.saturating_duration_since(start) >= cap { return TurnState::CapExceeded; }
+    if now.saturating_duration_since(last_event) >= idle { return TurnState::Stalled; }
+    TurnState::Running
+}
+
 struct RunResult {
     output: String,
     succeeded: bool,
     timed_out: bool,
     spawn_error: Option<String>,
     stderr_tail: String,
+    trace_tail: String,
 }
 
 fn runner_binary(cfg: &Config) -> &str {
@@ -264,63 +297,201 @@ fn runner_in_path(bin: &str) -> bool {
 }
 
 fn format_turn_reply(name: &str, result: &RunResult) -> String {
+    let trace = result.trace_tail.trim();
+    let with_trace = |head: String| -> String {
+        if trace.is_empty() { head }
+        else { format!("{}\n\n--- execution trace (last lines) ---\n{}", head, trace) }
+    };
     if !result.output.trim().is_empty() {
         let body = truncate_reply(result.output.trim(), 12000);
         if result.timed_out {
-            return format!("[timed out — partial output]\n{}", body);
+            return truncate_reply(&with_trace(format!("[timed out — partial output]\n{}", body)), 16000);
         }
         return body;
     }
     if result.timed_out {
         if !result.stderr_tail.trim().is_empty() {
-            return truncate_reply(&format!("(agent {} timed out; last log: {})", name, result.stderr_tail.trim()), 2000);
+            return truncate_reply(&with_trace(format!("(agent {} timed out; last log: {})", name, result.stderr_tail.trim())), 6000);
         }
-        return format!("(agent {} timed out before producing output)", name);
+        return truncate_reply(&with_trace(format!("(agent {} timed out before producing output)", name)), 6000);
     }
     if !result.stderr_tail.trim().is_empty() {
-        return truncate_reply(&format!("(agent {} failed: {})", name, result.stderr_tail.trim()), 2000);
+        return truncate_reply(&with_trace(format!("(agent {} failed: {})", name, result.stderr_tail.trim())), 6000);
     }
-    format!("(agent {} produced no output; succeeded={})", name, result.succeeded)
+    truncate_reply(&with_trace(format!("(agent {} produced no output; succeeded={})", name, result.succeeded)), 6000)
 }
 
-fn json_str_field(line: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\":\"", key);
-    let idx = line.find(&pat)?;
-    let bytes = line.as_bytes();
-    let mut i = idx + pat.len();
+fn skip_ws(s: &[u8], i: &mut usize) {
+    while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\n' | b'\r') { *i += 1; }
+}
+
+fn read_hex4(s: &[u8], i: usize) -> Option<u32> {
+    if i + 4 > s.len() { return None; }
+    let mut v = 0u32;
+    for k in 0..4 {
+        let d = match s[i + k] {
+            b'0'..=b'9' => s[i + k] - b'0',
+            b'a'..=b'f' => s[i + k] - b'a' + 10,
+            b'A'..=b'F' => s[i + k] - b'A' + 10,
+            _ => return None,
+        };
+        v = v * 16 + d as u32;
+    }
+    Some(v)
+}
+
+/// Read one JSON string at `*i` (which must point at the opening quote).
+fn read_json_string(s: &[u8], i: &mut usize) -> Option<String> {
+    if s.get(*i) != Some(&b'"') { return None; }
+    *i += 1;
     let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' { return Some(out); }
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' if i + 4 < bytes.len() => {
-                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
-                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
-                            if let Some(ch) = char::from_u32(cp) { out.push(ch); }
-                        }
+    while *i < s.len() {
+        match s[*i] {
+            b'"' => { *i += 1; return Some(out); }
+            b'\\' => {
+                *i += 1;
+                match *s.get(*i)? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'u' => {
+                        let cp = read_hex4(s, *i + 1)?;
+                        *i += 4;
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                     }
-                    i += 4;
+                    _ => {}
                 }
-                other => out.push(other as char),
+                *i += 1;
             }
-            i += 1;
-        } else {
-            let s = &line[i..];
-            if let Some(ch) = s.chars().next() {
+            _ => {
+                let rest = &s[*i..];
+                let ch = std::str::from_utf8(rest).ok()
+                    .and_then(|t| t.chars().next())
+                    .unwrap_or('\u{fffd}');
                 out.push(ch);
-                i += ch.len_utf8();
-            } else { break; }
+                *i += ch.len_utf8();
+            }
         }
     }
     None
+}
+
+/// Skip one JSON value (string, literal, array or object) at `*i`.
+fn skip_json_value(s: &[u8], i: &mut usize) -> Option<()> {
+    skip_ws(s, i);
+    match *s.get(*i)? {
+        b'"' => { read_json_string(s, i)?; Some(()) }
+        b'{' | b'[' => {
+            let mut depth = 0i32;
+            while *i < s.len() {
+                match s[*i] {
+                    b'"' => { read_json_string(s, i)?; continue; }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => { depth -= 1; if depth == 0 { *i += 1; return Some(()); } }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            None
+        }
+        _ => {
+            while *i < s.len() && !matches!(s[*i], b',' | b'}' | b']') { *i += 1; }
+            Some(())
+        }
+    }
+}
+
+/// Index of the `"key"` token that is followed by `:` (not a value that happens to contain the text).
+fn find_key(s: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{}\"", key);
+    let mut from = 0;
+    while let Some(p) = s[from..].find(&pat) {
+        let at = from + p;
+        let bytes = s.as_bytes();
+        let mut i = at + pat.len();
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b':') { return Some(at); }
+        from = at + pat.len();
+    }
+    None
+}
+
+fn json_str_field(line: &str, key: &str) -> Option<String> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    read_json_string(bytes, &mut i)
+}
+
+fn json_number_field(line: &str, key: &str) -> Option<i64> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    let start = i;
+    while i < bytes.len() && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) { i += 1; }
+    line.get(start..i)?.parse().ok()
+}
+
+/// String-valued keys of a nested object, e.g. the `args` object of a tool call.
+fn json_object_strings(line: &str, obj: &str) -> Vec<(String, String)> {
+    let Some(at) = find_key(line, obj) else { return Vec::new() };
+    let bytes = line.as_bytes();
+    let mut i = at + obj.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b':') { return Vec::new(); }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') { return Vec::new(); }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(b'}') | None => break,
+            Some(b',') => { i += 1; continue; }
+            Some(b'"') => {}
+            _ => break,
+        }
+        let Some(k) = read_json_string(bytes, &mut i) else { break };
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') { break; }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'"') {
+            match read_json_string(bytes, &mut i) {
+                Some(v) => out.push((k, v)),
+                None => break,
+            }
+        } else if skip_json_value(bytes, &mut i).is_none() {
+            break;
+        }
+    }
+    out
+}
+
+/// First `"text"` value inside the object stored under `key` (tool results / partial results).
+fn json_text_after(line: &str, key: &str) -> Option<String> {
+    let at = find_key(line, key)?;
+    let sub = line.get(at..)?;
+    let t = find_key(sub, "text")?;
+    let bytes = sub.as_bytes();
+    let mut i = t + 6;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b':') { return None; }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    read_json_string(bytes, &mut i)
 }
 
 fn is_noise_stderr(line: &str) -> bool {
@@ -332,61 +503,170 @@ fn is_noise_stderr(line: &str) -> bool {
         || l.starts_with("Warning: No project session found")
 }
 
+/// Collapse a value into one short trace line (no control characters, bounded length).
+fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let mut squeezed = String::with_capacity(flat.len());
+    let mut prev_space = false;
+    for c in flat.chars() {
+        let is_space = c == ' ';
+        if is_space && prev_space { continue; }
+        prev_space = is_space;
+        squeezed.push(c);
+    }
+    let trimmed = squeezed.trim();
+    if trimmed.chars().count() <= max { return trimmed.to_string(); }
+    trimmed.chars().take(max).collect::<String>() + "…"
+}
+
+fn tool_detail(args: &[(String, String)]) -> String {
+    for key in ["command", "path", "pattern", "query", "url", "file_path", "description"] {
+        if let Some((_, v)) = args.iter().find(|(k, _)| k == key) {
+            if !v.trim().is_empty() { return one_line(v, 200); }
+        }
+    }
+    args.iter()
+        .find(|(_, v)| !v.trim().is_empty())
+        .map(|(_, v)| one_line(v, 120))
+        .unwrap_or_default()
+}
+
+fn push_trace(st: &mut PiStreamState, text: &str) {
+    let line = format!("+{}s {}", st.started.elapsed().as_secs(), text);
+    st.trace.push(one_line(&line, 220));
+    if st.trace.len() > 160 { st.trace.drain(..st.trace.len() - 160); }
+}
+
 struct PiStreamState {
     turns: u32,
     text: String,
     status: String,
+    trace: Vec<String>,
+    started: Instant,
+    silence: Instant,
+    tool_started: Option<Instant>,
     last_tool: String,
+    tool_calls: u32,
+    text_started: bool,
+}
+
+impl PiStreamState {
+    fn new() -> Self {
+        let now = Instant::now();
+        PiStreamState {
+            turns: 0, text: String::new(), status: String::new(), trace: Vec::new(),
+            started: now, silence: now, tool_started: None, last_tool: String::new(),
+            tool_calls: 0, text_started: false,
+        }
+    }
+    fn touch(&mut self) { self.silence = Instant::now(); }
+    fn turn_label(&self) -> String { format!("turn {}", self.turns.max(1)) }
 }
 
 fn handle_pi_json_line(line: &str, st: &mut PiStreamState) {
-    let t = match json_str_field(line, "type") {
-        Some(v) => v,
-        None => return,
-    };
+    let Some(t) = json_str_field(line, "type") else { return };
+    st.touch();
     match t.as_str() {
         "turn_start" => {
             st.turns += 1;
-            st.status = format!("turn {}: thinking…", st.turns);
+            st.text_started = false;
+            st.status = format!("{} · thinking", st.turn_label());
+            push_trace(st, &format!("turn {} started", st.turns));
         }
         "tool_execution_start" => {
             let tool = json_str_field(line, "toolName")
                 .or_else(|| json_str_field(line, "name"))
                 .unwrap_or_else(|| "tool".into());
-            let detail = json_str_field(line, "path")
-                .or_else(|| json_str_field(line, "command"))
-                .or_else(|| json_str_field(line, "query"))
-                .unwrap_or_default();
-            let short = if detail.is_empty() { tool.clone() } else { format!("{} {}", tool, truncate_reply(&detail, 80)) };
-            st.last_tool = short.clone();
-            st.status = format!("turn {} · running {}", st.turns.max(1), short);
-        }
-        "tool_execution_end" => {
-            if !st.last_tool.is_empty() {
-                st.status = format!("turn {} · finished {}", st.turns.max(1), st.last_tool);
+            let args = json_object_strings(line, "args");
+            let detail = tool_detail(&args);
+            st.tool_calls += 1;
+            st.last_tool = tool.clone();
+            st.tool_started = Some(Instant::now());
+            st.status = if detail.is_empty() {
+                format!("{} · running {}", st.turn_label(), tool)
+            } else {
+                format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 90))
+            };
+            if detail.is_empty() {
+                push_trace(st, &format!("-> {}", tool));
+            } else {
+                push_trace(st, &format!("-> {}: {}", tool, detail));
             }
         }
+        "tool_execution_update" => {
+            if let Some(txt) = json_text_after(line, "partialResult") {
+                if let Some(last) = txt.lines().rev().find(|l| !l.trim().is_empty()) {
+                    st.status = format!("{} · {} {}", st.turn_label(), st.last_tool, one_line(last, 90));
+                }
+            }
+        }
+        "tool_execution_end" => {
+            let tool = json_str_field(line, "toolName").unwrap_or_else(|| st.last_tool.clone());
+            let failed = line.contains("\"isError\":true");
+            let dur_ms = json_number_field(line, "durationMs").or_else(|| {
+                st.tool_started.map(|t| t.elapsed().as_millis() as i64)
+            });
+            let preview = json_text_after(line, "result")
+                .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(|l| one_line(l, 120)))
+                .unwrap_or_default();
+            let mut line_out = format!("<- {} {} ", tool, if failed { "failed" } else { "ok" });
+            if let Some(ms) = dur_ms {
+                if ms >= 1000 { line_out.push_str(&format!("{:.1}s", ms as f64 / 1000.0)); }
+                else { line_out.push_str(&format!("{}ms", ms)); }
+            }
+            if !preview.is_empty() { line_out.push_str(&format!(" · {}", preview)); }
+            push_trace(st, line_out.trim_end());
+            st.status = format!("{} · finished {}", st.turn_label(), tool);
+            st.tool_started = None;
+        }
         "message_update" => {
+            if line.contains("\"text_start\"") {
+                st.text_started = true;
+                push_trace(st, "writing response");
+            }
             if line.contains("\"text_delta\"") {
                 if let Some(delta) = json_str_field(line, "delta") {
                     st.text.push_str(&delta);
-                    st.status = format!("turn {} · writing response ({} chars)…", st.turns.max(1), st.text.len());
+                    st.text_started = true;
+                    st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
                 }
             } else if line.contains("\"thinking_delta\"") {
-                st.status = format!("turn {} · reasoning…", st.turns.max(1));
+                st.status = format!("{} · reasoning…", st.turn_label());
             }
         }
         _ => {}
     }
 }
 
-fn format_progress(msg_id: i64, elapsed_s: u64, status: &str) -> String {
-    let clean = status.trim();
-    if clean.is_empty() {
-        format!("#{} ({}s) — working…", msg_id, elapsed_s)
-    } else {
-        format!("#{} ({}s) — {}", msg_id, elapsed_s, truncate_reply(clean, 220))
+const PROGRESS_BUDGET: usize = 2400;
+
+/// Multi-line progress body: one header line plus the newest trace lines and the
+/// assistant text tail, so the web UI can render what the agent is actually doing.
+fn format_progress(msg_id: i64, st: &PiStreamState) -> String {
+    let elapsed = st.started.elapsed().as_secs();
+    let status = st.status.trim();
+    let mut head = format!("#{} · {}s", msg_id, elapsed);
+    if !status.is_empty() { head.push_str(" · "); head.push_str(status); }
+    let head = one_line(&head, 300);
+
+    let mut newest: Vec<String> = Vec::new();
+    for l in st.text.lines().rev().take(4) { newest.push(format!("» {}", one_line(l, 190))); }
+    for l in st.trace.iter().rev() { newest.push(l.clone()); }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = head.len();
+    for l in newest {
+        if total + l.len() + 1 > PROGRESS_BUDGET { break; }
+        total += l.len() + 1;
+        kept.push(l);
     }
+    kept.reverse();
+
+    let mut out = head;
+    for l in kept { out.push('\n'); out.push_str(&l); }
+    out
 }
 
 fn post_progress(c: *mut MbpClient, from: &str, to: &str, body: &str, reply_to: i64) {
@@ -491,12 +771,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                 timed_out: false,
                 spawn_error: Some(e.to_string()),
                 stderr_tail: String::new(),
+                trace_tail: String::new(),
             };
         }
     };
-    let pi_state = Arc::new(Mutex::new(PiStreamState {
-        turns: 0, text: String::new(), status: String::new(), last_tool: String::new(),
-    }));
+    let pi_state = Arc::new(Mutex::new(PiStreamState::new()));
     let pi_state_w = Arc::clone(&pi_state);
     let live_err = Arc::new(Mutex::new(String::new()));
     let live_err_w = Arc::clone(&live_err);
@@ -527,9 +806,15 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                             b.extend_from_slice(&chunk[..take]);
                         }
                         if let Ok(mut st) = pi_state_w.lock() {
+                            st.touch();
                             let s = String::from_utf8_lossy(&chunk[..n]);
                             if let Some(l) = s.lines().rev().find(|l| !l.trim().is_empty()) {
-                                st.status = l.trim().to_string();
+                                let line = one_line(l, 120);
+                                if line != st.last_tool || st.trace.is_empty() {
+                                    push_trace(&mut st, &format!("| {}", line));
+                                    st.last_tool = line.clone();
+                                }
+                                st.status = line;
                             }
                         }
                     }
@@ -550,25 +835,62 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
         b
     });
     let start = Instant::now();
-    let timeout = Duration::from_secs(cfg.turn_timeout_secs);
+    // `turn_timeout` is the silence budget: a turn that keeps emitting tool
+    // events or text is never killed for being long. `turn_cap` is the hard
+    // wall-clock ceiling that bounds a genuinely stuck runner.
+    let silence_limit = Duration::from_secs(cfg.turn_timeout_secs.max(30));
+    let hard_cap = Duration::from_secs(cfg.turn_cap_secs.max(cfg.turn_timeout_secs + 60));
+    if let Ok(mut st) = pi_state.lock() {
+        push_trace(&mut st, &format!("runner {} started (silence limit {}s, hard cap {}s)",
+            cfg.runner, silence_limit.as_secs(), hard_cap.as_secs()));
+    }
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
     let mut last_progress = Instant::now();
-    let mut last_sent_status = String::new();
+    let mut last_sent_body = String::new();
+    let mut last_sent_at = Instant::now();
+    let mut stall_noted: Option<Instant> = None;
+    let mut first_posted = false;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if start.elapsed() > timeout { timed_out = true; let _ = child.kill(); let _ = child.wait(); break None; }
-                if cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv {
+                let last_event = pi_state.lock().map(|g| g.silence).unwrap_or(start);
+                match turn_state(start, last_event, silence_limit, hard_cap) {
+                    TurnState::CapExceeded => {
+                        timed_out = true;
+                        if let Ok(mut st) = pi_state.lock() {
+                            push_trace(&mut st, &format!("hard cap {}s reached — stopping runner", hard_cap.as_secs()));
+                        }
+                        let _ = child.kill(); let _ = child.wait(); break None;
+                    }
+                    TurnState::Stalled => {
+                        let due = stall_noted.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
+                        if due {
+                            stall_noted = Some(Instant::now());
+                            let silent_for = last_event.elapsed();
+                            if let Ok(mut st) = pi_state.lock() {
+                                push_trace(&mut st, &format!("no output for {}s — still running (cap {}s)", silent_for.as_secs(), hard_cap.as_secs()));
+                                st.status = format!("{} · waiting on runner", st.turn_label());
+                            }
+                        }
+                    }
+                    TurnState::Running => { stall_noted = None; }
+                }
+                let first_activity = !first_posted
+                    && pi_state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
+                if first_activity || (cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv) {
                     last_progress = Instant::now();
-                    let cur_status = pi_state.lock().map(|g| g.status.clone()).unwrap_or_default();
+                    let body = pi_state.lock().map(|st| format_progress(msg_id, &st)).unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
-                    let detail = if !cur_status.is_empty() { cur_status } else { err_line };
-                    if detail != last_sent_status || start.elapsed().as_secs() % 45 < cfg.progress_secs {
-                        last_sent_status = detail.clone();
-                        let note = format_progress(msg_id, start.elapsed().as_secs(), &detail);
-                        post_progress(c, &cfg.name, &cfg.reply_to, &note, msg_id);
+                    let body = if body.lines().count() <= 1 && !err_line.is_empty() {
+                        format!("{}\n! {}", body, one_line(&err_line, 200))
+                    } else { body };
+                    if first_activity || body != last_sent_body || last_sent_at.elapsed() > Duration::from_secs(45) {
+                        first_posted = true;
+                        last_sent_body = body.clone();
+                        last_sent_at = Instant::now();
+                        post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id);
                     }
                 }
                 thread::sleep(Duration::from_millis(250));
@@ -586,10 +908,18 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
     let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    if let Ok(st) = pi_state.lock() {
+        let body = format_progress(msg_id, &st);
+        if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
+    }
+    let trace_tail = pi_state.lock().map(|g| {
+        let lines: Vec<String> = g.trace.iter().rev().take(14).cloned().collect();
+        lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+    }).unwrap_or_default();
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
-    RunResult { output, succeeded, timed_out, spawn_error: None, stderr_tail }
+    RunResult { output, succeeded, timed_out, spawn_error: None, stderr_tail, trace_tail }
 }
 
 fn main() {
@@ -713,6 +1043,21 @@ mod tests {
     }
 
     #[test]
+    fn harness_value_comments_are_stripped_but_hash_targets_survive() {
+        assert_eq!(strip_value_comment("900   # silence budget"), "900");
+        assert_eq!(strip_value_comment("#chatroom"), "#chatroom");
+        assert_eq!(strip_value_comment(" #chatroom"), "#chatroom");
+        assert_eq!(strip_value_comment("chatroom"), "chatroom");
+        let mut cfg = Config::default();
+        apply_kv(&mut cfg, "turn_timeout", strip_value_comment("900   # silence budget"));
+        apply_kv(&mut cfg, "turn_cap", strip_value_comment("3600 # hard cap"));
+        apply_kv(&mut cfg, "reply_to", strip_value_comment("#chatroom"));
+        assert_eq!(cfg.turn_timeout_secs, 900);
+        assert_eq!(cfg.turn_cap_secs, 3600);
+        assert_eq!(cfg.reply_to, "#chatroom");
+    }
+
+    #[test]
     fn apply_kv_parses_and_overrides() {
         let mut cfg = Config::default();
         apply_kv(&mut cfg, "name", "\"alice\"");
@@ -727,28 +1072,84 @@ mod tests {
 
     #[test]
     fn format_turn_reply_surfaces_timeout_and_stderr() {
-        let r_to = RunResult { output: String::new(), succeeded: false, timed_out: true, spawn_error: None, stderr_tail: String::new() };
-        assert!(format_turn_reply("pi-od", &r_to).contains("timed out"));
-        let r_err = RunResult { output: String::new(), succeeded: false, timed_out: false, spawn_error: None, stderr_tail: "auth failed".into() };
+        let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
+            output: output.into(), succeeded: false, timed_out, spawn_error: None,
+            stderr_tail: err.into(), trace_tail: trace.into(),
+        };
+        let r_to = base("", true, "", "+1s turn 1 started\n+3s -> bash: ls");
+        let body = format_turn_reply("pi-od", &r_to);
+        assert!(body.contains("timed out"));
+        assert!(body.contains("-> bash: ls"), "timeout reply keeps the execution trace: {}", body);
+        let r_partial = base("half an answer", true, "", "+1s turn 1 started");
+        let body = format_turn_reply("pi-od", &r_partial);
+        assert!(body.contains("partial output") && body.contains("half an answer"));
+        assert!(body.contains("execution trace"));
+        let r_err = base("", false, "auth failed", "");
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
-        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new() };
+        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
     }
 
     #[test]
-    fn format_progress_and_pi_json_parser() {
-        let p1 = format_progress(20, 30, "");
-        assert!(p1.contains("#20") && p1.contains("30s"));
-        let mut st = PiStreamState { turns: 0, text: String::new(), status: String::new(), last_tool: String::new() };
-        handle_pi_json_line(r#"{"type":"turn_start"}"#, &mut st);
-        handle_pi_json_line(r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"index.html"}}"#, &mut st);
-        assert!(st.status.contains("edit index.html"));
-        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello\nworld"}}"#, &mut st);
-        assert_eq!(st.text, "Hello\nworld");
-        assert!(is_noise_stderr("[tok-speed] Extension loaded — live tok/s"));
-        assert!(!is_noise_stderr("Error: API key invalid"));
+    fn turn_clock_bounds_silence_and_hard_cap() {
+        let now = Instant::now();
+        let idle = Duration::from_secs(300);
+        let cap = Duration::from_secs(3600);
+        // long but chatty: last event 5s ago, 20 minutes in -> still running
+        assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(5), idle, cap), TurnState::Running);
+        // silent past the idle budget -> stalled, not killed
+        assert_eq!(turn_state(now - Duration::from_secs(600), now - Duration::from_secs(301), idle, cap), TurnState::Stalled);
+        // past the hard cap -> stop even if it just emitted
+        assert_eq!(turn_state(now - Duration::from_secs(3601), now - Duration::from_secs(1), idle, cap), TurnState::CapExceeded);
     }
 
+    #[test]
+    fn json_scanner_reads_nested_args_and_escaped_text() {
+        let line = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"cd /tmp && echo \"hi\"\nls","timeout":10}}"#;
+        assert_eq!(json_str_field(line, "type").as_deref(), Some("tool_execution_start"));
+        assert_eq!(json_str_field(line, "toolName").as_deref(), Some("bash"));
+        let args = json_object_strings(line, "args");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].0, "command");
+        assert_eq!(args[0].1, "cd /tmp && echo \"hi\"\nls");
+        assert_eq!(tool_detail(&args), "cd /tmp && echo \"hi\" ls");
+        let end = r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"total 4\nfile.txt"}],"details":{}},"isError":false,"durationMs":1234}"#;
+        assert_eq!(json_text_after(end, "result").as_deref(), Some("total 4\nfile.txt"));
+        assert_eq!(json_number_field(end, "durationMs"), Some(1234));
+    }
+
+    #[test]
+    fn trace_tracks_tools_text_and_progress_body() {
+        let mut st = PiStreamState::new();
+        handle_pi_json_line(r#"{"type":"turn_start"}"#, &mut st);
+        handle_pi_json_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"ls -la /tmp"}}"#, &mut st);
+        assert!(st.status.contains("bash"));
+        handle_pi_json_line(r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"drwxr-xr-x"}]},"isError":false,"durationMs":8}"#, &mut st);
+        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}"#, &mut st);
+        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello\nworld"}}"#, &mut st);
+        assert_eq!(st.text, "Hello\nworld");
+        assert_eq!(st.tool_calls, 1);
+        let body = format_progress(20, &st);
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(lines[0].starts_with("#20 · "), "header: {}", lines[0]);
+        assert!(lines[0].contains("turn 1"));
+        assert!(body.contains("-> bash: ls -la /tmp"), "{}", body);
+        assert!(body.contains("<- bash ok"), "{}", body);
+        assert!(body.contains("» Hello"), "{}", body);
+        assert!(body.len() <= PROGRESS_BUDGET + 300);
+    }
+
+    #[test]
+    fn progress_body_stays_bounded_and_keeps_newest_lines() {
+        let mut st = PiStreamState::new();
+        for i in 0..400 {
+            push_trace(&mut st, &format!("-> tool{}: {}", i, "x".repeat(180)));
+        }
+        let body = format_progress(1, &st);
+        assert!(body.len() <= PROGRESS_BUDGET + 300, "len={}", body.len());
+        assert!(body.contains("tool399"));
+        assert!(!body.contains("tool0:"), "old trace lines are dropped");
+    }
     #[test]
     fn mention_routing_triggers_only_mentioned_agents() {
         assert_eq!(extract_mentions("hey @pi-go and @pi-od!"), vec!["pi-go", "pi-od"]);

@@ -89,6 +89,11 @@ test: all $(B)/test_mailbox $(B)/mailbox_model_test
 	./$(B)/mailbox_model_test
 	./tests/run_mailbox_test.sh
 
+# ---- agent loop: Rust unit tests + end-to-end trace/timeout proof ----
+test-agent:
+	cd rs/relay-loop && cargo test --offline
+	./tests/run_loop_trace_test.sh
+
 # ---- toolchain (pinned downloads into .tmp/toolchain) ----
 toolchain:
 	./scripts/toolchain.sh fetch
@@ -144,4 +149,4 @@ ci: test verify-filc release docs-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test toolchain verify-filc release docs-check docs-format ci clean
+.PHONY: all dst test test-agent toolchain verify-filc release docs-check docs-format ci clean
