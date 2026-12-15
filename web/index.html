@@ -367,14 +367,14 @@
   .field-chip input#c-from { width: 64px; font-weight: 600; }
   .field-chip input#c-to { width: 138px; font-family: var(--mono); }
   .field-chip select#c-kind { width: auto; font-weight: 600; cursor: pointer; }
-  .composer-input-row { display: flex; align-items: flex-end; gap: 8px; }
+  .composer-input-row { display: flex; flex-direction: column; gap: 4px; }
   .composer-box textarea {
-    border: 0; background: transparent; padding: 4px 2px; resize: none; flex: 1;
-    min-height: 40px; max-height: 150px; width: 100%; box-shadow: none !important;
+    border: 0; background: transparent; padding: 5px 2px; resize: none;
+    min-height: 44px; max-height: 150px; width: 100%; box-shadow: none !important;
     font-size: 14px; line-height: 1.48;
   }
-  .send-btn { min-height: 38px; padding: 0 16px; border-radius: 10px; flex: 0 0 auto; }
-  .composer-foot { display: flex; align-items: center; gap: 8px; }
+  .send-btn { min-height: 36px; padding: 0 18px; border-radius: 10px; flex: 0 0 auto; margin-left: 4px; }
+  .composer-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px solid var(--line); }
   .quick-chips {
     display: flex; gap: 5px; flex: 1; overflow-x: auto; scrollbar-width: none;
     flex-wrap: nowrap; padding-bottom: 1px;
@@ -686,12 +686,12 @@
             <datalist id="toList"></datalist>
           </div>
           <div class="composer-input-row">
-            <textarea id="c-body" rows="1" aria-label="Message" placeholder="Message the team or an agent…"></textarea>
-            <button id="c-send" class="send-btn" type="button">Send</button>
+            <textarea id="c-body" rows="2" aria-label="Message" placeholder="Message the team or an agent…"></textarea>
           </div>
           <div class="composer-foot">
             <div class="quick-chips" id="quickChips"></div>
             <span class="byte-count" id="c-len">0 / 16384 B</span>
+            <button id="c-send" class="send-btn" type="button" disabled>Send</button>
           </div>
         </div>
       </div>
@@ -1342,9 +1342,21 @@
   function renderFeed(forceScroll) {
     const allMsgs = state.messages || [];
     const byId = new Map(allMsgs.map(m => [m.id, m]));
+    // Collapse progress spam: hide progress once a report exists for (from, reply_to),
+    // and while in-flight keep only the latest progress message per (from, reply_to).
+    const reportedKeys = new Set(allMsgs.filter(m => m.kind === 'report' && m.reply_to).map(m => `${m.from}:${m.reply_to}`));
+    const latestProgId = new Map();
+    allMsgs.forEach(m => {
+      if (m.kind === 'progress' && m.reply_to) latestProgId.set(`${m.from}:${m.reply_to}`, m.id);
+    });
     const filtered = allMsgs.filter(m => {
       if (!msgMatchesRoom(m, activeRoom)) return false;
       if (activeKind !== 'all' && m.kind !== activeKind) return false;
+      if (m.kind === 'progress' && m.reply_to && activeKind === 'all') {
+        const k = `${m.from}:${m.reply_to}`;
+        if (reportedKeys.has(k)) return false;
+        if (latestProgId.get(k) !== m.id) return false;
+      }
       return true;
     }).slice(-180);
 
@@ -1497,6 +1509,7 @@
     const el = $('c-len');
     el.textContent = n + ' / 16384 B';
     el.classList.toggle('over', n > 16384);
+    $('c-send').disabled = !bodyEl.value.trim() || n > 16384;
     bodyEl.style.height = 'auto';
     bodyEl.style.height = Math.min(bodyEl.scrollHeight, 150) + 'px';
   }
@@ -1528,7 +1541,7 @@
       await load();
       renderFeed(true);
     } catch (e) { $('err').textContent = e.message; }
-    finally { $('c-send').disabled = false; }
+    finally { updateByteCount(); }
   }
   $('c-send').onclick = send;
 

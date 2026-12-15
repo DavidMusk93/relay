@@ -283,13 +283,109 @@ fn format_turn_reply(name: &str, result: &RunResult) -> String {
     format!("(agent {} produced no output; succeeded={})", name, result.succeeded)
 }
 
-fn format_progress(msg_id: i64, elapsed_s: u64, out_bytes: usize, last_line: &str) -> String {
-    let clean = last_line.trim();
+fn json_str_field(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let idx = line.find(&pat)?;
+    let bytes = line.as_bytes();
+    let mut i = idx + pat.len();
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' { return Some(out); }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' if i + 4 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(cp) { out.push(ch); }
+                        }
+                    }
+                    i += 4;
+                }
+                other => out.push(other as char),
+            }
+            i += 1;
+        } else {
+            let s = &line[i..];
+            if let Some(ch) = s.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else { break; }
+        }
+    }
+    None
+}
+
+fn is_noise_stderr(line: &str) -> bool {
+    let l = line.trim();
+    l.is_empty()
+        || l.starts_with("[tok-speed]")
+        || l.starts_with("[nmem-memory]")
+        || l.starts_with("[clipvault-session]")
+        || l.starts_with("Warning: No project session found")
+}
+
+struct PiStreamState {
+    turns: u32,
+    text: String,
+    status: String,
+    last_tool: String,
+}
+
+fn handle_pi_json_line(line: &str, st: &mut PiStreamState) {
+    let t = match json_str_field(line, "type") {
+        Some(v) => v,
+        None => return,
+    };
+    match t.as_str() {
+        "turn_start" => {
+            st.turns += 1;
+            st.status = format!("turn {}: thinking…", st.turns);
+        }
+        "tool_execution_start" => {
+            let tool = json_str_field(line, "toolName")
+                .or_else(|| json_str_field(line, "name"))
+                .unwrap_or_else(|| "tool".into());
+            let detail = json_str_field(line, "path")
+                .or_else(|| json_str_field(line, "command"))
+                .or_else(|| json_str_field(line, "query"))
+                .unwrap_or_default();
+            let short = if detail.is_empty() { tool.clone() } else { format!("{} {}", tool, truncate_reply(&detail, 80)) };
+            st.last_tool = short.clone();
+            st.status = format!("turn {} · running {}", st.turns.max(1), short);
+        }
+        "tool_execution_end" => {
+            if !st.last_tool.is_empty() {
+                st.status = format!("turn {} · finished {}", st.turns.max(1), st.last_tool);
+            }
+        }
+        "message_update" => {
+            if line.contains("\"text_delta\"") {
+                if let Some(delta) = json_str_field(line, "delta") {
+                    st.text.push_str(&delta);
+                    st.status = format!("turn {} · writing response ({} chars)…", st.turns.max(1), st.text.len());
+                }
+            } else if line.contains("\"thinking_delta\"") {
+                st.status = format!("turn {} · reasoning…", st.turns.max(1));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_progress(msg_id: i64, elapsed_s: u64, status: &str) -> String {
+    let clean = status.trim();
     if clean.is_empty() {
-        format!("Working on #{} ({}s elapsed, {} B output)…", msg_id, elapsed_s, out_bytes)
+        format!("#{} ({}s) — working…", msg_id, elapsed_s)
     } else {
-        let snip = truncate_reply(clean, 240);
-        format!("Working on #{} ({}s elapsed, {} B) — {}", msg_id, elapsed_s, out_bytes, snip)
+        format!("#{} ({}s) — {}", msg_id, elapsed_s, truncate_reply(clean, 220))
     }
 }
 
@@ -324,7 +420,8 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
 }
 
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut Logger) -> RunResult {
-    let mut cmd = if cfg.runner == "agy" {
+    let is_pi = cfg.runner != "agy";
+    let mut cmd = if !is_pi {
         let mut cmd = Command::new("agy");
         cmd.arg("--dangerously-skip-permissions");
         if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
@@ -333,7 +430,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
         cmd
     } else {
         let mut cmd = Command::new("pi");
-        cmd.arg("-p");
+        cmd.arg("--mode").arg("json").arg("-p");
         if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
         cmd.arg("--session-id").arg(format!("relay-{}", cfg.name));
         cmd.arg("--session-dir").arg(&cfg.session_dir);
@@ -366,30 +463,43 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
             };
         }
     };
-    let live_out = Arc::new(Mutex::new((0usize, String::new())));
-    let live_out_w = Arc::clone(&live_out);
+    let pi_state = Arc::new(Mutex::new(PiStreamState {
+        turns: 0, text: String::new(), status: String::new(), last_tool: String::new(),
+    }));
+    let pi_state_w = Arc::clone(&pi_state);
     let live_err = Arc::new(Mutex::new(String::new()));
     let live_err_w = Arc::clone(&live_err);
 
-    let mut out_pipe = child.stdout.take().unwrap();
+    let out_pipe = child.stdout.take().unwrap();
     let err_pipe = child.stderr.take().unwrap();
     let out_thread = thread::spawn(move || {
         let mut b = Vec::new();
-        let mut chunk = [0u8; 8192];
         const MAX_OUT: usize = 256 * 1024;
-        loop {
-            match out_pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if b.len() < MAX_OUT {
-                        let take = n.min(MAX_OUT - b.len());
-                        b.extend_from_slice(&chunk[..take]);
-                    }
-                    if let Ok(mut guard) = live_out_w.lock() {
-                        guard.0 += n;
-                        let s = String::from_utf8_lossy(&chunk[..n]);
-                        if let Some(line) = s.lines().rev().find(|l| !l.trim().is_empty()) {
-                            guard.1 = line.trim().to_string();
+        if is_pi {
+            let mut r = BufReader::new(out_pipe);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(mut st) = pi_state_w.lock() {
+                    handle_pi_json_line(&line, &mut st);
+                }
+                line.clear();
+            }
+        } else {
+            let mut pipe = out_pipe;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if b.len() < MAX_OUT {
+                            let take = n.min(MAX_OUT - b.len());
+                            b.extend_from_slice(&chunk[..take]);
+                        }
+                        if let Ok(mut st) = pi_state_w.lock() {
+                            let s = String::from_utf8_lossy(&chunk[..n]);
+                            if let Some(l) = s.lines().rev().find(|l| !l.trim().is_empty()) {
+                                st.status = l.trim().to_string();
+                            }
                         }
                     }
                 }
@@ -400,10 +510,9 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
     let err_thread = thread::spawn(move || {
         let mut b = Vec::new(); let mut r = BufReader::new(err_pipe); let mut line = String::new();
         while r.read_line(&mut line).unwrap_or(0) > 0 {
-            if b.len() < 16 * 1024 { b.extend_from_slice(line.as_bytes()); }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                if let Ok(mut guard) = live_err_w.lock() { *guard = trimmed.to_string(); }
+            if !is_noise_stderr(&line) {
+                if b.len() < 16 * 1024 { b.extend_from_slice(line.as_bytes()); }
+                if let Ok(mut guard) = live_err_w.lock() { *guard = line.trim().to_string(); }
             }
             line.clear();
         }
@@ -413,6 +522,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
     let timeout = Duration::from_secs(cfg.turn_timeout_secs);
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
     let mut last_progress = Instant::now();
+    let mut last_sent_status = String::new();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -421,11 +531,14 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                 if start.elapsed() > timeout { timed_out = true; let _ = child.kill(); let _ = child.wait(); break None; }
                 if cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv {
                     last_progress = Instant::now();
-                    let (bytes, out_line) = live_out.lock().map(|g| (g.0, g.1.clone())).unwrap_or((0, String::new()));
+                    let cur_status = pi_state.lock().map(|g| g.status.clone()).unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
-                    let snippet = if !out_line.is_empty() { out_line } else { err_line };
-                    let note = format_progress(msg_id, start.elapsed().as_secs(), bytes, &snippet);
-                    post_progress(c, &cfg.name, &cfg.reply_to, &note, msg_id);
+                    let detail = if !cur_status.is_empty() { cur_status } else { err_line };
+                    if detail != last_sent_status || start.elapsed().as_secs() % 45 < cfg.progress_secs {
+                        last_sent_status = detail.clone();
+                        let note = format_progress(msg_id, start.elapsed().as_secs(), &detail);
+                        post_progress(c, &cfg.name, &cfg.reply_to, &note, msg_id);
+                    }
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -434,7 +547,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
     };
     let out = out_thread.join().unwrap_or_default();
     let err = err_thread.join().unwrap_or_default();
-    let output = String::from_utf8_lossy(&out).trim().to_string();
+    let output = if is_pi {
+        pi_state.lock().map(|g| g.text.trim().to_string()).unwrap_or_default()
+    } else {
+        String::from_utf8_lossy(&out).trim().to_string()
+    };
     let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -583,11 +700,17 @@ mod tests {
     }
 
     #[test]
-    fn format_progress_includes_elapsed_and_snippet() {
-        let p1 = format_progress(20, 30, 1024, "");
+    fn format_progress_and_pi_json_parser() {
+        let p1 = format_progress(20, 30, "");
         assert!(p1.contains("#20") && p1.contains("30s"));
-        let p2 = format_progress(20, 45, 2048, "updating index.html");
-        assert!(p2.contains("updating index.html"));
+        let mut st = PiStreamState { turns: 0, text: String::new(), status: String::new(), last_tool: String::new() };
+        handle_pi_json_line(r#"{"type":"turn_start"}"#, &mut st);
+        handle_pi_json_line(r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"index.html"}}"#, &mut st);
+        assert!(st.status.contains("edit index.html"));
+        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello\nworld"}}"#, &mut st);
+        assert_eq!(st.text, "Hello\nworld");
+        assert!(is_noise_stderr("[tok-speed] Extension loaded — live tok/s"));
+        assert!(!is_noise_stderr("Error: API key invalid"));
     }
 
     #[test]
