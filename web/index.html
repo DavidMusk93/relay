@@ -4,360 +4,549 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4500'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #f6f7f8;
+    --bg: #f5f5f7;
+    --bg-elev: #ffffff;
     --surface: #ffffff;
-    --surface-2: #f1f3f5;
-    --hover: #e9ecef;
-    --ink: #111418;
-    --ink-2: #38414a;
-    --muted: #65727e;
-    --faint: #8c98a4;
-    --line: rgba(17, 20, 24, .09);
-    --line-strong: rgba(17, 20, 24, .16);
-    --thread: rgba(17, 20, 24, .15);
+    --surface-2: #f2f2f5;
+    --surface-3: #e9e9ee;
+    --hover: #ececf1;
+    --ink: #1c1c1e;
+    --ink-2: #3a3a3c;
+    --muted: #6e6e73;
+    --faint: #9a9aa1;
+    --line: rgba(0, 0, 0, .075);
+    --line-2: rgba(0, 0, 0, .13);
+    --hairline: rgba(255, 255, 255, .72);
     --brand: #ff4500;
+    --brand-ink: #ffffff;
     --brand-soft: rgba(255, 69, 0, .10);
-    --accent: #0066ff;
-    --accent-soft: rgba(0, 102, 255, .10);
-    --ok: #16a34a;
-    --ok-soft: rgba(22, 163, 74, .12);
-    --warn: #d97706;
-    --warn-soft: rgba(217, 119, 6, .12);
-    --danger: #dc2626;
-    --danger-soft: rgba(220, 38, 38, .10);
-    --code-bg: rgba(17, 20, 24, .055);
-    --shadow: 0 10px 32px rgba(17, 20, 24, .14);
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    --accent: #0071e3;
+    --accent-soft: rgba(0, 113, 227, .10);
+    --ok: #1f8f4e;
+    --ok-soft: rgba(31, 143, 78, .12);
+    --warn: #a86400;
+    --warn-soft: rgba(200, 122, 0, .13);
+    --danger: #c9241c;
+    --danger-soft: rgba(201, 36, 28, .10);
+    --code-bg: rgba(0, 0, 0, .045);
+    --term-bg: #12141a;
+    --term-ink: #d7dbe4;
+    --term-dim: #7d8595;
+    --term-cmd: #8cc4ff;
+    --term-ok: #6fd08c;
+    --term-err: #ff8a80;
+    --shadow-s: 0 1px 2px rgba(0, 0, 0, .05), 0 0 0 .5px rgba(0, 0, 0, .04);
+    --shadow-m: 0 8px 28px rgba(0, 0, 0, .10), 0 0 0 .5px rgba(0, 0, 0, .06);
+    --shadow-l: 0 24px 64px rgba(0, 0, 0, .18), 0 0 0 .5px rgba(0, 0, 0, .08);
+    --glass: rgba(255, 255, 255, .72);
+    --glass-strong: rgba(255, 255, 255, .86);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    --r-xs: 8px; --r-sm: 11px; --r-md: 14px; --r-lg: 18px; --r-xl: 24px;
+    --ease: cubic-bezier(.32, .72, 0, 1);
     --safe-b: env(safe-area-inset-bottom, 0px);
     --safe-t: env(safe-area-inset-top, 0px);
+    --feed-max: 960px;
+    --side-w: 340px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0b0f12;
-      --surface: #12171b;
-      --surface-2: #192026;
-      --hover: #222b33;
-      --ink: #eef2f6;
-      --ink-2: #c5d0db;
-      --muted: #8494a4;
-      --faint: #5c6b7a;
-      --line: rgba(255, 255, 255, .08);
-      --line-strong: rgba(255, 255, 255, .16);
-      --thread: rgba(255, 255, 255, .16);
-      --brand: #ff5722;
-      --brand-soft: rgba(255, 87, 34, .15);
+      --bg: #0b0d10;
+      --bg-elev: #101318;
+      --surface: #15181e;
+      --surface-2: #1b1f26;
+      --surface-3: #232830;
+      --hover: #232830;
+      --ink: #f2f4f8;
+      --ink-2: #c9cfda;
+      --muted: #939baa;
+      --faint: #6b7280;
+      --line: rgba(255, 255, 255, .07);
+      --line-2: rgba(255, 255, 255, .14);
+      --hairline: rgba(255, 255, 255, .06);
+      --brand: #ff5c24;
+      --brand-soft: rgba(255, 92, 36, .16);
       --accent: #4c9aff;
-      --accent-soft: rgba(76, 154, 255, .15);
-      --ok: #22c55e;
-      --ok-soft: rgba(34, 197, 94, .14);
-      --warn: #f59e0b;
-      --warn-soft: rgba(245, 158, 11, .15);
-      --danger: #f87171;
-      --danger-soft: rgba(248, 113, 113, .14);
-      --code-bg: rgba(255, 255, 255, .07);
-      --shadow: 0 18px 48px rgba(0, 0, 0, .62);
+      --accent-soft: rgba(76, 154, 255, .16);
+      --ok: #4ad07f;
+      --ok-soft: rgba(74, 208, 127, .14);
+      --warn: #f2b34b;
+      --warn-soft: rgba(242, 179, 75, .14);
+      --danger: #ff6b60;
+      --danger-soft: rgba(255, 107, 96, .14);
+      --code-bg: rgba(255, 255, 255, .06);
+      --term-bg: #0d1117;
+      --shadow-s: 0 1px 2px rgba(0, 0, 0, .5), 0 0 0 .5px rgba(255, 255, 255, .05);
+      --shadow-m: 0 10px 34px rgba(0, 0, 0, .55), 0 0 0 .5px rgba(255, 255, 255, .06);
+      --shadow-l: 0 28px 70px rgba(0, 0, 0, .7), 0 0 0 .5px rgba(255, 255, 255, .08);
+      --glass: rgba(18, 21, 26, .72);
+      --glass-strong: rgba(18, 21, 26, .9);
     }
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; height: 100%; height: 100dvh; background: var(--bg); color: var(--ink);
-    font: 14.5px/1.52 var(--sans); -webkit-font-smoothing: antialiased;
+    font: 15px/1.5 var(--sans);
+    font-feature-settings: "kern" 1, "liga" 1, "cv11" 1, "tnum" 1;
+    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
     overscroll-behavior-y: none;
   }
   button, input, textarea, select { font: inherit; color: var(--ink); touch-action: manipulation; }
-  input, textarea, select {
-    background: var(--surface-2); border: 1px solid var(--line-strong);
-    border-radius: 10px; padding: 8px 11px; outline: none;
-  }
-  input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
-    border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); outline: none;
-  }
   button {
-    border: 0; border-radius: 999px; padding: 7px 14px; cursor: pointer;
-    font-weight: 600; font-size: 13px; background: var(--brand); color: #fff;
-    transition: opacity .12s, background .12s, transform .08s;
+    border: 0; border-radius: 999px; padding: 7px 15px; cursor: pointer;
+    font-weight: 600; font-size: 13.5px; letter-spacing: -.005em;
+    background: var(--brand); color: var(--brand-ink);
+    transition: background .16s var(--ease), opacity .16s var(--ease), transform .1s var(--ease);
   }
   button:active:not(:disabled) { transform: scale(.97); }
-  button:disabled { opacity: .32; cursor: default; }
-  button.ghost { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); }
+  button:disabled { opacity: .34; cursor: default; }
+  button.ghost { background: var(--surface-2); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line); }
   button.ghost:hover:not(:disabled) { background: var(--hover); }
-  button.text-btn { background: transparent; color: var(--muted); padding: 4px 9px; font-size: 12.5px; }
-  button.text-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+  button.text { background: transparent; color: var(--muted); padding: 5px 10px; font-size: 13px; font-weight: 500; }
+  button.text:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
   button.danger { background: var(--danger-soft); color: var(--danger); }
-  button.sm { padding: 5px 11px; font-size: 12px; }
-  .mono { font-family: var(--mono); }
+  button.sm { padding: 5px 11px; font-size: 12.5px; }
+  input, textarea, select {
+    background: var(--surface-2); border: 0; border-radius: var(--r-sm);
+    padding: 9px 12px; outline: none; box-shadow: inset 0 0 0 1px var(--line-2);
+    transition: box-shadow .16s var(--ease);
+  }
+  input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
+    box-shadow: 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent); outline: none;
+  }
+  ::selection { background: rgba(255, 69, 0, .18); }
+  .mono { font-family: var(--mono); font-variant-ligatures: none; }
   .muted { color: var(--muted); }
   .spacer { flex: 1; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
   .toast {
-    position: fixed; left: 50%; top: calc(12px + var(--safe-t)); transform: translate(-50%, -14px);
-    background: var(--ink); color: var(--surface); padding: 7px 14px; border-radius: 999px;
-    font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; z-index: 90;
-    box-shadow: var(--shadow); transition: opacity .18s, transform .18s;
+    position: fixed; left: 50%; top: calc(14px + var(--safe-t));
+    transform: translate(-50%, -18px) scale(.96); transform-origin: top center;
+    background: var(--glass-strong); color: var(--ink); padding: 9px 16px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; opacity: 0; pointer-events: none; z-index: 120;
+    box-shadow: var(--shadow-m); backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    transition: opacity .2s var(--ease), transform .28s var(--ease);
   }
-  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast.show { opacity: 1; transform: translate(-50%, 0) scale(1); }
 
-  /* Login */
+  /* ---------- Login ---------- */
   #login {
     display: none; min-height: 100dvh; align-items: center; justify-content: center;
-    padding: calc(20px + var(--safe-t)) 18px calc(20px + var(--safe-b));
+    padding: calc(24px + var(--safe-t)) 20px calc(24px + var(--safe-b));
+    background:
+      radial-gradient(900px 500px at 50% -10%, rgba(255, 69, 0, .10), transparent 70%),
+      var(--bg);
   }
   #login.show { display: flex; }
   #app.hide { display: none; }
   .login-card {
-    width: 100%; max-width: 390px; background: var(--surface);
-    border: 1px solid var(--line); border-radius: 20px; padding: 34px 24px 26px;
-    box-shadow: var(--shadow); text-align: center;
+    width: 100%; max-width: 392px; background: var(--glass-strong);
+    backdrop-filter: blur(30px) saturate(180%); -webkit-backdrop-filter: blur(30px) saturate(180%);
+    box-shadow: var(--shadow-l); border-radius: var(--r-xl); padding: 40px 28px 28px;
+    text-align: center; box-shadow: var(--shadow-l), inset 0 .5px 0 var(--hairline);
+    animation: rise .5s var(--ease) both;
   }
-  .login-logo { width: 52px; height: 52px; margin: 0 auto 12px; display: block; }
-  .login-card h1 { margin: 0 0 4px; font-size: 22px; font-weight: 800; letter-spacing: -.03em; }
-  .login-card .sub { margin: 0 0 22px; color: var(--muted); font-size: 13.5px; }
-  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 18px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px) scale(.985); } }
+  .login-logo { width: 56px; height: 56px; margin: 0 auto 16px; display: block; border-radius: 15px; box-shadow: 0 8px 22px rgba(255, 69, 0, .28); }
+  .login-card h1 { margin: 0 0 6px; font-size: 27px; font-weight: 700; letter-spacing: -.035em; }
+  .login-card .sub { margin: 0 0 26px; color: var(--muted); font-size: 14px; }
+  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 20px; }
   .otp-row input {
-    width: 46px; height: 54px; text-align: center; font-size: 24px; font-weight: 700;
-    font-family: var(--mono); padding: 0; border-radius: 12px;
+    width: 46px; height: 56px; text-align: center; font-size: 25px; font-weight: 600;
+    font-family: var(--mono); padding: 0; border-radius: var(--r-md);
+    background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-2);
   }
-  .login-card button.primary { width: 100%; padding: 12px; font-size: 15px; }
-  .login-msg { min-height: 18px; margin-top: 12px; font-size: 13px; color: var(--danger); }
-  .login-foot { margin-top: 14px; font-size: 11px; color: var(--faint); font-family: var(--mono); }
-  .shake { animation: shake .3s ease; }
-  @keyframes shake { 0%,100%{transform:translateX(0)} 25%{transform:translateX(-6px)} 75%{transform:translateX(6px)} }
+  .otp-row input:focus { box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 4px var(--accent-soft); }
+  .login-card button.primary { width: 100%; padding: 13px; font-size: 15.5px; border-radius: var(--r-md); }
+  .login-msg { min-height: 20px; margin-top: 12px; font-size: 13px; color: var(--danger); }
+  .login-foot { margin-top: 16px; font-size: 11px; color: var(--faint); font-family: var(--mono); letter-spacing: .01em; }
+  .shake { animation: shake .32s var(--ease); }
+  @keyframes shake { 0%,100%{transform:translateX(0)} 22%{transform:translateX(-7px)} 62%{transform:translateX(5px)} }
 
-  /* Shell */
+  /* ---------- Shell ---------- */
   #app { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
   .topbar {
-    flex: 0 0 auto; background: var(--surface); border-bottom: 1px solid var(--line);
-    padding: var(--safe-t) 12px 0; z-index: 20;
+    position: relative; z-index: 30; flex: 0 0 auto;
+    background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    padding-top: var(--safe-t);
+  }
+  .topbar::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: .5px;
+    background: var(--line-2);
   }
   .top-row {
-    height: 46px; max-width: 1120px; margin: 0 auto;
-    display: flex; align-items: center; gap: 9px;
+    height: 52px; padding: 0 14px;
+    display: flex; align-items: center; gap: 10px;
   }
-  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16px; letter-spacing: -.03em; }
-  .brand svg { width: 25px; height: 25px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 16.5px; letter-spacing: -.03em; }
+  .brand svg { width: 26px; height: 26px; border-radius: 7px; }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
-    padding: 3px 9px; border-radius: 999px; background: var(--ok-soft); color: var(--ok);
-    font-family: var(--mono);
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600;
+    padding: 3px 10px; border-radius: 999px; background: var(--ok-soft); color: var(--ok);
+    font-family: var(--mono); letter-spacing: -.01em; white-space: nowrap;
   }
+  .status-pill.down { background: var(--danger-soft); color: var(--danger); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); display: inline-block; flex: 0 0 auto; }
   .dot.on { background: var(--ok); }
-  .dot.busy { background: var(--brand); animation: pulse 1.4s infinite; }
+  .dot.busy { background: var(--brand); animation: pulse 1.4s var(--ease) infinite; }
   .dot.closed { background: var(--danger); opacity: .7; }
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+  @keyframes pulse { 0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.35; transform:scale(.82)} }
 
-  .room-strip-wrap { border-top: 1px solid var(--line); }
+  .only-sm { display: none !important; }
+  @media (max-width: 860px) {
+    .hide-sm { display: none !important; }
+    .only-sm { display: inline-flex !important; }
+    .status-pill { max-width: 38vw; overflow: hidden; text-overflow: ellipsis; }
+    .top-row { gap: 8px; }
+  }
+
+  /* Room rail: channels + agents, one scrollable line */
+  .room-rail { position: relative; padding: 0 14px 10px; display: flex; align-items: center; gap: 8px; }
   .room-strip {
-    max-width: 1120px; margin: 0 auto; padding: 6px 0;
     display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
+    -webkit-overflow-scrolling: touch; padding: 1px;
   }
   .room-strip::-webkit-scrollbar { display: none; }
+  .room-rail::after {
+    content: ""; position: absolute; right: 8px; top: 0; bottom: 0; width: 34px; pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--bg));
+  }
+  @media (prefers-color-scheme: dark) { .room-rail::after { background: linear-gradient(to right, transparent, var(--bg)); } }
   .r-chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; min-height: 32px;
     border-radius: 999px; background: var(--surface-2); color: var(--ink-2);
-    font-size: 13px; font-weight: 600; white-space: nowrap; flex: 0 0 auto;
+    font-size: 13px; font-weight: 550; white-space: nowrap; flex: 0 0 auto;
+    box-shadow: inset 0 0 0 1px var(--line);
+    transition: background .16s var(--ease), color .16s var(--ease), transform .1s var(--ease);
   }
   .r-chip:hover { background: var(--hover); }
-  .r-chip.active { background: var(--ink); color: var(--surface); }
+  .r-chip:active { transform: scale(.97); }
+  .r-chip.active { background: var(--ink); color: var(--bg); box-shadow: none; }
+  .r-chip .cnt { font-family: var(--mono); font-size: 11px; opacity: .6; }
 
-  /* Body */
+  /* ---------- Body ---------- */
   .body-shell {
-    flex: 1; min-height: 0; max-width: 1120px; width: 100%; margin: 0 auto;
-    display: grid; grid-template-columns: minmax(0, 1fr) 304px; gap: 16px;
-    padding: 0 12px;
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--side-w); gap: 0;
   }
   .chat-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
   .feed-scroll {
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 10px 0 14px;
+    padding: 16px 20px 8px; scroll-behavior: smooth;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 10px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 10px), transparent 100%);
   }
-  .thread-list { display: flex; flex-direction: column; gap: 9px; }
+  .thread-list { max-width: var(--feed-max); margin: 0 auto; display: flex; flex-direction: column; gap: 10px; padding-bottom: 6px; }
 
-  /* Group Chat Message / Thread Card */
+  /* Thread card */
   .post {
-    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
-    padding: 11px 13px 9px; display: flex; flex-direction: column; gap: 7px;
+    background: var(--surface); border-radius: var(--r-lg); padding: 13px 15px 10px;
+    display: flex; flex-direction: column; gap: 8px;
+    box-shadow: var(--shadow-s), inset 0 .5px 0 var(--hairline);
   }
-  .post.mine { border-color: rgba(255, 69, 0, .20); }
-  .post.sys-post { border-color: rgba(220, 38, 38, .25); background: var(--danger-soft); }
-  .post-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .post.mine { background: linear-gradient(180deg, var(--brand-soft), transparent 120px), var(--surface); }
+  .post.sys-post { background: linear-gradient(180deg, var(--danger-soft), transparent 120px), var(--surface); }
+  .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
   .av {
-    width: 24px; height: 24px; border-radius: 999px; display: grid; place-items: center;
-    font-size: 10.5px; font-weight: 800; color: #fff; flex: 0 0 24px;
+    width: 26px; height: 26px; border-radius: 999px; display: grid; place-items: center;
+    font-size: 10.5px; font-weight: 700; color: #fff; flex: 0 0 26px; letter-spacing: -.02em;
+    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .28);
   }
-  .author { font-weight: 700; color: var(--ink); font-size: 13.2px; cursor: pointer; }
-  .author:hover { text-decoration: underline; }
+  .author { font-weight: 650; color: var(--ink); font-size: 13.5px; cursor: pointer; letter-spacing: -.01em; }
+  .author:hover { color: var(--accent); }
   .flair {
-    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
-    padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .045em;
+    padding: 2px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
   }
   .flair.task { background: var(--brand-soft); color: var(--brand); }
   .flair.report { background: var(--ok-soft); color: var(--ok); }
+  .flair.report.bad { background: var(--warn-soft); color: var(--warn); }
   .flair.review { background: var(--warn-soft); color: var(--warn); }
   .flair.shutdown { background: var(--danger-soft); color: var(--danger); }
+  .meta { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: -.01em; }
 
-  .post-body { font-size: 14.6px; line-height: 1.54; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .post-body { font-size: 14.8px; line-height: 1.56; color: var(--ink); overflow-wrap: anywhere; white-space: normal; }
+  .post-body.clamp, .comment-body.clamp { max-height: 340px; overflow: hidden; position: relative; }
+  .post-body.clamp::after, .comment-body.clamp::after {
+    content: ""; position: absolute; inset: auto 0 0; height: 72px; pointer-events: none;
+    background: linear-gradient(transparent, var(--surface));
+  }
+  .post-body p, .comment-body p { margin: 0 0 9px; }
+  .post-body p:last-child, .comment-body p:last-child { margin-bottom: 0; }
+  .post-body h1, .post-body h2, .post-body h3, .post-body h4 {
+    margin: 14px 0 6px; line-height: 1.28; letter-spacing: -.022em; font-weight: 650;
+  }
+  .post-body h1 { font-size: 20px; } .post-body h2 { font-size: 18px; } .post-body h3 { font-size: 16.5px; } .post-body h4 { font-size: 15px; }
+  .post-body ul, .post-body ol { margin: 6px 0; padding-left: 22px; }
+  .post-body li { margin: 3px 0; }
+  .post-body blockquote {
+    margin: 8px 0; padding: 8px 12px; border-left: 2.5px solid var(--line-2);
+    color: var(--ink-2); background: var(--surface-2); border-radius: 0 var(--r-xs) var(--r-xs) 0;
+  }
+  .post-body hr { border: 0; height: .5px; background: var(--line-2); margin: 14px 0; }
+  .post-body strong { font-weight: 650; }
+  .post-body code, .comment-body code {
+    font-family: var(--mono); font-size: 12.6px; background: var(--code-bg);
+    padding: 1.5px 5px; border-radius: 5px;
+  }
   .mention {
     color: var(--accent); background: var(--accent-soft); border-radius: 5px;
     padding: 0 4px; font-weight: 600; font-family: var(--mono); font-size: 13px; cursor: pointer;
   }
-  .post-body code, .comment-body code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
-  .post-body pre, .comment-body pre {
-    margin: 6px 0; padding: 9px 11px; border-radius: 9px; background: var(--surface-2);
-    border: 1px solid var(--line); overflow-x: auto; font-family: var(--mono); font-size: 12px;
+  .code {
+    margin: 9px 0; border-radius: var(--r-sm); overflow: hidden;
+    background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line);
   }
-
-  /* In-place live agent progress directly under its task */
-  .live-slot {
-    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
-    border-radius: 9px; background: var(--surface-2); border-left: 3px solid var(--brand);
-    font-size: 12px; color: var(--ink-2);
+  .code figcaption {
+    display: flex; align-items: center; gap: 8px; padding: 5px 10px;
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: .03em; text-transform: uppercase;
+    color: var(--muted); background: var(--surface-3); white-space: normal;
   }
-  .live-slot .live-txt { flex: 1; font-family: var(--mono); font-size: 11.8px; overflow-wrap: anywhere; }
+  .code figcaption button { margin-left: auto; background: transparent; color: var(--muted); padding: 2px 7px; font-size: 10.5px; }
+  .code figcaption button:hover { background: var(--hover); color: var(--ink); }
+  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; white-space: pre; }
+  .code code { background: none; padding: 0; font-size: 12.4px; line-height: 1.5; }
 
-  /* Nested replies under task */
+  /* ---------- Live execution panel ---------- */
+  .exec {
+    border-radius: var(--r-md); overflow: hidden; background: var(--term-bg);
+    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .09), 0 6px 18px rgba(0, 0, 0, .10);
+  }
+  .exec-head {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 11px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .05), transparent);
+    box-shadow: inset 0 -.5px 0 rgba(255, 255, 255, .07);
+    color: var(--term-ink); font-size: 12px; min-height: 34px;
+  }
+  .exec-head .who { font-family: var(--mono); font-weight: 650; font-size: 12px; letter-spacing: -.01em; white-space: nowrap; flex: 0 0 auto; }
+  .exec-head .state { font-family: var(--mono); font-size: 11.5px; color: var(--term-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .exec-head .tick {
+    width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; background: var(--term-ok);
+    box-shadow: 0 0 0 3px rgba(111, 208, 140, .16);
+  }
+  .exec-head .tick.live { background: #ffb340; box-shadow: 0 0 0 3px rgba(255, 179, 64, .18); animation: pulse 1.6s var(--ease) infinite; }
+  .exec-head .tick.dead { background: var(--term-dim); box-shadow: none; }
+  .exec-head button {
+    background: rgba(255, 255, 255, .07); color: var(--term-ink); font-size: 11px;
+    padding: 3px 9px; font-weight: 600; flex: 0 0 auto;
+  }
+  .exec-head button:hover { background: rgba(255, 255, 255, .14); }
+  .exec-body {
+    max-height: 168px; overflow: auto; padding: 7px 11px 9px;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+    font-family: var(--mono); font-size: 11.8px; line-height: 1.5;
+    color: var(--term-ink); scrollbar-width: thin;
+    overscroll-behavior: contain;
+    transition: max-height .32s var(--ease);
+  }
+  .exec.expanded .exec-body { max-height: min(52vh, 520px); }
+  .exec-body::-webkit-scrollbar { width: 8px; }
+  .exec-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 999px; }
+  .tl { display: flex; gap: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tl + .tl { margin-top: 1px; }
+  .tl .t { color: var(--term-dim); flex: 0 0 auto; font-size: 10.5px; padding-top: 1px; }
+  .tl.cmd .m { color: var(--term-cmd); }
+  .tl.ok .m { color: var(--term-ok); }
+  .tl.err .m { color: var(--term-err); }
+  .tl.out .m { color: #e8e2d4; font-style: italic; }
+  .tl.note .m { color: var(--term-dim); }
+  .exec-foot {
+    display: flex; align-items: center; gap: 6px; padding: 0 11px 8px;
+    color: var(--term-dim); font-family: var(--mono); font-size: 10.5px;
+  }
+  details.exec > summary { list-style: none; cursor: pointer; }
+  details.exec .chev { color: var(--term-dim); font-size: 9px; width: 8px; transition: transform .2s var(--ease); }
+  details.exec[open] .chev { transform: rotate(90deg); }
+  details.exec .exec-body { border-top: 1px solid rgba(255, 255, 255, .06); }
+  details.exec > summary::-webkit-details-marker { display: none; }
+
+  /* Replies */
   .replies {
-    margin-top: 2px; padding-left: 11px; border-left: 2px solid var(--thread);
-    display: flex; flex-direction: column; gap: 9px;
+    margin-top: 3px; padding-left: 13px; border-left: 1.5px solid var(--line-2);
+    display: flex; flex-direction: column; gap: 10px;
   }
   .replies.collapsed { display: none; }
-  .comment { display: flex; flex-direction: column; gap: 4px; }
-  .comment-body { font-size: 13.8px; line-height: 1.52; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-  .post-foot { display: flex; align-items: center; gap: 4px; }
+  .comment { display: flex; flex-direction: column; gap: 5px; }
+  .comment-body { font-size: 14px; line-height: 1.54; color: var(--ink-2); overflow-wrap: anywhere; white-space: normal; }
+  .post-foot { display: flex; align-items: center; gap: 6px; }
   .p-act {
-    display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px;
-    border-radius: 999px; background: var(--surface-2); color: var(--muted);
-    font-size: 11.8px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; min-height: 28px;
+    border-radius: 999px; background: transparent; color: var(--muted);
+    font-size: 12px; font-weight: 600;
   }
-  .p-act:hover { background: var(--hover); color: var(--ink); }
+  .p-act:hover { background: var(--surface-2); color: var(--ink); }
 
-  /* Interactive Group-Chat Input Bar + Floating @Mention Picker */
+  /* Composer */
   .composer-area {
-    flex: 0 0 auto; position: relative; background: var(--surface);
-    border-top: 1px solid var(--line); padding: 8px 10px 9px;
+    flex: 0 0 auto; position: relative; padding: 8px 20px calc(12px + var(--safe-b));
+    background: linear-gradient(to top, var(--bg) 42%, transparent);
   }
+  .composer-inner { max-width: var(--feed-max); margin: 0 auto; position: relative; }
   .mention-menu {
-    display: none; position: absolute; left: 10px; right: 10px; bottom: 100%; margin-bottom: 6px;
-    background: var(--surface); border: 1px solid var(--line-strong); border-radius: 14px;
-    box-shadow: var(--shadow); overflow: hidden; z-index: 40; max-height: 240px; overflow-y: auto;
+    display: none; position: absolute; left: 0; right: 0; bottom: calc(100% + 8px);
+    background: var(--glass-strong); backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border-radius: var(--r-md); box-shadow: var(--shadow-m), inset 0 .5px 0 var(--hairline);
+    overflow: hidden; z-index: 40; max-height: 280px; overflow-y: auto;
+    transform-origin: bottom center; animation: sheet-in .22s var(--ease);
   }
+  @keyframes sheet-in { from { opacity: 0; transform: translateY(6px) scale(.985); } }
   .mention-menu.show { display: block; }
   .m-opt {
-    width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 12px;
-    background: transparent; border: 0; border-radius: 0; text-align: left; color: var(--ink);
-    border-bottom: 1px solid var(--line);
+    width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+    background: transparent; border-radius: 0; text-align: left; color: var(--ink); font-weight: 500;
+    box-shadow: inset 0 -.5px 0 var(--line);
   }
-  .m-opt:last-child { border-bottom: 0; }
+  .m-opt:last-child { box-shadow: none; }
   .m-opt:hover, .m-opt.sel { background: var(--accent-soft); }
   .m-opt .m-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; }
-  .m-opt .m-name { font-weight: 700; font-size: 13.5px; font-family: var(--mono); }
+  .m-opt .m-name { font-weight: 650; font-size: 13.5px; font-family: var(--mono); }
   .m-opt .m-caps { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .reply-bar {
-    display: none; align-items: center; gap: 8px; padding: 5px 10px; margin-bottom: 6px;
-    border-radius: 9px; background: var(--accent-soft); color: var(--accent); font-size: 12px;
+    display: none; align-items: center; gap: 8px; padding: 6px 10px; margin-bottom: 7px;
+    border-radius: var(--r-sm); background: var(--accent-soft); color: var(--accent); font-size: 12.5px;
   }
   .reply-bar.show { display: flex; }
   .reply-bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  .err-bar { font-size: 12px; color: var(--danger); margin-bottom: 4px; }
+  .err-bar { font-size: 12.5px; color: var(--danger); margin: 0 2px 5px; min-height: 0; }
+  .err-bar:empty { display: none; }
   .input-shell {
-    background: var(--surface-2); border: 1px solid var(--line-strong);
-    border-radius: 14px; padding: 7px 10px; display: flex; flex-direction: column; gap: 6px;
+    background: var(--glass-strong); backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border-radius: var(--r-lg); padding: 8px 10px 7px;
+    box-shadow: var(--shadow-m), inset 0 .5px 0 var(--hairline);
+    display: flex; flex-direction: column; gap: 4px;
+    transition: box-shadow .18s var(--ease);
   }
-  .input-shell:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }
+  .input-shell:focus-within { box-shadow: var(--shadow-m), 0 0 0 3px var(--accent-soft), inset 0 .5px 0 var(--hairline); }
   .input-shell textarea {
-    border: 0; background: transparent; padding: 2px; resize: none; width: 100%;
-    min-height: 36px; max-height: 130px; box-shadow: none !important;
-    font-size: 15px; line-height: 1.45;
+    border: 0; background: transparent; padding: 3px 2px; resize: none; width: 100%;
+    min-height: 24px; max-height: 168px; box-shadow: none !important;
+    font-size: 15.5px; line-height: 1.45; letter-spacing: -.01em;
   }
-  .input-bar-foot {
-    display: flex; align-items: center; gap: 6px; padding-top: 5px;
-    border-top: 1px solid var(--line);
+  .input-bar-foot { display: flex; align-items: center; gap: 6px; }
+  .kind-seg { display: flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--surface-2); }
+  .kind-seg button {
+    background: transparent; color: var(--muted); padding: 3px 9px; font-size: 11.5px; font-weight: 600;
   }
+  .kind-seg button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-s); }
   .at-btn {
-    min-width: 34px; height: 32px; padding: 0 10px; border-radius: 999px;
-    background: var(--surface); border: 1px solid var(--line-strong);
-    color: var(--accent); font-family: var(--mono); font-weight: 800; font-size: 14px;
+    min-width: 30px; height: 28px; padding: 0 9px; border-radius: 999px;
+    background: var(--surface-2); color: var(--accent);
+    font-family: var(--mono); font-weight: 700; font-size: 13.5px;
   }
-  .kind-sel {
-    padding: 4px 8px; font-size: 12px; font-weight: 600; border-radius: 999px;
-    background: var(--surface); border: 1px solid var(--line); color: var(--muted);
+  .at-btn:hover { background: var(--hover); }
+  .send-btn {
+    width: 34px; height: 34px; padding: 0; border-radius: 999px; display: grid; place-items: center;
+    background: var(--brand); color: #fff; box-shadow: 0 4px 12px rgba(255, 69, 0, .3);
   }
-  .send-btn { min-height: 34px; padding: 0 18px; font-size: 13px; }
+  .send-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  .hint { font-size: 11px; color: var(--faint); font-family: var(--mono); }
 
-  /* Right Sidebar */
-  .side-col { display: flex; flex-direction: column; min-height: 0; padding: 10px 0; overflow-y: auto; gap: 10px; }
+  /* Inspector */
+  .side-col {
+    display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px;
+    padding: 16px 16px 20px 4px;
+  }
   .seg {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
-    background: var(--surface); padding: 4px; border-radius: 12px; border: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px;
+    background: var(--surface-2); border-radius: 999px;
   }
-  .seg button { background: transparent; color: var(--muted); padding: 6px; font-size: 12.5px; border-radius: 9px; }
-  .seg button.active { background: var(--ink); color: var(--surface); }
-  .panel { display: none; flex-direction: column; gap: 9px; }
-  .panel.show { display: flex; }
+  .seg button { background: transparent; color: var(--muted); padding: 6px; font-size: 12.5px; font-weight: 600; border-radius: 999px; }
+  .seg button.active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-s); }
+  .panel { display: none; flex-direction: column; gap: 10px; }
+  .panel.show { display: flex; animation: fade .2s var(--ease); }
+  @keyframes fade { from { opacity: 0; } }
   .card {
-    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
-    padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    background: var(--surface); border-radius: var(--r-md); padding: 13px;
+    display: flex; flex-direction: column; gap: 9px;
+    box-shadow: var(--shadow-s), inset 0 .5px 0 var(--hairline);
   }
-  .card h4 { margin: 0; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-  .chip { font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
+  .card h4 {
+    margin: 0; font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip { font-size: 11px; font-family: var(--mono); padding: 2.5px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
   .chip.cap { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .chip.warn { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
   .chip.closed { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
-  .m-row { display: flex; justify-content: space-between; font-size: 12.5px; gap: 8px; }
-  .m-row b { font-family: var(--mono); }
+  .m-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12.5px; }
+  .m-row b { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
   .row-actions { display: flex; gap: 6px; }
   .row-actions button { flex: 1; }
 
-  /* Mobile Nav */
+  /* Mobile nav */
   .mobile-nav {
-    display: none; flex: 0 0 auto; background: var(--surface); border-top: 1px solid var(--line);
-    padding: 5px 8px calc(5px + var(--safe-b)); grid-template-columns: repeat(4, 1fr); gap: 4px;
+    display: none; flex: 0 0 auto;
+    background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    box-shadow: inset 0 .5px 0 var(--line-2);
+    padding: 4px 8px calc(4px + var(--safe-b)); grid-template-columns: repeat(4, 1fr); gap: 4px;
   }
   .m-tab {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 2px; min-height: 44px; padding: 4px; border-radius: 10px;
-    background: transparent; color: var(--muted); font-size: 11px; font-weight: 600;
+    gap: 2px; min-height: 44px; padding: 4px; border-radius: var(--r-sm);
+    background: transparent; color: var(--muted); font-size: 10.5px; font-weight: 600;
   }
-  .m-tab svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .m-tab svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
   .m-tab.active { color: var(--brand); background: var(--brand-soft); }
 
-  /* Channel Modal */
+  /* Sheet */
   .sheet-bg {
-    display: none; position: fixed; inset: 0; background: rgba(10, 14, 18, .52);
-    backdrop-filter: blur(3px); z-index: 70; align-items: center; justify-content: center; padding: 18px;
+    display: none; position: fixed; inset: 0; z-index: 80; padding: 20px;
+    align-items: flex-end; justify-content: center;
+    background: rgba(10, 12, 16, .42); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
   }
-  .sheet-bg.show { display: flex; }
+  .sheet-bg.show { display: flex; animation: fade .2s var(--ease); }
   .sheet {
-    width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line-strong);
-    border-radius: 18px; padding: 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow);
+    width: 100%; max-width: 460px; background: var(--bg-elev); border-radius: var(--r-xl);
+    padding: 20px; display: flex; flex-direction: column; gap: 11px;
+    box-shadow: var(--shadow-l); animation: sheet-up .32s var(--ease);
   }
+  @keyframes sheet-up { from { opacity: 0; transform: translateY(18px) scale(.99); } }
   .sheet-head { display: flex; align-items: center; gap: 8px; }
-  .sheet-head h3 { margin: 0; font-size: 15.5px; }
+  .sheet-head h3 { margin: 0; font-size: 17px; letter-spacing: -.022em; }
 
+  @media (min-width: 1500px) { :root { --side-w: 380px; --feed-max: 1080px; } }
+  @media (max-width: 1080px) {
+    :root { --side-w: 300px; }
+    .feed-scroll { padding: 14px 14px 6px; }
+    .composer-area { padding: 8px 14px calc(12px + var(--safe-b)); }
+  }
   @media (max-width: 860px) {
     input, textarea, select { font-size: 16px !important; }
-    .kind-sel { font-size: 12.5px !important; }
-    .body-shell { display: flex; flex-direction: column; padding: 0; gap: 0; }
+    .top-row { height: 48px; padding: 0 12px; }
+    .room-rail { padding: 0 12px 8px; }
+    .body-shell { display: flex; flex-direction: column; }
     .chat-col, .side-col { display: none; flex: 1; min-height: 0; }
-    .feed-scroll { padding: 8px 10px 12px; }
-    .side-col { padding: 10px 12px 18px; }
+    .feed-scroll { padding: 10px 12px 4px; -webkit-mask-image: none; mask-image: none; }
+    .composer-area { padding: 6px 10px calc(8px + var(--safe-b)); background: var(--bg); }
+    .side-col { padding: 12px 12px 18px; }
     .side-col .seg { display: none; }
     body[data-mtab="chat"] .chat-col { display: flex; }
     body[data-mtab="agents"] .side-col,
     body[data-mtab="feedback"] .side-col,
     body[data-mtab="metrics"] .side-col { display: flex; }
     .mobile-nav { display: grid; }
+    .exec-body { max-height: 140px; }
   }
-  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body data-mtab="chat">
@@ -374,7 +563,7 @@
       <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
     </svg>
     <h1>Relay</h1>
-    <p class="sub">Agent Group Chat &amp; Control Plane</p>
+    <p class="sub">Agent group chat &amp; control plane</p>
     <div class="otp-row" role="group" aria-label="Six digit authenticator code">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="0" autocomplete="one-time-code" aria-label="Digit 1">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="1" aria-label="Digit 2">
@@ -404,48 +593,51 @@
         </svg>
         <span>Relay</span>
       </div>
-      <span class="status-pill" id="clusterPill"><span class="dot on"></span><span id="clusterTxt">–</span></span>
+      <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
       <div class="spacer"></div>
-      <button class="ghost sm" id="openGroupBtn" type="button">+ Channel</button>
-      <button class="text-btn" id="logout" type="button">Sign out</button>
+      <button class="ghost sm hide-sm" id="openGroupBtn" type="button">+ Channel</button>
+      <button class="text hide-sm" id="logout" type="button">Sign out</button>
+      <button class="ghost sm only-sm" id="moreBtn" type="button" aria-label="More" aria-haspopup="dialog">⋯</button>
     </div>
-    <div class="room-strip-wrap">
+    <div class="room-rail">
       <div class="room-strip" id="roomStrip" role="tablist" aria-label="Channels and agents"></div>
     </div>
   </header>
 
   <div class="body-shell">
-    <!-- Group Chat Column -->
     <main class="chat-col">
       <div class="feed-scroll" id="feedScroll">
         <div class="thread-list" id="threads"></div>
       </div>
 
       <div class="composer-area">
-        <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
-        <div class="reply-bar" id="replyBar">
-          <span id="replyTxt"></span>
-          <button type="button" class="text-btn" id="clearReply">Cancel</button>
-        </div>
-        <div class="err-bar" id="err" role="alert"></div>
-        <div class="input-shell">
-          <textarea id="c-body" rows="1" placeholder="Message #chatroom… type @ to mention an agent" aria-label="Message"></textarea>
-          <div class="input-bar-foot">
-            <button type="button" class="at-btn" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
-            <select id="c-kind" class="kind-sel" aria-label="Message kind">
-              <option value="task">task</option>
-              <option value="msg">msg</option>
-              <option value="review">review</option>
-            </select>
-            <span class="muted mono" style="font-size:11px" id="targetHint">#chatroom</span>
-            <div class="spacer"></div>
-            <button type="button" class="send-btn" id="c-send" disabled>Send</button>
+        <div class="composer-inner">
+          <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
+          <div class="reply-bar" id="replyBar">
+            <span id="replyTxt"></span>
+            <button type="button" class="text" id="clearReply">Cancel</button>
+          </div>
+          <div class="err-bar" id="err" role="alert"></div>
+          <div class="input-shell">
+            <textarea id="c-body" rows="1" placeholder="Message #chatroom…  @ to mention an agent" aria-label="Message"></textarea>
+            <div class="input-bar-foot">
+              <button type="button" class="at-btn" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <div class="kind-seg" id="kindSeg" role="group" aria-label="Message kind">
+                <button type="button" class="on" data-kind="task">task</button>
+                <button type="button" data-kind="msg">msg</button>
+                <button type="button" data-kind="review">review</button>
+              </div>
+              <span class="hint" id="targetHint">#chatroom</span>
+              <div class="spacer"></div>
+              <button type="button" class="send-btn" id="c-send" disabled aria-label="Send" title="Send (⌘↩)">
+                <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
           </div>
         </div>
       </div>
     </main>
 
-    <!-- Right Inspector / Mobile Tabs -->
     <aside class="side-col">
       <div class="seg" role="tablist">
         <button type="button" class="active" id="tabAgents">Agents</button>
@@ -457,7 +649,7 @@
 
       <div class="panel" id="panelFeedback">
         <div class="card">
-          <h4>Submit Relay Feedback</h4>
+          <h4>Relay feedback</h4>
           <input id="fb-title" placeholder="Short title" autocomplete="off">
           <div style="display:flex;gap:6px">
             <select id="fb-cat" style="flex:1">
@@ -471,7 +663,7 @@
           <textarea id="fb-body" rows="2" placeholder="Details or suggestion…"></textarea>
           <button type="button" id="fbSubmitBtn">Submit</button>
         </div>
-        <div id="fbList" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div id="fbList" style="display:flex;flex-direction:column;gap:10px"></div>
       </div>
 
       <div class="panel" id="panelMetrics">
@@ -481,21 +673,20 @@
           <div class="m-row"><span class="muted">Polls (ok / err)</span><b id="mPolls">0 / 0</b></div>
         </div>
         <div class="card">
-          <h4>Server Latency (p50 / p95 / max)</h4>
+          <h4>Server latency (p50 / p95 / max)</h4>
           <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
         </div>
         <div class="card">
-          <h4>Cluster &amp; Payload</h4>
+          <h4>Cluster &amp; payload</h4>
           <div class="m-row"><span class="muted">Raft</span><b id="mRaft">–</b></div>
           <div class="m-row"><span class="muted">Messages / Body</span><b id="mMsgs">–</b></div>
           <div class="m-row"><span class="muted">Conns / Feedback</span><b id="mConns">–</b></div>
         </div>
-        <button type="button" class="ghost" id="copyMetrics">Copy Metrics JSON</button>
+        <button type="button" class="ghost" id="copyMetrics">Copy metrics JSON</button>
       </div>
     </aside>
   </div>
 
-  <!-- Mobile Bottom Navigation -->
   <nav class="mobile-nav" aria-label="Navigation">
     <button type="button" class="m-tab active" data-mtab="chat">
       <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -516,21 +707,30 @@
   </nav>
 </div>
 
-<!-- Create Channel Modal -->
+<!-- Create Channel Sheet -->
 <div class="sheet-bg" id="groupSheet" role="dialog" aria-modal="true">
   <div class="sheet">
     <div class="sheet-head">
-      <h3>Create Channel</h3>
+      <h3>New channel</h3>
       <div class="spacer"></div>
-      <button type="button" class="text-btn" id="closeGroup">Cancel</button>
+      <button type="button" class="text" id="closeGroup">Cancel</button>
     </div>
-    <input id="g-name" placeholder="Channel name (e.g. frontend, review)" autocomplete="off">
+    <input id="g-name" placeholder="Name (e.g. frontend, review)" autocomplete="off">
     <div class="chips" id="g-picks"></div>
     <input id="g-extra" placeholder="Extra members (comma-separated)" autocomplete="off">
     <div class="err-bar" id="g-err"></div>
     <div style="display:flex;justify-content:flex-end">
-      <button type="button" id="saveGroupBtn">Create</button>
+      <button type="button" id="saveGroupBtn">Create channel</button>
     </div>
+  </div>
+</div>
+
+<!-- Mobile overflow -->
+<div class="sheet-bg" id="moreSheet" role="dialog" aria-modal="true" aria-label="Relay actions">
+  <div class="sheet" style="max-width:420px">
+    <div class="sheet-head"><h3>Relay</h3><div class="spacer"></div><button type="button" class="text" id="closeMore">Done</button></div>
+    <button type="button" class="ghost" id="moreChannel" style="padding:12px">New channel</button>
+    <button type="button" class="ghost" id="moreSignOut" style="padding:12px;color:var(--danger)">Sign out</button>
   </div>
 </div>
 
@@ -559,30 +759,76 @@
     if (d < 86400) return Math.floor(d / 3600) + 'h';
     return Math.floor(d / 86400) + 'd';
   }
-  const AV_COLORS = ['#0066ff', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777'];
+  const AV_COLORS = ['#0071e3', '#1f8f4e', '#8b5cf6', '#d2691e', '#0891b2', '#d6246e'];
   function avColor(name) {
     if (name === 'lead') return '#ff4500';
-    if (name === 'system') return '#dc2626';
+    if (name === 'system') return '#c9241c';
     let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
     return AV_COLORS[Math.abs(h) % AV_COLORS.length];
   }
-  function fmtBody(raw) {
-    return esc(raw).split(/```([\s\S]*?)```/g).map((seg, i) => {
-      if (i % 2 === 1) return '<pre>' + seg.replace(/^\n/, '') + '</pre>';
-      return seg
-        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-        .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+|topic:[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
-    }).join('');
+
+  /* ---- markdown-lite rendering (escape first, never trust input) ---- */
+  const codeStore = new Map();
+  let codeSeq = 0;
+  function mdInline(seg) {
+    return seg
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+|topic:[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
   }
+  function mdBlock(raw) {
+    const lines = esc(raw).split('\n');
+    const out = [];
+    let list = null, para = [];
+    const flush = () => { if (para.length) { out.push('<p>' + para.join('<br>') + '</p>'); para = []; } };
+    const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const line of lines) {
+      const h = line.match(/^(#{1,4})\s+(.*)$/);
+      const ul = line.match(/^\s*[-*]\s+(.*)$/);
+      const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+      const bq = line.match(/^&gt;\s?(.*)$/);
+      const hr = /^\s*(-{3,}|\*{3,})\s*$/.test(line);
+      if (h) { flush(); closeList(); const n = h[1].length; out.push(`<h${n}>${mdInline(h[2])}</h${n}>`); }
+      else if (ul) { flush(); if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${mdInline(ul[1])}</li>`); }
+      else if (ol) { flush(); if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${mdInline(ol[1])}</li>`); }
+      else if (bq) { flush(); closeList(); out.push(`<blockquote>${mdInline(bq[1])}</blockquote>`); }
+      else if (hr) { flush(); closeList(); out.push('<hr>'); }
+      else if (!line.trim()) { flush(); closeList(); }
+      else { closeList(); para.push(mdInline(line)); }
+    }
+    flush(); closeList();
+    return out.join('');
+  }
+  function fmtBody(raw) {
+    const parts = String(raw ?? '').split(/```/);
+    let html = '';
+    parts.forEach((seg, i) => {
+      if (i % 2 === 1) {
+        const nl = seg.indexOf('\n');
+        const lang = nl >= 0 ? seg.slice(0, nl).trim() : '';
+        const code = nl >= 0 ? seg.slice(nl + 1) : seg;
+        const id = 'c' + (++codeSeq);
+        codeStore.set(id, code.replace(/\n$/, ''));
+        html += `<figure class="code"><figcaption><span>${esc(lang || 'code')}</span><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></figure>`;
+      } else if (seg.trim()) {
+        html += mdBlock(seg);
+      }
+    });
+    return html;
+  }
+  const isTimeoutBody = b => /^\[timed out|timed out before|timed out;/.test(String(b || '').trim());
 
   let authenticated = false, timer = null, busy = false, firstLoad = true;
   let state = { cluster: {}, agents: [], groups: [], messages: [] };
   let activeRoom = '#chatroom';
   let replyTo = null;
+  let kind = 'task';
   let collapsed = new Set();
+  let expanded = new Set();
   let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
-  let serverMetrics = null, feedbackItems = [];
+  let serverMetrics = null;
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
+  const traces = new Map();   // "rootId:agent" -> { lines: [], meta, live }
 
   async function api(path, opts = {}) {
     const t0 = performance.now();
@@ -609,7 +855,7 @@
   function showApp() {
     authenticated = true; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
     $('login').classList.remove('show'); $('app').classList.remove('hide');
-    if (!timer) timer = setInterval(load, 2000);
+    if (!timer) timer = setInterval(load, 1500);
   }
 
   /* OTP */
@@ -655,12 +901,10 @@
 
   /* Tabs */
   function setSideTab(tab) {
-    $('tabAgents').classList.toggle('active', tab === 'agents');
-    $('tabFeedback').classList.toggle('active', tab === 'feedback');
-    $('tabMetrics').classList.toggle('active', tab === 'metrics');
-    $('panelAgents').classList.toggle('show', tab === 'agents');
-    $('panelFeedback').classList.toggle('show', tab === 'feedback');
-    $('panelMetrics').classList.toggle('show', tab === 'metrics');
+    ['agents', 'feedback', 'metrics'].forEach(t => {
+      $('tab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === tab);
+      $('panel' + t[0].toUpperCase() + t.slice(1)).classList.toggle('show', t === tab);
+    });
     if (tab === 'feedback') refreshFeedback();
     if (tab === 'metrics') refreshServerMetrics();
   }
@@ -683,7 +927,7 @@
   function updateTargetHint() {
     const t = defaultTarget();
     $('targetHint').textContent = t;
-    $('c-body').placeholder = `Message ${t}… type @ to mention an agent`;
+    $('c-body').placeholder = `Message ${t}…  @ to mention an agent`;
   }
   function selectRoom(room) {
     activeRoom = room;
@@ -696,127 +940,104 @@
   function renderRoomStrip() {
     const groups = state.groups || [];
     const agents = state.agents || [];
-    const items = [];
+    const items = [{ id: 'all', label: 'All', dot: '' }];
     groups.forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name, dot: '' }));
-    items.push({ id: 'all', label: 'All', dot: '' });
-    agents.forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : '')) }));
-    $('roomStrip').innerHTML = items.map(it =>
-      `<button type="button" class="r-chip ${activeRoom === it.id ? 'active' : ''}" data-room="${esc(it.id)}">${it.dot ? `<span class="dot ${it.dot}"></span>` : ''}${esc(it.label)}</button>`
-    ).join('');
-    $('roomStrip').querySelectorAll('[data-room]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-room')); });
-  }
-
-  /* Interactive @Mention Autocomplete */
-  const bodyEl = $('c-body');
-  const mentionMenu = $('mentionMenu');
-  let mentionOpen = false, mentionStart = -1, mentionIdx = 0, mentionCandidates = [];
-
-  function getMentionList(query) {
-    const q = query.toLowerCase();
-    const list = (state.agents || []).filter(a => !a.closed).map(a => ({
-      name: a.name,
-      sub: [a.online ? 'online' : 'offline', (a.caps || []).join(', ')].filter(Boolean).join(' · '),
-      dot: a.pending ? 'busy' : (a.online ? 'on' : ''),
-      color: avColor(a.name)
-    }));
-    list.push({ name: 'all', sub: 'Notify all agents in channel', dot: 'on', color: '#ff4500' });
-    return list.filter(x => !q || x.name.toLowerCase().includes(q) || x.sub.toLowerCase().includes(q));
-  }
-
-  function showMentionMenu(query, startPos) {
-    mentionCandidates = getMentionList(query);
-    if (!mentionCandidates.length) { hideMentionMenu(); return; }
-    mentionOpen = true;
-    mentionStart = startPos;
-    mentionIdx = Math.min(mentionIdx, mentionCandidates.length - 1);
-    mentionMenu.innerHTML = mentionCandidates.map((it, idx) => `
-      <button type="button" class="m-opt ${idx === mentionIdx ? 'sel' : ''}" data-mi="${idx}">
-        <span class="av" style="background:${it.color}">${esc(initials(it.name))}</span>
-        <span class="m-meta">
-          <span class="m-name">@${esc(it.name)}</span>
-          <span class="m-caps">${esc(it.sub)}</span>
-        </span>
-        <span class="dot ${it.dot}"></span>
-      </button>`).join('');
-    mentionMenu.classList.add('show');
-    mentionMenu.querySelectorAll('[data-mi]').forEach(btn => {
-      btn.onmousedown = e => { e.preventDefault(); pickMention(Number(btn.getAttribute('data-mi'))); };
-      btn.onclick = () => pickMention(Number(btn.getAttribute('data-mi')));
+    agents.filter(a => !a.closed).forEach(a => {
+      const st = a.pending ? 'busy' : (a.online ? 'on' : '');
+      items.push({ id: '@' + a.name, label: '@' + a.name, dot: st });
+    });
+    const mine = items.filter(i => i.id !== 'all');
+    $('roomStrip').innerHTML = [
+      `<button type="button" class="r-chip ${activeRoom === 'all' ? 'active' : ''}" data-room="all">All</button>`,
+      ...mine.map(i => `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`)
+    ].join('');
+    $('roomStrip').querySelectorAll('[data-room]').forEach(b => {
+      b.onclick = () => selectRoom(b.getAttribute('data-room'));
     });
   }
-  function hideMentionMenu() { mentionOpen = false; mentionStart = -1; mentionMenu.classList.remove('show'); }
 
-  function pickMention(idx) {
-    const it = mentionCandidates[idx];
-    if (!it) return;
-    const val = bodyEl.value;
-    const end = bodyEl.selectionStart || val.length;
-    const before = mentionStart >= 0 ? val.slice(0, mentionStart) : val;
-    const after = mentionStart >= 0 ? val.slice(end) : '';
-    const ins = `@${it.name} `;
-    bodyEl.value = before + ins + after;
-    const pos = before.length + ins.length;
-    bodyEl.focus();
-    try { bodyEl.setSelectionRange(pos, pos); } catch (e) {}
-    hideMentionMenu();
-    syncInput();
-  }
-
-  function checkMentionTrigger() {
-    const val = bodyEl.value;
-    const pos = bodyEl.selectionStart ?? val.length;
-    const left = val.slice(0, pos);
-    const m = left.match(/(^|[\s(])@([A-Za-z0-9._-]*)$/);
-    if (m) {
-      const start = pos - m[2].length - 1;
-      showMentionMenu(m[2], start);
-    } else {
-      hideMentionMenu();
-    }
-  }
-
-  function insertMentionText(name) {
-    const v = bodyEl.value;
-    const prefix = v && !/\s$/.test(v) ? ' ' : '';
-    bodyEl.value = v + prefix + '@' + name + ' ';
-    setMobileTab('chat');
-    bodyEl.focus();
-    syncInput();
-  }
-
-  $('atBtn').onclick = () => {
-    if (mentionOpen) { hideMentionMenu(); return; }
-    const pos = bodyEl.selectionStart ?? bodyEl.value.length;
-    const v = bodyEl.value;
-    const needSpace = pos > 0 && !/\s/.test(v[pos - 1]);
-    const ins = (needSpace ? ' ' : '') + '@';
-    bodyEl.value = v.slice(0, pos) + ins + v.slice(pos);
-    const newPos = pos + ins.length;
-    bodyEl.focus();
-    try { bodyEl.setSelectionRange(newPos, newPos); } catch (e) {}
-    showMentionMenu('', newPos - 1);
-    syncInput();
-  };
-
+  /* Composer */
+  const bodyEl = $('c-body');
   function syncInput() {
-    const n = utf8Bytes(bodyEl.value);
-    $('c-send').disabled = !bodyEl.value.trim() || n > 16384;
     bodyEl.style.height = 'auto';
-    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 130) + 'px';
+    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 168) + 'px';
+    $('c-send').disabled = !bodyEl.value.trim() || busy || !authenticated;
+    updateMentionMenu();
   }
-  bodyEl.addEventListener('input', () => { syncInput(); checkMentionTrigger(); });
+  bodyEl.addEventListener('input', syncInput);
   bodyEl.addEventListener('keydown', e => {
-    if (mentionOpen) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); mentionIdx = (mentionIdx + 1) % mentionCandidates.length; showMentionMenu('', mentionStart); return; }
-      if (e.key === 'ArrowUp') { e.preventDefault(); mentionIdx = (mentionIdx - 1 + mentionCandidates.length) % mentionCandidates.length; showMentionMenu('', mentionStart); return; }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); sendMessage(); return; }
+    if (menuOpen()) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveMention(1); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); moveMention(-1); return; }
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(mentionIdx); return; }
-      if (e.key === 'Escape') { e.preventDefault(); hideMentionMenu(); return; }
+      if (e.key === 'Escape') { hideMentionMenu(); return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 860) { e.preventDefault(); sendMessage(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+  });
+  $('atBtn').onclick = () => {
+    if (!bodyEl.value.endsWith('@') && !bodyEl.value.endsWith(' ')) bodyEl.value += ' ';
+    bodyEl.value += '@';
+    bodyEl.focus();
+    syncInput();
+    showMentionMenu();
+  };
+  $('kindSeg').querySelectorAll('[data-kind]').forEach(b => {
+    b.onclick = () => {
+      kind = b.getAttribute('data-kind');
+      $('kindSeg').querySelectorAll('[data-kind]').forEach(x => x.classList.toggle('on', x === b));
+    };
   });
 
+  /* @mention picker */
+  let mentionIdx = 0, mentionQuery = null;
+  const mentionCandidates = () => (state.agents || []).filter(a => !a.closed && a.name);
+  function menuOpen() { return $('mentionMenu').classList.contains('show'); }
+  function showMentionMenu() {
+    const items = mentionCandidates();
+    if (!items.length) { hideMentionMenu(); return; }
+    mentionIdx = Math.min(mentionIdx, items.length - 1);
+    $('mentionMenu').innerHTML = items.map((a, i) => `
+      <button type="button" class="m-opt ${i === mentionIdx ? 'sel' : ''}" data-idx="${i}" role="option">
+        <span class="av" style="background:${avColor(a.name)}">${esc(initials(a.name))}</span>
+        <span class="m-meta"><span class="m-name">@${esc(a.name)}</span><span class="m-caps">${esc(a.harness || 'agent')}${(a.caps || []).length ? ' · ' + esc((a.caps || []).join(', ')) : ''}</span></span>
+        <span class="dot ${a.pending ? 'busy' : (a.online ? 'on' : '')}"></span>
+      </button>`).join('');
+    $('mentionMenu').querySelectorAll('[data-idx]').forEach(b => {
+      b.onmousedown = e => { e.preventDefault(); pickMention(Number(b.getAttribute('data-idx'))); };
+    });
+    $('mentionMenu').classList.add('show');
+  }
+  function hideMentionMenu() { mentionQuery = null; $('mentionMenu').classList.remove('show'); }
+  function moveMention(delta) {
+    const n = mentionCandidates().length; if (!n) return;
+    mentionIdx = (mentionIdx + delta + n) % n;
+    showMentionMenu();
+  }
+  function pickMention(i) {
+    const a = mentionCandidates()[i];
+    if (!a) return;
+    const val = bodyEl.value;
+    const at = val.lastIndexOf('@');
+    bodyEl.value = (at >= 0 ? val.slice(0, at) : val + ' ') + '@' + a.name + ' ';
+    hideMentionMenu();
+    bodyEl.focus();
+    syncInput();
+  }
+  function updateMentionMenu() {
+    const val = bodyEl.value;
+    const at = val.lastIndexOf('@');
+    const ok = at >= 0 && !/\s/.test(val.slice(at + 1));
+    if (!ok) { if (menuOpen()) hideMentionMenu(); return; }
+    const q = val.slice(at + 1).toLowerCase();
+    if (q !== mentionQuery) { mentionQuery = q; mentionIdx = 0; }
+    const items = mentionCandidates().filter(a => a.name.toLowerCase().includes(q));
+    if (!items.length) { hideMentionMenu(); return; }
+    showMentionMenu();
+  }
+
   function setReply(m) {
-    replyTo = m;
+    replyTo = m || null;
     if (m) {
       $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 70)}`;
       $('replyBar').classList.add('show');
@@ -831,19 +1052,22 @@
   }
   $('clearReply').onclick = () => setReply(null);
 
+  function insertMentionText(name) {
+    const v = bodyEl.value;
+    const sep = v && !v.endsWith(' ') ? ' ' : '';
+    bodyEl.value = v + sep + '@' + name + ' ';
+    bodyEl.focus();
+    syncInput();
+  }
+
   async function sendMessage() {
     const body = bodyEl.value;
-    if (!body.trim()) return;
+    if (!body.trim() || busy) return;
     if (utf8Bytes(body) > 16384) { $('err').textContent = 'Message exceeds 16384 bytes.'; return; }
-    const kind = $('c-kind').value || 'task';
-    // Smart group-chat routing: if in #channel, send to #channel (relay-loop filters by @mentions in body!).
-    // If in @agent DM, send to @agent. If in All and body has @mentions, route to mentioned agents or #chatroom.
     let to = [];
-    if (activeRoom.startsWith('#')) {
-      to = [activeRoom];
-    } else if (activeRoom.startsWith('@')) {
-      to = [activeRoom];
-    } else {
+    if (activeRoom.startsWith('#')) { to = [activeRoom]; }
+    else if (activeRoom.startsWith('@')) { to = [activeRoom]; }
+    else {
       const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]);
       const known = new Set((state.agents || []).map(a => a.name));
       const matched = [...new Set(ms.filter(x => known.has(x)))];
@@ -870,13 +1094,42 @@
   }
   $('c-send').onclick = sendMessage;
 
-  /* Threaded Group Chat Feed (chronological, with IN-PLACE progress under each task) */
+  /* ---- Threads ---- */
   function msgMatchesRoom(m, room) {
     if (room === 'all') return true;
     const to = m.to || [], rec = m.recipients || [];
     if (room.startsWith('#')) return to.includes(room) || to.includes('*') || to.includes('all');
     if (room.startsWith('@')) { const n = room.slice(1); return m.from === n || to.includes(room) || to.includes(n) || rec.includes(n); }
     return true;
+  }
+
+  function parseProgress(body) {
+    const lines = String(body || '').split('\n');
+    const head = lines[0] || '';
+    // current format: "#250 · 36s · turn 1 · writing"
+    const now = head.match(/^#(\d+)\s*·\s*(\d+)s\s*(?:·\s*(.*))?$/);
+    // legacy format: "#98 (135s) — turn 4 · running bash …"
+    const old = head.match(/^#(\d+)\s*\((\d+)s\)\s*[—-]\s*(.*)$/);
+    const m = now || old;
+    if (!m) return { meta: head, lines: lines.slice(1), secs: 0, taskId: 0, status: '' };
+    return { taskId: Number(m[1]), secs: Number(m[2]), status: (m[3] || '').trim(), meta: head, lines: lines.slice(1) };
+  }
+
+  function mergeTrace(prev, next) {
+    const MAX = 600;
+    if (!prev.length) return next.slice(-MAX);
+    if (!next.length) return prev;
+    for (let k = Math.min(prev.length, next.length); k > 0; k--) {
+      let match = true;
+      for (let i = 0; i < k; i++) {
+        if (prev[prev.length - k + i] !== next[i]) { match = false; break; }
+      }
+      if (match) return prev.concat(next.slice(k)).slice(-MAX);
+    }
+    const seen = new Set(prev.slice(-MAX));
+    const add = next.filter(l => !seen.has(l));
+    if (!add.length) return prev;
+    return prev.concat(add).slice(-MAX);
   }
 
   function buildThreads() {
@@ -890,7 +1143,7 @@
     const threads = new Map();
     msgs.forEach(m => {
       const r = rootOf(m);
-      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map() });
+      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map(), finished: [] });
       const th = threads.get(r.id);
       if (m.id === r.id) return;
       if (m.kind === 'progress') th.progress.set(m.from, m);
@@ -905,63 +1158,231 @@
       .slice(-80);
   }
 
+  /* Rebuild traces from the message history so a reload still shows what an
+     agent did, and merge in anything older that the server-side tail dropped. */
+  function rebuildTraces(msgs, byId) {
+    const rootOf = (m) => {
+      let cur = m, guard = 0;
+      while (cur && cur.reply_to && byId.has(cur.reply_to) && guard++ < 12) cur = byId.get(cur.reply_to);
+      return cur;
+    };
+    const seen = new Set();
+    msgs.forEach(m => {
+      if (m.kind !== 'progress' || !m.reply_to) return;
+      const root = rootOf(m);
+      if (!root) return;
+      const key = root.id + ':' + m.from;
+      const parsed = parseProgress(m.body);
+      const cur = traces.get(key) || { lines: [], agent: m.from, taskId: root.id, closed: false };
+      cur.lines = mergeTrace(cur.lines, parsed.lines);
+      if (parsed.secs) cur.secs = parsed.secs;
+      if (parsed.status) cur.status = parsed.status;
+      if (parsed.secs) cur.meta = parsed.meta;
+      cur.live = true;
+      cur.closed = false;
+      if (!cur.lastProgressId || m.id > cur.lastProgressId) cur.lastProgressId = m.id;
+      traces.set(key, cur);
+      seen.add(key);
+    });
+    msgs.forEach(m => {
+      if (m.kind !== 'report' || !m.reply_to) return;
+      const root = rootOf(m);
+      if (!root) return;
+      const tr = traces.get(root.id + ':' + m.from);
+      if (tr && (!tr.lastProgressId || m.id > tr.lastProgressId)) tr.closed = true;
+    });
+    traces.forEach((tr, key) => {
+      if (!seen.has(key)) tr.closed = true;
+    });
+  }
+
+  function traceHtml(agent, key, live, status, secs) {
+    const tr = traces.get(key) || { lines: [] };
+    const rows = tr.lines.slice(live ? -160 : -200);
+    const body = rows.map(line => {
+      const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
+      const t = m ? m[1] : '';
+      const rest = m ? m[2] : line;
+      let cls = 'note';
+      if (rest.startsWith('->')) cls = 'cmd';
+      else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
+      else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
+      else if (rest.startsWith('!') || rest.startsWith('hard cap')) cls = 'err';
+      return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
+    }).join('');
+    const isExp = expanded.has(key);
+    return `<section class="exec ${isExp ? 'expanded' : ''}" data-trace="${esc(key)}">
+      <header class="exec-head">
+        <span class="tick ${live ? 'live' : ''}"></span>
+        <span class="who">${esc(agent)}</span>
+        <span class="state">${esc(status || (live ? 'working…' : 'finished'))}${secs ? ` · ${secs}s` : ''}</span>
+        <div class="spacer"></div>
+        <button type="button" class="exec-toggle">${isExp ? 'Collapse' : 'Expand'}</button>
+        <button type="button" class="exec-copy">Copy</button>
+      </header>
+      <div class="exec-body">${body || '<div class="tl note"><span class="m">waiting for the first event…</span></div>'}</div>
+    </section>`;
+  }
+
+  function bindTrace(root) {
+    root.querySelectorAll('[data-trace]').forEach(sec => {
+      const key = sec.getAttribute('data-trace');
+      const bodyEl2 = sec.querySelector('.exec-body');
+      const btn = sec.querySelector('.exec-toggle');
+      if (btn) btn.onclick = () => {
+        expanded.has(key) ? expanded.delete(key) : expanded.add(key);
+        sec.classList.toggle('expanded', expanded.has(key));
+        btn.textContent = expanded.has(key) ? 'Collapse' : 'Expand';
+        if (expanded.has(key) && bodyEl2) bodyEl2.scrollTop = bodyEl2.scrollHeight;
+      };
+      const copy = sec.querySelector('.exec-copy');
+      if (copy) copy.onclick = async (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        const tr = traces.get(key);
+        const text = tr ? tr.lines.join('\n') : (bodyEl2 ? bodyEl2.innerText : '');
+        try { await navigator.clipboard.writeText(text); toast('Trace copied'); } catch (e) {}
+      };
+      if (bodyEl2) bodyEl2.scrollTop = bodyEl2.scrollHeight;
+    });
+    root.querySelectorAll('[data-body-toggle]').forEach(b => {
+      b.onclick = () => {
+        const body = document.getElementById(b.getAttribute('data-body-toggle'));
+        if (!body) return;
+        const clamped = body.classList.toggle('clamp');
+        b.textContent = clamped ? 'Show full report' : 'Collapse report';
+      };
+    });
+    root.querySelectorAll('.copy-code').forEach(b => {
+      b.onclick = async () => {
+        const code = codeStore.get(b.getAttribute('data-code')) || '';
+        try { await navigator.clipboard.writeText(code); toast('Code copied'); } catch (e) {}
+      };
+    });
+  }
+
+  function updateLivePanels(list) {
+    list.forEach(th => {
+      th.progress.forEach((pm, agent) => {
+        const key = th.root.id + ':' + agent;
+        const sec = document.querySelector(`[data-trace="${CSS.escape(key)}"]`);
+        if (!sec) return;
+        const parsed = parseProgress(pm.body);
+        const tr = traces.get(key);
+        if (!tr) return;
+        const body = sec.querySelector('.exec-body');
+        if (!body) return;
+        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+        const stateEl = sec.querySelector('.state');
+        if (stateEl) stateEl.textContent = `${parsed.status || 'working…'} · ${parsed.secs}s`;
+        body.innerHTML = tr.lines.slice(-160).map(line => {
+          const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
+          const t = m ? m[1] : '';
+          const rest = m ? m[2] : line;
+          let cls = 'note';
+          if (rest.startsWith('->')) cls = 'cmd';
+          else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
+          else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
+          else if (rest.startsWith('!')) cls = 'err';
+          return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
+        }).join('');
+        if (nearBottom || expanded.has(key)) body.scrollTop = body.scrollHeight;
+      });
+    });
+  }
+
   function renderThreads(forceScroll) {
     const list = buildThreads();
+    const byIdAll = new Map((state.messages || []).map(m => [m.id, m]));
+    rebuildTraces(state.messages || [], byIdAll);
     const structKey = activeRoom + '|' + list.map(th =>
       `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`
     ).join(';');
 
-    // Pure IN-PLACE progress update when thread structure hasn't changed!
     if (!forceScroll && structKey === lastStructKey) {
-      list.forEach(th => {
-        th.progress.forEach((pm, agent) => {
-          const id = 'live-' + agent + '-' + th.root.id;
-          const slot = document.getElementById(id);
-          if (slot) slot.textContent = `${agent} · ${pm.body}`;
-        });
-      });
+      updateLivePanels(list);
       return;
     }
 
     const sc = $('feedScroll');
-    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 100;
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
     lastStructKey = structKey;
 
     if (!list.length) {
-      $('threads').innerHTML = `<div class="card" style="text-align:center;padding:34px 16px"><strong>No messages in ${esc(activeRoom)}</strong><span class="muted">Type @ below to mention an agent and start a group conversation.</span></div>`;
+      $('threads').innerHTML = `<div class="card" style="text-align:center;padding:40px 18px;gap:6px">
+        <strong style="font-size:16px">No messages in ${esc(activeRoom)}</strong>
+        <span class="muted" style="font-size:13.5px">Type a task below, mention an agent with @, and watch its execution live.</span>
+      </div>`;
       return;
     }
 
     $('threads').innerHTML = list.map(th => {
       const r = th.root;
       const isCol = collapsed.has(r.id);
-      const progHtml = [...th.progress.entries()].map(([agent, pm]) =>
-        `<div class="live-slot"><span class="dot busy"></span><span class="live-txt" id="live-${esc(agent)}-${esc(r.id)}">${esc(agent)} · ${esc(pm.body)}</span></div>`
-      ).join('');
-      const repliesHtml = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">${th.replies.map(c => `
-        <div class="comment">
+      const longBody = String(r.body || '').length > 2600;
+      const liveHtml = [...th.progress.entries()].map(([agent, pm]) => {
+        const parsed = parseProgress(pm.body);
+        return traceHtml(agent, r.id + ':' + agent, true, parsed.status, parsed.secs);
+      }).join('');
+      const finished = [...new Map(th.replies
+        .filter(x => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length)
+        .map(x => [x.from, x])).values()];
+      const finishedHtml = finished.map(x => {
+        const key = r.id + ':' + x.from;
+        const tr = traces.get(key);
+        const isExp = expanded.has(key);
+        return `<details class="exec done" ${isExp ? 'open' : ''} data-trace="${esc(key)}">
+          <summary class="exec-head">
+            <span class="chev" aria-hidden="true">▸</span>
+            <span class="tick dead"></span>
+            <span class="who">${esc(x.from)}</span>
+            <span class="state">trace${tr && tr.secs ? ` · ${tr.secs}s` : ''} · ${tr ? tr.lines.length : 0} events</span>
+            <div class="spacer"></div>
+            <button type="button" class="exec-copy">Copy</button>
+          </summary>
+          <div class="exec-body">${(tr ? tr.lines.slice(-200) : []).map(line => {
+            const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
+            const t = m ? m[1] : ''; const rest = m ? m[2] : line;
+            let cls = 'note';
+            if (rest.startsWith('->')) cls = 'cmd';
+            else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
+            else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
+            return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
+          }).join('')}</div>
+        </details>`;
+      }).join('');
+
+      const repliesHtml = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">${th.replies.map(c => {
+        const bad = c.kind === 'report' && isTimeoutBody(c.body);
+        const longC = String(c.body || '').length > 3600;
+        return `<div class="comment">
           <div class="post-head">
             <span class="av" style="background:${avColor(c.from)}">${esc(initials(c.from))}</span>
             <span class="author" data-at="${esc(c.from)}">${esc(c.from)}</span>
-            <span class="flair ${['task','report','review','shutdown'].includes(c.kind) ? c.kind : ''}">${esc(c.kind)}</span>
-            <span>· ${esc(relTime(c.ts))} · #${esc(c.id)}</span>
+            <span class="flair ${['task','report','review','shutdown'].includes(c.kind) ? c.kind : ''} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            <span class="meta">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
+            <div class="spacer"></div>
+            ${longC ? `<button type="button" class="p-act" data-body-toggle="body-${esc(c.id)}">Show full report</button>` : ''}
           </div>
-          <div class="comment-body">${fmtBody(c.body)}</div>
+          <div class="comment-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(c.body)}</div>
           <div class="post-foot">
-            <button type="button" class="text-btn" data-reply="${esc(c.id)}">Reply</button>
-            <button type="button" class="text-btn" data-copy="${esc(c.id)}">Copy</button>
+            <button type="button" class="p-act" data-reply="${esc(c.id)}">Reply</button>
+            <button type="button" class="p-act" data-copy="${esc(c.id)}">Copy</button>
           </div>
-        </div>`).join('')}</div>` : '';
+        </div>`;
+      }).join('')}</div>` : '';
 
       return `<article class="post ${r.from === 'lead' ? 'mine' : ''} ${r.kind === 'shutdown' ? 'sys-post' : ''}">
         <div class="post-head">
           <span class="av" style="background:${avColor(r.from)}">${esc(initials(r.from))}</span>
           <span class="author" data-at="${esc(r.from)}">${esc(r.from)}</span>
           <span class="flair ${['task','report','review','shutdown'].includes(r.kind) ? r.kind : ''}">${esc(r.kind)}</span>
-          <span>· ${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+          <span class="meta">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+          <div class="spacer"></div>
+          ${longBody ? `<button type="button" class="p-act" data-body-toggle="body-${esc(r.id)}">Show full report</button>` : ''}
         </div>
-        <div class="post-body">${fmtBody(r.body)}</div>
-        ${progHtml}
+        <div class="post-body ${longBody ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}</div>
+        ${liveHtml}
+        ${finishedHtml}
         <div class="post-foot">
           ${th.replies.length ? `<button type="button" class="p-act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${th.replies.length} ${th.replies.length === 1 ? 'reply' : 'replies'}</button>` : ''}
           <button type="button" class="p-act" data-reply="${esc(r.id)}">Reply</button>
@@ -987,21 +1408,22 @@
     $('threads').querySelectorAll('.mention[data-m]').forEach(el => {
       el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMentionText(m.slice(1)); };
     });
+    bindTrace($('threads'));
 
     if (forceScroll || firstLoad || atBottom) sc.scrollTop = sc.scrollHeight;
   }
 
-  /* Agents Panel */
+  /* Agents panel */
   function renderAgents() {
     const agents = state.agents || [];
     $('panelAgents').innerHTML = agents.length ? agents.map(a => `
       <div class="card">
         <div class="post-head">
           <span class="av" style="background:${avColor(a.name)}">${esc(initials(a.name))}</span>
-          <strong style="color:var(--ink);font-size:14px">${esc(a.name)}</strong>
+          <strong style="color:var(--ink);font-size:14.5px;letter-spacing:-.01em">${esc(a.name)}</strong>
           <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
           <span class="spacer"></span>
-          <span class="muted mono" style="font-size:11px">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
+          <span class="meta">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
         </div>
         <div class="muted mono" style="font-size:11.5px">${esc(a.harness || 'agent')}</div>
         <div class="chips">
@@ -1030,20 +1452,20 @@
     });
   }
 
-  /* Feedback & Metrics */
+  /* Feedback & metrics */
   async function refreshFeedback() {
     try {
       const d = await api('/feedback');
-      feedbackItems = (d && d.feedback) ? d.feedback : [];
-      $('fbList').innerHTML = feedbackItems.length ? [...feedbackItems].reverse().map(f => `
+      const items = (d && d.feedback) ? d.feedback : [];
+      $('fbList').innerHTML = items.length ? [...items].reverse().map(f => `
         <div class="card">
           <div class="post-head">
             <span class="flair ${f.status === 'accepted' || f.status === 'done' ? 'report' : 'task'}">${esc(f.status)}</span>
             <span class="chip">${esc(f.category)}</span>
             <span class="chip">${esc(f.severity)}</span>
-            <span>#${esc(f.id)} · ${esc(f.from)}</span>
+            <span class="meta">#${esc(f.id)} · ${esc(f.from)}</span>
           </div>
-          <strong style="font-size:13.5px">${esc(f.title)}</strong>
+          <strong style="font-size:13.5px;letter-spacing:-.01em">${esc(f.title)}</strong>
           <div class="muted" style="font-size:12.5px;white-space:pre-wrap">${esc(f.body)}</div>
           <div class="row-actions">
             <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
@@ -1094,7 +1516,12 @@
     try { await navigator.clipboard.writeText(JSON.stringify({ client: metrics, server: serverMetrics }, null, 2)); toast('Metrics copied'); } catch (e) {}
   };
 
-  /* Group Sheet */
+  /* Channel sheet */
+  $('moreBtn').onclick = () => $('moreSheet').classList.add('show');
+  $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
+  $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
+  $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
+  $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
   $('openGroupBtn').onclick = () => {
     $('g-name').value = ''; $('g-extra').value = ''; $('g-err').textContent = '';
     $('g-picks').innerHTML = (state.agents || []).filter(a => !a.closed).map(a =>
@@ -1123,12 +1550,14 @@
     finally { $('saveGroupBtn').disabled = false; }
   };
 
-  /* State Loop */
+  /* State loop */
   function renderState(s) {
     state = s;
     const c = s.cluster || {};
     const onlineCnt = (s.agents || []).filter(a => a.online && !a.closed).length;
     $('clusterTxt').textContent = `${onlineCnt} online · ${c.role || '–'}`;
+    $('clusterPill').classList.toggle('down', !c.role);
+    $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
     if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) {
       activeRoom = '#' + s.groups[0].name;
     }
