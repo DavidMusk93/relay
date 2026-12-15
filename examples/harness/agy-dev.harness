@@ -1,9 +1,9 @@
 # harness manifest: agy backend agent (relay-loop loads these defaults; CLI flags override)
 name = agy-dev
-harness = agy-backend
+harness = agy / backend-engineer
 runner = agy
 model =
-caps = backend
+caps = backend,python,sqlite,http-api,testing
 groups = chatroom
 topics = chatroom
 reply_to = #chatroom

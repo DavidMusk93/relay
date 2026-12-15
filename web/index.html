@@ -419,6 +419,7 @@
   .agent-harness { font-size: 11.5px; font-family: var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chip { font-size: 11px; color: var(--muted); background: var(--chip); border-radius: 6px; padding: 2px 7px; font-family: var(--mono); }
+  .chip.cap { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .chip.pending { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
   .chip.closed { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
   .agent-actions { display: flex; gap: 6px; }
@@ -520,7 +521,7 @@
     .mobile-nav { display: grid; }
     .room-head { padding: 8px 12px; gap: 6px; }
     .room-title { font-size: 14.5px; }
-    .room-sub { display: none; }
+    .room-sub { font-size: 11px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .feed-wrap { padding: 10px 10px 12px; }
     .composer-wrap { padding: 7px 10px 9px; }
     .nav-item { min-height: 44px; font-size: 15px; }
@@ -1053,7 +1054,8 @@
       $('roomTitle').textContent = activeRoom;
       if (a) {
         const status = a.closed ? 'closed' : (a.online ? 'online' : 'offline');
-        $('roomSub').textContent = [status, a.harness ? 'harness ' + a.harness : '', a.pending ? a.pending + ' pending' : ''].filter(Boolean).join(' · ');
+        const capsStr = (a.caps && a.caps.length) ? 'stack: ' + a.caps.join(', ') : '';
+        $('roomSub').textContent = [status, a.harness || '', capsStr, a.pending ? a.pending + ' pending' : ''].filter(Boolean).join(' · ');
       } else $('roomSub').textContent = 'Direct conversation';
       return;
     }
@@ -1141,7 +1143,7 @@
     $('agents').innerHTML = agents.length ? agents.map(a => {
       const dotCls = a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''));
       const chips = [];
-      (a.caps || []).forEach(x => chips.push(`<span class="chip">${esc(x)}</span>`));
+      (a.caps || []).forEach(x => chips.push(`<span class="chip cap">${esc(x)}</span>`));
       (a.groups || []).forEach(x => chips.push(`<span class="chip">#${esc(x)}</span>`));
       (a.topics || []).forEach(x => chips.push(`<span class="chip">topic:${esc(x)}</span>`));
       if (a.pending) chips.push(`<span class="chip pending">queued ${esc(a.pending)}</span>`);

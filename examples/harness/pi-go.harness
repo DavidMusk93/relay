@@ -1,8 +1,8 @@
 name = pi-go
-harness = pi-opencode-go-frontend
+harness = pi / deepseek-v4.1-flash · frontend
 runner = pi
 model = opencode-go/deepseek-v4.1-flash
-caps = frontend
+caps = frontend,html-css-js,mobile-ui,ux-design
 groups = chatroom
 topics = chatroom
 reply_to = #chatroom

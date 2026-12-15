@@ -1,8 +1,8 @@
 name = pi-od
-harness = pi-open-design-qa
+harness = pi / deepseek-v4.1-flash · design-qa
 runner = pi
 model = open-design/deepseek-v4.1-flash
-caps = design-qa
+caps = design-qa,ui-review,accessibility,e2e-testing
 groups = chatroom
 topics = chatroom
 reply_to = #chatroom
