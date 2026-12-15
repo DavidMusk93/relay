@@ -64,6 +64,19 @@ static int rt_peer_idx(raft_runtime *rt, int id) {
     for (int i = 0; i < rt->cfg.n_nodes; i++) if (rt->cfg.nodes[i].id == id) return i;
     return -1;
 }
+static int parse_node_cn(const char *cn, int *out_id) {
+    if (!cn || strncmp(cn, "node-", 5) != 0) return 0;
+    const char *p = cn + 5;
+    if (*p < '1' || *p > '9') return 0;
+    long v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 1000000) return 0;
+    }
+    *out_id = (int)v;
+    return 1;
+}
 static int tls_read_exact(tls_conn *c, void *buf, size_t n) {
     unsigned char *p = buf;
     while (n > 0) {
@@ -152,7 +165,7 @@ static void *rt_conn_thread(void *arg) {
     tls_conn *conn = tls_accept(rt->srv_ctx, fd, cn, sizeof(cn), 3000);
     if (!conn) { close(fd); return NULL; }
     int from_id = 0;
-    if (sscanf(cn, "node-%d", &from_id) != 1 || rt_peer_idx(rt, from_id) < 0) {
+    if (!parse_node_cn(cn, &from_id) || from_id == rt->cfg.self_id || rt_peer_idx(rt, from_id) < 0) {
         tls_close(conn);
         return NULL;
     }
@@ -314,6 +327,13 @@ raft_runtime *raft_rt_start(const raft_rt_config *cfg) {
     int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons((uint16_t)port);
+    if (c && c > addr) {
+        char host[128]; size_t n = (size_t)(c - addr);
+        if (n < sizeof(host)) {
+            memcpy(host, addr, n); host[n] = 0;
+            if (inet_pton(AF_INET, host, &a.sin_addr) != 1) a.sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+    }
     if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { fprintf(stderr, "[raft-rt] bind :%d failed: %s\n", port, strerror(errno)); close(s); return NULL; }
     if (listen(s, 64) != 0) { close(s); return NULL; }
     rt->listen_fd = s;
@@ -420,6 +440,10 @@ long long raft_rt_commit(raft_runtime *rt) { pthread_mutex_lock(&rt->mu); long l
 long long raft_rt_last_index(raft_runtime *rt) { pthread_mutex_lock(&rt->mu); long long v = raft_last_index(rt->core); pthread_mutex_unlock(&rt->mu); return v; }
 long long raft_rt_last_applied(raft_runtime *rt) { pthread_mutex_lock(&rt->mu); long long v = raft_last_applied(rt->core); pthread_mutex_unlock(&rt->mu); return v; }
 long long raft_rt_snapshot_index(raft_runtime *rt) { pthread_mutex_lock(&rt->mu); long long v = raft_snapshot_index(rt->core); pthread_mutex_unlock(&rt->mu); return v; }
+int raft_rt_has_node(raft_runtime *rt, int node_id) {
+    if (!rt) return 0;
+    return rt_peer_idx(rt, node_id) >= 0;
+}
 const char *raft_rt_leader_http(raft_runtime *rt) {
     pthread_mutex_lock(&rt->mu);
     int lid = raft_leader_id(rt->core);

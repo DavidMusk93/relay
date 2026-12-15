@@ -13,6 +13,9 @@ int main(void) {
     uint64_t last = 0;
     if (!otp_verify(sec, 287082, 59, 1, &last)) { fprintf(stderr, "verify failed\n"); ok = 0; }
     if (otp_verify(sec, 287082, 59, 1, &last)) { fprintf(stderr, "replay accepted\n"); ok = 0; }
+    if (otp_verify("", 0, 59, 1, NULL)) { fprintf(stderr, "empty secret accepted 000000\n"); ok = 0; }
+    if (otp_verify("!!!INVALID!!!", 0, 59, 1, NULL)) { fprintf(stderr, "invalid secret accepted 000000\n"); ok = 0; }
+    if (otp_verify(sec, 1000000u, 59, 1, NULL)) { fprintf(stderr, "out-of-range code accepted\n"); ok = 0; }
     char s[33]; otp_generate_secret(s);
     unsigned char raw[32];
     int n = otp_base32_decode(s, raw, sizeof(raw));

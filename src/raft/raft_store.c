@@ -29,8 +29,8 @@ static int mkparents(const char *path) {
 rstore *rstore_file(const char *dir) {
     rstore *s = xcalloc(1, sizeof(*s));
     s->kind = 0; s->dir = xstrdup(dir);
-    char cmd[1024]; snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", dir);
-    if (system(cmd) != 0) { /* put creates parents */ }
+    mkparents(dir);
+    mkdir(dir, 0755);
     return s;
 }
 rstore *rstore_ostore(const char *url, const char *token, const char *prefix) {

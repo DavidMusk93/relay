@@ -602,7 +602,7 @@ static void handle_snap_req(raft *r, int pi, frame_hdr *h, uint64_t now) {
     if (h->body.off + blen > h->body.len) { reply_snap(r, pi, 0, 0); return; }
     if (h->term < (uint64_t)r->term) { reply_snap(r, pi, 0, last_index(r)); return; }
     if (h->term > (uint64_t)r->term) become_follower(r, (long long)h->term, now, 1);
-    else if (r->role != RAFT_FOLLOWER) { r->role = RAFT_FOLLOWER; r->prevote_running = 0; clear_read(r); reset_peer_inflight(r); }
+    else if (r->role != RAFT_FOLLOWER || r->prevote_running) { r->role = RAFT_FOLLOWER; r->prevote_running = 0; clear_read(r); reset_peer_inflight(r); }
     r->leader_id = (int)h->from;
     r->last_leader_ms = now;
     reset_election_deadline(r, now);

@@ -455,13 +455,21 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
 }
 
 /* ---------------- auth: sessions + TOTP ---------------- */
+static int ct_eq_str(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la != lb) return 0;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < la; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
 static int session_valid_locked(mailbox *m, const char *token) {
     if (!token || !*token) return 0;
     long long now = wall_ms();
+    int valid = 0;
     for (session_t *s = m->sessions; s; s = s->next) {
-        if (!strcmp(s->token, token) && s->expires_ms > now) return 1;
+        if (ct_eq_str(s->token, token) && s->expires_ms > now) valid = 1;
     }
-    return 0;
+    return valid;
 }
 static void sessions_save_locked(mailbox *m) {
     if (!m->cfg.session_file || !*m->cfg.session_file) return;
@@ -474,10 +482,17 @@ static void sessions_save_locked(mailbox *m) {
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", m->cfg.session_file, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0) {
-        ssize_t w = write(fd, b.s, b.len);
-        (void)w;
+        size_t off = 0;
+        int ok = 1;
+        while (off < b.len) {
+            ssize_t w = write(fd, b.s + off, b.len - off);
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; ok = 0; break; }
+            off += (size_t)w;
+        }
+        if (ok && fsync(fd) != 0) ok = 0;
         close(fd);
-        rename(tmp, m->cfg.session_file);
+        if (ok) rename(tmp, m->cfg.session_file);
+        else unlink(tmp);
     }
     sb_free(&b);
 }
@@ -563,7 +578,7 @@ typedef struct {
     char *body;
     size_t body_len;
     char content_type[128];
-    char cookie[512];
+    char cookie[4096];
     char x_principal[128];
     char x_admin[16];
 } hreq;
@@ -657,8 +672,16 @@ static int read_hreq(hconn *c, hreq *r) {
     header_value(hdr.s, "X-Crew-Admin", r->x_admin, sizeof(r->x_admin));
     char clbuf[64] = {0};
     header_value(hdr.s, "Content-Length", clbuf, sizeof(clbuf));
-    size_t clen = clbuf[0] ? (size_t)strtoull(clbuf, NULL, 10) : 0;
-    if (clen > MAX_BODY) { sb_free(&hdr); return -3; }
+    size_t clen = 0;
+    if (clbuf[0]) {
+        for (const char *p = clbuf; *p; p++) {
+            if (!isdigit((unsigned char)*p)) { sb_free(&hdr); return -2; }
+        }
+        errno = 0;
+        unsigned long long parsed = strtoull(clbuf, NULL, 10);
+        if (errno == ERANGE || parsed > MAX_BODY) { sb_free(&hdr); return -3; }
+        clen = (size_t)parsed;
+    }
     r->body = xmalloc(clen + 1);
     size_t have = hdr.len - hdrlen;
     if (have > clen) have = clen;
@@ -701,13 +724,21 @@ static void url_decode(const char *in, char *out, size_t n) {
     out[j] = 0;
 }
 static int cookie_token(const hreq *r, char *out, size_t n) {
-    const char *p = strstr(r->cookie, "crew_sess=");
-    if (!p) return 0;
-    p += 10;
-    size_t j = 0;
-    while (*p && *p != ';' && *p != ' ' && j + 1 < n) out[j++] = *p++;
-    out[j] = 0;
-    return j > 0;
+    const char *p = r->cookie;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!strncmp(p, "crew_sess=", 10)) {
+            p += 10;
+            size_t j = 0;
+            while (*p && *p != ';' && *p != ' ' && *p != '\t' && j + 1 < n) out[j++] = *p++;
+            out[j] = 0;
+            return j > 0;
+        }
+        const char *sc = strchr(p, ';');
+        if (!sc) break;
+        p = sc + 1;
+    }
+    return 0;
 }
 
 /* ---------------- forwarding ---------------- */
@@ -835,6 +866,7 @@ static void handle_send(hctx *x, const jval *b) {
     if (!*body) { send_err(x->c, 400, "body required"); return; }
     if (strlen(body) > MAX_BODY_BYTES) { send_err(x->c, 400, "body too large (max 16384 bytes)"); return; }
     if (!valid_kind(kind)) { send_err(x->c, 400, "invalid kind (1-32 chars of A-Za-z0-9._-)"); return; }
+    if (!x->is_admin && !strcmp(kind, "shutdown")) { send_err(x->c, 403, "shutdown kind requires admin"); return; }
     if (reply_to < 0) { send_err(x->c, 400, "invalid reply_to"); return; }
     strlist to = {0};
     sl_from_jval(&to, j_get(b, "to"));
@@ -864,6 +896,13 @@ static void handle_ack(hctx *x, const char *agent, const jval *ids) {
     if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only ack own queue"); return; }
     if (!valid_name(agent)) { send_err(x->c, 400, "invalid agent name"); return; }
     if (!ids || j_type(ids) != J_ARR || j_len(ids) < 1 || j_len(ids) > 512) { send_err(x->c, 400, "ids must contain 1-512 entries"); return; }
+    for (int i = 0; i < j_len(ids); i++) {
+        const jval *it = j_at(ids, i);
+        if (!it || j_type(it) != J_INT || j_int(it, 0) <= 0) {
+            send_err(x->c, 400, "ids must contain positive integers");
+            return;
+        }
+    }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"ack\",\"agent\":"); sb_json_str(&cmd, agent, strlen(agent));
     sb_puts(&cmd, ",\"ids\":[");
@@ -910,6 +949,7 @@ static void handle_poll(hctx *x, const char *name) {
     long long deadline = now_ms() + wait_ms;
     int closed_empty = 0;
     for (;;) {
+        if (m->stop) break;
         agent_t *a = find_agent(m, name);
         if (a) a->last_seen_ms = now_ms();
         if (a && a->qn > 0) break;
@@ -1065,15 +1105,23 @@ static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
     if (!strcmp(action, "login") && !strcmp(r->method, "POST")) {
         if (!m->otp_configured) { send_err(c, 503, "otp not configured"); return; }
         jval *b = json_parse(r->body ? r->body : "");
+        if (!b || j_type(b) != J_OBJ) { json_free(b); send_err(c, 400, "bad json"); return; }
         const char *code = j_str(j_get(b, "code"), "");
-        char digits[8]; int dn = 0;
-        for (const char *p = code; *p && dn < 6; p++) if (isdigit((unsigned char)*p)) digits[dn++] = *p;
-        digits[dn] = 0;
+        char digits[8]; int dn = 0; int bad_char = 0;
+        for (const char *p = code; *p; p++) {
+            if (isdigit((unsigned char)*p)) {
+                if (dn < 7) digits[dn] = *p;
+                dn++;
+            } else if (*p != ' ' && *p != '-') {
+                bad_char = 1;
+            }
+        }
+        digits[dn < 7 ? dn : 7] = 0;
         pthread_mutex_lock(&m->mu);
         long long now = wall_ms();
         if (now - m->login_window_ms > 60000) { m->login_window_ms = now; m->login_fails = 0; }
         if (m->login_fails >= 8) { pthread_mutex_unlock(&m->mu); json_free(b); send_err(c, 429, "too many attempts"); return; }
-        int okcode = (dn == 6) && (strlen(code) <= 12);
+        int okcode = !bad_char && (dn == 6) && (strlen(code) <= 12);
         uint32_t num = (uint32_t)strtoul(digits, NULL, 10);
         if (okcode) okcode = otp_verify(m->totp_secret, num, time(NULL), 1, &m->otp_last_counter);
         if (!okcode) {
@@ -1102,7 +1150,8 @@ static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
             pthread_mutex_unlock(&m->mu);
         }
         char cookie[256];
-        snprintf(cookie, sizeof(cookie), "crew_sess=; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=0", m->base_path);
+        snprintf(cookie, sizeof(cookie), "crew_sess=; Path=%s/; HttpOnly; SameSite=Lax; Max-Age=0%s",
+                 m->base_path, m->cfg.cookie_secure ? "; Secure" : "");
         send_auth_cookie(m, c, 200, cookie);
         return;
     }
@@ -1120,6 +1169,32 @@ static int path_strip_base(const char *path, const char *base, const char **rest
     if (strncmp(path, base, bl) != 0) return 0;
     if (path[bl] != 0 && path[bl] != '/') return 0;
     *rest = path + bl;
+    return 1;
+}
+
+static int parse_node_cn(const char *cn, int *out_id) {
+    if (!cn || strncmp(cn, "node-", 5) != 0) return 0;
+    const char *p = cn + 5;
+    if (*p < '1' || *p > '9') return 0;
+    long v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 1000000) return 0;
+    }
+    *out_id = (int)v;
+    return 1;
+}
+static int parse_pos_id(const char *start, const char *end, long long *out_id) {
+    if (!start || !end || start >= end) return 0;
+    long long v = 0;
+    for (const char *p = start; p < end; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        if (v > (9223372036854775807LL - (*p - '0')) / 10) return 0;
+        v = v * 10 + (*p - '0');
+    }
+    if (v <= 0) return 0;
+    *out_id = v;
     return 1;
 }
 
@@ -1166,16 +1241,16 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         snprintf(x.principal, sizeof(x.principal), "lead");
         snprintf(x.rest, sizeof(x.rest), "%s", norm);
     } else {
-        /* API listener (mTLS): CN = node-<id> with X-Crew-Principal = forwarded request */
+        /* API listener (mTLS): CN = node-<id> (known peer) with X-Crew-Principal = forwarded request */
         char principal[128] = {0};
         int is_admin = 0, is_node = 0;
-        if (!strncmp(peer_cn, "node-", 5)) {
-            int nid = atoi(peer_cn + 5);
-            if (nid > 0 && nid != m->node_id) is_node = 1;
+        int nid = 0;
+        if (parse_node_cn(peer_cn, &nid) && nid != m->node_id && raft_rt_has_node(m->rt, nid)) {
+            is_node = 1;
         }
         if (is_node && r->x_principal[0]) {
             snprintf(principal, sizeof(principal), "%s", r->x_principal);
-            is_admin = (r->x_admin[0] == '1');
+            is_admin = !strcmp(r->x_admin, "1");
         } else {
             snprintf(principal, sizeof(principal), "%s", peer_cn);
             is_admin = 0;
@@ -1260,7 +1335,8 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         const char *slash = strchr(p, '/');
         if (slash && !strcmp(slash, "/ack")) {
             if (!strcmp(method, "POST")) {
-                long long id = strtoll(p, NULL, 10);
+                long long id = 0;
+                if (!parse_pos_id(p, slash, &id)) { send_err(c, 400, "invalid message id"); return; }
                 jval *b = json_parse(r->body ? r->body : "");
                 if (!b) { send_err(c, 400, "bad json"); return; }
                 const char *agent = j_str(j_get(b, "agent"), "");
@@ -1394,7 +1470,10 @@ int mailbox_start(mailbox *m) {
 }
 void mailbox_stop(mailbox *m) {
     if (!m || !m->started) return;
+    pthread_mutex_lock(&m->mu);
     m->stop = 1;
+    pthread_cond_broadcast(&m->cv);
+    pthread_mutex_unlock(&m->mu);
     if (m->web_fd >= 0) shutdown(m->web_fd, SHUT_RDWR);
     if (m->api_fd >= 0) shutdown(m->api_fd, SHUT_RDWR);
     pthread_join(m->web_tid, NULL);

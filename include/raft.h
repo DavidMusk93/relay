@@ -112,6 +112,7 @@ long long raft_rt_commit(raft_runtime *rt);
 long long raft_rt_last_index(raft_runtime *rt);
 long long raft_rt_last_applied(raft_runtime *rt);
 long long raft_rt_snapshot_index(raft_runtime *rt);
+int raft_rt_has_node(raft_runtime *rt, int node_id);
 const char *raft_rt_leader_http(raft_runtime *rt);
 const char *raft_rt_self_http(raft_runtime *rt);
 

@@ -112,7 +112,10 @@ int otp_random_hex(char *out, size_t bytes) {
 }
 void otp_generate_secret(char out[33]) {
     unsigned char key[20];
-    if (otp_random_bytes(key, sizeof(key)) != 0) { memset(key, 0x42, sizeof(key)); }
+    if (otp_random_bytes(key, sizeof(key)) != 0) {
+        fprintf(stderr, "otp: failed to read /dev/urandom\n");
+        abort();
+    }
     base32_encode(key, sizeof(key), out, 33);
 }
 uint32_t otp_code(const char *secret_b32, uint64_t counter) {
@@ -128,13 +131,13 @@ uint32_t otp_code(const char *secret_b32, uint64_t counter) {
     return bin % 1000000u;
 }
 int otp_verify(const char *secret_b32, uint32_t code, time_t now, int window, uint64_t *last_counter) {
+    if (!secret_b32 || code >= 1000000u || window < 0) return 0;
+    unsigned char key[64];
+    if (otp_base32_decode(secret_b32, key, sizeof(key)) <= 0) return 0;
     uint64_t base = (uint64_t)now / 30;
     for (int d = -window; d <= window; d++) {
         long long c = (long long)base + d;
         if (c < 0) continue;
-        if ((uint32_t)c == code) {
-            /* placeholder to keep compiler happy */
-        }
         if (otp_code(secret_b32, (uint64_t)c) == code) {
             if (last_counter && (uint64_t)c <= *last_counter) return 0; /* replay */
             if (last_counter) *last_counter = (uint64_t)c;

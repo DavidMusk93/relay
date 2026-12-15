@@ -87,6 +87,46 @@ AFTER=$(curl -s -m 3 -b "$JAR" "$WEB/api/state" | python3 -c 'import json,sys; p
 if curl -s -m 4 --cacert "$T/ca/ca.crt" -o /dev/null "https://127.0.0.1:18811/team/v1/state" 2>/dev/null; then
   echo "FAIL: mTLS API accepted connection without client cert"; exit 1
 fi
+# reserved agent CNs must be rejected by crew-ctl issue-agent
+for bad_cn in node-1 node-2-evil mailbox; do
+  if "$B/crew-ctl" issue-agent --dir "$T/ca" --name "$bad_cn" >/dev/null 2>&1; then
+    echo "FAIL: crew-ctl issue-agent accepted reserved name $bad_cn"; exit 1
+  fi
+done
+# mint forged node-prefix and unknown-node certs directly from test CA to verify server rejects spoofing
+for spoof in node-2-evil node-99; do
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$spoof" \
+    -keyout "$T/ca/$spoof.key" -out "$T/ca/$spoof.csr" >/dev/null 2>&1
+  openssl x509 -req -in "$T/ca/$spoof.csr" -CA "$T/ca/ca.crt" -CAkey "$T/ca/ca.key" -CAcreateserial \
+    -out "$T/ca/$spoof.crt" -days 1 -sha256 >/dev/null 2>&1
+done
+LEADER_API="https://127.0.0.1:$((18810 + LEADER))/team"
+for spoof in node-2-evil node-99; do
+  rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/$spoof.crt" --key "$T/ca/$spoof.key" \
+    -H 'X-Crew-Principal: lead' -H 'X-Crew-Admin: 1' -X POST -d '{}' "$LEADER_API/v1/agents/alice/close")
+  [ "$rc" = "403" ] || { echo "FAIL: spoofed node CN $spoof expected 403 on close got $rc"; exit 1; }
+done
+# non-admin agent cannot send kind=shutdown
+rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d '{"from":"alice","to":["@carol"],"kind":"shutdown","body":"spoof"}' "$LEADER_API/v1/messages")
+[ "$rc" = "403" ] || { echo "FAIL: non-admin shutdown kind expected 403 got $rc"; exit 1; }
+# invalid ack IDs must return 400
+rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d '{"ids":[0]}' "$LEADER_API/v1/agents/alice/ack")
+[ "$rc" = "400" ] || { echo "FAIL: zero ack id expected 400 got $rc"; exit 1; }
+rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d '{"agent":"alice"}' "$LEADER_API/v1/messages/abc/ack")
+[ "$rc" = "400" ] || { echo "FAIL: non-numeric message ack id expected 400 got $rc"; exit 1; }
+# malformed JSON on login returns 400; 7-digit code returns 401
+rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{bad' "$WEB/api/auth/login")
+[ "$rc" = "400" ] || { echo "FAIL: malformed JSON login expected 400 got $rc"; exit 1; }
+rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"1234567"}' "$WEB/api/auth/login")
+[ "$rc" = "401" ] || { echo "FAIL: 7-digit OTP expected 401 got $rc"; exit 1; }
+# logout invalidates session cookie
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$WEB/api/auth/logout")
+[ "$rc" = "200" ] || { echo "FAIL: logout expected 200 got $rc"; exit 1; }
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' "$WEB/api/state")
+[ "$rc" = "401" ] || { echo "FAIL: logged-out session expected 401 got $rc"; exit 1; }
 # snapshot compaction happened (messages > snapshot_entries 4)
 SNAP=$(echo "$STATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cluster"]["snapshot"])')
 echo "snapshot_index=$SNAP"
@@ -94,4 +134,4 @@ echo "snapshot_index=$SNAP"
 for i in 1 2 3 4 5 6 7 8; do curl -s -m 3 -o /dev/null -X POST -d '{"code":"000000"}' "$WEB/api/auth/login"; done
 rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"000000"}' "$WEB/api/auth/login")
 [ "$rc" = "429" ] || { echo "FAIL: login rate limit expected 429 got $rc"; exit 1; }
-echo "OK: OTP login/401/429/close(410, idempotent)/mTLS identity/forwarding/validation/headers passed"
+echo "OK: OTP login/401/429/logout/close(410, idempotent)/mTLS identity/CN-spoof/shutdown-acl/forwarding/validation/headers passed"

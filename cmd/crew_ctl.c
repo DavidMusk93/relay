@@ -84,6 +84,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "issue-node") || !strcmp(cmd, "issue-mailbox") || !strcmp(cmd, "issue-agent")) {
         if (!dir || !name || !valid_name(name)) usage();
+        if (!strcmp(cmd, "issue-agent") && (!strcmp(name, "mailbox") || !strncmp(name, "node-", 5))) {
+            fprintf(stderr, "reserved agent name: %s (cannot be 'mailbox' or start with 'node-')\n", name);
+            return 2;
+        }
         char cn[128];
         if (!strcmp(cmd, "issue-node")) snprintf(cn, sizeof(cn), "%s", name);
         else if (!strcmp(cmd, "issue-mailbox")) snprintf(cn, sizeof(cn), "mailbox");
