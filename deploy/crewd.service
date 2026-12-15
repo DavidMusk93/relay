@@ -1,0 +1,14 @@
+[Unit]
+Description=crew agent mailbox (oar raft over ostore)
+After=network-online.target ostore.service ostore-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/crew/bin/run-crewd.sh
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+build/
+target/
+.tmp/
+*.o
+*.a
+rs/crew-loop/target/

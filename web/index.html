@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crew — agent mailbox</title>
+<style>
+  :root {
+    --bg: #f5f5f7; --card: #ffffff; --ink: #1d1d1f; --muted: #6e6e73;
+    --line: rgba(0,0,0,.08); --accent: #0071e3; --ok: #1a7f37; --warn: #b45309;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; backdrop-filter: saturate(180%) blur(16px);
+    background: rgba(245,245,247,.82); border-bottom: 1px solid var(--line); }
+  .bar { max-width: 1180px; margin: 0 auto; padding: 14px 20px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .brand { font-weight: 650; font-size: 17px; letter-spacing: -.01em; }
+  .brand small { color: var(--muted); font-weight: 400; margin-left: 6px; font-size: 12px; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #fff; border: 1px solid var(--line); color: var(--muted); }
+  .pill b { color: var(--ink); font-weight: 600; }
+  .pill.leader { color: var(--ok); border-color: rgba(26,127,55,.25); background: rgba(26,127,55,.07); }
+  .spacer { flex: 1; }
+  input, textarea, select, button { font: inherit; color: var(--ink); }
+  input, textarea, select { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; outline: none; }
+  input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,113,227,.12); }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; font-weight: 550; }
+  button.ghost { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: 300px 1fr; gap: 18px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
+  .card h2 { margin: 0; padding: 13px 16px; font-size: 13px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); letter-spacing: .02em; text-transform: uppercase; }
+  .card .body { padding: 12px 16px; }
+  .agents { display: flex; flex-direction: column; gap: 10px; }
+  .agent { display: flex; flex-direction: column; gap: 4px; }
+  .name { font-weight: 600; }
+  .tag { font-size: 11px; color: var(--muted); background: #f2f2f4; border-radius: 6px; padding: 1px 6px; margin: 0 4px 2px 0; display: inline-block; }
+  .tag.pending { background: rgba(180,83,9,.1); color: var(--warn); }
+  .group { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+  .group .gname { font-weight: 600; font-family: var(--mono); font-size: 13px; }
+  .muted { color: var(--muted); }
+  #feed { display: flex; flex-direction: column; max-height: 62vh; overflow: auto; }
+  .msg { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .msg:last-child { border-bottom: 0; }
+  .msg .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .msg .who { font-weight: 600; color: var(--ink); }
+  .msg .kind { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #f2f2f4; }
+  .msg .kind.task { background: rgba(0,113,227,.1); color: var(--accent); }
+  .msg .kind.report { background: rgba(26,127,55,.1); color: var(--ok); }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 5px; }
+  .msg .to { font-family: var(--mono); }
+  .compose { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+  .compose .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .compose input { flex: 1; min-width: 120px; }
+  .compose textarea { resize: vertical; min-height: 64px; }
+  #err { color: #c0392b; font-size: 12px; padding: 0 16px 8px; }
+  a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">crew <small>agent mailbox</small></div>
+    <span class="pill" id="st-node">node <b>–</b></span>
+    <span class="pill" id="st-role">role <b>–</b></span>
+    <span class="pill" id="st-leader">leader <b>–</b></span>
+    <span class="pill" id="st-term">term <b>–</b></span>
+    <span class="pill" id="st-commit">commit <b>–</b></span>
+    <div class="spacer"></div>
+    <input id="token" type="password" placeholder="token" style="width:150px" autocomplete="off">
+    <button class="ghost" id="save-token">set token</button>
+  </div>
+</header>
+<main>
+  <div style="display:flex;flex-direction:column;gap:16px">
+    <section class="card">
+      <h2>Agents</h2>
+      <div class="body agents" id="agents"><span class="muted">–</span></div>
+    </section>
+    <section class="card">
+      <h2>Groups</h2>
+      <div class="body" id="groups"><span class="muted">–</span></div>
+    </section>
+  </div>
+  <section class="card" style="display:flex;flex-direction:column;min-height:60vh">
+    <h2>Messages</h2>
+    <div id="feed"><div class="body muted">–</div></div>
+    <div id="err"></div>
+    <div class="compose">
+      <div class="row">
+        <input id="c-from" placeholder="from" value="lead">
+        <input id="c-to" placeholder="to (e.g. #group or @agent)" value="#chatroom">
+        <input id="c-kind" placeholder="kind" value="task" style="max-width:110px">
+        <button id="c-send">Send</button>
+      </div>
+      <textarea id="c-body" placeholder="Message…"></textarea>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
+  const qs = new URLSearchParams(location.search);
+  let token = qs.get('token') || localStorage.getItem('crew_token') || '';
+  if (qs.get('token')) localStorage.setItem('crew_token', token);
+  const $ = id => document.getElementById(id);
+  $('token').value = token;
+  $('save-token').onclick = () => { token = $('token').value.trim(); localStorage.setItem('crew_token', token); load(); };
+
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const api = async (path, opts = {}) => {
+    const r = await fetch(base + path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'Authorization': 'Bearer ' + token } : {}), ...(opts.headers || {}) }
+    });
+    if (!r.ok) throw new Error(path + ' → HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
+    return r.json();
+  };
+
+  function renderState(s) {
+    const c = s.cluster || {};
+    $('st-node').innerHTML = 'node <b>' + esc(c.node) + '</b>';
+    $('st-role').innerHTML = 'role <b>' + esc(c.role) + '</b>';
+    $('st-leader').innerHTML = 'leader <b>' + esc(c.leader) + '</b>';
+    $('st-term').innerHTML = 'term <b>' + esc(c.term) + '</b>';
+    $('st-commit').innerHTML = 'commit <b>' + esc(c.commit) + '</b>';
+    $('st-role').classList.toggle('leader', c.role === 'leader');
+    $('agents').innerHTML = (s.agents || []).map(a => `
+      <div class="agent">
+        <div><span class="name">${esc(a.name)}</span>${a.pending ? ` <span class="tag pending">pending ${a.pending}</span>` : ''}</div>
+        <div>${(a.caps || []).map(x => `<span class="tag">${esc(x)}</span>`).join('')}
+             ${(a.groups || []).map(x => `<span class="tag">#${esc(x)}</span>`).join('')}
+             ${(a.topics || []).map(x => `<span class="tag">topic:${esc(x)}</span>`).join('')}</div>
+      </div>`).join('') || '<span class="muted">no agents yet</span>';
+    $('groups').innerHTML = (s.groups || []).map(g => `
+      <div class="group"><span class="gname">#${esc(g.name)}</span>
+        <span class="muted">${(g.members || []).map(esc).join(', ') || 'no members'}</span></div>`).join('') || '<span class="muted">no groups yet</span>';
+    const msgs = (s.messages || []).slice(-150);
+    $('feed').innerHTML = msgs.map(m => `
+      <div class="msg">
+        <div class="meta">
+          <span class="who">${esc(m.from)}</span>
+          <span class="kind ${esc(m.kind)}">${esc(m.kind)}</span>
+          <span class="to">${(m.to || []).map(esc).join(' ')}</span>
+          ${m.reply_to ? `<span>↩ #${esc(m.reply_to)}</span>` : ''}
+          <span>#${esc(m.id)}</span>
+          <span>${m.ts ? new Date(m.ts).toLocaleTimeString() : ''}</span>
+        </div>
+        <div class="body">${esc(m.body)}</div>
+      </div>`).join('') || '<div class="body muted">no messages yet</div>';
+  }
+
+  let busy = false;
+  async function load() {
+    if (busy) return;
+    busy = true;
+    try {
+      const s = await api('/v1/state');
+      renderState(s);
+      $('err').textContent = '';
+    } catch (e) {
+      $('err').textContent = String(e.message || e);
+    } finally { busy = false; }
+  }
+  $('c-send').onclick = async () => {
+    const from = $('c-from').value.trim(), to = $('c-to').value.trim(), kind = $('c-kind').value.trim() || 'msg', body = $('c-body').value;
+    if (!from || !to || !body.trim()) return;
+    $('c-send').disabled = true;
+    try {
+      await api('/v1/messages', { method: 'POST', body: JSON.stringify({ from, to: to.split(/[\s,]+/).filter(Boolean), kind, body }) });
+      $('c-body').value = '';
+      await load();
+    } catch (e) { $('err').textContent = String(e.message || e); }
+    finally { $('c-send').disabled = false; }
+  };
+  load();
+  setInterval(load, 2000);
+})();
+</script>
+</body>
+</html>
