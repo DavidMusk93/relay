@@ -237,7 +237,41 @@ fn retry_ack(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
     false
 }
 
-struct RunResult { output: String, succeeded: bool }
+struct RunResult {
+    output: String,
+    succeeded: bool,
+    timed_out: bool,
+    spawn_error: Option<String>,
+    stderr_tail: String,
+}
+
+fn runner_binary(cfg: &Config) -> &str {
+    if cfg.runner == "agy" { "agy" } else { "pi" }
+}
+
+fn runner_in_path(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 { return p.is_file(); }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if dir.join(bin).is_file() { return true; }
+        }
+    }
+    false
+}
+
+fn format_turn_reply(name: &str, result: &RunResult) -> String {
+    if !result.output.trim().is_empty() {
+        return truncate_reply(result.output.trim(), 12000);
+    }
+    if result.timed_out {
+        return format!("(agent {} timed out before producing output)", name);
+    }
+    if !result.stderr_tail.trim().is_empty() {
+        return truncate_reply(&format!("(agent {} failed: {})", name, result.stderr_tail.trim()), 2000);
+    }
+    format!("(agent {} produced no output; succeeded={})", name, result.succeeded)
+}
 
 fn full_preamble(cfg: &Config) -> String {
     let p = cfg.preamble.trim();
@@ -298,7 +332,13 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         Ok(c) => c,
         Err(e) => {
             log.log(&format!("cli spawn failed ({}): {}", cfg.runner, e));
-            return RunResult { output: String::new(), succeeded: false };
+            return RunResult {
+                output: String::new(),
+                succeeded: false,
+                timed_out: false,
+                spawn_error: Some(e.to_string()),
+                stderr_tail: String::new(),
+            };
         }
     };
     let mut out_pipe = child.stdout.take().unwrap();
@@ -342,11 +382,12 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
     let err = err_thread.join().unwrap_or_default();
     let output = String::from_utf8_lossy(&out).trim().to_string();
     let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
+    let stderr_tail: String = String::from_utf8_lossy(&err)
+        .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     if !succeeded {
-        let tail: String = String::from_utf8_lossy(&err).lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, tail));
+        log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
-    RunResult { output, succeeded }
+    RunResult { output, succeeded, timed_out, spawn_error: None, stderr_tail }
 }
 
 fn main() {
@@ -354,6 +395,11 @@ fn main() {
     let mut log = Logger::new(&cfg.log_file);
     let _ = fs::create_dir_all(&cfg.workdir);
     let _ = fs::create_dir_all(&cfg.session_dir);
+    let bin = runner_binary(&cfg);
+    if !runner_in_path(bin) {
+        log.log(&format!("preflight failed: runner '{}' not found in PATH; refusing to register", bin));
+        std::process::exit(1);
+    }
     log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={}",
                      cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to));
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
@@ -409,10 +455,13 @@ fn main() {
         );
         let t0 = Instant::now();
         let result = run_cli(&cfg, &prompt, &mut log);
+        if let Some(err) = result.spawn_error.as_ref() {
+            log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", id, err));
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        }
         log.log(&format!("turn {} done in {}s succeeded={} out_bytes={}", turns + 1, t0.elapsed().as_secs(), result.succeeded, result.output.len()));
-        let reply = if result.output.trim().is_empty() {
-            format!("(agent {} produced no output; succeeded={})", cfg.name, result.succeeded)
-        } else { truncate_reply(result.output.trim(), 12000) };
+        let reply = format_turn_reply(&cfg.name, &result);
         match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", id, &mut log) {
             Some(rid) => { log.log(&format!("posted report #{} replying to #{}", rid, id)); retry_ack(c, &cfg.name, id, &mut log); turns += 1; last_activity = Instant::now(); }
             None => { log.log("could not post report; leaving message unacked"); thread::sleep(Duration::from_secs(2)); }
@@ -463,5 +512,21 @@ mod tests {
         assert_eq!(cfg.runner, "agy");
         assert_eq!(cfg.max_turns, 12);
         assert_eq!(cfg.trigger_kinds_vec(), vec!["task", "review"]);
+    }
+
+    #[test]
+    fn format_turn_reply_surfaces_timeout_and_stderr() {
+        let r_to = RunResult { output: String::new(), succeeded: false, timed_out: true, spawn_error: None, stderr_tail: String::new() };
+        assert!(format_turn_reply("pi-od", &r_to).contains("timed out"));
+        let r_err = RunResult { output: String::new(), succeeded: false, timed_out: false, spawn_error: None, stderr_tail: "auth failed".into() };
+        assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
+        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new() };
+        assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+    }
+
+    #[test]
+    fn runner_in_path_checks_existing_binary() {
+        assert!(runner_in_path("sh"));
+        assert!(!runner_in_path("definitely-nonexistent-runner-xyz"));
     }
 }
