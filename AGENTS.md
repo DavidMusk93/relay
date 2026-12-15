@@ -26,6 +26,7 @@ make docs-format   # canonically format tables and declared boxes
 
 ```bash
 make test          # DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP integration
+make test-agent    # relay-loop unit tests + end-to-end execution-trace/silence-budget proof
 make verify-filc   # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
 make release       # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
 make docs-check    # Markdown layout gate

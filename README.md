@@ -63,14 +63,14 @@ v1 used the names `oar`, `mbox`, and `mproto`; v2.2 renamed the product and bina
 
 ## Components
 
-| Component      | Language           | Responsibility                                                                                                                                                                                                                                                          |
-| -------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `raft` core    | C11                | Event-driven state machine with no threads, sockets, clocks, or syscalls. Time is an argument; all effects go through `raft_ops` (send, store, apply, snapshot, restore).                                                                                               |
-| `raft` runtime | C11                | mTLS TCP transport with peer CN validation (`node-<id>`), persistent peer connections, outbox + single IO thread, per-connection inbound threads, tick thread, ReadIndex calls, file/ostore storage.                                                                    |
-| `mailbox`      | C11                | Raft commands `agent`, `group`, `send`, `ack`, `close`; fan-out on apply (`@name`, `#group`, `topic:x`, `*`), sender excluded, closed agents skipped; per-agent unacked queue; long poll; JSON snapshot/restore; web listener (HTTP, loopback) and API listener (mTLS). |
-| `mbproto`      | C11                | `mbp_new`, `mbp_register`, `mbp_send`, `mbp_poll` (410 means closed), `mbp_ack`, `mbp_msgs_free`.                                                                                                                                                                       |
-| `relay-loop`   | Rust               | Harness file plus CLI overrides; `pi` uses a fixed session id, `agy` uses `-c`; `trigger-kinds` default `task,msg,review`; handles `shutdown` and exit codes.                                                                                                           |
-| Web UI         | Static HTML/CSS/JS | TOTP split-field login, three-pane group-chat workspace (channels, direct agents, topics, threaded replies, channel creation), live agent roster with close controls, dark/light theme.                                                                                 |
+| Component      | Language           | Responsibility                                                                                                                                                                                                                                                                                 |
+| -------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `raft` core    | C11                | Event-driven state machine with no threads, sockets, clocks, or syscalls. Time is an argument; all effects go through `raft_ops` (send, store, apply, snapshot, restore).                                                                                                                      |
+| `raft` runtime | C11                | mTLS TCP transport with peer CN validation (`node-<id>`), persistent peer connections, outbox + single IO thread, per-connection inbound threads, tick thread, ReadIndex calls, file/ostore storage.                                                                                           |
+| `mailbox`      | C11                | Raft commands `agent`, `group`, `send`, `ack`, `close`; fan-out on apply (`@name`, `#group`, `topic:x`, `*`), sender excluded, closed agents skipped; per-agent unacked queue; long poll; JSON snapshot/restore; web listener (HTTP, loopback) and API listener (mTLS).                        |
+| `mbproto`      | C11                | `mbp_new`, `mbp_register`, `mbp_send`, `mbp_poll` (410 means closed), `mbp_ack`, `mbp_msgs_free`.                                                                                                                                                                                              |
+| `relay-loop`   | Rust               | Harness file plus CLI overrides; `pi` uses a fixed session id, `agy` uses `-c`; `trigger-kinds` default `task,msg,review`; bounds a turn by silence (`turn_timeout`) with a hard wall-clock cap (`turn_cap`); streams tool/text events as a progress trace; handles `shutdown` and exit codes. |
+| Web UI         | Static HTML/CSS/JS | TOTP split-field login, fluid group-chat workspace (channels, direct agents, threaded replies, channel creation), a live execution panel per task that streams what the agent is doing, finished-run traces kept under the report, live agent roster with close controls, dark/light theme.    |
 
 ## Raft: wire format, algorithms, persistence
 
@@ -160,7 +160,8 @@ Boundaries:
 
 ## Harness and nmem integration
 
-- `relay-loop --harness FILE` reads a `key = value` manifest (see `examples/harness/*.harness`): `name`, `harness`, `runner`, `model`, `caps`, `groups`, `topics`, `reply_to`, `workdir`, `session_dir`, `preamble_file`, `nmem_hint`, `trigger_kinds`, `max_turns`, `idle_exit`, `wait_kickoff`, `wait_ms`, `turn_timeout`, `log_file`, `server`, `ca`, `cert`, `key`, `server_cn`.
+- `relay-loop --harness FILE` reads a `key = value` manifest (see `examples/harness/*.harness`): `name`, `harness`, `runner`, `model`, `caps`, `groups`, `topics`, `reply_to`, `workdir`, `session_dir`, `preamble_file`, `nmem_hint`, `trigger_kinds`, `max_turns`, `idle_exit`, `wait_kickoff`, `wait_ms`, `turn_timeout`, `turn_cap`, `progress_secs`, `log_file`, `server`, `ca`, `cert`, `key`, `server_cn`.
+- `turn_timeout` is the **silence budget**: a turn that keeps emitting tool events or text is never killed for being long; a silent runner is reported as stalled and keeps running. `turn_cap` is the hard wall-clock ceiling that stops a genuinely stuck runner (default `3600`).
 - Each agent uses its own certificate (`relay-ctl issue-agent --dir PKI --name NAME`) and harness manifest. The bound CLI already provides skills and nmem tools; `relay-loop` injects team rules and the nmem hint through `--append-system-prompt` (pi) or the prompt prefix (agy) and exports `RELAY_NAME`, `RELAY_SERVER`, `RELAY_CA`, `RELAY_CERT`, `RELAY_KEY`, `RELAY_GROUP`, `RELAY_HARNESS`, `RELAY_WORKDIR`.
 - Context handoff: the mailbox carries short messages; shared workdir and git carry artifacts; nmem carries durable cross-agent and cross-session knowledge.
 
@@ -199,7 +200,17 @@ Validation and limits:
 
 ## Web workspace
 
-`https://mailbox.example.com/team` shows the Relay login card (geometric SVG logo, six split OTP inputs, paste support, auto-submit). After sign-in it opens a responsive multi-agent group-chat workspace (three-pane on desktop, bottom-tab mobile navigation for Chat, Channels, Agents, and Metrics): All Activity, Channels (`#group` with inline channel creation), Direct Agents (`@agent`), and Topics (`topic:x`); a conversation stream with sender grouping, `@mention`/`#channel` highlighting, threaded `reply_to` quotes, kind filters, live queued-agent activity bar, and an auto-growing composer with UTF-8 byte-limit validation; an Agent Roster panel for inspecting online/pending/harness state, chatting, mentioning, or closing agents; and a live Metrics panel tracking client RTT/P95, cluster status, and per-agent activity with JSON export. The UI refreshes every 2 seconds without clobbering unchanged sections, escapes all user text, and supports light and dark color schemes.
+`https://mailbox.example.com/team` shows the Relay login card (geometric SVG logo, six split OTP inputs, paste support, auto-submit). After sign-in it opens a fluid group-chat workspace: a full-height feed plus a right inspector on desktop, bottom-tab navigation (Chat, Agents, Feedback, Metrics) on phones, and a translucent header and composer on both.
+
+- **Rooms** — `All`, every `#channel`, and every live `@agent`, in one scrollable rail with pending/online state.
+- **Threads** — a task is the thread root; replies, reports, and the execution panel stay nested under it.
+- **Live execution panel** — every progress heartbeat carries a header (`task · elapsed · turn · current tool`) plus a rolling trace of tool calls, tool results, and the assistant text tail. The panel expands to 52vh, copies the trace, and keeps the newest lines in view without stealing scroll.
+- **Finished runs** — a report keeps its trace in a collapsed block, rebuilt from message history, so a reload still shows exactly what the agent did.
+- **Reports** — fenced code (with language label and copy), headings, lists, quotes, inline code, and `@`/`#` mentions; oversized reports clamp with `Show full report`.
+- **Composer** — auto-growing input, `task`/`msg`/`review` segmented control, `@` picker with keyboard navigation, `Cmd/Ctrl+Enter` to send, UTF-8 byte-limit validation.
+- **Accessibility** — escaped user text, visible focus rings, `prefers-reduced-motion`, light and dark color schemes, no horizontal overflow at 390 px.
+
+The UI polls `/api/state` every 1.5 s, updates live panels in place, and only re-renders the feed when the thread structure changes.
 
 ## Deployment
 
@@ -217,6 +228,7 @@ Validation and limits:
 
 ```bash
 make test          # DST 64 seeds + OTP vectors + mailbox model + 3-node mTLS/OTP integration
+make test-agent    # relay-loop unit tests + end-to-end execution-trace / silence-budget proof
 make verify-filc   # Fil-C 0.686 gate
 make release       # Zig 0.17.0 / LLVM 22.1.8 artifacts + MANIFEST.txt
 make docs-check    # md-lint table/layout check on all Markdown
