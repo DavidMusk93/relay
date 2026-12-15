@@ -82,6 +82,34 @@ int main(int argc, char **argv) {
     mbp_msgs_free(pa.msgs, pa.n);
     { long long a[1] = { id3 }; mbp_ack(bob, "bob", a, 1); }
 
+    /* input validation and method handling (raw HTTPS + mTLS) */
+    {
+        httpc_opts o = { .ca_file = cert_path("ca", "crt"), .cert_file = cert_path("alice", "crt"), .key_file = cert_path("alice", "key"), .server_cn = "mailbox", .timeout_ms = 4000 };
+        char url[512]; snprintf(url, sizeof(url), "%s%%s", urls[leader]);
+        int status = 0; char *body = NULL; size_t bl = 0;
+        char u[1024];
+        snprintf(u, sizeof(u), url, "/v1/agents");
+        /* GET /v1/agents is valid; POST with malformed JSON is 400 */
+        CHECK(httpc_request(&o, "POST", u, "application/json", "{bad", 4, NULL, &status, &body, &bl) == 0 && status == 400, "malformed JSON expected 400 got %d", status);
+        free(body); body = NULL;
+        CHECK(httpc_request(&o, "POST", u, "application/json", "{\"name\":\"bad name!\"}", 22, NULL, &status, &body, &bl) == 0 && status == 400, "invalid name expected 400 got %d", status);
+        free(body); body = NULL;
+        snprintf(u, sizeof(u), url, "/v1/messages");
+        CHECK(httpc_request(&o, "GET", u, NULL, NULL, 0, NULL, &status, &body, &bl) == 0 && status == 405, "GET /v1/messages expected 405 got %d", status);
+        free(body); body = NULL;
+        snprintf(u, sizeof(u), url, "/v1/nope");
+        CHECK(httpc_request(&o, "GET", u, NULL, NULL, 0, NULL, &status, &body, &bl) == 0 && status == 404, "unknown route expected 404 got %d", status);
+        free(body); body = NULL;
+    }
+    /* client-side limits: oversized body, bad target, bad kind, empty ack */
+    {
+        char *big = xmalloc(17000); memset(big, 'x', 16999); big[16999] = 0;
+        CHECK(mbp_send(alice, "alice", "@bob", big, "msg", 0) < 0 && strstr(mbp_last_error(alice), "400") != NULL, "oversized body must be rejected 400 (%s)", mbp_last_error(alice));
+        free(big);
+        CHECK(mbp_send(alice, "alice", "not a target!", "hi", "msg", 0) < 0, "invalid target must be rejected");
+        CHECK(mbp_send(alice, "alice", "@bob", "hi", "Bad Kind", 0) < 0, "invalid kind must be rejected");
+        CHECK(mbp_ack(alice, "alice", NULL, 0) < 0, "empty ack must be rejected");
+    }
     /* mTLS: no client cert must fail handshake */
     {
         httpc_opts opts = { .ca_file = cert_path("ca", "crt"), .cert_file = NULL, .key_file = NULL, .server_cn = "mailbox", .timeout_ms = 3000 };

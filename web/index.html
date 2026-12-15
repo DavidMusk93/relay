@@ -1,278 +1,417 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>crew — agent mailbox</title>
 <style>
   :root {
-    --bg: #f5f5f7; --card: #ffffff; --ink: #1d1d1f; --muted: #6e6e73;
-    --line: rgba(0,0,0,.08); --accent: #0071e3; --ok: #1a7f37; --warn: #b45309; --danger: #c0392b;
-    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --bg: #f5f5f7; --bg-elevated: rgba(245,245,247,.82); --card: #ffffff; --card-2: #fafafa;
+    --ink: #1d1d1f; --muted: #6e6e73; --faint: #86868b; --line: rgba(0,0,0,.08); --line-strong: rgba(0,0,0,.14);
+    --accent: #0071e3; --accent-soft: rgba(0,113,227,.1); --ok: #1a7f37; --ok-soft: rgba(26,127,55,.1);
+    --warn: #b45309; --warn-soft: rgba(180,83,9,.1); --danger: #c0392b; --danger-soft: rgba(192,57,43,.1);
+    --chip: #f2f2f4; --shadow: 0 1px 2px rgba(0,0,0,.04), 0 12px 32px rgba(0,0,0,.05);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f0f11; --bg-elevated: rgba(15,15,17,.84); --card: #1a1a1d; --card-2: #202024;
+      --ink: #f5f5f7; --muted: #a1a1a6; --faint: #8b8b90; --line: rgba(255,255,255,.09); --line-strong: rgba(255,255,255,.16);
+      --accent: #3d9bff; --accent-soft: rgba(61,155,255,.14); --ok: #4cd964; --ok-soft: rgba(76,217,100,.12);
+      --warn: #ffb340; --warn-soft: rgba(255,179,64,.14); --danger: #ff6b5e; --danger-soft: rgba(255,107,94,.14);
+      --chip: #26262b; --shadow: none;
+    }
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--ink);
-    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif; }
-  header { position: sticky; top: 0; z-index: 5; backdrop-filter: saturate(180%) blur(16px);
-    background: rgba(245,245,247,.82); border-bottom: 1px solid var(--line); }
-  .bar { max-width: 1180px; margin: 0 auto; padding: 14px 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-  .brand { font-weight: 650; font-size: 17px; letter-spacing: -.01em; }
-  .brand small { color: var(--muted); font-weight: 400; margin-left: 6px; font-size: 12px; }
-  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #fff; border: 1px solid var(--line); color: var(--muted); }
-  .pill b { color: var(--ink); font-weight: 600; }
-  .pill.leader { color: var(--ok); border-color: rgba(26,127,55,.25); background: rgba(26,127,55,.07); }
-  .spacer { flex: 1; }
-  input, textarea, select, button { font: inherit; color: var(--ink); }
-  input, textarea, select { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; outline: none; }
-  input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,113,227,.12); }
-  button { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; font-weight: 550; }
-  button.ghost { background: #fff; color: var(--ink); border: 1px solid var(--line); }
-  button.small { padding: 3px 9px; font-size: 12px; border-radius: 8px; }
-  button.danger { background: #fff; color: var(--danger); border: 1px solid rgba(192,57,43,.25); }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent); }
+  button, input, textarea, select { font: inherit; color: var(--ink); }
+  input, textarea, select { background: var(--card); border: 1px solid var(--line-strong); border-radius: 10px; padding: 8px 11px; outline: none; width: 100%; }
+  input::placeholder, textarea::placeholder { color: var(--faint); }
+  input:focus-visible, textarea:focus-visible, button:focus-visible, select:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; font-weight: 600; letter-spacing: -.01em; }
+  button:hover:not(:disabled) { filter: brightness(1.05); }
   button:disabled { opacity: .5; cursor: default; }
-  main { max-width: 1180px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: 300px 1fr; gap: 18px; }
-  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
-  .card h2 { margin: 0; padding: 13px 16px; font-size: 13px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); letter-spacing: .02em; text-transform: uppercase; }
-  .card .body { padding: 12px 16px; }
-  .agents { display: flex; flex-direction: column; gap: 12px; }
-  .agent { display: flex; flex-direction: column; gap: 4px; }
-  .agent .top { display: flex; align-items: center; gap: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #c7c7cc; display: inline-block; }
-  .dot.on { background: #34c759; }
-  .name { font-weight: 600; }
-  .tag { font-size: 11px; color: var(--muted); background: #f2f2f4; border-radius: 6px; padding: 1px 6px; margin: 0 4px 2px 0; display: inline-block; }
-  .tag.pending { background: rgba(180,83,9,.1); color: var(--warn); }
-  .tag.closed { background: rgba(192,57,43,.1); color: var(--danger); }
-  .group { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
-  .group .gname { font-weight: 600; font-family: var(--mono); font-size: 13px; }
+  button.ghost { background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); font-weight: 500; }
+  button.small { padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+  button.danger { background: var(--card); color: var(--danger); border: 1px solid var(--line-strong); font-weight: 500; }
   .muted { color: var(--muted); }
-  #feed { display: flex; flex-direction: column; max-height: 62vh; overflow: auto; }
-  .msg { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .mono { font-family: var(--mono); }
+
+  /* header */
+  header { position: sticky; top: 0; z-index: 10; backdrop-filter: saturate(180%) blur(18px); -webkit-backdrop-filter: saturate(180%) blur(18px); background: var(--bg-elevated); border-bottom: 1px solid var(--line); }
+  .bar { max-width: 1200px; margin: 0 auto; padding: 12px 20px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .brand { display: flex; align-items: baseline; gap: 7px; font-weight: 700; font-size: 17px; letter-spacing: -.02em; }
+  .brand small { color: var(--faint); font-weight: 500; font-size: 12px; letter-spacing: 0; }
+  .ver { font-size: 11px; color: var(--faint); font-family: var(--mono); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--card); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill b { color: var(--ink); font-weight: 600; }
+  .pill.leader { color: var(--ok); border-color: transparent; background: var(--ok-soft); }
+  .pill.leader b { color: inherit; }
+  .pill.live { display: inline-flex; align-items: center; gap: 6px; }
+  .pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 var(--ok-soft); animation: pulse 2.4s ease-out infinite; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--ok-soft); } 70% { box-shadow: 0 0 0 5px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+  .spacer { flex: 1; }
+
+  main { max-width: 1200px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden; }
+  .card-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .card-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+  .count { font-size: 11px; color: var(--faint); font-family: var(--mono); }
+  .card-body { padding: 12px 16px; }
+  .feed-wrap { max-height: 60vh; overflow: auto; }
+
+  /* agents */
+  .agents { display: flex; flex-direction: column; gap: 10px; }
+  .agent { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--card-2); display: flex; flex-direction: column; gap: 7px; }
+  .agent.closed { opacity: .72; }
+  .agent .top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .avatar { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; flex: 0 0 auto; letter-spacing: .02em; }
+  .avatar.agent-av { background: linear-gradient(145deg, #5e5ce6, #8e8cf5); }
+  .avatar.lead-av { background: linear-gradient(145deg, #0a84ff, #64b5ff); }
+  .avatar.system-av { background: linear-gradient(145deg, #ff9f0a, #ffd60a); color: #3a2c00; }
+  .a-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); display: inline-block; flex: 0 0 auto; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip { font-size: 11px; color: var(--muted); background: var(--chip); border-radius: 6px; padding: 2px 6px; line-height: 1.35; }
+  .chip.pending { color: var(--warn); background: var(--warn-soft); }
+  .chip.closed { color: var(--danger); background: var(--danger-soft); }
+  .chip.harness { font-family: var(--mono); color: var(--ink); }
+  .harness-line { font-size: 12px; color: var(--muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .group:last-child { border-bottom: 0; }
+  .group .gname { font-family: var(--mono); font-size: 13px; font-weight: 600; white-space: nowrap; }
+
+  /* feed */
+  .msg { display: flex; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--line); }
   .msg:last-child { border-bottom: 0; }
-  .msg .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
-  .msg .who { font-weight: 600; color: var(--ink); }
-  .msg .kind { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #f2f2f4; }
-  .msg .kind.task { background: rgba(0,113,227,.1); color: var(--accent); }
-  .msg .kind.report { background: rgba(26,127,55,.1); color: var(--ok); }
-  .msg .kind.shutdown { background: rgba(192,57,43,.1); color: var(--danger); }
-  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 5px; }
-  .msg .to { font-family: var(--mono); }
-  .compose { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
-  .compose .row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .compose input { flex: 1; min-width: 120px; }
-  .compose textarea { resize: vertical; min-height: 64px; }
-  #err { color: var(--danger); font-size: 12px; padding: 0 16px 8px; }
+  .msg .body-col { min-width: 0; flex: 1; }
+  .msg .meta { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .msg .who { font-weight: 600; color: var(--ink); font-size: 13px; }
+  .kind { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--chip); color: var(--muted); font-weight: 500; }
+  .kind.task { background: var(--accent-soft); color: var(--accent); }
+  .kind.report { background: var(--ok-soft); color: var(--ok); }
+  .kind.shutdown { background: var(--danger-soft); color: var(--danger); }
+  .msg .to { font-family: var(--mono); font-size: 11px; }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+  .empty { padding: 30px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+
+  /* composer */
+  .composer { border-top: 1px solid var(--line); padding: 12px 16px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--card-2); }
+  .composer .row { display: grid; grid-template-columns: 1fr 1.4fr 110px auto; gap: 8px; }
+  @media (max-width: 620px) { .composer .row { grid-template-columns: 1fr; } }
+  .composer textarea { resize: vertical; min-height: 68px; }
+  .composer .hint { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--faint); }
+  .err { color: var(--danger); font-size: 12px; padding: 0 16px 10px; }
+
   /* login */
   #login { display: none; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }
   #login.show { display: flex; }
   #app.hide { display: none; }
-  .login-card { width: 100%; max-width: 380px; background: #fff; border: 1px solid var(--line); border-radius: 20px; padding: 30px 26px; box-shadow: 0 12px 40px rgba(0,0,0,.08); text-align: center; }
-  .login-card .logo { width: 52px; height: 52px; border-radius: 14px; margin: 0 auto 12px; display: grid; place-items: center;
-    background: linear-gradient(145deg, #0071e3, #4b9bff); color: #fff; font-weight: 700; font-size: 22px; }
-  .login-card h1 { margin: 0 0 4px; font-size: 20px; }
-  .login-card p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
-  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 14px; }
-  .otp-row input { width: 44px; height: 52px; text-align: center; font-size: 24px; font-family: var(--mono); padding: 0; }
-  .login-card button { width: 100%; padding: 10px; }
-  .login-hint { margin-top: 14px; font-size: 12px; color: var(--muted); }
-  .shake { animation: shake .3s; }
+  .login-card { width: 100%; max-width: 400px; background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 34px 28px 26px; box-shadow: var(--shadow); text-align: center; }
+  .logo { width: 56px; height: 56px; border-radius: 16px; margin: 0 auto 14px; display: grid; place-items: center; background: linear-gradient(145deg, #0a84ff, #64b5ff); color: #fff; font-weight: 700; font-size: 24px; letter-spacing: -.03em; }
+  .login-card h1 { margin: 0 0 4px; font-size: 21px; letter-spacing: -.02em; }
+  .login-card .sub { margin: 0 0 22px; color: var(--muted); font-size: 13px; }
+  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 16px; }
+  .otp-row input { width: 46px; height: 54px; text-align: center; font-size: 24px; font-family: var(--mono); padding: 0; border-radius: 12px; }
+  .login-card button.primary { width: 100%; padding: 11px; }
+  .login-msg { min-height: 18px; margin-top: 12px; font-size: 12px; color: var(--danger); }
+  .login-foot { margin-top: 14px; font-size: 11px; color: var(--faint); font-family: var(--mono); }
+  .shake { animation: shake .32s ease; }
   @keyframes shake { 0%,100%{transform:translateX(0)} 25%{transform:translateX(-6px)} 75%{transform:translateX(6px)} }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
 </style>
 </head>
 <body>
-<div id="login">
+<div id="login" role="main">
   <div class="login-card" id="loginCard">
-    <div class="logo">c</div>
+    <div class="logo" aria-hidden="true">c</div>
     <h1>crew</h1>
-    <p>Enter the 6-digit Authenticator code</p>
-    <div class="otp-row">
-      <input inputmode="numeric" maxlength="1" data-i="0" autocomplete="one-time-code">
-      <input inputmode="numeric" maxlength="1" data-i="1">
-      <input inputmode="numeric" maxlength="1" data-i="2">
-      <input inputmode="numeric" maxlength="1" data-i="3">
-      <input inputmode="numeric" maxlength="1" data-i="4">
-      <input inputmode="numeric" maxlength="1" data-i="5">
+    <p class="sub">Agent mailbox control plane</p>
+    <div class="otp-row" role="group" aria-label="Six digit authenticator code">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="0" autocomplete="one-time-code" aria-label="Digit 1">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="1" aria-label="Digit 2">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="2" aria-label="Digit 3">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="3" aria-label="Digit 4">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="4" aria-label="Digit 5">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="5" aria-label="Digit 6">
     </div>
-    <button id="loginBtn">Sign in</button>
-    <div class="login-hint" id="loginHint">TOTP (RFC 6238) · 30s window</div>
+    <button class="primary" id="loginBtn">Sign in</button>
+    <div class="login-msg" id="loginMsg" role="status" aria-live="polite"></div>
+    <div class="login-foot">TOTP · RFC 6238 · 30 s window · v2.1.0</div>
   </div>
 </div>
+
 <div id="app" class="hide">
 <header>
   <div class="bar">
-    <div class="brand">crew <small>agent mailbox</small></div>
-    <span class="pill" id="st-node">node <b>–</b></span>
-    <span class="pill" id="st-role">role <b>–</b></span>
-    <span class="pill" id="st-leader">leader <b>–</b></span>
-    <span class="pill" id="st-term">term <b>–</b></span>
-    <span class="pill" id="st-commit">commit <b>–</b></span>
-    <span class="pill" id="st-snap">snap <b>–</b></span>
+    <div class="brand">crew <small>agent mailbox</small> <span class="ver" id="verTag">v2.1.0</span></div>
+    <span class="pill" id="pRole" title="Raft role">role <b>–</b></span>
+    <span class="pill" id="pNode" title="Node id">node <b>–</b></span>
+    <span class="pill" id="pLeader" title="Leader node id">leader <b>–</b></span>
+    <span class="pill" id="pTerm" title="Raft term">term <b>–</b></span>
+    <span class="pill" id="pCommit" title="Commit index">commit <b>–</b></span>
+    <span class="pill" id="pSnap" title="Snapshot index">snap <b>–</b></span>
     <div class="spacer"></div>
+    <span class="pill live" title="Auto-refresh every 2 s"><span class="pulse"></span>live</span>
     <button class="ghost small" id="logout">Sign out</button>
   </div>
 </header>
 <main>
-  <div style="display:flex;flex-direction:column;gap:16px">
-    <section class="card"><h2>Agents</h2><div class="body agents" id="agents"><span class="muted">–</span></div></section>
-    <section class="card"><h2>Groups</h2><div class="body" id="groups"><span class="muted">–</span></div></section>
+  <div class="stack">
+    <section class="card">
+      <div class="card-head"><h2>Agents</h2><span class="count" id="agentCount">0</span></div>
+      <div class="card-body agents" id="agents"><span class="muted">Loading…</span></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Groups</h2><span class="count" id="groupCount">0</span></div>
+      <div class="card-body" id="groups"><span class="muted">Loading…</span></div>
+    </section>
   </div>
-  <section class="card" style="display:flex;flex-direction:column;min-height:60vh">
-    <h2>Messages</h2>
-    <div id="feed"><div class="body muted">–</div></div>
-    <div id="err"></div>
-    <div class="compose">
+  <section class="card" aria-label="Messages">
+    <div class="card-head"><h2>Activity</h2><span class="count" id="msgCount">0</span></div>
+    <div class="feed-wrap" id="feedWrap"><div id="feed"><div class="empty">No messages yet.</div></div></div>
+    <div class="err" id="err" role="alert"></div>
+    <div class="composer">
       <div class="row">
-        <input id="c-from" placeholder="from" value="lead">
-        <input id="c-to" placeholder="to (e.g. #group or @agent)" value="#chatroom">
-        <input id="c-kind" placeholder="kind" value="task" style="max-width:110px">
+        <input id="c-from" aria-label="From" placeholder="from" value="lead" autocomplete="off">
+        <input id="c-to" aria-label="To" placeholder="to (@agent, #group, topic:x)" value="#chatroom" list="toList" autocomplete="off">
+        <input id="c-kind" aria-label="Kind" placeholder="kind" value="task" autocomplete="off">
         <button id="c-send">Send</button>
       </div>
-      <textarea id="c-body" placeholder="Message…"></textarea>
+      <datalist id="toList"></datalist>
+      <textarea id="c-body" aria-label="Message" placeholder="Write a message…"></textarea>
+      <div class="hint"><span>Enter to send · Shift+Enter for a new line</span><span id="c-len">0 / 16384</span></div>
     </div>
   </section>
 </main>
 </div>
 <script>
 (() => {
+  'use strict';
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   const $ = id => document.getElementById(id);
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  let authenticated = false, timer = null;
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const initials = name => String(name || '?').split(/[-_.\s]+/).filter(Boolean).slice(0, 2).map(p => p[0]).join('').toUpperCase().slice(0, 2) || '?';
+  let authenticated = false, timer = null, busy = false, firstLoad = true;
 
   async function api(path, opts = {}) {
     const r = await fetch(base + '/api' + path, {
-      ...opts, credentials: 'same-origin',
+      credentials: 'same-origin',
+      ...opts,
       headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }
     });
-    if (r.status === 401) { showLogin(); throw new Error('unauthorized'); }
-    if (!r.ok) throw new Error(path + ' → HTTP ' + r.status + ' ' + (await r.text()).slice(0, 160));
+    if (r.status === 401) { showLogin('Session expired. Sign in again.'); throw new Error('unauthorized'); }
+    if (!r.ok) {
+      let detail = '';
+      try { const j = await r.json(); detail = j && j.error ? j.error : ''; } catch (e) {}
+      throw new Error(detail || ('HTTP ' + r.status));
+    }
     return r.json();
   }
 
-  function showLogin() {
+  function showLogin(message) {
     authenticated = false;
-    $('app').classList.add('hide'); $('login').classList.add('show');
+    $('app').classList.add('hide');
+    $('login').classList.add('show');
     if (timer) { clearInterval(timer); timer = null; }
-    const first = document.querySelector('.otp-row input'); if (first) first.focus();
+    $('loginMsg').textContent = message || '';
+    const first = document.querySelector('.otp-row input');
+    if (first) first.focus();
   }
   function showApp() {
     authenticated = true;
-    $('login').classList.remove('show'); $('app').classList.remove('hide');
+    firstLoad = true;
+    $('login').classList.remove('show');
+    $('app').classList.remove('hide');
     if (!timer) timer = setInterval(load, 2000);
   }
 
-  /* OTP split inputs */
+  /* ---- OTP login ---- */
   const boxes = [...document.querySelectorAll('.otp-row input')];
-  const code = () => boxes.map(b => b.value).join('');
+  const otp = () => boxes.map(b => b.value).join('');
+  let submitting = false;
   boxes.forEach((b, i) => {
     b.addEventListener('input', () => {
       b.value = b.value.replace(/\D/g, '').slice(-1);
       if (b.value && i < boxes.length - 1) boxes[i + 1].focus();
-      if (code().length === 6) submitLogin();
+      if (otp().length === 6) submitLogin();
     });
     b.addEventListener('keydown', e => {
       if (e.key === 'Backspace' && !b.value && i > 0) boxes[i - 1].focus();
       if (e.key === 'Enter') submitLogin();
+      if (e.key === 'ArrowLeft' && i > 0) boxes[i - 1].focus();
+      if (e.key === 'ArrowRight' && i < boxes.length - 1) boxes[i + 1].focus();
     });
     b.addEventListener('paste', e => {
       const t = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, 6);
-      if (!t) return; e.preventDefault();
-      boxes.forEach((x, k) => x.value = t[k] || '');
-      if (t.length === 6) submitLogin();
+      if (!t) return;
+      e.preventDefault();
+      boxes.forEach((x, k) => { x.value = t[k] || ''; });
+      if (t.length === 6) submitLogin(); else boxes[Math.min(t.length, 5)].focus();
     });
   });
   async function submitLogin() {
-    const c = code(); if (c.length !== 6) return;
+    const code = otp();
+    if (code.length !== 6 || submitting) return;
+    submitting = true;
     $('loginBtn').disabled = true;
+    $('loginMsg').textContent = '';
     try {
-      const r = await fetch(base + '/api/auth/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: c }) });
-      if (!r.ok) throw new Error('invalid code');
-      boxes.forEach(b => b.value = '');
-      showApp(); load();
+      const r = await fetch(base + '/api/auth/login', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code })
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error === 'too many attempts' ? 'Too many attempts. Wait a minute.' : 'Invalid or expired code.');
+      }
+      boxes.forEach(b => { b.value = ''; });
+      showApp();
+      load();
     } catch (e) {
-      $('loginCard').classList.remove('shake'); void $('loginCard').offsetWidth; $('loginCard').classList.add('shake');
-      boxes.forEach(b => b.value = ''); boxes[0].focus();
-      $('loginHint').textContent = 'Invalid or expired code';
-    } finally { $('loginBtn').disabled = false; }
+      const card = $('loginCard');
+      card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+      boxes.forEach(b => { b.value = ''; });
+      boxes[0].focus();
+      $('loginMsg').textContent = e.message || 'Sign in failed.';
+    } finally {
+      submitting = false;
+      $('loginBtn').disabled = false;
+    }
   }
   $('loginBtn').onclick = submitLogin;
-  $('logout').onclick = async () => { try { await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {} showLogin(); };
+  $('logout').onclick = async () => {
+    try { await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+    showLogin('');
+  };
 
+  /* ---- state rendering ---- */
+  function avatar(name, extra) {
+    return `<span class="avatar ${extra || 'agent-av'}" aria-hidden="true">${esc(initials(name))}</span>`;
+  }
   function renderState(s) {
     const c = s.cluster || {};
-    $('st-node').innerHTML = 'node <b>' + esc(c.node) + '</b>';
-    $('st-role').innerHTML = 'role <b>' + esc(c.role) + '</b>';
-    $('st-leader').innerHTML = 'leader <b>' + esc(c.leader) + '</b>';
-    $('st-term').innerHTML = 'term <b>' + esc(c.term) + '</b>';
-    $('st-commit').innerHTML = 'commit <b>' + esc(c.commit) + '</b>';
-    $('st-snap').innerHTML = 'snap <b>' + esc(c.snapshot ?? 0) + '</b>';
-    $('st-role').classList.toggle('leader', c.role === 'leader');
-    $('agents').innerHTML = (s.agents || []).map(a => `
-      <div class="agent">
+    if (s.version) $('verTag').textContent = 'v' + s.version;
+    $('pRole').innerHTML = 'role <b>' + esc(c.role) + '</b>';
+    $('pRole').classList.toggle('leader', c.role === 'leader');
+    $('pNode').innerHTML = 'node <b>' + esc(c.node) + '</b>';
+    $('pLeader').innerHTML = 'leader <b>' + esc(c.leader) + '</b>';
+    $('pTerm').innerHTML = 'term <b>' + esc(c.term) + '</b>';
+    $('pCommit').innerHTML = 'commit <b>' + esc(c.commit) + '</b>';
+    $('pSnap').innerHTML = 'snap <b>' + esc(c.snapshot ?? 0) + '</b>';
+
+    const agents = s.agents || [];
+    $('agentCount').textContent = String(agents.length);
+    $('agents').innerHTML = agents.length ? agents.map(a => {
+      const chips = [];
+      (a.caps || []).forEach(x => chips.push(`<span class="chip">${esc(x)}</span>`));
+      (a.groups || []).forEach(x => chips.push(`<span class="chip">#${esc(x)}</span>`));
+      (a.topics || []).forEach(x => chips.push(`<span class="chip">topic:${esc(x)}</span>`));
+      if (a.pending) chips.push(`<span class="chip pending">pending ${esc(a.pending)}</span>`);
+      if (a.closed) chips.push('<span class="chip closed">closed</span>');
+      return `<div class="agent ${a.closed ? 'closed' : ''}">
         <div class="top">
-          <span class="dot ${a.online ? 'on' : ''}"></span>
-          <span class="name">${esc(a.name)}</span>
-          ${a.closed ? '<span class="tag closed">closed</span>' : (a.online ? '' : '<span class="tag">offline</span>')}
-          ${a.pending ? `<span class="tag pending">pending ${esc(a.pending)}</span>` : ''}
+          <span class="dot ${a.online ? 'on' : ''}" title="${a.online ? 'online' : 'offline'}"></span>
+          ${avatar(a.name)}
+          <span class="a-name">${esc(a.name)}</span>
           <span class="spacer"></span>
-          ${a.closed ? '' : `<button class="small danger" data-close="${esc(a.name)}">Close</button>`}
+          ${a.closed ? '' : `<button class="small danger" data-close="${esc(a.name)}" aria-label="Close agent ${esc(a.name)}">Close</button>`}
         </div>
-        ${a.harness ? `<div class="muted" style="font-size:12px">harness: ${esc(a.harness)}</div>` : ''}
-        <div>${(a.caps || []).map(x => `<span class="tag">${esc(x)}</span>`).join('')}
-             ${(a.groups || []).map(x => `<span class="tag">#${esc(x)}</span>`).join('')}
-             ${(a.topics || []).map(x => `<span class="tag">topic:${esc(x)}</span>`).join('')}</div>
-      </div>`).join('') || '<span class="muted">no agents yet</span>';
+        ${a.harness ? `<div class="harness-line" title="harness">harness: ${esc(a.harness)}</div>` : ''}
+        <div class="chips">${chips.join('')}</div>
+      </div>`;
+    }).join('') : '<div class="empty">No agents registered yet.</div>';
+
     document.querySelectorAll('[data-close]').forEach(btn => {
       btn.onclick = async () => {
         const name = btn.getAttribute('data-close');
-        if (!confirm(`Close agent ${name}?`)) return;
+        if (!confirm(`Close agent "${name}"? It will receive a shutdown message and exit.`)) return;
         btn.disabled = true;
-        try { await api(`/agents/${encodeURIComponent(name)}/close`, { method: 'POST', body: '{}' }); await load(); }
-        catch (e) { $('err').textContent = String(e.message || e); btn.disabled = false; }
+        try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); await load(); }
+        catch (e) { $('err').textContent = e.message; btn.disabled = false; }
       };
     });
-    $('groups').innerHTML = (s.groups || []).map(g => `
-      <div class="group"><span class="gname">#${esc(g.name)}</span>
-        <span class="muted">${(g.members || []).map(esc).join(', ') || 'no members'}</span></div>`).join('') || '<span class="muted">no groups yet</span>';
+
+    const groups = s.groups || [];
+    $('groupCount').textContent = String(groups.length);
+    $('groups').innerHTML = groups.length ? groups.map(g => `
+      <div class="group"><span class="gname">#${esc(g.name)}</span><span class="muted" style="font-size:12px">${(g.members || []).map(esc).join(', ') || 'no members'}</span></div>`).join('')
+      : '<div class="empty">No groups yet.</div>';
+
+    const dl = $('toList');
+    dl.innerHTML = groups.map(g => `<option value="#${esc(g.name)}"></option>`).join('') +
+      agents.map(a => `<option value="@${esc(a.name)}"></option>`).join('');
+
     const msgs = (s.messages || []).slice(-150);
-    $('feed').innerHTML = msgs.map(m => `
-      <div class="msg">
-        <div class="meta">
-          <span class="who">${esc(m.from)}</span>
-          <span class="kind ${esc(m.kind)}">${esc(m.kind)}</span>
-          <span class="to">${(m.to || []).map(esc).join(' ')}</span>
-          ${m.reply_to ? `<span>↩ #${esc(m.reply_to)}</span>` : ''}
-          <span>#${esc(m.id)}</span>
-          <span>${m.ts ? new Date(m.ts).toLocaleTimeString() : ''}</span>
-        </div>
-        <div class="body">${esc(m.body)}</div>
-      </div>`).join('') || '<div class="body muted">no messages yet</div>';
+    $('msgCount').textContent = String(s.messages ? s.messages.length : 0);
+    const feed = $('feed');
+    const wrap = $('feedWrap');
+    const atBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 80;
+    if (firstLoad || atBottom) {
+      feed.innerHTML = msgs.length ? msgs.map(m => {
+        const av = m.from === 'lead' ? avatar('lead', 'lead-av') : (m.from === 'system' ? avatar('system', 'system-av') : avatar(m.from));
+        const kindClass = ['task', 'report', 'shutdown'].includes(m.kind) ? m.kind : '';
+        return `<div class="msg">
+          ${av}
+          <div class="body-col">
+            <div class="meta">
+              <span class="who">${esc(m.from)}</span>
+              <span class="kind ${kindClass}">${esc(m.kind)}</span>
+              <span class="to">${(m.to || []).map(esc).join(' ')}</span>
+              ${m.reply_to ? `<span>reply #${esc(m.reply_to)}</span>` : ''}
+              <span>#${esc(m.id)}</span>
+              <span>${m.ts ? new Date(m.ts).toLocaleTimeString() : ''}</span>
+            </div>
+            <div class="body">${esc(m.body)}</div>
+          </div>
+        </div>`;
+      }).join('') : '<div class="empty">No messages yet.</div>';
+      if (firstLoad || atBottom) wrap.scrollTop = wrap.scrollHeight;
+    }
+    firstLoad = false;
   }
 
-  let busy = false;
   async function load() {
     if (!authenticated || busy) return;
+    if (document.hidden) return;
     busy = true;
-    try { const s = await api('/state'); renderState(s); $('err').textContent = ''; }
-    catch (e) { $('err').textContent = String(e.message || e); }
+    try { renderState(await api('/state')); $('err').textContent = ''; }
+    catch (e) { if (e.message !== 'unauthorized') $('err').textContent = e.message; }
     finally { busy = false; }
   }
-  $('c-send').onclick = async () => {
-    const from = $('c-from').value.trim(), to = $('c-to').value.trim(), kind = $('c-kind').value.trim() || 'msg', body = $('c-body').value;
-    if (!from || !to || !body.trim()) return;
+
+  const bodyEl = $('c-body');
+  bodyEl.addEventListener('input', () => { $('c-len').textContent = bodyEl.value.length + ' / 16384'; });
+  bodyEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  async function send() {
+    const from = $('c-from').value.trim();
+    const to = $('c-to').value.trim().split(/[\s,]+/).filter(Boolean);
+    const kind = $('c-kind').value.trim() || 'msg';
+    const body = bodyEl.value;
+    if (!from || !to.length || !body.trim()) return;
     $('c-send').disabled = true;
     try {
-      await api('/messages', { method: 'POST', body: JSON.stringify({ from, to: to.split(/[\s,]+/).filter(Boolean), kind, body }) });
-      $('c-body').value = ''; await load();
-    } catch (e) { $('err').textContent = String(e.message || e); }
+      await api('/messages', { method: 'POST', body: JSON.stringify({ from, to, kind, body }) });
+      bodyEl.value = ''; $('c-len').textContent = '0 / 16384'; $('err').textContent = '';
+      await load();
+    } catch (e) { $('err').textContent = e.message; }
     finally { $('c-send').disabled = false; }
-  };
+  }
+  $('c-send').onclick = send;
 
-  /* boot */
-  fetch(base + '/api/auth/status', { credentials: 'same-origin' }).then(r => r.json()).then(st => {
-    if (st.authenticated) { showApp(); load(); } else showLogin();
-  }).catch(() => showLogin());
+  /* ---- boot: check existing session ---- */
+  fetch(base + '/api/auth/status', { credentials: 'same-origin' })
+    .then(r => r.json())
+    .then(st => { if (st.authenticated) { showApp(); load(); } else showLogin(''); })
+    .catch(() => showLogin('Control plane unreachable.'));
 })();
 </script>
 </body>

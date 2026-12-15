@@ -128,7 +128,20 @@ release: toolchain
 	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/crewd $(B)/zig/crew-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
 	cat $(B)/zig/MANIFEST.txt
 
+# ---- Markdown layout gate (Flowkit md-lint) ----
+MD_LINT ?= md-lint
+DOC_PATHS := README.md AGENTS.md docs examples
+docs-check:
+	@command -v $(MD_LINT) >/dev/null 2>&1 || { echo "md-lint not found (Flowkit md-lint required for docs gate)" >&2; exit 2; }
+	$(MD_LINT) check $(DOC_PATHS)
+	$(MD_LINT) format $(DOC_PATHS) --check
+docs-format:
+	@command -v $(MD_LINT) >/dev/null 2>&1 || { echo "md-lint not found" >&2; exit 2; }
+	$(MD_LINT) format $(DOC_PATHS) --write
+
+ci: test verify-filc release docs-check
+
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test toolchain verify-filc release clean
+.PHONY: all dst test toolchain verify-filc release docs-check docs-format ci clean

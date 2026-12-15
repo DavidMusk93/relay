@@ -28,6 +28,9 @@
 #include <arpa/inet.h>
 
 #define MAX_BODY (4u * 1024 * 1024)
+#define MAX_BODY_BYTES 16384u
+#define MAX_TARGETS 32
+#define MAX_GROUP_MEMBERS 64
 #define SESSION_TTL_MS (14LL * 24 * 3600 * 1000)
 #define ONLINE_WINDOW_MS 45000
 
@@ -63,6 +66,7 @@ struct mailbox {
     mailbox_config cfg;
     char *base_path;
     int node_id;
+    long long started_ms;
 
     agent_t *agents; int n_agents;
     group_t *groups; int n_groups;
@@ -88,6 +92,31 @@ static void logmsg(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "[mailbox] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
     va_end(ap);
+}
+
+/* ---------------- validation ---------------- */
+static int valid_token(const char *s, size_t max_len) {
+    if (!s || !*s) return 0;
+    size_t n = strlen(s);
+    if (n > max_len) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!isalnum(*p) && *p != '-' && *p != '_' && *p != '.') return 0;
+    }
+    return 1;
+}
+static int valid_name(const char *s) { return valid_token(s, 64); }
+static int valid_kind(const char *s) { return valid_token(s, 32); }
+static int valid_target(const char *t) {
+    if (!t || !*t) return 0;
+    if (!strcmp(t, "*") || !strcmp(t, "all")) return 1;
+    if (t[0] == '#') return valid_name(t + 1);
+    if (!strncmp(t, "topic:", 6)) return valid_token(t + 6, 64);
+    return valid_name(t[0] == '@' ? t + 1 : t);
+}
+static int valid_list(const strlist *l, size_t max_items) {
+    if (l->n > (int)max_items) return 0;
+    for (int i = 0; i < l->n; i++) if (!valid_token(l->v[i], 64)) return 0;
+    return 1;
 }
 
 /* ---------------- strlist ---------------- */
@@ -296,8 +325,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         }
     } else if (!strcmp(op, "close")) {
         const char *name = j_str(j_get(cmd, "name"), "");
-        if (*name) {
-            agent_t *a = ensure_agent(m, name);
+        agent_t *existing = find_agent(m, name);
+        if (*name && !(existing && existing->closed)) {
+            agent_t *a = existing ? existing : ensure_agent(m, name);
             a->closed = 1;
             /* queue a synthetic shutdown message (id = log index) */
             message_t *msg = xcalloc(1, sizeof(*msg));
@@ -553,6 +583,7 @@ static void send_full(hconn *c, int status, const char *ctype, const char *extra
     sb_printf(&h, "Content-Type: %s\r\n", ctype);
     sb_printf(&h, "Content-Length: %zu\r\n", blen);
     sb_puts(&h, "Connection: close\r\nCache-Control: no-store\r\n");
+    sb_puts(&h, "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n");
     if (extra_hdrs) sb_puts(&h, extra_hdrs);
     sb_puts(&h, "\r\n");
     hc_write_all(c, h.s, h.len);
@@ -565,6 +596,12 @@ static void send_json(hconn *c, int status, const char *json) {
 static void send_err(hconn *c, int status, const char *msg) {
     sb b; sb_init(&b); sb_puts(&b, "{\"error\":"); sb_json_str(&b, msg, strlen(msg)); sb_putc(&b, '}');
     send_json(c, status, b.s); sb_free(&b);
+}
+static void send_err_allow(hconn *c, int status, const char *allow, const char *msg) {
+    sb b; sb_init(&b); sb_puts(&b, "{\"error\":"); sb_json_str(&b, msg, strlen(msg)); sb_putc(&b, '}');
+    sb hdr; sb_init(&hdr); sb_printf(&hdr, "Allow: %s\r\n", allow);
+    send_full(c, status, "application/json; charset=utf-8", hdr.s, b.s, b.len);
+    sb_free(&hdr); sb_free(&b);
 }
 static int header_value(const char *headers, const char *name, char *out, size_t n) {
     size_t nl = strlen(name);
@@ -720,9 +757,11 @@ static void handle_health(mailbox *m, hconn *c) {
     long long term = raft_rt_term(m->rt);
     long long commit = raft_rt_commit(m->rt);
     long long snap = raft_rt_snapshot_index(m->rt);
+    long long uptime_s = (now_ms() - m->started_ms) / 1000;
+    if (uptime_s < 0) uptime_s = 0;
     sb out; sb_init(&out);
-    sb_printf(&out, "{\"status\":\"ok\",\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"snapshot\":%lld}",
-              m->node_id, raft_role_name(role), lid, term, commit, snap);
+    sb_printf(&out, "{\"status\":\"ok\",\"version\":\"%s\",\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
+              CREW_VERSION, m->node_id, raft_role_name(role), lid, term, commit, snap, uptime_s);
     send_json(c, 200, out.s); sb_free(&out);
 }
 
@@ -730,15 +769,23 @@ static void handle_register(hctx *x, const jval *b) {
     mailbox *m = x->m;
     const char *name = j_str(j_get(b, "name"), "");
     if (!*name) { send_err(x->c, 400, "name required"); return; }
+    if (!valid_name(name)) { send_err(x->c, 400, "invalid name (1-64 chars of A-Za-z0-9._-)"); return; }
     if (!x->is_admin && strcmp(x->principal, name) != 0) { send_err(x->c, 403, "cert CN must match agent name"); return; }
+    const char *harness = j_str(j_get(b, "harness"), "");
+    if (strlen(harness) > 128) { send_err(x->c, 400, "harness too long (max 128)"); return; }
+    strlist caps = {0}, groups = {0}, topics = {0};
+    sl_from_jval(&caps, j_get(b, "caps"));
+    sl_from_jval(&groups, j_get(b, "groups"));
+    sl_from_jval(&topics, j_get(b, "topics"));
+    if (!valid_list(&caps, 16)) { send_err(x->c, 400, "invalid caps (max 16 names)"); goto out; }
+    if (!valid_list(&groups, 16)) { send_err(x->c, 400, "invalid groups (max 16 names)"); goto out; }
+    if (!valid_list(&topics, 16)) { send_err(x->c, 400, "invalid topics (max 16 names)"); goto out; }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"agent\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
-    const char *harness = j_str(j_get(b, "harness"), "");
     sb_puts(&cmd, ",\"harness\":"); sb_json_str(&cmd, harness, strlen(harness));
-    strlist tmp = {0};
-    sb_puts(&cmd, ",\"caps\":"); sl_from_jval(&tmp, j_get(b, "caps")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
-    sb_puts(&cmd, ",\"groups\":"); sl_from_jval(&tmp, j_get(b, "groups")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
-    sb_puts(&cmd, ",\"topics\":"); sl_from_jval(&tmp, j_get(b, "topics")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_puts(&cmd, ",\"caps\":"); sb_strlist(&cmd, &caps);
+    sb_puts(&cmd, ",\"groups\":"); sb_strlist(&cmd, &groups);
+    sb_puts(&cmd, ",\"topics\":"); sb_strlist(&cmd, &topics);
     sb_putc(&cmd, '}');
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
@@ -750,21 +797,27 @@ static void handle_register(hctx *x, const jval *b) {
     } else if (rc == -1) send_err(x->c, 503, "not leader");
     else send_err(x->c, 500, "propose failed");
     sb_free(&cmd);
+out:
+    sl_free(&caps); sl_free(&groups); sl_free(&topics);
 }
 static void handle_group(hctx *x, const jval *b) {
     mailbox *m = x->m;
     const char *name = j_str(j_get(b, "name"), "");
     if (!*name) { send_err(x->c, 400, "name required"); return; }
+    if (!valid_name(name)) { send_err(x->c, 400, "invalid group name (1-64 chars of A-Za-z0-9._-)"); return; }
+    strlist members = {0};
+    sl_from_jval(&members, j_get(b, "members"));
+    if (!valid_list(&members, MAX_GROUP_MEMBERS)) { sl_free(&members); send_err(x->c, 400, "invalid members (max 64 names)"); return; }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"group\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
-    strlist tmp = {0};
-    sb_puts(&cmd, ",\"members\":"); sl_from_jval(&tmp, j_get(b, "members")); sb_strlist(&cmd, &tmp); sl_free(&tmp);
+    sb_puts(&cmd, ",\"members\":"); sb_strlist(&cmd, &members);
     sb_putc(&cmd, '}');
+    sl_free(&members);
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
         sb out; sb_init(&out);
-        sb_puts(&out, "{\"ok\":true,\"index\":"); sb_printf(&out, "%lld}", idx);
+        sb_printf(&out, "{\"ok\":true,\"index\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
     } else if (rc == -1) send_err(x->c, 503, "not leader");
     else send_err(x->c, 500, "propose failed");
@@ -777,10 +830,19 @@ static void handle_send(hctx *x, const jval *b) {
     const char *kind = j_str(j_get(b, "kind"), "msg");
     long long reply_to = j_int(j_get(b, "reply_to"), 0);
     if (!*from) { send_err(x->c, 400, "from required"); return; }
+    if (!valid_name(from)) { send_err(x->c, 400, "invalid from name"); return; }
     if (!x->is_admin && strcmp(from, x->principal) != 0) { send_err(x->c, 403, "from must match cert CN"); return; }
     if (!*body) { send_err(x->c, 400, "body required"); return; }
-    strlist to = {0}; sl_from_jval(&to, j_get(b, "to"));
+    if (strlen(body) > MAX_BODY_BYTES) { send_err(x->c, 400, "body too large (max 16384 bytes)"); return; }
+    if (!valid_kind(kind)) { send_err(x->c, 400, "invalid kind (1-32 chars of A-Za-z0-9._-)"); return; }
+    if (reply_to < 0) { send_err(x->c, 400, "invalid reply_to"); return; }
+    strlist to = {0};
+    sl_from_jval(&to, j_get(b, "to"));
     if (to.n == 0) { sl_free(&to); send_err(x->c, 400, "to required"); return; }
+    if (to.n > MAX_TARGETS) { sl_free(&to); send_err(x->c, 400, "too many targets (max 32)"); return; }
+    for (int i = 0; i < to.n; i++) {
+        if (!valid_target(to.v[i])) { sl_free(&to); send_err(x->c, 400, "invalid target (use @name, #group, topic:x, or *)"); return; }
+    }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"send\",\"from\":"); sb_json_str(&cmd, from, strlen(from));
     sb_puts(&cmd, ",\"to\":"); sb_strlist(&cmd, &to);
@@ -800,7 +862,8 @@ static void handle_send(hctx *x, const jval *b) {
 static void handle_ack(hctx *x, const char *agent, const jval *ids) {
     mailbox *m = x->m;
     if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only ack own queue"); return; }
-    if (!*agent || !ids || j_type(ids) != J_ARR) { send_err(x->c, 400, "agent and ids required"); return; }
+    if (!valid_name(agent)) { send_err(x->c, 400, "invalid agent name"); return; }
+    if (!ids || j_type(ids) != J_ARR || j_len(ids) < 1 || j_len(ids) > 512) { send_err(x->c, 400, "ids must contain 1-512 entries"); return; }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"ack\",\"agent\":"); sb_json_str(&cmd, agent, strlen(agent));
     sb_puts(&cmd, ",\"ids\":[");
@@ -817,16 +880,14 @@ static void handle_close(hctx *x, const char *name) {
     mailbox *m = x->m;
     if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
     if (!*name) { send_err(x->c, 400, "name required"); return; }
+    if (!valid_name(name)) { send_err(x->c, 400, "invalid name"); return; }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"close\",\"name\":"); sb_json_str(&cmd, name, strlen(name));
     sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
-        sb out; sb_init(&out); sb_puts(&out, "{\"ok\":true,\"index\":"); sb_printf(&out, "}");
-        /* fix: build proper JSON */
-        sb_clear(&out);
-        sb_printf(&out, "{\"ok\":true,\"index\":%lld}", idx);
+        sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"index\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
     } else if (rc == -1) send_err(x->c, 503, "not leader");
     else send_err(x->c, 500, "propose failed");
@@ -834,6 +895,7 @@ static void handle_close(hctx *x, const char *name) {
 }
 static void handle_poll(hctx *x, const char *name) {
     mailbox *m = x->m;
+    if (!valid_name(name)) { send_err(x->c, 400, "invalid agent name"); return; }
     if (!x->is_admin && strcmp(name, x->principal) != 0) { send_err(x->c, 403, "can only poll own queue"); return; }
     char wbuf[32] = {0}, mbuf[32] = {0};
     query_param(x->r->query, "wait", wbuf, sizeof(wbuf));
@@ -889,8 +951,10 @@ static void handle_state(hctx *x) {
     long long last = raft_rt_last_index(m->rt);
     long long snap = raft_rt_snapshot_index(m->rt);
     sb out; sb_init(&out);
-    sb_printf(&out, "{\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld}",
-              m->node_id, raft_role_name(role), lid, term, commit, last, snap);
+    long long uptime_s = (now_ms() - m->started_ms) / 1000;
+    if (uptime_s < 0) uptime_s = 0;
+    sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
+              CREW_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     pthread_mutex_lock(&m->mu);
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
@@ -970,7 +1034,9 @@ static void serve_static(mailbox *m, hconn *c) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sb_putn(&b, buf, n);
     fclose(f);
-    send_full(c, 200, "text/html; charset=utf-8", NULL, b.s, b.len);
+    send_full(c, 200, "text/html; charset=utf-8",
+              "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
+              b.s, b.len);
     sb_free(&b);
 }
 
@@ -1040,6 +1106,10 @@ static void handle_auth(mailbox *m, hconn *c, hreq *r, const char *action) {
         send_auth_cookie(m, c, 200, cookie);
         return;
     }
+    if (!strcmp(action, "status") || !strcmp(action, "login") || !strcmp(action, "logout")) {
+        send_err_allow(c, 405, !strcmp(action, "status") ? "GET" : "POST", "method not allowed");
+        return;
+    }
     send_err(c, 404, "not found");
 }
 
@@ -1059,7 +1129,10 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     const char *rest_raw = NULL;
     if (!path_strip_base(r->path, m->base_path, &rest_raw)) { send_err(c, 404, "not found"); return; }
     if (!*rest_raw) rest_raw = "/";
-    if (!strcmp(r->method, "GET") && !strcmp(rest_raw, "/healthz")) { handle_health(m, c); return; }
+    if (!strcmp(rest_raw, "/healthz")) {
+        if (!strcmp(r->method, "GET")) { handle_health(m, c); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
 
     hctx x;
     memset(&x, 0, sizeof(x));
@@ -1067,8 +1140,9 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
 
     if (!is_api) {
         /* web listener: static UI + auth + /api/... session auth */
-        if (!strcmp(r->method, "GET") && (!strcmp(rest_raw, "/") || !strcmp(rest_raw, "/ui") || !strcmp(rest_raw, "/index.html"))) {
-            serve_static(m, c); return;
+        if (!strcmp(rest_raw, "/") || !strcmp(rest_raw, "/ui") || !strcmp(rest_raw, "/index.html")) {
+            if (!strcmp(r->method, "GET")) { serve_static(m, c); return; }
+            send_err_allow(c, 405, "GET", "method not allowed"); return;
         }
         if (!strncmp(rest_raw, "/api/auth/", 10)) { handle_auth(m, c, r, rest_raw + 10); return; }
         if (strncmp(rest_raw, "/api/", 5) != 0) { send_err(c, 404, "not found"); return; }
@@ -1120,24 +1194,40 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     }
 
     const char *rest = x.rest;
-    if (!strcmp(rest, "/v1/state") && !strcmp(r->method, "GET")) { handle_state(&x); return; }
-    if (!strcmp(rest, "/v1/agents") && !strcmp(r->method, "GET")) { handle_agents(&x); return; }
-    if (!strcmp(rest, "/v1/groups") && !strcmp(r->method, "GET")) { handle_groups(&x); return; }
-    if (!strcmp(rest, "/v1/log") && !strcmp(r->method, "GET")) { handle_log(&x); return; }
-    if (!strcmp(rest, "/v1/agents") && !strcmp(r->method, "POST")) {
-        jval *b = json_parse(r->body ? r->body : "");
-        if (!b) { send_err(c, 400, "bad json"); return; }
-        handle_register(&x, b); json_free(b); return;
+    const char *method = r->method;
+    if (!strcmp(rest, "/v1/state")) {
+        if (!strcmp(method, "GET")) { handle_state(&x); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
     }
-    if (!strcmp(rest, "/v1/groups") && !strcmp(r->method, "POST")) {
-        jval *b = json_parse(r->body ? r->body : "");
-        if (!b) { send_err(c, 400, "bad json"); return; }
-        handle_group(&x, b); json_free(b); return;
+    if (!strcmp(rest, "/v1/agents")) {
+        if (!strcmp(method, "GET")) { handle_agents(&x); return; }
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_register(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "GET, POST", "method not allowed"); return;
     }
-    if (!strcmp(rest, "/v1/messages") && !strcmp(r->method, "POST")) {
-        jval *b = json_parse(r->body ? r->body : "");
-        if (!b) { send_err(c, 400, "bad json"); return; }
-        handle_send(&x, b); json_free(b); return;
+    if (!strcmp(rest, "/v1/groups")) {
+        if (!strcmp(method, "GET")) { handle_groups(&x); return; }
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_group(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "GET, POST", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/log")) {
+        if (!strcmp(method, "GET")) { handle_log(&x); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/messages")) {
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_send(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "POST", "method not allowed"); return;
     }
     if (!strncmp(rest, "/v1/agents/", 11)) {
         const char *p = rest + 11;
@@ -1147,28 +1237,40 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
             if (n >= sizeof(name)) n = sizeof(name) - 1;
             memcpy(name, p, n); name[n] = 0;
             url_decode(name, name, sizeof(name));
-            if (!strcmp(slash, "/poll") && !strcmp(r->method, "GET")) { handle_poll(&x, name); return; }
-            if (!strcmp(slash, "/ack") && !strcmp(r->method, "POST")) {
-                jval *b = json_parse(r->body ? r->body : "");
-                if (!b) { send_err(c, 400, "bad json"); return; }
-                handle_ack(&x, name, j_get(b, "ids")); json_free(b); return;
+            if (!strcmp(slash, "/poll")) {
+                if (!strcmp(method, "GET")) { handle_poll(&x, name); return; }
+                send_err_allow(c, 405, "GET", "method not allowed"); return;
             }
-            if (!strcmp(slash, "/close") && !strcmp(r->method, "POST")) { handle_close(&x, name); return; }
+            if (!strcmp(slash, "/ack")) {
+                if (!strcmp(method, "POST")) {
+                    jval *b = json_parse(r->body ? r->body : "");
+                    if (!b) { send_err(c, 400, "bad json"); return; }
+                    handle_ack(&x, name, j_get(b, "ids")); json_free(b); return;
+                }
+                send_err_allow(c, 405, "POST", "method not allowed"); return;
+            }
+            if (!strcmp(slash, "/close")) {
+                if (!strcmp(method, "POST")) { handle_close(&x, name); return; }
+                send_err_allow(c, 405, "POST", "method not allowed"); return;
+            }
         }
     }
-    if (!strncmp(rest, "/v1/messages/", 13) && !strcmp(r->method, "POST")) {
+    if (!strncmp(rest, "/v1/messages/", 13)) {
         const char *p = rest + 13;
         const char *slash = strchr(p, '/');
         if (slash && !strcmp(slash, "/ack")) {
-            long long id = strtoll(p, NULL, 10);
-            jval *b = json_parse(r->body ? r->body : "");
-            if (!b) { send_err(c, 400, "bad json"); return; }
-            const char *agent = j_str(j_get(b, "agent"), "");
-            sb ids; sb_init(&ids); sb_printf(&ids, "[%lld]", id);
-            jval *idsv = json_parse(ids.s);
-            handle_ack(&x, agent, idsv);
-            json_free(idsv); sb_free(&ids); json_free(b);
-            return;
+            if (!strcmp(method, "POST")) {
+                long long id = strtoll(p, NULL, 10);
+                jval *b = json_parse(r->body ? r->body : "");
+                if (!b) { send_err(c, 400, "bad json"); return; }
+                const char *agent = j_str(j_get(b, "agent"), "");
+                sb ids; sb_init(&ids); sb_printf(&ids, "[%lld]", id);
+                jval *idsv = json_parse(ids.s);
+                handle_ack(&x, agent, idsv);
+                json_free(idsv); sb_free(&ids); json_free(b);
+                return;
+            }
+            send_err_allow(c, 405, "POST", "method not allowed"); return;
         }
     }
     send_err(c, 404, "not found");
@@ -1255,6 +1357,7 @@ mailbox *mailbox_new(const mailbox_config *cfg) {
     size_t n = strlen(m->base_path);
     while (n > 1 && m->base_path[n - 1] == '/') m->base_path[--n] = 0;
     m->web_fd = m->api_fd = -1;
+    m->started_ms = now_mono_ms();
     sessions_load(m);
     totp_load(m);
     return m;

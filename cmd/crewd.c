@@ -117,8 +117,8 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_sig; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
     struct sigaction sc; memset(&sc, 0, sizeof(sc)); sc.sa_handler = on_crash; sc.sa_flags = SA_NODEFER;
     sigaction(SIGSEGV, &sc, NULL); sigaction(SIGABRT, &sc, NULL); sigaction(SIGBUS, &sc, NULL);
-    fprintf(stderr, "[crewd] node=%d web=%s api=%s base=%s store=%s snapshot_entries=%d\n",
-            self_id, web_bind, api_bind, base_path, store_kind, snapshot_entries);
+    fprintf(stderr, "[crewd] crew v%s node=%d web=%s api=%s base=%s store=%s snapshot_entries=%d\n",
+            CREW_VERSION, self_id, web_bind, api_bind, base_path, store_kind, snapshot_entries);
     while (!g_stop) sleep(1);
     fprintf(stderr, "[crewd] shutting down...\n");
     mailbox_stop(mb);

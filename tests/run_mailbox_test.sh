@@ -32,6 +32,12 @@ for _ in $(seq 1 150); do
 done
 if [ "$LEADER" = 0 ]; then echo "no leader elected"; for n in 1 2 3; do echo "-- n$n"; tail -n 20 "$T/n$n.log"; done; exit 1; fi
 echo "leader node=$LEADER"
+# healthz/version and security headers
+H=$(curl -s -m 3 "http://127.0.0.1:$((18800 + LEADER))/team/healthz")
+case "$H" in *'"version":"2.1.0"'*) ;; *) echo "FAIL: healthz missing version: $H"; exit 1;; esac
+HDR=$(curl -s -m 3 -D - -o /dev/null "http://127.0.0.1:$((18800 + LEADER))/team/")
+case "$HDR" in *"X-Content-Type-Options: nosniff"*) ;; *) echo "FAIL: missing nosniff header"; exit 1;; esac
+case "$HDR" in *"Content-Security-Policy:"*) ;; *) echo "FAIL: missing CSP header"; exit 1;; esac
 "$B/test_mailbox" "$LEADER" "https://127.0.0.1:18811/team" "https://127.0.0.1:18812/team" "https://127.0.0.1:18813/team" "$T/ca"
 
 # ---- web OTP flow via cloudflared-like plain listener on follower node ----
@@ -63,6 +69,20 @@ IDS=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(
 curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" -X POST -d "{\"ids\":[$IDS]}" "https://127.0.0.1:18811/team/v1/agents/bob/ack" >/dev/null
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" "https://127.0.0.1:18811/team/v1/agents/bob/poll?wait=0&max=10")
 [ "$rc" = "410" ] || { echo "FAIL: closed bob poll expected 410 got $rc"; exit 1; }
+# method and validation errors over the web session
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X DELETE "$WEB/api/state")
+[ "$rc" = "405" ] || { echo "FAIL: DELETE /api/state expected 405 got $rc"; exit 1; }
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"from":"lead","to":["#chatroom"],"body":"","kind":"task"}' "$WEB/api/messages")
+[ "$rc" = "400" ] || { echo "FAIL: empty body expected 400 got $rc"; exit 1; }
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"from":"lead","to":["bad target!"],"body":"x","kind":"task"}' "$WEB/api/messages")
+[ "$rc" = "400" ] || { echo "FAIL: bad target expected 400 got $rc"; exit 1; }
+rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{bad' "$WEB/api/messages")
+[ "$rc" = "400" ] || { echo "FAIL: malformed JSON expected 400 got $rc"; exit 1; }
+# close idempotency: second close must not queue another shutdown message
+BEFORE=$(curl -s -m 3 -b "$JAR" "$WEB/api/state" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["messages"]))')
+curl -s -m 5 -b "$JAR" -X POST -d '{}' "$WEB/api/agents/bob/close" | grep -q '"ok":true' || { echo "FAIL: second close"; exit 1; }
+AFTER=$(curl -s -m 3 -b "$JAR" "$WEB/api/state" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["messages"]))')
+[ "$BEFORE" = "$AFTER" ] || { echo "FAIL: idempotent close queued duplicate message ($BEFORE -> $AFTER)"; exit 1; }
 # no client cert to mTLS API must fail at TLS layer
 if curl -s -m 4 --cacert "$T/ca/ca.crt" -o /dev/null "https://127.0.0.1:18811/team/v1/state" 2>/dev/null; then
   echo "FAIL: mTLS API accepted connection without client cert"; exit 1
@@ -70,4 +90,8 @@ fi
 # snapshot compaction happened (messages > snapshot_entries 4)
 SNAP=$(echo "$STATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cluster"]["snapshot"])')
 echo "snapshot_index=$SNAP"
-echo "OK: OTP web login/session/close + mTLS identity + web->leader forwarding + closed-agent 410 passed"
+# login rate limit: 8 failures in the window => 429
+for i in 1 2 3 4 5 6 7 8; do curl -s -m 3 -o /dev/null -X POST -d '{"code":"000000"}' "$WEB/api/auth/login"; done
+rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"000000"}' "$WEB/api/auth/login")
+[ "$rc" = "429" ] || { echo "FAIL: login rate limit expected 429 got $rc"; exit 1; }
+echo "OK: OTP login/401/429/close(410, idempotent)/mTLS identity/forwarding/validation/headers passed"

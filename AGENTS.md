@@ -1,0 +1,57 @@
+# Repository rules for contributors and reviewer agents
+
+These rules apply to every agent or human editing this repository.
+
+## Language
+
+- All user-facing text is English: documentation, web UI, API error messages, log messages, CLI output, and example prompts.
+- Keep code comments in English.
+
+## Documentation gate
+
+- Markdown must pass Flowkit `md-lint` before commit.
+- Run:
+
+```bash
+make docs-check    # md-lint check + format --check on README.md AGENTS.md docs examples
+make docs-format   # canonically format tables and declared boxes
+```
+
+- Do not hand-align tables. Let `md-lint format --write` produce canonical layout.
+- ASCII diagrams live in fenced `text` blocks with ASCII-only connectors. Run `md-lint check` after editing them.
+
+## Build and verification gates
+
+```bash
+make test          # DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP integration
+make verify-filc   # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
+make release       # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
+make docs-check    # Markdown layout gate
+./scripts/ci.sh    # all of the above in order
+```
+
+- A change is not ready until `make test`, `make verify-filc`, and `make docs-check` pass (plus `make release` for artifacts used in deployment).
+- New behavior needs a test. Bug fixes should add a regression test or a documented reason why one is impossible.
+- Report the commands and their results in the final response. Do not claim success from compilation alone.
+
+## Code conventions
+
+- C11 with `-Wall -Wextra` clean under gcc and Zig. Do not add warnings.
+- `raft_core.c` must stay deterministic: no clocks, threads, sockets, or syscalls. Put all I/O and threading in the runtime.
+- Lock order is raft runtime mutex -> mailbox mutex. Never call `raft_rt_*` while holding the mailbox mutex.
+- Rust (`rs/crew-loop`) uses the standard library only and links `libmbproto`, `libsec`, `libutil`, OpenSSL, and pthread through `build.rs`.
+- Keep public names obvious and short (`raft_*`, `mb_*`, `mbp_*`). Do not introduce metaphor-based names.
+
+## Security rules
+
+- No bearer tokens, API keys, private keys, TOTP secrets, or session files in git.
+- Web authentication is TOTP sessions; internal authentication is mTLS with CN identity. Do not weaken CN checks, forwarding rules, or the closed-agent 410 behavior.
+- Key material is 0600 in 0700 directories and must never be printed by the daemon or web API.
+- Validate all untrusted input before proposing Raft commands (names, kinds, targets, body size, list lengths).
+
+## Workflow
+
+- Scratch files, downloads, certificates, logs, and generated DB files go under `.tmp/` (gitignored). Do not commit them.
+- Commit logically complete changes with tests and docs. After committing, rebase on the remote and push.
+- Durable cross-session knowledge belongs in Nowledge Mem, not in extra repository notes. Use nmem for decisions and lessons; use the repository only for maintained project documentation.
+- Deployments use `deploy/deploy.sh`; verify live health and the public OTP flow after deploying.
