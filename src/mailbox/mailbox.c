@@ -1024,6 +1024,10 @@ static void handle_send(hctx *x, const jval *b) {
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
+        pthread_mutex_lock(&m->mu);
+        agent_t *sa = find_agent(m, from);
+        if (sa) sa->last_seen_ms = now_ms();
+        pthread_mutex_unlock(&m->mu);
         sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"id\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
         metric_record(m, M_SEND, now_ms() - t0, 0);
@@ -1051,7 +1055,14 @@ static void handle_ack(hctx *x, const char *agent, const jval *ids) {
     sb_puts(&cmd, "]}");
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
-    if (rc == 0) { send_json(x->c, 200, "{\"ok\":true}"); metric_record(m, M_ACK, now_ms() - t0, 0); }
+    if (rc == 0) {
+        pthread_mutex_lock(&m->mu);
+        agent_t *aa = find_agent(m, agent);
+        if (aa) aa->last_seen_ms = now_ms();
+        pthread_mutex_unlock(&m->mu);
+        send_json(x->c, 200, "{\"ok\":true}");
+        metric_record(m, M_ACK, now_ms() - t0, 0);
+    }
     else if (rc == -1) { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
     else { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);

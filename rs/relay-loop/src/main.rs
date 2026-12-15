@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +64,7 @@ struct Config {
     wait_kickoff_secs: u64,
     wait_ms: i64,
     turn_timeout_secs: u64,
+    progress_secs: u64,
     log_file: Option<String>,
 }
 
@@ -77,7 +79,7 @@ impl Default for Config {
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             max_turns: 6, idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 900, log_file: None,
+            turn_timeout_secs: 900, progress_secs: 15, log_file: None,
         }
     }
 }
@@ -139,6 +141,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
+        "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
         "log_file" | "log-file" => cfg.log_file = Some(v),
         _ => {}
     }
@@ -191,7 +194,7 @@ fn parse_args() -> Config {
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
             "--key" => "key", "--server-cn" => "server-cn", "--max-turns" => "max-turns",
             "--idle-exit" => "idle-exit", "--wait-kickoff" => "wait-kickoff", "--wait-ms" => "wait-ms",
-            "--turn-timeout" => "turn-timeout", "--log-file" => "log-file",
+            "--turn-timeout" => "turn-timeout", "--progress-secs" => "progress-secs", "--log-file" => "log-file",
             _ => { eprintln!("unknown arg: {}", k); usage(); }
         };
         let v = val();
@@ -262,15 +265,37 @@ fn runner_in_path(bin: &str) -> bool {
 
 fn format_turn_reply(name: &str, result: &RunResult) -> String {
     if !result.output.trim().is_empty() {
-        return truncate_reply(result.output.trim(), 12000);
+        let body = truncate_reply(result.output.trim(), 12000);
+        if result.timed_out {
+            return format!("[timed out — partial output]\n{}", body);
+        }
+        return body;
     }
     if result.timed_out {
+        if !result.stderr_tail.trim().is_empty() {
+            return truncate_reply(&format!("(agent {} timed out; last log: {})", name, result.stderr_tail.trim()), 2000);
+        }
         return format!("(agent {} timed out before producing output)", name);
     }
     if !result.stderr_tail.trim().is_empty() {
         return truncate_reply(&format!("(agent {} failed: {})", name, result.stderr_tail.trim()), 2000);
     }
     format!("(agent {} produced no output; succeeded={})", name, result.succeeded)
+}
+
+fn format_progress(msg_id: i64, elapsed_s: u64, out_bytes: usize, last_line: &str) -> String {
+    let clean = last_line.trim();
+    if clean.is_empty() {
+        format!("Working on #{} ({}s elapsed, {} B output)…", msg_id, elapsed_s, out_bytes)
+    } else {
+        let snip = truncate_reply(clean, 240);
+        format!("Working on #{} ({}s elapsed, {} B) — {}", msg_id, elapsed_s, out_bytes, snip)
+    }
+}
+
+fn post_progress(c: *mut MbpClient, from: &str, to: &str, body: &str, reply_to: i64) {
+    let cfrom = cstr(from); let cto = cstr(to); let cbody = cstr(body); let ckind = cstr("progress");
+    unsafe { let _ = mbp_send(c, cfrom.as_ptr(), cto.as_ptr(), cbody.as_ptr(), ckind.as_ptr(), reply_to); }
 }
 
 fn full_preamble(cfg: &Config) -> String {
@@ -298,25 +323,25 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
     out
 }
 
-fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
+fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut Logger) -> RunResult {
     let mut cmd = if cfg.runner == "agy" {
-        let mut c = Command::new("agy");
-        c.arg("--dangerously-skip-permissions");
-        if !cfg.model.is_empty() { c.arg("--model").arg(&cfg.model); }
+        let mut cmd = Command::new("agy");
+        cmd.arg("--dangerously-skip-permissions");
+        if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
         let agy_prompt = build_agy_prompt(cfg, prompt);
-        c.arg("-c").arg("-p").arg(agy_prompt);
-        c
+        cmd.arg("-c").arg("-p").arg(agy_prompt);
+        cmd
     } else {
-        let mut c = Command::new("pi");
-        c.arg("-p");
-        if !cfg.model.is_empty() { c.arg("--model").arg(&cfg.model); }
-        c.arg("--session-id").arg(format!("relay-{}", cfg.name));
-        c.arg("--session-dir").arg(&cfg.session_dir);
-        c.arg("--approve");
+        let mut cmd = Command::new("pi");
+        cmd.arg("-p");
+        if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+        cmd.arg("--session-id").arg(format!("relay-{}", cfg.name));
+        cmd.arg("--session-dir").arg(&cfg.session_dir);
+        cmd.arg("--approve");
         let pre = full_preamble(cfg);
-        if !pre.is_empty() { c.arg("--append-system-prompt").arg(&pre); }
-        c.arg("--").arg(prompt);
-        c
+        if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
+        cmd.arg("--").arg(prompt);
+        cmd
     };
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
@@ -329,7 +354,7 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
         .env("RELAY_HARNESS", &cfg.harness_name)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(ch) => ch,
         Err(e) => {
             log.log(&format!("cli spawn failed ({}): {}", cfg.runner, e));
             return RunResult {
@@ -341,6 +366,11 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
             };
         }
     };
+    let live_out = Arc::new(Mutex::new((0usize, String::new())));
+    let live_out_w = Arc::clone(&live_out);
+    let live_err = Arc::new(Mutex::new(String::new()));
+    let live_err_w = Arc::clone(&live_err);
+
     let mut out_pipe = child.stdout.take().unwrap();
     let err_pipe = child.stderr.take().unwrap();
     let out_thread = thread::spawn(move || {
@@ -355,6 +385,13 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
                         let take = n.min(MAX_OUT - b.len());
                         b.extend_from_slice(&chunk[..take]);
                     }
+                    if let Ok(mut guard) = live_out_w.lock() {
+                        guard.0 += n;
+                        let s = String::from_utf8_lossy(&chunk[..n]);
+                        if let Some(line) = s.lines().rev().find(|l| !l.trim().is_empty()) {
+                            guard.1 = line.trim().to_string();
+                        }
+                    }
                 }
             }
         }
@@ -362,17 +399,34 @@ fn run_cli(cfg: &Config, prompt: &str, log: &mut Logger) -> RunResult {
     });
     let err_thread = thread::spawn(move || {
         let mut b = Vec::new(); let mut r = BufReader::new(err_pipe); let mut line = String::new();
-        while r.read_line(&mut line).unwrap_or(0) > 0 { if b.len() < 16 * 1024 { b.extend_from_slice(line.as_bytes()); } line.clear(); }
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            if b.len() < 16 * 1024 { b.extend_from_slice(line.as_bytes()); }
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Ok(mut guard) = live_err_w.lock() { *guard = trimmed.to_string(); }
+            }
+            line.clear();
+        }
         b
     });
     let start = Instant::now();
     let timeout = Duration::from_secs(cfg.turn_timeout_secs);
+    let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
+    let mut last_progress = Instant::now();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
                 if start.elapsed() > timeout { timed_out = true; let _ = child.kill(); let _ = child.wait(); break None; }
+                if cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv {
+                    last_progress = Instant::now();
+                    let (bytes, out_line) = live_out.lock().map(|g| (g.0, g.1.clone())).unwrap_or((0, String::new()));
+                    let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
+                    let snippet = if !out_line.is_empty() { out_line } else { err_line };
+                    let note = format_progress(msg_id, start.elapsed().as_secs(), bytes, &snippet);
+                    post_progress(c, &cfg.name, &cfg.reply_to, &note, msg_id);
+                }
                 thread::sleep(Duration::from_millis(250));
             }
             Err(_) => { let _ = child.kill(); break None; }
@@ -454,7 +508,11 @@ fn main() {
             id, from, kind, body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
         );
         let t0 = Instant::now();
-        let result = run_cli(&cfg, &prompt, &mut log);
+        if cfg.progress_secs > 0 {
+            let start_note = format!("Started working on #{} ({})…", id, cfg.harness_name);
+            post_progress(c, &cfg.name, &cfg.reply_to, &start_note, id);
+        }
+        let result = run_cli(&cfg, c, id, &prompt, &mut log);
         if let Some(err) = result.spawn_error.as_ref() {
             log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", id, err));
             thread::sleep(Duration::from_secs(5));
@@ -522,6 +580,14 @@ mod tests {
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
         let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+    }
+
+    #[test]
+    fn format_progress_includes_elapsed_and_snippet() {
+        let p1 = format_progress(20, 30, 1024, "");
+        assert!(p1.contains("#20") && p1.contains("30s"));
+        let p2 = format_progress(20, 45, 2048, "updating index.html");
+        assert!(p2.contains("updating index.html"));
     }
 
     #[test]
