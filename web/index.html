@@ -11,27 +11,27 @@
   :root {
     --bg: #f6f7f8;
     --surface: #ffffff;
-    --surface-2: #f2f4f5;
-    --hover: #ebeef0;
+    --surface-2: #f1f3f5;
+    --hover: #e9ecef;
     --ink: #111418;
-    --ink-2: #3b444d;
+    --ink-2: #38414a;
     --muted: #65727e;
     --faint: #8c98a4;
     --line: rgba(17, 20, 24, .09);
     --line-strong: rgba(17, 20, 24, .16);
-    --thread: rgba(17, 20, 24, .14);
+    --thread: rgba(17, 20, 24, .15);
     --brand: #ff4500;
     --brand-soft: rgba(255, 69, 0, .10);
     --accent: #0066ff;
     --accent-soft: rgba(0, 102, 255, .10);
     --ok: #16a34a;
-    --ok-soft: rgba(22, 163, 74, .11);
+    --ok-soft: rgba(22, 163, 74, .12);
     --warn: #d97706;
     --warn-soft: rgba(217, 119, 6, .12);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, .10);
     --code-bg: rgba(17, 20, 24, .055);
-    --shadow: 0 10px 34px rgba(17, 20, 24, .12);
+    --shadow: 0 10px 32px rgba(17, 20, 24, .14);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
     --safe-b: env(safe-area-inset-bottom, 0px);
@@ -42,14 +42,14 @@
       --bg: #0b0f12;
       --surface: #12171b;
       --surface-2: #192026;
-      --hover: #212a32;
+      --hover: #222b33;
       --ink: #eef2f6;
       --ink-2: #c5d0db;
       --muted: #8494a4;
       --faint: #5c6b7a;
       --line: rgba(255, 255, 255, .08);
-      --line-strong: rgba(255, 255, 255, .15);
-      --thread: rgba(255, 255, 255, .14);
+      --line-strong: rgba(255, 255, 255, .16);
+      --thread: rgba(255, 255, 255, .16);
       --brand: #ff5722;
       --brand-soft: rgba(255, 87, 34, .15);
       --accent: #4c9aff;
@@ -61,51 +61,44 @@
       --danger: #f87171;
       --danger-soft: rgba(248, 113, 113, .14);
       --code-bg: rgba(255, 255, 255, .07);
-      --shadow: 0 18px 50px rgba(0, 0, 0, .6);
+      --shadow: 0 18px 48px rgba(0, 0, 0, .62);
     }
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; height: 100%; height: 100dvh; background: var(--bg); color: var(--ink);
-    font: 14.5px/1.55 var(--sans); -webkit-font-smoothing: antialiased;
+    font: 14.5px/1.52 var(--sans); -webkit-font-smoothing: antialiased;
     overscroll-behavior-y: none;
   }
   button, input, textarea, select { font: inherit; color: var(--ink); touch-action: manipulation; }
   input, textarea, select {
     background: var(--surface-2); border: 1px solid var(--line-strong);
-    border-radius: 10px; padding: 9px 12px; outline: none;
+    border-radius: 10px; padding: 8px 11px; outline: none;
   }
   input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
     border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); outline: none;
   }
   button {
-    border: 0; border-radius: 999px; padding: 8px 16px; cursor: pointer;
-    font-weight: 600; font-size: 13.5px; background: var(--brand); color: #fff;
-    transition: opacity .14s, background .14s, transform .08s;
+    border: 0; border-radius: 999px; padding: 7px 14px; cursor: pointer;
+    font-weight: 600; font-size: 13px; background: var(--brand); color: #fff;
+    transition: opacity .12s, background .12s, transform .08s;
   }
-  button:active:not(:disabled) { transform: scale(.98); }
-  button:disabled { opacity: .35; cursor: default; }
-  button.ghost {
-    background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line);
-    font-weight: 600;
-  }
+  button:active:not(:disabled) { transform: scale(.97); }
+  button:disabled { opacity: .32; cursor: default; }
+  button.ghost { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); }
   button.ghost:hover:not(:disabled) { background: var(--hover); }
-  button.text-btn {
-    background: transparent; color: var(--muted); padding: 5px 10px; font-weight: 600;
-    font-size: 12.5px; border-radius: 999px;
-  }
+  button.text-btn { background: transparent; color: var(--muted); padding: 4px 9px; font-size: 12.5px; }
   button.text-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
   button.danger { background: var(--danger-soft); color: var(--danger); }
-  button.sm { padding: 5px 12px; font-size: 12.5px; }
+  button.sm { padding: 5px 11px; font-size: 12px; }
   .mono { font-family: var(--mono); }
   .muted { color: var(--muted); }
   .spacer { flex: 1; }
 
-  /* Toast */
   .toast {
-    position: fixed; left: 50%; top: calc(14px + var(--safe-t)); transform: translate(-50%, -14px);
-    background: var(--ink); color: var(--surface); padding: 7px 15px; border-radius: 999px;
-    font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; z-index: 80;
+    position: fixed; left: 50%; top: calc(12px + var(--safe-t)); transform: translate(-50%, -14px);
+    background: var(--ink); color: var(--surface); padding: 7px 14px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; z-index: 90;
     box-shadow: var(--shadow); transition: opacity .18s, transform .18s;
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
@@ -136,36 +129,32 @@
   .shake { animation: shake .3s ease; }
   @keyframes shake { 0%,100%{transform:translateX(0)} 25%{transform:translateX(-6px)} 75%{transform:translateX(6px)} }
 
-  /* App Shell */
+  /* Shell */
   #app { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
   .topbar {
     flex: 0 0 auto; background: var(--surface); border-bottom: 1px solid var(--line);
-    padding: var(--safe-t) 14px 0; z-index: 20;
+    padding: var(--safe-t) 12px 0; z-index: 20;
   }
   .top-row {
-    height: 48px; max-width: 1120px; margin: 0 auto;
-    display: flex; align-items: center; gap: 10px;
+    height: 46px; max-width: 1120px; margin: 0 auto;
+    display: flex; align-items: center; gap: 9px;
   }
-  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16.5px; letter-spacing: -.03em; }
-  .brand svg { width: 26px; height: 26px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16px; letter-spacing: -.03em; }
+  .brand svg { width: 25px; height: 25px; }
   .status-pill {
     display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
-    padding: 3px 9px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    padding: 3px 9px; border-radius: 999px; background: var(--ok-soft); color: var(--ok);
     font-family: var(--mono);
   }
-  .status-pill.ok { background: var(--ok-soft); color: var(--ok); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); display: inline-block; flex: 0 0 auto; }
   .dot.on { background: var(--ok); }
-  .dot.busy { background: var(--brand); animation: pulse 1.6s infinite; }
+  .dot.busy { background: var(--brand); animation: pulse 1.4s infinite; }
   .dot.closed { background: var(--danger); opacity: .7; }
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
 
-  /* Reddit-style Horizontal Room Strip */
-  .room-strip-wrap {
-    border-top: 1px solid var(--line); background: var(--surface);
-  }
+  .room-strip-wrap { border-top: 1px solid var(--line); }
   .room-strip {
-    max-width: 1120px; margin: 0 auto; padding: 7px 0;
+    max-width: 1120px; margin: 0 auto; padding: 6px 0;
     display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
   }
   .room-strip::-webkit-scrollbar { display: none; }
@@ -173,170 +162,143 @@
     display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
     border-radius: 999px; background: var(--surface-2); color: var(--ink-2);
     font-size: 13px; font-weight: 600; white-space: nowrap; flex: 0 0 auto;
-    border: 1px solid transparent;
   }
   .r-chip:hover { background: var(--hover); }
   .r-chip.active { background: var(--ink); color: var(--surface); }
-  .r-chip .cnt { font-size: 11px; font-family: var(--mono); opacity: .7; }
 
-  /* Main Layout */
+  /* Body */
   .body-shell {
     flex: 1; min-height: 0; max-width: 1120px; width: 100%; margin: 0 auto;
-    display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 18px;
-    padding: 0 14px;
+    display: grid; grid-template-columns: minmax(0, 1fr) 304px; gap: 16px;
+    padding: 0 12px;
   }
-  .feed-col {
-    display: flex; flex-direction: column; min-height: 0; min-width: 0;
-  }
+  .chat-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
   .feed-scroll {
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 12px 0 24px;
+    padding: 10px 0 14px;
   }
-  .feed-bar {
-    display: flex; align-items: center; gap: 8px; padding: 0 2px 10px;
-  }
-  .feed-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sort-pill {
-    background: var(--surface); border: 1px solid var(--line); border-radius: 999px;
-    padding: 3px 10px; font-size: 12px; font-weight: 600; color: var(--muted);
-  }
-  .sort-pill.active { color: var(--ink); border-color: var(--line-strong); }
+  .thread-list { display: flex; flex-direction: column; gap: 9px; }
 
-  /* Reddit-style Thread Card */
-  .thread-list { display: flex; flex-direction: column; gap: 10px; }
+  /* Group Chat Message / Thread Card */
   .post {
     background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
-    padding: 13px 14px 10px; display: flex; flex-direction: column; gap: 8px;
+    padding: 11px 13px 9px; display: flex; flex-direction: column; gap: 7px;
   }
+  .post.mine { border-color: rgba(255, 69, 0, .20); }
   .post.sys-post { border-color: rgba(220, 38, 38, .25); background: var(--danger-soft); }
   .post-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
   .av {
     width: 24px; height: 24px; border-radius: 999px; display: grid; place-items: center;
     font-size: 10.5px; font-weight: 800; color: #fff; flex: 0 0 24px;
   }
-  .author { font-weight: 700; color: var(--ink); font-size: 13px; cursor: pointer; }
+  .author { font-weight: 700; color: var(--ink); font-size: 13.2px; cursor: pointer; }
   .author:hover { text-decoration: underline; }
-  .route { font-family: var(--mono); font-size: 11.5px; color: var(--accent); font-weight: 600; }
   .flair {
     font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
-    padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
   }
   .flair.task { background: var(--brand-soft); color: var(--brand); }
   .flair.report { background: var(--ok-soft); color: var(--ok); }
   .flair.review { background: var(--warn-soft); color: var(--warn); }
   .flair.shutdown { background: var(--danger-soft); color: var(--danger); }
 
-  .post-body {
-    font-size: 14.8px; line-height: 1.56; color: var(--ink);
-    white-space: pre-wrap; overflow-wrap: anywhere;
+  .post-body { font-size: 14.6px; line-height: 1.54; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .mention {
+    color: var(--accent); background: var(--accent-soft); border-radius: 5px;
+    padding: 0 4px; font-weight: 600; font-family: var(--mono); font-size: 13px; cursor: pointer;
   }
-  .post-body .mention { color: var(--accent); font-weight: 600; font-family: var(--mono); font-size: 13px; }
-  .post-body code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
-  .post-body pre {
-    margin: 7px 0; padding: 10px 12px; border-radius: 10px; background: var(--surface-2);
+  .post-body code, .comment-body code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
+  .post-body pre, .comment-body pre {
+    margin: 6px 0; padding: 9px 11px; border-radius: 9px; background: var(--surface-2);
     border: 1px solid var(--line); overflow-x: auto; font-family: var(--mono); font-size: 12px;
   }
 
-  .post-foot { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
-  .p-act {
-    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
-    border-radius: 999px; background: var(--surface-2); color: var(--muted);
-    font-size: 12px; font-weight: 600; border: 0;
-  }
-  .p-act:hover { background: var(--hover); color: var(--ink); }
-
-  /* In-place live agent progress slot (nested right under its task) */
+  /* In-place live agent progress directly under its task */
   .live-slot {
-    display: flex; align-items: center; gap: 8px; padding: 8px 11px;
-    border-radius: 10px; background: var(--surface-2); border-left: 3px solid var(--brand);
-    font-size: 12.5px; color: var(--ink-2);
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    border-radius: 9px; background: var(--surface-2); border-left: 3px solid var(--brand);
+    font-size: 12px; color: var(--ink-2);
   }
-  .live-slot .live-txt { flex: 1; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .live-slot .live-txt { flex: 1; font-family: var(--mono); font-size: 11.8px; overflow-wrap: anywhere; }
 
-  /* Nested Reddit comment tree */
+  /* Nested replies under task */
   .replies {
-    margin-top: 2px; padding-left: 12px; border-left: 2px solid var(--thread);
-    display: flex; flex-direction: column; gap: 10px;
+    margin-top: 2px; padding-left: 11px; border-left: 2px solid var(--thread);
+    display: flex; flex-direction: column; gap: 9px;
   }
   .replies.collapsed { display: none; }
   .comment { display: flex; flex-direction: column; gap: 4px; }
-  .comment-body {
-    font-size: 13.8px; line-height: 1.54; color: var(--ink-2);
-    white-space: pre-wrap; overflow-wrap: anywhere;
+  .comment-body { font-size: 13.8px; line-height: 1.52; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .post-foot { display: flex; align-items: center; gap: 4px; }
+  .p-act {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px;
+    border-radius: 999px; background: var(--surface-2); color: var(--muted);
+    font-size: 11.8px; font-weight: 600;
   }
-  .comment-body code { font-family: var(--mono); font-size: 12px; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
-  .comment-body pre {
-    margin: 6px 0; padding: 9px 11px; border-radius: 9px; background: var(--surface-2);
-    border: 1px solid var(--line); overflow-x: auto; font-family: var(--mono); font-size: 11.8px;
-  }
-  .comment-foot { display: flex; gap: 6px; }
+  .p-act:hover { background: var(--hover); color: var(--ink); }
 
-  /* Compact Bottom Trigger Bar (Zero Accidental Sends!) */
-  .compose-trigger-wrap {
-    flex: 0 0 auto; background: var(--surface); border-top: 1px solid var(--line);
-    padding: 8px 12px;
+  /* Interactive Group-Chat Input Bar + Floating @Mention Picker */
+  .composer-area {
+    flex: 0 0 auto; position: relative; background: var(--surface);
+    border-top: 1px solid var(--line); padding: 8px 10px 9px;
   }
-  .compose-trigger {
-    width: 100%; display: flex; align-items: center; gap: 10px;
-    padding: 10px 14px; border-radius: 999px; background: var(--surface-2);
-    border: 1px solid var(--line-strong); color: var(--muted); font-weight: 500;
-    font-size: 14px; text-align: left;
+  .mention-menu {
+    display: none; position: absolute; left: 10px; right: 10px; bottom: 100%; margin-bottom: 6px;
+    background: var(--surface); border: 1px solid var(--line-strong); border-radius: 14px;
+    box-shadow: var(--shadow); overflow: hidden; z-index: 40; max-height: 240px; overflow-y: auto;
   }
-  .compose-trigger:hover { background: var(--hover); color: var(--ink); }
-  .compose-trigger .ct-target {
-    font-family: var(--mono); font-size: 12px; font-weight: 700;
-    color: var(--accent); background: var(--accent-soft); padding: 2px 8px; border-radius: 999px;
+  .mention-menu.show { display: block; }
+  .m-opt {
+    width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 12px;
+    background: transparent; border: 0; border-radius: 0; text-align: left; color: var(--ink);
+    border-bottom: 1px solid var(--line);
   }
+  .m-opt:last-child { border-bottom: 0; }
+  .m-opt:hover, .m-opt.sel { background: var(--accent-soft); }
+  .m-opt .m-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+  .m-opt .m-name { font-weight: 700; font-size: 13.5px; font-family: var(--mono); }
+  .m-opt .m-caps { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  /* Focused Composer Sheet / Modal */
-  .sheet-bg {
-    display: none; position: fixed; inset: 0; background: rgba(10, 14, 18, .52);
-    backdrop-filter: blur(3px); z-index: 60; align-items: flex-end; justify-content: center;
+  .reply-bar {
+    display: none; align-items: center; gap: 8px; padding: 5px 10px; margin-bottom: 6px;
+    border-radius: 9px; background: var(--accent-soft); color: var(--accent); font-size: 12px;
   }
-  .sheet-bg.show { display: flex; }
-  .sheet {
-    width: 100%; max-width: 640px; background: var(--surface);
-    border-radius: 20px 20px 0 0; border-top: 1px solid var(--line-strong);
-    padding: 14px 16px calc(14px + var(--safe-b));
-    display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow);
-  }
-  @media (min-width: 721px) {
-    .sheet-bg { align-items: center; padding: 20px; }
-    .sheet { border-radius: 18px; border: 1px solid var(--line-strong); padding: 18px 20px; }
-  }
-  .sheet-head { display: flex; align-items: center; gap: 8px; }
-  .sheet-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
-  .sheet-meta { display: flex; gap: 6px; flex-wrap: wrap; }
-  .sheet-meta input, .sheet-meta select { padding: 6px 10px; font-size: 13px; border-radius: 9px; }
-  .sheet-meta #c-to { flex: 1; min-width: 130px; font-family: var(--mono); }
-  .sheet-meta #c-from { width: 88px; }
-  .sheet textarea {
-    width: 100%; min-height: 110px; max-height: 40dvh; resize: vertical;
-    font-size: 15px; line-height: 1.5; background: var(--surface-2);
-  }
-  .sheet-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
-  .reply-ctx {
-    display: none; align-items: center; gap: 8px; padding: 6px 10px;
-    border-radius: 9px; background: var(--accent-soft); color: var(--accent); font-size: 12.5px;
-  }
-  .reply-ctx.show { display: flex; }
-  .reply-ctx span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .byte-count { font-size: 11.5px; font-family: var(--mono); color: var(--faint); }
-  .byte-count.over { color: var(--danger); font-weight: 700; }
-  .err-txt { color: var(--danger); font-size: 12.5px; min-height: 0; }
+  .reply-bar.show { display: flex; }
+  .reply-bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  /* Right Sidebar (Agents / Feedback / Metrics) */
-  .side-col {
-    display: flex; flex-direction: column; min-height: 0; padding: 12px 0;
-    overflow-y: auto; gap: 10px;
+  .err-bar { font-size: 12px; color: var(--danger); margin-bottom: 4px; }
+  .input-shell {
+    background: var(--surface-2); border: 1px solid var(--line-strong);
+    border-radius: 14px; padding: 7px 10px; display: flex; flex-direction: column; gap: 6px;
   }
+  .input-shell:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }
+  .input-shell textarea {
+    border: 0; background: transparent; padding: 2px; resize: none; width: 100%;
+    min-height: 36px; max-height: 130px; box-shadow: none !important;
+    font-size: 15px; line-height: 1.45;
+  }
+  .input-bar-foot {
+    display: flex; align-items: center; gap: 6px; padding-top: 5px;
+    border-top: 1px solid var(--line);
+  }
+  .at-btn {
+    min-width: 34px; height: 32px; padding: 0 10px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    color: var(--accent); font-family: var(--mono); font-weight: 800; font-size: 14px;
+  }
+  .kind-sel {
+    padding: 4px 8px; font-size: 12px; font-weight: 600; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--line); color: var(--muted);
+  }
+  .send-btn { min-height: 34px; padding: 0 18px; font-size: 13px; }
+
+  /* Right Sidebar */
+  .side-col { display: flex; flex-direction: column; min-height: 0; padding: 10px 0; overflow-y: auto; gap: 10px; }
   .seg {
     display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
     background: var(--surface); padding: 4px; border-radius: 12px; border: 1px solid var(--line);
   }
-  .seg button {
-    background: transparent; color: var(--muted); padding: 6px; font-size: 12.5px; border-radius: 9px;
-  }
+  .seg button { background: transparent; color: var(--muted); padding: 6px; font-size: 12.5px; border-radius: 9px; }
   .seg button.active { background: var(--ink); color: var(--surface); }
   .panel { display: none; flex-direction: column; gap: 9px; }
   .panel.show { display: flex; }
@@ -344,7 +306,7 @@
     background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
     padding: 12px; display: flex; flex-direction: column; gap: 8px;
   }
-  .card h4 { margin: 0; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .card h4 { margin: 0; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chip { font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
   .chip.cap { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
@@ -355,7 +317,7 @@
   .row-actions { display: flex; gap: 6px; }
   .row-actions button { flex: 1; }
 
-  /* Mobile Bottom Nav */
+  /* Mobile Nav */
   .mobile-nav {
     display: none; flex: 0 0 auto; background: var(--surface); border-top: 1px solid var(--line);
     padding: 5px 8px calc(5px + var(--safe-b)); grid-template-columns: repeat(4, 1fr); gap: 4px;
@@ -368,14 +330,28 @@
   .m-tab svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
   .m-tab.active { color: var(--brand); background: var(--brand-soft); }
 
+  /* Channel Modal */
+  .sheet-bg {
+    display: none; position: fixed; inset: 0; background: rgba(10, 14, 18, .52);
+    backdrop-filter: blur(3px); z-index: 70; align-items: center; justify-content: center; padding: 18px;
+  }
+  .sheet-bg.show { display: flex; }
+  .sheet {
+    width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line-strong);
+    border-radius: 18px; padding: 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow);
+  }
+  .sheet-head { display: flex; align-items: center; gap: 8px; }
+  .sheet-head h3 { margin: 0; font-size: 15.5px; }
+
   @media (max-width: 860px) {
     input, textarea, select { font-size: 16px !important; }
+    .kind-sel { font-size: 12.5px !important; }
     .body-shell { display: flex; flex-direction: column; padding: 0; gap: 0; }
-    .feed-col, .side-col { display: none; flex: 1; min-height: 0; }
-    .feed-scroll { padding: 10px 10px 20px; }
-    .side-col { padding: 10px 12px 20px; }
+    .chat-col, .side-col { display: none; flex: 1; min-height: 0; }
+    .feed-scroll { padding: 8px 10px 12px; }
+    .side-col { padding: 10px 12px 18px; }
     .side-col .seg { display: none; }
-    body[data-mtab="feed"] .feed-col { display: flex; }
+    body[data-mtab="chat"] .chat-col { display: flex; }
     body[data-mtab="agents"] .side-col,
     body[data-mtab="feedback"] .side-col,
     body[data-mtab="metrics"] .side-col { display: flex; }
@@ -384,7 +360,7 @@
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
 </style>
 </head>
-<body data-mtab="feed">
+<body data-mtab="chat">
 
 <!-- Login -->
 <div id="login" role="main">
@@ -398,7 +374,7 @@
       <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
     </svg>
     <h1>Relay</h1>
-    <p class="sub">Threaded Multi-Agent Workspace</p>
+    <p class="sub">Agent Group Chat &amp; Control Plane</p>
     <div class="otp-row" role="group" aria-label="Six digit authenticator code">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="0" autocomplete="one-time-code" aria-label="Digit 1">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="1" aria-label="Digit 2">
@@ -428,7 +404,7 @@
         </svg>
         <span>Relay</span>
       </div>
-      <span class="status-pill ok" id="clusterPill"><span class="dot on"></span><span id="clusterTxt">–</span></span>
+      <span class="status-pill" id="clusterPill"><span class="dot on"></span><span id="clusterTxt">–</span></span>
       <div class="spacer"></div>
       <button class="ghost sm" id="openGroupBtn" type="button">+ Channel</button>
       <button class="text-btn" id="logout" type="button">Sign out</button>
@@ -439,23 +415,33 @@
   </header>
 
   <div class="body-shell">
-    <!-- Thread Feed Column -->
-    <main class="feed-col">
+    <!-- Group Chat Column -->
+    <main class="chat-col">
       <div class="feed-scroll" id="feedScroll">
-        <div class="feed-bar">
-          <span class="feed-sub" id="roomSub">All threads across channels and agents</span>
-          <div class="spacer"></div>
-          <button type="button" class="sort-pill active" id="sortNew">Newest</button>
-          <button type="button" class="sort-pill" id="sortActive">Active</button>
-        </div>
         <div class="thread-list" id="threads"></div>
       </div>
 
-      <div class="compose-trigger-wrap">
-        <button type="button" class="compose-trigger" id="openComposer">
-          <span class="ct-target" id="ctTarget">#chatroom</span>
-          <span>Post a task or message…</span>
-        </button>
+      <div class="composer-area">
+        <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
+        <div class="reply-bar" id="replyBar">
+          <span id="replyTxt"></span>
+          <button type="button" class="text-btn" id="clearReply">Cancel</button>
+        </div>
+        <div class="err-bar" id="err" role="alert"></div>
+        <div class="input-shell">
+          <textarea id="c-body" rows="1" placeholder="Message #chatroom… type @ to mention an agent" aria-label="Message"></textarea>
+          <div class="input-bar-foot">
+            <button type="button" class="at-btn" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+            <select id="c-kind" class="kind-sel" aria-label="Message kind">
+              <option value="task">task</option>
+              <option value="msg">msg</option>
+              <option value="review">review</option>
+            </select>
+            <span class="muted mono" style="font-size:11px" id="targetHint">#chatroom</span>
+            <div class="spacer"></div>
+            <button type="button" class="send-btn" id="c-send" disabled>Send</button>
+          </div>
+        </div>
       </div>
     </main>
 
@@ -502,7 +488,7 @@
           <h4>Cluster &amp; Payload</h4>
           <div class="m-row"><span class="muted">Raft</span><b id="mRaft">–</b></div>
           <div class="m-row"><span class="muted">Messages / Body</span><b id="mMsgs">–</b></div>
-          <div class="m-row"><span class="muted">Active conns / Feedback</span><b id="mConns">–</b></div>
+          <div class="m-row"><span class="muted">Conns / Feedback</span><b id="mConns">–</b></div>
         </div>
         <button type="button" class="ghost" id="copyMetrics">Copy Metrics JSON</button>
       </div>
@@ -511,9 +497,9 @@
 
   <!-- Mobile Bottom Navigation -->
   <nav class="mobile-nav" aria-label="Navigation">
-    <button type="button" class="m-tab active" data-mtab="feed">
+    <button type="button" class="m-tab active" data-mtab="chat">
       <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-      <span>Feed</span>
+      <span>Chat</span>
     </button>
     <button type="button" class="m-tab" data-mtab="agents">
       <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
@@ -530,39 +516,7 @@
   </nav>
 </div>
 
-<!-- Composer Sheet -->
-<div class="sheet-bg" id="composerSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
-  <div class="sheet">
-    <div class="sheet-head">
-      <h3 id="sheetTitle">New Post</h3>
-      <div class="spacer"></div>
-      <button type="button" class="text-btn" id="closeComposer">Cancel</button>
-    </div>
-    <div class="reply-ctx" id="replyCtx">
-      <span id="replyCtxTxt"></span>
-      <button type="button" class="text-btn" id="clearReply">Clear</button>
-    </div>
-    <div class="sheet-meta">
-      <input id="c-to" placeholder="#channel or @agent" list="toList" autocomplete="off" aria-label="Target">
-      <select id="c-kind" aria-label="Kind">
-        <option value="task">task</option>
-        <option value="msg">msg</option>
-        <option value="review">review</option>
-      </select>
-      <input id="c-from" value="lead" autocomplete="off" aria-label="From">
-      <datalist id="toList"></datalist>
-    </div>
-    <textarea id="c-body" placeholder="Describe the task or reply clearly…" aria-label="Message body"></textarea>
-    <div class="err-txt" id="err" role="alert"></div>
-    <div class="sheet-foot">
-      <span class="byte-count" id="c-len">0 / 16384 B</span>
-      <div class="spacer"></div>
-      <button type="button" id="c-send" disabled>Post</button>
-    </div>
-  </div>
-</div>
-
-<!-- Create Channel Sheet -->
+<!-- Create Channel Modal -->
 <div class="sheet-bg" id="groupSheet" role="dialog" aria-modal="true">
   <div class="sheet">
     <div class="sheet-head">
@@ -573,9 +527,8 @@
     <input id="g-name" placeholder="Channel name (e.g. frontend, review)" autocomplete="off">
     <div class="chips" id="g-picks"></div>
     <input id="g-extra" placeholder="Extra members (comma-separated)" autocomplete="off">
-    <div class="err-txt" id="g-err"></div>
-    <div class="sheet-foot">
-      <div class="spacer"></div>
+    <div class="err-bar" id="g-err"></div>
+    <div style="display:flex;justify-content:flex-end">
       <button type="button" id="saveGroupBtn">Create</button>
     </div>
   </div>
@@ -618,14 +571,13 @@
       if (i % 2 === 1) return '<pre>' + seg.replace(/^\n/, '') + '</pre>';
       return seg
         .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-        .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+|topic:[A-Za-z0-9._-]+)/g, '$1<span class="mention">$2</span>');
+        .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+|topic:[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
     }).join('');
   }
 
-  let authenticated = false, timer = null, busy = false;
+  let authenticated = false, timer = null, busy = false, firstLoad = true;
   let state = { cluster: {}, agents: [], groups: [], messages: [] };
-  let activeRoom = 'all';
-  let sortMode = 'new'; // 'new' | 'active'
+  let activeRoom = '#chatroom';
   let replyTo = null;
   let collapsed = new Set();
   let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
@@ -655,7 +607,7 @@
     const f = document.querySelector('.otp-row input'); if (f) f.focus();
   }
   function showApp() {
-    authenticated = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
+    authenticated = true; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
     $('login').classList.remove('show'); $('app').classList.remove('hide');
     if (!timer) timer = setInterval(load, 2000);
   }
@@ -719,50 +671,206 @@
   function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
     document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('active', b.getAttribute('data-mtab') === tab));
-    if (tab !== 'feed') setSideTab(tab);
+    if (tab !== 'chat') setSideTab(tab);
   }
   document.querySelectorAll('.m-tab').forEach(b => { b.onclick = () => setMobileTab(b.getAttribute('data-mtab')); });
 
   /* Rooms */
+  function defaultTarget() {
+    if (activeRoom !== 'all') return activeRoom;
+    return (state.groups && state.groups[0]) ? ('#' + state.groups[0].name) : '*';
+  }
+  function updateTargetHint() {
+    const t = defaultTarget();
+    $('targetHint').textContent = t;
+    $('c-body').placeholder = `Message ${t}… type @ to mention an agent`;
+  }
   function selectRoom(room) {
     activeRoom = room;
     lastStructKey = '';
-    const defaultTo = room !== 'all' ? room : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
-    $('ctTarget').textContent = defaultTo;
-    $('c-to').value = defaultTo;
-    setMobileTab('feed');
+    setMobileTab('chat');
+    updateTargetHint();
     renderRoomStrip();
-    renderRoomSub();
-    renderThreads();
-  }
-  function renderRoomSub() {
-    if (activeRoom === 'all') { $('roomSub').textContent = 'All threads across channels and agents'; return; }
-    if (activeRoom.startsWith('#')) {
-      const g = (state.groups || []).find(x => x.name === activeRoom.slice(1));
-      $('roomSub').textContent = g && g.members ? `${activeRoom} · ${g.members.join(', ')}` : activeRoom;
-      return;
-    }
-    if (activeRoom.startsWith('@')) {
-      const a = (state.agents || []).find(x => x.name === activeRoom.slice(1));
-      if (a) $('roomSub').textContent = [a.online ? 'online' : 'offline', a.harness || '', (a.caps || []).join(', ')].filter(Boolean).join(' · ');
-      else $('roomSub').textContent = activeRoom;
-    }
+    renderThreads(true);
   }
   function renderRoomStrip() {
     const groups = state.groups || [];
     const agents = state.agents || [];
-    const items = [{ id: 'all', label: 'All', dot: '' }];
-    groups.forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name, dot: '', cnt: (g.members || []).length }));
+    const items = [];
+    groups.forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name, dot: '' }));
+    items.push({ id: 'all', label: 'All', dot: '' });
     agents.forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : '')) }));
     $('roomStrip').innerHTML = items.map(it =>
-      `<button type="button" class="r-chip ${activeRoom === it.id ? 'active' : ''}" data-room="${esc(it.id)}">${it.dot ? `<span class="dot ${it.dot}"></span>` : ''}${esc(it.label)}${it.cnt ? `<span class="cnt">${it.cnt}</span>` : ''}</button>`
+      `<button type="button" class="r-chip ${activeRoom === it.id ? 'active' : ''}" data-room="${esc(it.id)}">${it.dot ? `<span class="dot ${it.dot}"></span>` : ''}${esc(it.label)}</button>`
     ).join('');
     $('roomStrip').querySelectorAll('[data-room]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-room')); });
-    $('toList').innerHTML = groups.map(g => `<option value="#${esc(g.name)}"></option>`).join('') +
-      agents.map(a => `<option value="@${esc(a.name)}"></option>`).join('') + '<option value="*"></option>';
   }
 
-  /* Thread Builder (Reddit model: root posts + nested replies + in-place progress) */
+  /* Interactive @Mention Autocomplete */
+  const bodyEl = $('c-body');
+  const mentionMenu = $('mentionMenu');
+  let mentionOpen = false, mentionStart = -1, mentionIdx = 0, mentionCandidates = [];
+
+  function getMentionList(query) {
+    const q = query.toLowerCase();
+    const list = (state.agents || []).filter(a => !a.closed).map(a => ({
+      name: a.name,
+      sub: [a.online ? 'online' : 'offline', (a.caps || []).join(', ')].filter(Boolean).join(' · '),
+      dot: a.pending ? 'busy' : (a.online ? 'on' : ''),
+      color: avColor(a.name)
+    }));
+    list.push({ name: 'all', sub: 'Notify all agents in channel', dot: 'on', color: '#ff4500' });
+    return list.filter(x => !q || x.name.toLowerCase().includes(q) || x.sub.toLowerCase().includes(q));
+  }
+
+  function showMentionMenu(query, startPos) {
+    mentionCandidates = getMentionList(query);
+    if (!mentionCandidates.length) { hideMentionMenu(); return; }
+    mentionOpen = true;
+    mentionStart = startPos;
+    mentionIdx = Math.min(mentionIdx, mentionCandidates.length - 1);
+    mentionMenu.innerHTML = mentionCandidates.map((it, idx) => `
+      <button type="button" class="m-opt ${idx === mentionIdx ? 'sel' : ''}" data-mi="${idx}">
+        <span class="av" style="background:${it.color}">${esc(initials(it.name))}</span>
+        <span class="m-meta">
+          <span class="m-name">@${esc(it.name)}</span>
+          <span class="m-caps">${esc(it.sub)}</span>
+        </span>
+        <span class="dot ${it.dot}"></span>
+      </button>`).join('');
+    mentionMenu.classList.add('show');
+    mentionMenu.querySelectorAll('[data-mi]').forEach(btn => {
+      btn.onmousedown = e => { e.preventDefault(); pickMention(Number(btn.getAttribute('data-mi'))); };
+      btn.onclick = () => pickMention(Number(btn.getAttribute('data-mi')));
+    });
+  }
+  function hideMentionMenu() { mentionOpen = false; mentionStart = -1; mentionMenu.classList.remove('show'); }
+
+  function pickMention(idx) {
+    const it = mentionCandidates[idx];
+    if (!it) return;
+    const val = bodyEl.value;
+    const end = bodyEl.selectionStart || val.length;
+    const before = mentionStart >= 0 ? val.slice(0, mentionStart) : val;
+    const after = mentionStart >= 0 ? val.slice(end) : '';
+    const ins = `@${it.name} `;
+    bodyEl.value = before + ins + after;
+    const pos = before.length + ins.length;
+    bodyEl.focus();
+    try { bodyEl.setSelectionRange(pos, pos); } catch (e) {}
+    hideMentionMenu();
+    syncInput();
+  }
+
+  function checkMentionTrigger() {
+    const val = bodyEl.value;
+    const pos = bodyEl.selectionStart ?? val.length;
+    const left = val.slice(0, pos);
+    const m = left.match(/(^|[\s(])@([A-Za-z0-9._-]*)$/);
+    if (m) {
+      const start = pos - m[2].length - 1;
+      showMentionMenu(m[2], start);
+    } else {
+      hideMentionMenu();
+    }
+  }
+
+  function insertMentionText(name) {
+    const v = bodyEl.value;
+    const prefix = v && !/\s$/.test(v) ? ' ' : '';
+    bodyEl.value = v + prefix + '@' + name + ' ';
+    setMobileTab('chat');
+    bodyEl.focus();
+    syncInput();
+  }
+
+  $('atBtn').onclick = () => {
+    if (mentionOpen) { hideMentionMenu(); return; }
+    const pos = bodyEl.selectionStart ?? bodyEl.value.length;
+    const v = bodyEl.value;
+    const needSpace = pos > 0 && !/\s/.test(v[pos - 1]);
+    const ins = (needSpace ? ' ' : '') + '@';
+    bodyEl.value = v.slice(0, pos) + ins + v.slice(pos);
+    const newPos = pos + ins.length;
+    bodyEl.focus();
+    try { bodyEl.setSelectionRange(newPos, newPos); } catch (e) {}
+    showMentionMenu('', newPos - 1);
+    syncInput();
+  };
+
+  function syncInput() {
+    const n = utf8Bytes(bodyEl.value);
+    $('c-send').disabled = !bodyEl.value.trim() || n > 16384;
+    bodyEl.style.height = 'auto';
+    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 130) + 'px';
+  }
+  bodyEl.addEventListener('input', () => { syncInput(); checkMentionTrigger(); });
+  bodyEl.addEventListener('keydown', e => {
+    if (mentionOpen) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); mentionIdx = (mentionIdx + 1) % mentionCandidates.length; showMentionMenu('', mentionStart); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); mentionIdx = (mentionIdx - 1 + mentionCandidates.length) % mentionCandidates.length; showMentionMenu('', mentionStart); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(mentionIdx); return; }
+      if (e.key === 'Escape') { e.preventDefault(); hideMentionMenu(); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 860) { e.preventDefault(); sendMessage(); }
+  });
+
+  function setReply(m) {
+    replyTo = m;
+    if (m) {
+      $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 70)}`;
+      $('replyBar').classList.add('show');
+      if (m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from)) {
+        insertMentionText(m.from);
+      } else {
+        bodyEl.focus();
+      }
+    } else {
+      $('replyBar').classList.remove('show');
+    }
+  }
+  $('clearReply').onclick = () => setReply(null);
+
+  async function sendMessage() {
+    const body = bodyEl.value;
+    if (!body.trim()) return;
+    if (utf8Bytes(body) > 16384) { $('err').textContent = 'Message exceeds 16384 bytes.'; return; }
+    const kind = $('c-kind').value || 'task';
+    // Smart group-chat routing: if in #channel, send to #channel (relay-loop filters by @mentions in body!).
+    // If in @agent DM, send to @agent. If in All and body has @mentions, route to mentioned agents or #chatroom.
+    let to = [];
+    if (activeRoom.startsWith('#')) {
+      to = [activeRoom];
+    } else if (activeRoom.startsWith('@')) {
+      to = [activeRoom];
+    } else {
+      const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]);
+      const known = new Set((state.agents || []).map(a => a.name));
+      const matched = [...new Set(ms.filter(x => known.has(x)))];
+      to = matched.length ? matched.map(x => '@' + x) : [defaultTarget()];
+    }
+    $('c-send').disabled = true;
+    $('err').textContent = '';
+    try {
+      await api('/messages', {
+        method: 'POST',
+        body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : 0 })
+      });
+      bodyEl.value = '';
+      setReply(null);
+      hideMentionMenu();
+      syncInput();
+      lastStructKey = '';
+      await load();
+      const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight;
+    } catch (e) {
+      $('err').textContent = e.message;
+      syncInput();
+    }
+  }
+  $('c-send').onclick = sendMessage;
+
+  /* Threaded Group Chat Feed (chronological, with IN-PLACE progress under each task) */
   function msgMatchesRoom(m, room) {
     if (room === 'all') return true;
     const to = m.to || [], rec = m.recipients || [];
@@ -779,50 +887,48 @@
       while (cur.reply_to && byId.has(cur.reply_to) && guard++ < 12) cur = byId.get(cur.reply_to);
       return cur;
     }
-    const threads = new Map(); // rootId -> { root, replies:[], progress: Map(agent -> latestProgMsg), lastTs }
+    const threads = new Map();
     msgs.forEach(m => {
       const r = rootOf(m);
-      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map(), lastTs: r.ts || r.id });
+      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map() });
       const th = threads.get(r.id);
-      if ((m.ts || m.id) > th.lastTs) th.lastTs = m.ts || m.id;
       if (m.id === r.id) return;
-      if (m.kind === 'progress') {
-        th.progress.set(m.from, m);
-      } else {
+      if (m.kind === 'progress') th.progress.set(m.from, m);
+      else {
         th.replies.push(m);
         if (m.kind === 'report') th.progress.delete(m.from);
       }
     });
-    let list = [...threads.values()].filter(th => {
-      if (th.root.kind === 'progress') return false;
-      if (activeRoom === 'all') return true;
-      return msgMatchesRoom(th.root, activeRoom) || th.replies.some(r => msgMatchesRoom(r, activeRoom));
-    });
-    list.sort((a, b) => sortMode === 'active' ? (b.lastTs - a.lastTs) : (b.root.id - a.root.id));
-    return list;
+    return [...threads.values()]
+      .filter(th => th.root.kind !== 'progress' && (activeRoom === 'all' || msgMatchesRoom(th.root, activeRoom) || th.replies.some(r => msgMatchesRoom(r, activeRoom))))
+      .sort((a, b) => a.root.id - b.root.id)
+      .slice(-80);
   }
 
-  function renderThreads() {
+  function renderThreads(forceScroll) {
     const list = buildThreads();
-    // Structural key excludes progress bodies so progress updates happen strictly IN-PLACE!
-    const structKey = activeRoom + '|' + sortMode + '|' + list.map(th =>
+    const structKey = activeRoom + '|' + list.map(th =>
       `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`
     ).join(';');
 
-    if (structKey === lastStructKey) {
-      // Pure in-place progress text update (zero flicker, zero scroll jump!)
+    // Pure IN-PLACE progress update when thread structure hasn't changed!
+    if (!forceScroll && structKey === lastStructKey) {
       list.forEach(th => {
         th.progress.forEach((pm, agent) => {
-          const slot = document.querySelector(`[data-live="${CSS.escape(agent + ':' + th.root.id)}"]`);
+          const id = 'live-' + agent + '-' + th.root.id;
+          const slot = document.getElementById(id);
           if (slot) slot.textContent = `${agent} · ${pm.body}`;
         });
       });
       return;
     }
+
+    const sc = $('feedScroll');
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 100;
     lastStructKey = structKey;
 
     if (!list.length) {
-      $('threads').innerHTML = `<div class="card" style="text-align:center;padding:36px 16px"><strong style="font-size:15px">No threads yet</strong><span class="muted">Tap "Post a task or message…" below to start.</span></div>`;
+      $('threads').innerHTML = `<div class="card" style="text-align:center;padding:34px 16px"><strong>No messages in ${esc(activeRoom)}</strong><span class="muted">Type @ below to mention an agent and start a group conversation.</span></div>`;
       return;
     }
 
@@ -830,28 +936,27 @@
       const r = th.root;
       const isCol = collapsed.has(r.id);
       const progHtml = [...th.progress.entries()].map(([agent, pm]) =>
-        `<div class="live-slot"><span class="dot busy"></span><span class="live-txt" data-live="${esc(agent + ':' + r.id)}">${esc(agent)} · ${esc(pm.body)}</span></div>`
+        `<div class="live-slot"><span class="dot busy"></span><span class="live-txt" id="live-${esc(agent)}-${esc(r.id)}">${esc(agent)} · ${esc(pm.body)}</span></div>`
       ).join('');
-      const repliesHtml = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}" id="rep-${esc(r.id)}">${th.replies.map(c => `
+      const repliesHtml = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">${th.replies.map(c => `
         <div class="comment">
           <div class="post-head">
             <span class="av" style="background:${avColor(c.from)}">${esc(initials(c.from))}</span>
-            <span class="author" data-sender="${esc(c.from)}">${esc(c.from)}</span>
+            <span class="author" data-at="${esc(c.from)}">${esc(c.from)}</span>
             <span class="flair ${['task','report','review','shutdown'].includes(c.kind) ? c.kind : ''}">${esc(c.kind)}</span>
             <span>· ${esc(relTime(c.ts))} · #${esc(c.id)}</span>
           </div>
           <div class="comment-body">${fmtBody(c.body)}</div>
-          <div class="comment-foot">
+          <div class="post-foot">
             <button type="button" class="text-btn" data-reply="${esc(c.id)}">Reply</button>
             <button type="button" class="text-btn" data-copy="${esc(c.id)}">Copy</button>
           </div>
         </div>`).join('')}</div>` : '';
 
-      return `<article class="post ${r.kind === 'shutdown' ? 'sys-post' : ''}">
+      return `<article class="post ${r.from === 'lead' ? 'mine' : ''} ${r.kind === 'shutdown' ? 'sys-post' : ''}">
         <div class="post-head">
           <span class="av" style="background:${avColor(r.from)}">${esc(initials(r.from))}</span>
-          <span class="author" data-sender="${esc(r.from)}">${esc(r.from)}</span>
-          <span class="route">→ ${esc((r.to || []).join(' '))}</span>
+          <span class="author" data-at="${esc(r.from)}">${esc(r.from)}</span>
           <span class="flair ${['task','report','review','shutdown'].includes(r.kind) ? r.kind : ''}">${esc(r.kind)}</span>
           <span>· ${esc(relTime(r.ts))} · #${esc(r.id)}</span>
         </div>
@@ -868,31 +973,23 @@
 
     const byId = new Map((state.messages || []).map(m => [m.id, m]));
     $('threads').querySelectorAll('[data-toggle]').forEach(b => {
-      b.onclick = () => {
-        const id = Number(b.getAttribute('data-toggle'));
-        if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
-        lastStructKey = ''; renderThreads();
-      };
+      b.onclick = () => { const id = Number(b.getAttribute('data-toggle')); collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); lastStructKey = ''; renderThreads(false); };
     });
     $('threads').querySelectorAll('[data-reply]').forEach(b => {
-      b.onclick = () => {
-        const m = byId.get(Number(b.getAttribute('data-reply')));
-        if (m) openComposer(m);
-      };
+      b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); };
     });
     $('threads').querySelectorAll('[data-copy]').forEach(b => {
-      b.onclick = async () => {
-        const m = byId.get(Number(b.getAttribute('data-copy')));
-        if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} }
-      };
+      b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} } };
     });
-    $('threads').querySelectorAll('[data-sender]').forEach(el => {
-      el.onclick = () => { const s = el.getAttribute('data-sender'); if (s && s !== 'lead' && s !== 'system') selectRoom('@' + s); };
+    $('threads').querySelectorAll('[data-at]').forEach(el => {
+      el.onclick = () => { const n = el.getAttribute('data-at'); if (n && n !== 'lead' && n !== 'system') insertMentionText(n); };
     });
-  }
+    $('threads').querySelectorAll('.mention[data-m]').forEach(el => {
+      el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMentionText(m.slice(1)); };
+    });
 
-  $('sortNew').onclick = () => { sortMode = 'new'; $('sortNew').classList.add('active'); $('sortActive').classList.remove('active'); lastStructKey = ''; renderThreads(); };
-  $('sortActive').onclick = () => { sortMode = 'active'; $('sortActive').classList.add('active'); $('sortNew').classList.remove('active'); lastStructKey = ''; renderThreads(); };
+    if (forceScroll || firstLoad || atBottom) sc.scrollTop = sc.scrollHeight;
+  }
 
   /* Agents Panel */
   function renderAgents() {
@@ -914,14 +1011,14 @@
           ${a.closed ? `<span class="chip closed">closed</span>` : ''}
         </div>
         <div class="row-actions">
-          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">Threads</button>
-          <button type="button" class="ghost sm" data-ask="@${esc(a.name)}">Assign</button>
+          <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
       </div>`).join('') : '<div class="card muted" style="text-align:center">No agents connected.</div>';
 
+    $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => { b.onclick = () => insertMentionText(b.getAttribute('data-at-agent')); });
     $('panelAgents').querySelectorAll('[data-dm]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-dm')); });
-    $('panelAgents').querySelectorAll('[data-ask]').forEach(b => { b.onclick = () => { $('c-to').value = b.getAttribute('data-ask'); openComposer(null); }; });
     $('panelAgents').querySelectorAll('[data-close]').forEach(b => {
       b.onclick = async () => {
         const name = b.getAttribute('data-close');
@@ -997,56 +1094,6 @@
     try { await navigator.clipboard.writeText(JSON.stringify({ client: metrics, server: serverMetrics }, null, 2)); toast('Metrics copied'); } catch (e) {}
   };
 
-  /* Composer Sheet */
-  function syncSendBtn() {
-    const n = utf8Bytes($('c-body').value);
-    $('c-len').textContent = n + ' / 16384 B';
-    $('c-len').classList.toggle('over', n > 16384);
-    $('c-send').disabled = !$('c-body').value.trim() || n > 16384;
-  }
-  $('c-body').addEventListener('input', syncSendBtn);
-
-  function openComposer(replyMsg) {
-    replyTo = replyMsg || null;
-    $('err').textContent = '';
-    if (replyTo) {
-      $('sheetTitle').textContent = `Reply to #${replyTo.id}`;
-      $('replyCtxTxt').textContent = `${replyTo.from}: ${String(replyTo.body || '').slice(0, 80)}`;
-      $('replyCtx').classList.add('show');
-      if (replyTo.from && replyTo.from !== 'lead' && replyTo.from !== 'system') $('c-to').value = '@' + replyTo.from;
-      else if (replyTo.to && replyTo.to[0]) $('c-to').value = replyTo.to[0];
-    } else {
-      $('sheetTitle').textContent = 'New Post';
-      $('replyCtx').classList.remove('show');
-      if (!$('c-to').value.trim()) $('c-to').value = $('ctTarget').textContent;
-    }
-    $('composerSheet').classList.add('show');
-    syncSendBtn();
-    setTimeout(() => $('c-body').focus(), 40);
-  }
-  function closeComposer() { $('composerSheet').classList.remove('show'); }
-  $('openComposer').onclick = () => openComposer(null);
-  $('closeComposer').onclick = closeComposer;
-  $('clearReply').onclick = () => { replyTo = null; $('replyCtx').classList.remove('show'); $('sheetTitle').textContent = 'New Post'; };
-  $('composerSheet').addEventListener('click', e => { if (e.target === $('composerSheet')) closeComposer(); });
-
-  $('c-send').onclick = async () => {
-    const from = $('c-from').value.trim() || 'lead';
-    const to = $('c-to').value.trim().split(/[\s,]+/).filter(Boolean);
-    const kind = $('c-kind').value || 'task';
-    const body = $('c-body').value;
-    if (!to.length || !body.trim()) { $('err').textContent = 'Target and message are required.'; return; }
-    $('c-send').disabled = true;
-    try {
-      await api('/messages', { method: 'POST', body: JSON.stringify({ from, to, kind, body, reply_to: replyTo ? replyTo.id : 0 }) });
-      $('c-body').value = ''; replyTo = null;
-      closeComposer();
-      toast('Posted');
-      lastStructKey = '';
-      await load();
-    } catch (e) { $('err').textContent = e.message; syncSendBtn(); }
-  };
-
   /* Group Sheet */
   $('openGroupBtn').onclick = () => {
     $('g-name').value = ''; $('g-extra').value = ''; $('g-err').textContent = '';
@@ -1080,17 +1127,22 @@
   function renderState(s) {
     state = s;
     const c = s.cluster || {};
-    $('clusterTxt').textContent = `${c.role || '–'} · n${c.node ?? '–'} · C${c.commit ?? 0}`;
+    const onlineCnt = (s.agents || []).filter(a => a.online && !a.closed).length;
+    $('clusterTxt').textContent = `${onlineCnt} online · ${c.role || '–'}`;
+    if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) {
+      activeRoom = '#' + s.groups[0].name;
+    }
     const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
     if (stripKey !== lastStripKey) {
       lastStripKey = stripKey;
       renderRoomStrip();
-      renderRoomSub();
+      updateTargetHint();
     }
     const agKey = JSON.stringify(s.agents || []);
     if (agKey !== lastAgentsKey) { lastAgentsKey = agKey; renderAgents(); }
     if ($('panelMetrics').classList.contains('show')) refreshServerMetrics();
-    renderThreads();
+    renderThreads(false);
+    firstLoad = false;
   }
 
   async function load() {

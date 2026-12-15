@@ -410,6 +410,37 @@ fn build_agy_prompt(cfg: &Config, prompt: &str) -> String {
     if pre.is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
 }
 
+fn extract_mentions(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b'.')) {
+                j += 1;
+            }
+            if j > start {
+                let m = body[start..j].to_string();
+                if !out.contains(&m) { out.push(m); }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn should_trigger_for_mentions(self_name: &str, body: &str) -> bool {
+    let mentions = extract_mentions(body);
+    if mentions.is_empty() { return true; }
+    if mentions.iter().any(|m| m == "all" || m == "everyone" || m == self_name) {
+        return true;
+    }
+    false
+}
 fn truncate_reply(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes { return s.to_string(); }
     let mut end = max_bytes;
@@ -620,6 +651,11 @@ fn main() {
             if !retry_ack(c, &cfg.name, id, &mut log) { thread::sleep(Duration::from_secs(1)); }
             continue;
         }
+        if !should_trigger_for_mentions(&cfg.name, &body) {
+            log.log(&format!("skip message #{} (addressed to other @mentions)", id));
+            if !retry_ack(c, &cfg.name, id, &mut log) { thread::sleep(Duration::from_secs(1)); }
+            continue;
+        }
         let prompt = format!(
             "[relay mailbox message #{} from {} · kind {}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
             id, from, kind, body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
@@ -711,6 +747,15 @@ mod tests {
         assert_eq!(st.text, "Hello\nworld");
         assert!(is_noise_stderr("[tok-speed] Extension loaded — live tok/s"));
         assert!(!is_noise_stderr("Error: API key invalid"));
+    }
+
+    #[test]
+    fn mention_routing_triggers_only_mentioned_agents() {
+        assert_eq!(extract_mentions("hey @pi-go and @pi-od!"), vec!["pi-go", "pi-od"]);
+        assert!(should_trigger_for_mentions("pi-go", "@pi-go fix css"));
+        assert!(!should_trigger_for_mentions("agy-dev", "@pi-go fix css"));
+        assert!(should_trigger_for_mentions("agy-dev", "@all status check"));
+        assert!(should_trigger_for_mentions("agy-dev", "no mentions means broadcast"));
     }
 
     #[test]
