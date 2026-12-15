@@ -34,6 +34,8 @@ int main(void) {
         "{\"op\":\"ack\",\"agent\":\"bob\",\"ids\":[4]}",
         "{\"op\":\"close\",\"name\":\"bob\",\"ts\":5}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"dropped after close\",\"ts\":6}",
+        "{\"op\":\"feedback\",\"from\":\"alice\",\"category\":\"perf\",\"severity\":\"high\",\"title\":\"poll latency\",\"body\":\"batch state diffs\",\"ts\":7}",
+        "{\"op\":\"feedback_status\",\"id\":12,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -51,6 +53,7 @@ int main(void) {
     CHECK(strstr(sa, "\"body\":\"dropped after close\"") != NULL && strstr(sa, "\"recipients\":[]") != NULL, "closed bob should be skipped");
     CHECK(strstr(sa, "\"kind\":\"shutdown\"") != NULL, "close must queue shutdown message");
     CHECK(strstr(sa, "\"closed\":1") != NULL, "bob closed flag missing");
+    CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
     char *sb = stmt_snapshot(b);

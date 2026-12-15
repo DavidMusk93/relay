@@ -29,10 +29,46 @@
 
 #define MAX_BODY (4u * 1024 * 1024)
 #define MAX_BODY_BYTES 16384u
+#define MAX_FEEDBACK_TITLE 160u
+#define MAX_FEEDBACK_BODY 4096u
+#define MAX_FEEDBACK_NOTE 512u
 #define MAX_TARGETS 32
 #define MAX_GROUP_MEMBERS 64
 #define SESSION_TTL_MS (14LL * 24 * 3600 * 1000)
 #define ONLINE_WINDOW_MS 45000
+#define METRIC_SAMPLES 256
+
+enum metric_id {
+    M_STATE = 0, M_SEND, M_POLL, M_ACK, M_REGISTER, M_GROUP, M_FEEDBACK,
+    M_PROPOSE, M_READ_INDEX, M_FORWARD, M_COUNT
+};
+static const char *metric_names[M_COUNT] = {
+    "state", "send", "poll", "ack", "register", "group", "feedback",
+    "raft_propose", "raft_read_index", "forward"
+};
+
+typedef struct {
+    uint64_t count;
+    uint64_t errors;
+    uint64_t total_ms;
+    uint32_t max_ms;
+    uint32_t samples[METRIC_SAMPLES];
+    int sample_n;
+    int sample_idx;
+} metric_slot;
+
+typedef struct {
+    long long id;
+    char *from;
+    char *category;
+    char *severity;
+    char *title;
+    char *body;
+    char *status;
+    char *note;
+    long long ts;
+    long long updated_ts;
+} feedback_t;
 
 typedef struct { char **v; int n; } strlist;
 
@@ -71,6 +107,8 @@ struct mailbox {
     agent_t *agents; int n_agents;
     group_t *groups; int n_groups;
     message_t **msgs; int n_msgs, cap_msgs;
+    feedback_t **feedbacks; int n_feedbacks, cap_feedbacks;
+    metric_slot metrics[M_COUNT];
 
     session_t *sessions;
     char totp_secret[64];
@@ -207,6 +245,36 @@ static void add_recipient(strlist *rec, const char *name) {
     if (!name || !*name) return;
     if (!sl_has(rec, name)) sl_push(rec, name);
 }
+static void metric_record(mailbox *m, int id, long long dur_ms, int is_err) {
+    if (id < 0 || id >= M_COUNT) return;
+    if (dur_ms < 0) dur_ms = 0;
+    uint32_t d = dur_ms > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint32_t)dur_ms;
+    pthread_mutex_lock(&m->mu);
+    metric_slot *s = &m->metrics[id];
+    s->count++;
+    if (is_err) s->errors++;
+    s->total_ms += d;
+    if (d > s->max_ms) s->max_ms = d;
+    s->samples[s->sample_idx] = d;
+    s->sample_idx = (s->sample_idx + 1) % METRIC_SAMPLES;
+    if (s->sample_n < METRIC_SAMPLES) s->sample_n++;
+    pthread_mutex_unlock(&m->mu);
+}
+static int valid_severity(const char *s) {
+    return s && (!strcmp(s, "low") || !strcmp(s, "medium") || !strcmp(s, "high"));
+}
+static int valid_feedback_status(const char *s) {
+    return s && (!strcmp(s, "open") || !strcmp(s, "accepted") || !strcmp(s, "deferred") || !strcmp(s, "done") || !strcmp(s, "rejected"));
+}
+static void feedback_free(feedback_t *fb) {
+    free(fb->from); free(fb->category); free(fb->severity);
+    free(fb->title); free(fb->body); free(fb->status); free(fb->note);
+    free(fb);
+}
+static feedback_t *find_feedback(mailbox *m, long long id) {
+    for (int i = m->n_feedbacks - 1; i >= 0; i--) if (m->feedbacks[i]->id == id) return m->feedbacks[i];
+    return NULL;
+}
 static void message_free(message_t *msg) {
     free(msg->from); free(msg->kind); free(msg->body);
     sl_free(&msg->to); sl_free(&msg->recipients);
@@ -223,6 +291,8 @@ static void clear_state(mailbox *m) {
     free(m->groups); m->groups = NULL; m->n_groups = 0;
     for (int i = 0; i < m->n_msgs; i++) message_free(m->msgs[i]);
     free(m->msgs); m->msgs = NULL; m->n_msgs = 0; m->cap_msgs = 0;
+    for (int i = 0; i < m->n_feedbacks; i++) feedback_free(m->feedbacks[i]);
+    free(m->feedbacks); m->feedbacks = NULL; m->n_feedbacks = 0; m->cap_feedbacks = 0;
 }
 
 static void apply_command(mailbox *m, long long index, const char *data, size_t len) {
@@ -345,6 +415,33 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             m->msgs[m->n_msgs++] = msg;
             agent_queue_push(a, msg->id);
         }
+    } else if (!strcmp(op, "feedback")) {
+        feedback_t *fb = xcalloc(1, sizeof(*fb));
+        fb->id = index;
+        fb->from = xstrdup(j_str(j_get(cmd, "from"), ""));
+        fb->category = xstrdup(j_str(j_get(cmd, "category"), "general"));
+        fb->severity = xstrdup(j_str(j_get(cmd, "severity"), "medium"));
+        fb->title = xstrdup(j_str(j_get(cmd, "title"), ""));
+        fb->body = xstrdup(j_str(j_get(cmd, "body"), ""));
+        fb->status = xstrdup("open");
+        fb->note = xstrdup("");
+        fb->ts = j_int(j_get(cmd, "ts"), 0);
+        fb->updated_ts = fb->ts;
+        if (m->n_feedbacks == m->cap_feedbacks) {
+            m->cap_feedbacks = m->cap_feedbacks ? m->cap_feedbacks * 2 : 32;
+            m->feedbacks = xrealloc(m->feedbacks, sizeof(feedback_t *) * (size_t)m->cap_feedbacks);
+        }
+        m->feedbacks[m->n_feedbacks++] = fb;
+    } else if (!strcmp(op, "feedback_status")) {
+        long long id = j_int(j_get(cmd, "id"), 0);
+        feedback_t *fb = find_feedback(m, id);
+        if (fb) {
+            const char *st = j_str(j_get(cmd, "status"), "");
+            const char *note = j_str(j_get(cmd, "note"), NULL);
+            if (*st) { free(fb->status); fb->status = xstrdup(st); }
+            if (note) { free(fb->note); fb->note = xstrdup(note); }
+            fb->updated_ts = j_int(j_get(cmd, "ts"), fb->updated_ts);
+        }
     }
     json_free(cmd);
     pthread_cond_broadcast(&m->cv);
@@ -383,6 +480,17 @@ static void sb_group(sb *b, const group_t *g) {
     sb_puts(b, ",\"members\":"); sb_strlist(b, &g->members);
     sb_printf(b, ",\"idx\":%lld}", g->idx);
 }
+static void sb_feedback(sb *b, const feedback_t *fb) {
+    sb_printf(b, "{\"id\":%lld,\"from\":", fb->id);
+    sb_json_str(b, fb->from, strlen(fb->from));
+    sb_puts(b, ",\"category\":"); sb_json_str(b, fb->category, strlen(fb->category));
+    sb_puts(b, ",\"severity\":"); sb_json_str(b, fb->severity, strlen(fb->severity));
+    sb_puts(b, ",\"title\":"); sb_json_str(b, fb->title, strlen(fb->title));
+    sb_puts(b, ",\"body\":"); sb_json_str(b, fb->body, strlen(fb->body));
+    sb_puts(b, ",\"status\":"); sb_json_str(b, fb->status, strlen(fb->status));
+    sb_puts(b, ",\"note\":"); sb_json_str(b, fb->note ? fb->note : "", strlen(fb->note ? fb->note : ""));
+    sb_printf(b, ",\"ts\":%lld,\"updated_ts\":%lld}", fb->ts, fb->updated_ts);
+}
 
 int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     mailbox *m = ctx;
@@ -394,6 +502,8 @@ int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&b, ','); sb_group(&b, &m->groups[i]); }
     sb_puts(&b, "],\"messages\":[");
     for (int i = 0; i < m->n_msgs; i++) { if (i) sb_putc(&b, ','); sb_message(&b, m->msgs[i]); }
+    sb_puts(&b, "],\"feedback\":[");
+    for (int i = 0; i < m->n_feedbacks; i++) { if (i) sb_putc(&b, ','); sb_feedback(&b, m->feedbacks[i]); }
     sb_puts(&b, "]}");
     pthread_mutex_unlock(&m->mu);
     *out = b.s; *out_len = b.len;
@@ -448,6 +558,26 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         group_t *g = ensure_group(m, j_str(j_get(jg, "name"), ""));
         sl_from_jval(&g->members, j_get(jg, "members"));
         g->idx = j_int(j_get(jg, "idx"), 0);
+    }
+    const jval *fbs = j_get(root, "feedback");
+    for (int i = 0; i < j_len(fbs); i++) {
+        const jval *jf = j_at(fbs, i);
+        feedback_t *fb = xcalloc(1, sizeof(*fb));
+        fb->id = j_int(j_get(jf, "id"), 0);
+        fb->from = xstrdup(j_str(j_get(jf, "from"), ""));
+        fb->category = xstrdup(j_str(j_get(jf, "category"), "general"));
+        fb->severity = xstrdup(j_str(j_get(jf, "severity"), "medium"));
+        fb->title = xstrdup(j_str(j_get(jf, "title"), ""));
+        fb->body = xstrdup(j_str(j_get(jf, "body"), ""));
+        fb->status = xstrdup(j_str(j_get(jf, "status"), "open"));
+        fb->note = xstrdup(j_str(j_get(jf, "note"), ""));
+        fb->ts = j_int(j_get(jf, "ts"), 0);
+        fb->updated_ts = j_int(j_get(jf, "updated_ts"), fb->ts);
+        if (m->n_feedbacks == m->cap_feedbacks) {
+            m->cap_feedbacks = m->cap_feedbacks ? m->cap_feedbacks * 2 : 32;
+            m->feedbacks = xrealloc(m->feedbacks, sizeof(feedback_t *) * (size_t)m->cap_feedbacks);
+        }
+        m->feedbacks[m->n_feedbacks++] = fb;
     }
     pthread_mutex_unlock(&m->mu);
     json_free(root);
@@ -755,8 +885,10 @@ static int forward_to_leader(mailbox *m, hconn *c, hreq *r, const char *rest, co
     httpc_opts opts = { .ca_file = m->cfg.tls_ca, .cert_file = m->cfg.node_cert, .key_file = m->cfg.node_key,
                         .server_cn = "mailbox", .timeout_ms = timeout_ms };
     int status = 0; char *body = NULL; size_t blen = 0;
+    long long t0 = now_ms();
     int rc = httpc_request(&opts, r->method, url.s, r->content_type[0] ? r->content_type : "application/json",
                            r->body_len ? r->body : NULL, r->body_len, hdr.s, &status, &body, &blen);
+    metric_record(m, M_FORWARD, now_ms() - t0, rc != 0 || status >= 500);
     sb_free(&url); sb_free(&hdr);
     if (rc != 0) return 0;
     send_full(c, status ? status : 502, "application/json; charset=utf-8", NULL, body, blen);
@@ -766,7 +898,9 @@ static int forward_to_leader(mailbox *m, hconn *c, hreq *r, const char *rest, co
 
 /* ---------------- raft propose helper ---------------- */
 static int propose(mailbox *m, sb *cmd, long long *idx_out) {
+    long long t0 = now_ms();
     long long rc = raft_rt_propose(m->rt, cmd->s, cmd->len, 6000);
+    metric_record(m, M_PROPOSE, now_ms() - t0, rc <= 0);
     if (rc > 0) { if (idx_out) *idx_out = rc; return 0; }
     return rc == -1 ? -1 : (rc == -3 ? -1 : -2);
 }
@@ -798,6 +932,7 @@ static void handle_health(mailbox *m, hconn *c) {
 
 static void handle_register(hctx *x, const jval *b) {
     mailbox *m = x->m;
+    long long t0 = now_ms();
     const char *name = j_str(j_get(b, "name"), "");
     if (!*name) { send_err(x->c, 400, "name required"); return; }
     if (!valid_name(name)) { send_err(x->c, 400, "invalid name (1-64 chars of A-Za-z0-9._-)"); return; }
@@ -825,14 +960,16 @@ static void handle_register(hctx *x, const jval *b) {
         sb_puts(&out, "{\"ok\":true,\"name\":"); sb_json_str(&out, name, strlen(name));
         sb_printf(&out, ",\"index\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
-    } else if (rc == -1) send_err(x->c, 503, "not leader");
-    else send_err(x->c, 500, "propose failed");
+        metric_record(m, M_REGISTER, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_REGISTER, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_REGISTER, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);
 out:
     sl_free(&caps); sl_free(&groups); sl_free(&topics);
 }
 static void handle_group(hctx *x, const jval *b) {
     mailbox *m = x->m;
+    long long t0 = now_ms();
     const char *name = j_str(j_get(b, "name"), "");
     if (!*name) { send_err(x->c, 400, "name required"); return; }
     if (!valid_name(name)) { send_err(x->c, 400, "invalid group name (1-64 chars of A-Za-z0-9._-)"); return; }
@@ -850,12 +987,14 @@ static void handle_group(hctx *x, const jval *b) {
         sb out; sb_init(&out);
         sb_printf(&out, "{\"ok\":true,\"index\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
-    } else if (rc == -1) send_err(x->c, 503, "not leader");
-    else send_err(x->c, 500, "propose failed");
+        metric_record(m, M_GROUP, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_GROUP, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_GROUP, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);
 }
 static void handle_send(hctx *x, const jval *b) {
     mailbox *m = x->m;
+    long long t0 = now_ms();
     const char *from = j_str(j_get(b, "from"), x->is_admin ? "lead" : x->principal);
     const char *body = j_str(j_get(b, "body"), "");
     const char *kind = j_str(j_get(b, "kind"), "msg");
@@ -887,12 +1026,14 @@ static void handle_send(hctx *x, const jval *b) {
     if (rc == 0) {
         sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"id\":%lld}", idx);
         send_json(x->c, 200, out.s); sb_free(&out);
-    } else if (rc == -1) send_err(x->c, 503, "not leader");
-    else send_err(x->c, 500, "propose failed");
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);
 }
 static void handle_ack(hctx *x, const char *agent, const jval *ids) {
     mailbox *m = x->m;
+    long long t0 = now_ms();
     if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only ack own queue"); return; }
     if (!valid_name(agent)) { send_err(x->c, 400, "invalid agent name"); return; }
     if (!ids || j_type(ids) != J_ARR || j_len(ids) < 1 || j_len(ids) > 512) { send_err(x->c, 400, "ids must contain 1-512 entries"); return; }
@@ -910,9 +1051,9 @@ static void handle_ack(hctx *x, const char *agent, const jval *ids) {
     sb_puts(&cmd, "]}");
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
-    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
-    else if (rc == -1) send_err(x->c, 503, "not leader");
-    else send_err(x->c, 500, "propose failed");
+    if (rc == 0) { send_json(x->c, 200, "{\"ok\":true}"); metric_record(m, M_ACK, now_ms() - t0, 0); }
+    else if (rc == -1) { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);
 }
 static void handle_close(hctx *x, const char *name) {
@@ -934,6 +1075,7 @@ static void handle_close(hctx *x, const char *name) {
 }
 static void handle_poll(hctx *x, const char *name) {
     mailbox *m = x->m;
+    long long t0 = now_ms();
     if (!valid_name(name)) { send_err(x->c, 400, "invalid agent name"); return; }
     if (!x->is_admin && strcmp(name, x->principal) != 0) { send_err(x->c, 403, "can only poll own queue"); return; }
     char wbuf[32] = {0}, mbuf[32] = {0};
@@ -980,10 +1122,14 @@ static void handle_poll(hctx *x, const char *name) {
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);
+    metric_record(m, M_POLL, now_ms() - t0, 0);
 }
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
-    if (raft_rt_read_index(m->rt, 2000) != 0) { send_err(x->c, 503, "read barrier failed"); return; }
+    long long t0 = now_ms();
+    int rrc = raft_rt_read_index(m->rt, 2000);
+    metric_record(m, M_READ_INDEX, now_ms() - t0, rrc != 0);
+    if (rrc != 0) { metric_record(m, M_STATE, now_ms() - t0, 1); send_err(x->c, 503, "read barrier failed"); return; }
     int role = raft_rt_role(m->rt);
     int lid = raft_rt_leader_id(m->rt);
     long long term = raft_rt_term(m->rt);
@@ -1017,6 +1163,141 @@ static void handle_state(hctx *x) {
     for (int i = start; i < m->n_msgs; i++) { if (i > start) sb_putc(&out, ','); sb_message(&out, m->msgs[i]); }
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+    metric_record(m, M_STATE, now_ms() - t0, 0);
+}
+static void handle_feedback_list(hctx *x) {
+    mailbox *m = x->m;
+    sb out; sb_init(&out); sb_puts(&out, "{\"feedback\":[");
+    pthread_mutex_lock(&m->mu);
+    for (int i = 0; i < m->n_feedbacks; i++) {
+        if (i) sb_putc(&out, ',');
+        sb_feedback(&out, m->feedbacks[i]);
+    }
+    pthread_mutex_unlock(&m->mu);
+    sb_puts(&out, "]}");
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+static void handle_feedback_create(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    const char *from = j_str(j_get(b, "from"), x->is_admin ? "lead" : x->principal);
+    const char *category = j_str(j_get(b, "category"), "general");
+    const char *severity = j_str(j_get(b, "severity"), "medium");
+    const char *title = j_str(j_get(b, "title"), "");
+    const char *body = j_str(j_get(b, "body"), "");
+    if (!*from || !valid_name(from)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid from name"); return; }
+    if (!x->is_admin && strcmp(from, x->principal) != 0) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 403, "from must match cert CN"); return; }
+    if (!valid_kind(category)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid category (1-32 chars of A-Za-z0-9._-)"); return; }
+    if (!valid_severity(severity)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid severity (low, medium, high)"); return; }
+    if (!*title || strlen(title) > MAX_FEEDBACK_TITLE) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "title required (max 160 bytes)"); return; }
+    if (!*body || strlen(body) > MAX_FEEDBACK_BODY) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "body required (max 4096 bytes)"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"feedback\",\"from\":"); sb_json_str(&cmd, from, strlen(from));
+    sb_puts(&cmd, ",\"category\":"); sb_json_str(&cmd, category, strlen(category));
+    sb_puts(&cmd, ",\"severity\":"); sb_json_str(&cmd, severity, strlen(severity));
+    sb_puts(&cmd, ",\"title\":"); sb_json_str(&cmd, title, strlen(title));
+    sb_puts(&cmd, ",\"body\":"); sb_json_str(&cmd, body, strlen(body));
+    sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    if (rc == 0) {
+        sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"id\":%lld}", idx);
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_FEEDBACK, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
+}
+static void handle_feedback_status(hctx *x, long long id, const jval *b) {
+    mailbox *m = x->m;
+    if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
+    const char *status = j_str(j_get(b, "status"), "");
+    const char *note = j_str(j_get(b, "note"), "");
+    if (!valid_feedback_status(status)) { send_err(x->c, 400, "invalid status (open, accepted, deferred, done, rejected)"); return; }
+    if (strlen(note) > MAX_FEEDBACK_NOTE) { send_err(x->c, 400, "note too long (max 512 bytes)"); return; }
+    pthread_mutex_lock(&m->mu);
+    int exists = find_feedback(m, id) != NULL;
+    pthread_mutex_unlock(&m->mu);
+    if (!exists) { send_err(x->c, 404, "feedback not found"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_printf(&cmd, "{\"op\":\"feedback_status\",\"id\":%lld,\"status\":", id);
+    sb_json_str(&cmd, status, strlen(status));
+    sb_puts(&cmd, ",\"note\":"); sb_json_str(&cmd, note, strlen(note));
+    sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
+    else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+}
+static void sort_u32(uint32_t *a, int n) {
+    for (int i = 1; i < n; i++) {
+        uint32_t k = a[i]; int j = i - 1;
+        while (j >= 0 && a[j] > k) { a[j + 1] = a[j]; j--; }
+        a[j + 1] = k;
+    }
+}
+static void handle_metrics(hctx *x) {
+    mailbox *m = x->m;
+    int role = raft_rt_role(m->rt);
+    int lid = raft_rt_leader_id(m->rt);
+    long long term = raft_rt_term(m->rt);
+    long long commit = raft_rt_commit(m->rt);
+    long long last = raft_rt_last_index(m->rt);
+    long long snap = raft_rt_snapshot_index(m->rt);
+    long long uptime_s = (now_ms() - m->started_ms) / 1000;
+    if (uptime_s < 0) uptime_s = 0;
+
+    metric_slot copy[M_COUNT];
+    int n_agents = 0, n_online = 0, n_closed = 0, n_groups = 0, n_msgs = 0, n_fb = 0, n_fb_open = 0, active_conns = 0;
+    long long queued_total = 0;
+    size_t msg_body_bytes = 0;
+
+    pthread_mutex_lock(&m->mu);
+    memcpy(copy, m->metrics, sizeof(copy));
+    long long now = now_ms();
+    n_agents = m->n_agents;
+    for (int i = 0; i < m->n_agents; i++) {
+        agent_t *a = &m->agents[i];
+        if (a->closed) n_closed++;
+        else if (a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS) n_online++;
+        queued_total += a->qn;
+    }
+    n_groups = m->n_groups;
+    n_msgs = m->n_msgs;
+    for (int i = 0; i < m->n_msgs; i++) msg_body_bytes += strlen(m->msgs[i]->body);
+    n_fb = m->n_feedbacks;
+    for (int i = 0; i < m->n_feedbacks; i++) if (!strcmp(m->feedbacks[i]->status, "open")) n_fb_open++;
+    active_conns = m->active_conns;
+    pthread_mutex_unlock(&m->mu);
+
+    sb out; sb_init(&out);
+    sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
+              RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
+    sb_printf(&out, ",\"mailbox\":{\"agents_total\":%d,\"agents_online\":%d,\"agents_closed\":%d,\"groups_total\":%d,\"messages_total\":%d,\"message_body_bytes\":%zu,\"queued_total\":%lld,\"feedback_total\":%d,\"feedback_open\":%d,\"active_conns\":%d}",
+              n_agents, n_online, n_closed, n_groups, n_msgs, msg_body_bytes, queued_total, n_fb, n_fb_open, active_conns);
+    sb_puts(&out, ",\"ops\":{");
+    for (int i = 0; i < M_COUNT; i++) {
+        metric_slot *s = &copy[i];
+        uint32_t p50 = 0, p95 = 0;
+        if (s->sample_n > 0) {
+            uint32_t tmp[METRIC_SAMPLES];
+            memcpy(tmp, s->samples, sizeof(uint32_t) * (size_t)s->sample_n);
+            sort_u32(tmp, s->sample_n);
+            p50 = tmp[(s->sample_n - 1) / 2];
+            int idx95 = (int)((s->sample_n * 95) / 100);
+            if (idx95 >= s->sample_n) idx95 = s->sample_n - 1;
+            p95 = tmp[idx95];
+        }
+        uint64_t avg = s->count ? (s->total_ms / s->count) : 0;
+        if (i) sb_putc(&out, ',');
+        sb_printf(&out, "\"%s\":{\"count\":%llu,\"errors\":%llu,\"avg_ms\":%llu,\"p50_ms\":%u,\"p95_ms\":%u,\"max_ms\":%u}",
+                  metric_names[i], (unsigned long long)s->count, (unsigned long long)s->errors,
+                  (unsigned long long)avg, p50, p95, s->max_ms);
+    }
+    sb_puts(&out, "}}");
     send_json(x->c, 200, out.s); sb_free(&out);
 }
 static void handle_agents(hctx *x) {
@@ -1273,6 +1554,33 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     if (!strcmp(rest, "/v1/state")) {
         if (!strcmp(method, "GET")) { handle_state(&x); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/metrics")) {
+        if (!strcmp(method, "GET")) { handle_metrics(&x); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/feedback")) {
+        if (!strcmp(method, "GET")) { handle_feedback_list(&x); return; }
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_feedback_create(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "GET, POST", "method not allowed"); return;
+    }
+    if (!strncmp(rest, "/v1/feedback/", 13)) {
+        const char *p = rest + 13;
+        const char *slash = strchr(p, '/');
+        if (slash && !strcmp(slash, "/status")) {
+            if (!strcmp(method, "POST")) {
+                long long id = 0;
+                if (!parse_pos_id(p, slash, &id)) { send_err(c, 400, "invalid feedback id"); return; }
+                jval *b = json_parse(r->body ? r->body : "");
+                if (!b) { send_err(c, 400, "bad json"); return; }
+                handle_feedback_status(&x, id, b); json_free(b); return;
+            }
+            send_err_allow(c, 405, "POST", "method not allowed"); return;
+        }
     }
     if (!strcmp(rest, "/v1/agents")) {
         if (!strcmp(method, "GET")) { handle_agents(&x); return; }

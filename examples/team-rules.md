@@ -7,3 +7,4 @@ Rules:
 - Only edit the files you own (assignment is in the task). Read teammates' files freely.
 - Verify your work with real commands and report files changed, commands run and their results.
 - Keep your final reply concise and factual (no filler). If something is blocked, say exactly what you need from which teammate.
+- If you hit friction or have concrete improvement suggestions for Relay itself (protocol, routing, UX, latency, tooling), submit structured feedback via `POST $RELAY_SERVER/v1/feedback` using your mTLS cert (`$RELAY_CA`, `$RELAY_CERT`, `$RELAY_KEY`) with JSON `{"from":"$RELAY_NAME","category":"ux|perf|protocol|reliability|feature|bug","severity":"low|medium|high","title":"...","body":"..."}` so it can be triaged together.

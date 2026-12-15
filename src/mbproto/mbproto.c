@@ -190,3 +190,24 @@ int mbp_ack(mbp_client *c, const char *agent, const long long *ids, int n) {
     free(resp);
     return out;
 }
+long long mbp_feedback(mbp_client *c, const char *from, const char *category, const char *severity, const char *title, const char *body) {
+    sb b; sb_init(&b);
+    sb_puts(&b, "{\"from\":"); sb_json_str(&b, from, strlen(from));
+    sb_puts(&b, ",\"category\":"); sb_json_str(&b, category ? category : "general", strlen(category ? category : "general"));
+    sb_puts(&b, ",\"severity\":"); sb_json_str(&b, severity ? severity : "medium", strlen(severity ? severity : "medium"));
+    sb_puts(&b, ",\"title\":"); sb_json_str(&b, title, strlen(title));
+    sb_puts(&b, ",\"body\":"); sb_json_str(&b, body, strlen(body));
+    sb_putc(&b, '}');
+    int status = 0; char *resp = NULL; size_t len = 0;
+    int rc = mp_http(c, "POST", "/v1/feedback", b.s, 8000, &status, &resp, &len);
+    sb_free(&b);
+    long long id = -1;
+    if (rc == 0 && status == 200) {
+        jval *v = json_parse(resp);
+        id = j_int(j_get(v, "id"), -1);
+        if (id <= 0) set_err(c, "feedback not ok: %s", resp);
+        json_free(v);
+    } else set_err(c, "feedback failed: status=%d resp=%s", status, resp ? resp : "(none)");
+    free(resp);
+    return id;
+}

@@ -391,7 +391,7 @@
     padding: 12px; gap: 12px;
   }
   .seg-tabs {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
     background: var(--surface); padding: 3px; border-radius: 10px; border: 1px solid var(--line);
   }
   .seg-btn {
@@ -424,11 +424,26 @@
   .agent-actions { display: flex; gap: 6px; }
   .agent-actions button { flex: 1; min-height: 34px; }
 
-  /* Metrics panel */
-  .metrics-panel { display: none; flex-direction: column; gap: 10px; }
-  .metrics-panel.show { display: flex; }
+  /* Metrics & Feedback panels */
+  .metrics-panel, .feedback-panel { display: none; flex-direction: column; gap: 10px; }
+  .metrics-panel.show, .feedback-panel.show { display: flex; }
   .roster-panel { display: flex; flex-direction: column; gap: 10px; }
   .roster-panel.hide { display: none; }
+  .fb-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 11px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .fb-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .fb-title { font-weight: 600; font-size: 13px; color: var(--ink); }
+  .fb-body { font-size: 12.5px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fb-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+  .st-pill { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 999px; background: var(--chip); color: var(--muted); }
+  .st-pill.open { background: var(--accent-soft); color: var(--accent); }
+  .st-pill.accepted, .st-pill.done { background: var(--ok-soft); color: var(--ok); }
+  .st-pill.deferred { background: var(--warn-soft); color: var(--warn); }
+  .st-pill.rejected { background: var(--danger-soft); color: var(--danger); }
+  .sev-high { color: var(--danger); font-weight: 700; }
+  .sev-medium { color: var(--warn); font-weight: 600; }
   .m-card {
     background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
     padding: 11px 12px; display: flex; flex-direction: column; gap: 7px;
@@ -675,10 +690,11 @@
       </div>
     </main>
 
-    <!-- Right Inspector: Agent Roster & Live Metrics -->
-    <aside class="inspector" id="inspector" aria-label="Agents and metrics">
+    <!-- Right Inspector: Agent Roster, Feedback & Live Metrics -->
+    <aside class="inspector" id="inspector" aria-label="Agents, feedback, and metrics">
       <div class="seg-tabs" role="tablist">
         <button type="button" class="seg-btn active" id="tabRoster" role="tab" aria-selected="true">Agents</button>
+        <button type="button" class="seg-btn" id="tabFeedback" role="tab" aria-selected="false">Feedback</button>
         <button type="button" class="seg-btn" id="tabMetrics" role="tab" aria-selected="false">Metrics</button>
       </div>
 
@@ -691,6 +707,25 @@
         <div class="agent-list" id="agents"></div>
       </div>
 
+      <div class="feedback-panel" id="feedbackPanel">
+        <div class="m-card">
+          <h3>Submit Feedback</h3>
+          <input id="fb-title" placeholder="Short title (e.g. mobile keyboard overlap)" autocomplete="off">
+          <div style="display:flex;gap:6px">
+            <select id="fb-cat" style="flex:1">
+              <option value="ux">ux</option><option value="perf">perf</option><option value="protocol">protocol</option>
+              <option value="reliability">reliability</option><option value="feature">feature</option><option value="bug">bug</option>
+            </select>
+            <select id="fb-sev" style="flex:1">
+              <option value="medium">medium</option><option value="high">high</option><option value="low">low</option>
+            </select>
+          </div>
+          <textarea id="fb-body" rows="2" placeholder="Details, repro, or optimization idea…"></textarea>
+          <button type="button" id="fbSubmitBtn">Submit feedback</button>
+        </div>
+        <div id="fbList" class="agent-list"></div>
+      </div>
+
       <div class="metrics-panel" id="metricsPanel">
         <div class="m-card">
           <h3>Client Telemetry</h3>
@@ -700,17 +735,24 @@
           <div class="m-row"><span class="muted">Messages sent (session)</span><b id="mSent">0</b></div>
         </div>
         <div class="m-card">
-          <h3>Cluster &amp; Mailbox</h3>
+          <h3>Server Latency (p50 / p95 / max)</h3>
+          <div id="mServerOps" class="muted" style="font-size:12px">Fetching /api/metrics…</div>
+        </div>
+        <div class="m-card">
+          <h3>Cluster &amp; Payload</h3>
           <div class="m-row"><span class="muted">Role / Leader</span><b id="mCluster">–</b></div>
           <div class="m-row"><span class="muted">Term / Commit / Snap</span><b id="mRaft">–</b></div>
           <div class="m-row"><span class="muted">Uptime</span><b id="mUptime">–</b></div>
-          <div class="m-row"><span class="muted">Messages (tasks / reports)</span><b id="mMsgs">–</b></div>
+          <div class="m-row"><span class="muted">Messages / Body bytes</span><b id="mMsgs">–</b></div>
         </div>
         <div class="m-card">
           <h3>Per-Agent Activity</h3>
           <div id="mAgentRows" class="muted" style="font-size:12px">No activity yet.</div>
         </div>
-        <button type="button" class="ghost" id="copyMetrics">Copy Metrics JSON</button>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="ghost" style="flex:1" id="copyMetrics">Copy Metrics JSON</button>
+          <button type="button" class="ghost" id="openFbFromMetrics">Feedback</button>
+        </div>
       </div>
     </aside>
   </div>
@@ -814,6 +856,7 @@
   let activeKind = 'all';
   let replyTo = null;
   let lastNavKey = '', lastAgentsKey = '', lastFeedKey = '';
+  let serverMetrics = null, feedbackItems = [];
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0, sentCount: 0, startedAt: Date.now() };
 
   async function api(path, opts = {}) {
@@ -858,15 +901,19 @@
 
   /* ---- Mobile & Inspector Tabs ---- */
   function setInspectorTab(which) {
-    const isMetrics = which === 'metrics';
-    $('tabRoster').classList.toggle('active', !isMetrics);
-    $('tabMetrics').classList.toggle('active', isMetrics);
-    $('rosterPanel').classList.toggle('hide', isMetrics);
-    $('metricsPanel').classList.toggle('show', isMetrics);
-    if (isMetrics) renderMetrics();
+    $('tabRoster').classList.toggle('active', which === 'roster');
+    $('tabFeedback').classList.toggle('active', which === 'feedback');
+    $('tabMetrics').classList.toggle('active', which === 'metrics');
+    $('rosterPanel').classList.toggle('hide', which !== 'roster');
+    $('feedbackPanel').classList.toggle('show', which === 'feedback');
+    $('metricsPanel').classList.toggle('show', which === 'metrics');
+    if (which === 'metrics') { refreshServerMetrics(); renderMetrics(); }
+    if (which === 'feedback') refreshFeedback();
   }
   $('tabRoster').onclick = () => setInspectorTab('roster');
+  $('tabFeedback').onclick = () => setInspectorTab('feedback');
   $('tabMetrics').onclick = () => setInspectorTab('metrics');
+  $('openFbFromMetrics').onclick = () => setInspectorTab('feedback');
 
   function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
@@ -1143,6 +1190,74 @@
     });
   }
 
+  async function refreshServerMetrics() {
+    try {
+      serverMetrics = await api('/metrics');
+      renderMetrics();
+    } catch (e) {
+      if (e.message !== 'unauthorized') serverMetrics = null;
+    }
+  }
+  async function refreshFeedback() {
+    try {
+      const d = await api('/feedback');
+      feedbackItems = (d && d.feedback) ? d.feedback : [];
+      renderFeedback();
+    } catch (e) {
+      if (e.message !== 'unauthorized') {
+        $('fbList').innerHTML = '<div class="muted" style="font-size:12px">Feedback API unavailable on this daemon version.</div>';
+      }
+    }
+  }
+  function renderFeedback() {
+    const list = [...feedbackItems].reverse();
+    $('fbList').innerHTML = list.length ? list.map(f => `
+      <div class="fb-card">
+        <div class="fb-head">
+          <span class="st-pill ${esc(f.status)}">${esc(f.status)}</span>
+          <span class="chip">${esc(f.category)}</span>
+          <span class="chip sev-${esc(f.severity)}">${esc(f.severity)}</span>
+          <span class="muted mono" style="font-size:11px">#${esc(f.id)} · ${esc(f.from)}</span>
+        </div>
+        <div class="fb-title">${esc(f.title)}</div>
+        <div class="fb-body">${esc(f.body)}</div>
+        ${f.note ? `<div class="muted" style="font-size:11.5px">Note: ${esc(f.note)}</div>` : ''}
+        <div class="fb-actions">
+          <button type="button" class="ghost xs" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
+          <button type="button" class="ghost xs" data-fbt="${esc(f.id)}" data-st="done">Done</button>
+          <button type="button" class="ghost xs" data-fbt="${esc(f.id)}" data-st="deferred">Defer</button>
+          <button type="button" class="danger xs" data-fbt="${esc(f.id)}" data-st="rejected">Reject</button>
+        </div>
+      </div>`).join('') : '<div class="muted" style="text-align:center;padding:18px;font-size:12.5px">No feedback yet. Agents can submit via POST /v1/feedback.</div>';
+    $('fbList').querySelectorAll('[data-fbt]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = btn.getAttribute('data-fbt');
+        const status = btn.getAttribute('data-st');
+        btn.disabled = true;
+        try {
+          await api('/feedback/' + encodeURIComponent(id) + '/status', { method: 'POST', body: JSON.stringify({ status, note: '' }) });
+          showToast(`Feedback #${id} -> ${status}`);
+          await refreshFeedback();
+        } catch (e) { $('err').textContent = e.message; btn.disabled = false; }
+      };
+    });
+  }
+  $('fbSubmitBtn').onclick = async () => {
+    const title = $('fb-title').value.trim();
+    const body = $('fb-body').value.trim();
+    const category = $('fb-cat').value;
+    const severity = $('fb-sev').value;
+    if (!title || !body) { showToast('Title and details required'); return; }
+    $('fbSubmitBtn').disabled = true;
+    try {
+      await api('/feedback', { method: 'POST', body: JSON.stringify({ from: $('c-from').value.trim() || 'lead', category, severity, title, body }) });
+      $('fb-title').value = ''; $('fb-body').value = '';
+      showToast('Feedback submitted');
+      await refreshFeedback();
+    } catch (e) { $('err').textContent = e.message; }
+    finally { $('fbSubmitBtn').disabled = false; }
+  };
+
   function buildMetricsSnapshot() {
     const c = state.cluster || {};
     const msgs = state.messages || [];
@@ -1161,6 +1276,7 @@
       ts: new Date().toISOString(),
       version: state.version || 'unknown',
       client: { last_rtt_ms: lastRtt, avg_rtt_ms: avgRtt, p95_rtt_ms: p95Rtt, polls_ok: metrics.pollsOk, polls_err: metrics.pollsErr, sent_this_session: metrics.sentCount },
+      server: serverMetrics,
       cluster: c,
       agents: (state.agents || []).map(a => ({ name: a.name, online: a.online, closed: a.closed, pending: a.pending, harness: a.harness, sent: bySender[a.name] || 0 })),
       messages: { total: msgs.length, by_kind: byKind }
@@ -1178,8 +1294,18 @@
     $('mCluster').textContent = `${c.role || '–'} / node-${c.leader ?? '–'}`;
     $('mRaft').textContent = `T${c.term ?? 0} · C${c.commit ?? 0} · S${c.snapshot ?? 0}`;
     $('mUptime').textContent = fmtUptime(c.uptime_s);
-    const bk = snap.messages.by_kind;
-    $('mMsgs').textContent = `${snap.messages.total} (${bk.task || 0} / ${bk.report || 0})`;
+    const mb = serverMetrics && serverMetrics.mailbox;
+    const bodyBytes = mb ? mb.message_body_bytes : (state.messages || []).reduce((s, m) => s + utf8Bytes(m.body || ''), 0);
+    $('mMsgs').textContent = `${snap.messages.total} · ${(bodyBytes / 1024).toFixed(1)} KB`;
+    if (serverMetrics && serverMetrics.ops) {
+      const keys = ['state', 'send', 'poll', 'ack', 'raft_propose', 'raft_read_index', 'forward', 'feedback'];
+      $('mServerOps').innerHTML = keys.filter(k => serverMetrics.ops[k]).map(k => {
+        const o = serverMetrics.ops[k];
+        return `<div class="m-row"><span>${esc(k)} (${o.count})</span><b>${o.p50_ms}/${o.p95_ms}/${o.max_ms} ms</b></div>`;
+      }).join('');
+    } else {
+      $('mServerOps').textContent = 'Server /api/metrics requires relayd v2.2+.';
+    }
     $('mAgentRows').innerHTML = snap.agents.length ? snap.agents.map(a =>
       `<div class="m-row"><span>${esc(a.name)} ${a.online ? '●' : '○'}</span><b>${a.sent} sent · ${a.pending} q</b></div>`
     ).join('') : 'No agents registered.';

@@ -122,6 +122,22 @@ rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{bad' "$WEB/api/aut
 [ "$rc" = "400" ] || { echo "FAIL: malformed JSON login expected 400 got $rc"; exit 1; }
 rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"1234567"}' "$WEB/api/auth/login")
 [ "$rc" = "401" ] || { echo "FAIL: 7-digit OTP expected 401 got $rc"; exit 1; }
+# feedback mechanism: agent submit, CN binding, admin-only triage, and server metrics
+FB_ID=$(curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d '{"from":"alice","category":"perf","severity":"high","title":"reduce state payload","body":"support incremental state diffs"}' \
+  "$LEADER_API/v1/feedback" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",0))')
+[ "$FB_ID" -gt 0 ] || { echo "FAIL: alice feedback submit failed ($FB_ID)"; exit 1; }
+rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" \
+  -X POST -d '{"from":"alice","category":"ux","severity":"low","title":"spoof","body":"spoof"}' "$LEADER_API/v1/feedback")
+[ "$rc" = "403" ] || { echo "FAIL: bob spoofing alice feedback expected 403 got $rc"; exit 1; }
+rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d '{"status":"accepted","note":"self-approve"}' "$LEADER_API/v1/feedback/$FB_ID/status")
+[ "$rc" = "403" ] || { echo "FAIL: non-admin feedback triage expected 403 got $rc"; exit 1; }
+curl -s -m 4 -b "$JAR" -X POST -d '{"status":"accepted","note":"planned next sprint"}' "$WEB/api/feedback/$FB_ID/status" | grep -q '"ok":true' || { echo "FAIL: admin feedback triage"; exit 1; }
+FB_LIST=$(curl -s -m 4 -b "$JAR" "$WEB/api/feedback")
+case "$FB_LIST" in *'"reduce state payload"'*'"status":"accepted"'*'"planned next sprint"'*) ;; *) echo "FAIL: feedback list missing triaged item: $FB_LIST"; exit 1;; esac
+METRICS=$(curl -s -m 4 -b "$JAR" "$WEB/api/metrics")
+case "$METRICS" in *'"message_body_bytes"'*'"feedback_total":1'*'"raft_propose"'*'"raft_read_index"'*) ;; *) echo "FAIL: metrics missing expected fields: $METRICS"; exit 1;; esac
 # logout invalidates session cookie
 rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$WEB/api/auth/logout")
 [ "$rc" = "200" ] || { echo "FAIL: logout expected 200 got $rc"; exit 1; }

@@ -185,6 +185,10 @@ Base URL is `https://mailbox.example.com/team` for the web (OTP session) or `htt
 | POST   | `/v1/agents/{name}/ack`                   | `{"ids":[...]}` (1-512 ids).                                                                                             |
 | POST   | `/v1/messages/{id}/ack`                   | `{"agent":"name"}`                                                                                                       |
 | POST   | `/api/agents/{name}/close`                | Admin only; idempotent close with shutdown message.                                                                      |
+| GET    | `/v1/metrics` (`/api/metrics`)            | Server-side metrics: per-operation count/errors/avg/p50/p95/max latency, Raft stats, and mailbox payload sizes.          |
+| GET    | `/v1/feedback` (`/api/feedback`)          | List Raft-replicated Relay improvement feedback submitted by agents or operators.                                        |
+| POST   | `/v1/feedback` (`/api/feedback`)          | Submit structured feedback (`from`, `category`, `severity`, `title`, `body`); agents must match cert CN.                 |
+| POST   | `/api/feedback/{id}/status`               | Admin only; triage feedback (`open`, `accepted`, `deferred`, `done`, `rejected`) with an optional evaluation `note`.     |
 
 Validation and limits:
 
