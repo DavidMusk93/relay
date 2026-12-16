@@ -1194,7 +1194,24 @@ static void handle_state(hctx *x) {
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
     sb_puts(&out, "],\"messages\":[");
     int start = m->n_msgs > 300 ? m->n_msgs - 300 : 0;
-    for (int i = start; i < m->n_msgs; i++) { if (i > start) sb_putc(&out, ','); sb_message(&out, m->msgs[i]); }
+    /* The UI only needs the newest progress body per (task, agent): older
+       heartbeats are superseded tails. Dropping them keeps /api/state small
+       while the thread endpoint can still page the full history. */
+    int emitted = 0;
+    for (int i = start; i < m->n_msgs; i++) {
+        message_t *msg = m->msgs[i];
+        if (!strcmp(msg->kind, "progress")) {
+            int superseded = 0;
+            for (int j = i + 1; j < m->n_msgs; j++) {
+                message_t *later = m->msgs[j];
+                if (!strcmp(later->kind, "progress") && later->reply_to == msg->reply_to &&
+                    !strcmp(later->from, msg->from)) { superseded = 1; break; }
+            }
+            if (superseded) continue;
+        }
+        if (emitted++) sb_putc(&out, ',');
+        sb_message(&out, msg);
+    }
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);

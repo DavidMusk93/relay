@@ -34,6 +34,7 @@ make test-agent    # relay-loop unit tests + end-to-end execution-trace/silence-
 make verify-filc   # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
 make release       # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
 make docs-check    # Markdown layout gate
+make perf-check    # UI performance budget (needs python Playwright + Chromium)
 ./scripts/ci.sh    # all of the above in order
 ```
 

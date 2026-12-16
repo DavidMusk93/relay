@@ -657,6 +657,15 @@
           <h4>Client link</h4>
           <div class="kv"><span class="muted">RTT last / avg / p95</span><b id="mRtt">–</b></div>
           <div class="kv"><span class="muted">Polls ok / err</span><b id="mPolls">0 / 0</b></div>
+          <div class="kv"><span class="muted">State payload</span><b id="mState">–</b></div>
+        </div>
+        <div class="card">
+          <h4>Client render budget</h4>
+          <div class="kv"><span class="muted">Render p50 / p95</span><b id="mRender">–</b></div>
+          <div class="kv"><span class="muted">Scroll frame p50 / p95</span><b id="mFrames">–</b></div>
+          <div class="kv"><span class="muted">Long tasks / max</span><b id="mLong">–</b></div>
+          <div class="kv"><span class="muted">DOM nodes</span><b id="mNodes">–</b></div>
+          <button type="button" class="ghost sm" id="reportMetrics" style="margin-top:4px">Send metrics as feedback</button>
         </div>
         <div class="card">
           <h4>Server latency</h4>
@@ -794,6 +803,32 @@
   let serverMetrics = null;
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
   const traces = new Map();   // "rootId:agent" -> { lines, status, secs, ... }
+  const perf = {
+    renderMs: [], frames: [], longTasks: [],
+    stateBytes: 0, nodes: 0, lastScrollP50: 0, lastScrollP95: 0,
+    push(list, v, cap) { list.push(v); if (list.length > (cap || 60)) list.shift(); },
+    p(list, q) { if (!list.length) return 0; const a = [...list].sort((x, y) => x - y); return Math.round(a[Math.min(a.length - 1, Math.floor(a.length * q))] * 10) / 10; },
+  };
+  if ('PerformanceObserver' in window) {
+    try {
+      new PerformanceObserver(list => {
+        list.getEntries().forEach(e => perf.push(perf.longTasks, Math.round(e.duration), 20));
+      }).observe({ entryTypes: ['longtask'] });
+    } catch (e) {}
+  }
+  let frameSampling = false, frameStopTimer = null;
+  function sampleFrames() {
+    if (frameSampling) return;
+    frameSampling = true;
+    let last = performance.now();
+    const tick = () => {
+      const now = performance.now();
+      perf.push(perf.frames, Math.round((now - last) * 10) / 10, 180);
+      last = now;
+      if (frameSampling) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
   const store = {
     get(k, d) { try { const v = localStorage.getItem('relay.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
@@ -1430,6 +1465,7 @@
   }
 
   function renderTimeline(force) {
+    const rt0 = performance.now();
     const fullList = buildThreads();
     rebuildTraces();
     const list = fullList.slice(-threadWindow);
@@ -1525,6 +1561,8 @@
     if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
     updateJump();
     updateFocusBar();
+    perf.push(perf.renderMs, Math.round((performance.now() - rt0) * 10) / 10, 40);
+    perf.nodes = document.getElementsByTagName('*').length;
     if (firstLoad && hashTask()) setTimeout(() => focusTask(hashTask()), 60);
   }
 
@@ -1658,9 +1696,13 @@
     follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60;
     store.set('follow', follow);
     scrolling = true;
+    sampleFrames();
     clearTimeout(scrollTimer);
     scrollTimer = setTimeout(() => {
       scrolling = false;
+      frameSampling = false;
+      perf.lastScrollP50 = perf.p(perf.frames, 0.5);
+      perf.lastScrollP95 = perf.p(perf.frames, 0.95);
       if (pendingRender) { pendingRender = false; renderTimeline(false); }
     }, 160);
     updateJump();
@@ -1753,6 +1795,12 @@
     const avg = r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length) : '–';
     const p95 = s.length ? s[Math.min(s.length - 1, Math.floor(s.length * .95))] : '–';
     $('mRtt').textContent = `${r.length ? r[r.length - 1] : '–'} / ${avg} / ${p95} ms`;
+    const payload = JSON.stringify(state || {}).length;
+    $('mState').textContent = `${(payload / 1024).toFixed(1)} KB`;
+    $('mRender').textContent = `${perf.p(perf.renderMs, 0.5)} / ${perf.p(perf.renderMs, 0.95)} ms`;
+    $('mFrames').textContent = `${perf.lastScrollP50 || perf.p(perf.frames, 0.5)} / ${perf.lastScrollP95 || perf.p(perf.frames, 0.95)} ms`;
+    $('mLong').textContent = `${perf.longTasks.length} / ${Math.max(0, ...perf.longTasks)} ms`;
+    $('mNodes').textContent = String(perf.nodes || document.getElementsByTagName('*').length);
     $('mPolls').textContent = `${metrics.pollsOk} / ${metrics.pollsErr}`;
     const c = state.cluster || {};
     $('mRaft').textContent = `${c.role || '–'} · T${c.term ?? 0} · C${c.commit ?? 0}`;
@@ -1765,8 +1813,28 @@
         .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
     }
   }
+  const metricsSnapshot = () => ({
+    client: { ...metrics, rtts: [...metrics.rtts].slice(-20) },
+    render: { p50: perf.p(perf.renderMs, 0.5), p95: perf.p(perf.renderMs, 0.95), samples: perf.renderMs.slice(-20) },
+    scroll: { p50: perf.lastScrollP50, p95: perf.lastScrollP95, frames: perf.frames.slice(-30) },
+    longTasks: perf.longTasks.slice(-10),
+    stateBytes: JSON.stringify(state || {}).length,
+    domNodes: perf.nodes,
+    viewport: [window.innerWidth, window.innerHeight],
+    ua: navigator.userAgent,
+    server: serverMetrics,
+  });
   $('copyMetrics').onclick = async () => {
-    try { await navigator.clipboard.writeText(JSON.stringify({ client: metrics, server: serverMetrics }, null, 2)); toast('Metrics copied'); } catch (e) {}
+    try { await navigator.clipboard.writeText(JSON.stringify(metricsSnapshot(), null, 2)); toast('Metrics copied'); } catch (e) {}
+  };
+  $('reportMetrics').onclick = async () => {
+    try {
+      await api('/feedback', { method: 'POST', body: JSON.stringify({
+        from: 'lead', category: 'perf', severity: 'low',
+        title: `client metrics ${new Date().toISOString().slice(0, 16)}`,
+        body: JSON.stringify(metricsSnapshot()).slice(0, 4000) }) });
+      toast('Metrics sent as feedback');
+    } catch (e) { toast(e.message); }
   };
 
   /* ---------- sheets ---------- */

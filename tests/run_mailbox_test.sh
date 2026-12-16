@@ -65,6 +65,21 @@ curl -s -m 5 -b "$JAR" -X POST -d '{}' "$WEB/api/agents/bob/close" | grep -q '"o
 sleep 0.3
 POLL=$(curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" "https://127.0.0.1:18811/team/v1/agents/bob/poll?wait=0&max=10")
 case "$POLL" in *'"kind":"shutdown"'*) ;; *) echo "FAIL: bob shutdown not received: ${POLL:0:200}"; exit 1;; esac
+# state keeps only the newest progress per (task, agent); the thread keeps all
+TASK=$(curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"progress trim probe"}' "$WEB/api/messages")
+TID=$(echo "$TASK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+for i in 1 2 3; do
+  curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+    -X POST -d "{\"from\":\"alice\",\"to\":[\"#chatroom\"],\"kind\":\"progress\",\"body\":\"beat $i\",\"reply_to\":$TID}" \
+    "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages" >/dev/null
+done
+curl -s -m 5 -b "$JAR" "$WEB/api/state" | python3 -c "
+import json,sys
+st=json.load(sys.stdin)
+prog=[m for m in st['messages'] if m['kind']=='progress' and m.get('reply_to')==$TID]
+assert len(prog)==1, prog
+assert prog[0]['body']=='beat 3', prog
+" || { echo "FAIL: state should keep only the newest progress per task/agent"; exit 1; }
 # thread fetch: root + replies, so a deep link survives the state window
 ROOT_ID=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["messages"][0]["id"])')
 curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/carol.crt" --key "$T/ca/carol.key" \

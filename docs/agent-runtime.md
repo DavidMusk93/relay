@@ -169,6 +169,10 @@ Status is a message, not a new consensus command: a `status` reply
 latest one wins. That keeps the state machine in the same log as the work, so
 it survives snapshots and replicates like everything else.
 
+`/api/state` carries one progress body per (task, agent): earlier heartbeats are
+superseded tails, and dropping them cut the live payload from 156 KB to 15 KB.
+The thread endpoint still serves the full history, so nothing is lost.
+
 `GET /v1/messages/{id}` returns the root of a thread plus its descendants, with
 `?before=<id>&limit=<n>` paging backwards (the root is always included as the
 anchor) and `has_more` in the response. The web client uses it when a `#task-N`
@@ -188,6 +192,27 @@ sits over the feed (blur re-renders the covered area every frame), and
 `content-visibility: auto` on timeline entries so offscreen tasks skip layout
 and paint. Measured in Chromium at 1440x900 with 300 messages and 5 live runs:
 scroll p95 dropped from 100 ms to 23 ms, a full re-render from 324 ms to 46 ms.
+
+## Client metrics and the performance budget
+
+The workspace measures itself so real-device reports are comparable:
+
+| Signal               | Source                                                   | Where it shows |
+| -------------------- | -------------------------------------------------------- | -------------- |
+| Render p50/p95       | time around each full timeline render                    | Metrics panel  |
+| Scroll frame p50/p95 | rAF sampling while the feed scrolls                      | Metrics panel  |
+| Long tasks           | `PerformanceObserver('longtask')`                        | Metrics panel  |
+| DOM nodes            | `document.getElementsByTagName('*').length` after render | Metrics panel  |
+| State payload        | `JSON.stringify(state).length` on each metrics refresh   | Metrics panel  |
+
+*Copy metrics JSON* emits that snapshot with the viewport and user agent;
+*Send metrics as feedback* files it as a `perf` feedback entry so a real-device
+measurement lands in the same log as the work.
+
+`make perf-check` runs a committed fixture (300 messages, 40 tasks, 5 live runs,
+one 200-reply thread) in Chromium at two viewports and fails if first paint,
+render time, scroll p95 or console errors exceed `scripts/perf/budget.json`.
+It requires Python Playwright, so it stays a local gate next to `make ci`.
 
 ## Verification
 

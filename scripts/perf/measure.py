@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Measure the workspace under synthetic load and fail if it exceeds budget.
+
+Requires Playwright (python). Runs the committed load fixture, measures a full
+re-render and wheel scrolling in Chromium, and compares against
+scripts/perf/budget.json. Exits non-zero on regression.
+
+    make perf-check            # 1440x900 and 390x844
+    CHROME=/path/to/chrome make perf-check
+"""
+import json
+import pathlib
+import statistics
+import sys
+import threading
+
+from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import load_server  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BUDGET = json.loads((pathlib.Path(__file__).resolve().parent / "budget.json").read_text())
+CHROME = __import__("os").environ.get("CHROME", "")
+
+
+def measure(browser, name, viewport):
+    port = 18792
+    ctx = browser.new_context(viewport=viewport)
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    first_paint = page.evaluate("() => performance.now()")
+    renders = [page.evaluate("() => window.__relay.render()") for _ in range(3)]
+    page.evaluate("""() => {
+        window.__f = [];
+        let last = performance.now();
+        const tick = () => {
+            const now = performance.now();
+            window.__f.push(now - last);
+            last = now;
+            if (window.__sampling) requestAnimationFrame(tick);
+        };
+        window.__sampling = true;
+        requestAnimationFrame(tick);
+    }""")
+    page.evaluate("""() => {
+        const sc = document.getElementById('feedScroll');
+        let y = 0;
+        window.__scrolling = setInterval(() => {
+            y += 240;
+            sc.scrollTop = y;
+            if (y > sc.scrollHeight - sc.clientHeight) clearInterval(window.__scrolling);
+        }, 40);
+    }""")
+    page.wait_for_timeout(900)
+    frames = page.evaluate("() => { window.__sampling = false; return window.__f.slice(5); }")
+    entry_count = page.evaluate("() => document.querySelectorAll('.entry').length")
+    nodes = page.evaluate("() => document.getElementsByTagName('*').length")
+    ctx.close()
+    ordered = sorted(frames)
+    return {
+        "entries": entry_count,
+        "domNodes": nodes,
+        "firstPaintMs": round(first_paint, 1),
+        "renderMs": [round(x, 1) for x in renders],
+        "scrollFrames": len(frames),
+        "scrollP50": round(statistics.median(frames), 1) if frames else 0,
+        "scrollP95": round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))], 1) if frames else 0,
+        "errors": errors,
+    }
+
+
+def main():
+    server = load_server.serve(18792)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    launch = {"headless": True}
+    if CHROME:
+        launch["executable_path"] = CHROME
+    results = {}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**launch)
+        for name, viewport in (("desktop", {"width": 1440, "height": 900}),
+                               ("mobile", {"width": 390, "height": 844})):
+            results[name] = measure(browser, name, viewport)
+        browser.close()
+    server.shutdown()
+
+    failures = []
+    for name, r in results.items():
+        budget = BUDGET[name]
+        if r["firstPaintMs"] > budget["firstPaintMs"]:
+            failures.append(f"{name}: first paint {r['firstPaintMs']} > {budget['firstPaintMs']}")
+        if max(r["renderMs"]) > budget["renderMs"]:
+            failures.append(f"{name}: render {r['renderMs']} > {budget['renderMs']}")
+        if r["scrollP95"] > budget["scrollP95"]:
+            failures.append(f"{name}: scroll p95 {r['scrollP95']} > {budget['scrollP95']}")
+        if r["errors"]:
+            failures.append(f"{name}: console errors {r['errors'][:2]}")
+
+    print(json.dumps({"results": results, "budget": BUDGET, "failures": failures}, indent=2))
+    if failures:
+        print("PERF BUDGET FAILED", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("PERF BUDGET OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

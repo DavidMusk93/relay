@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Synthetic load fixture for the Relay workspace.
+
+Serves the real `web/index.html` with a state that represents a busy team:
+300 messages (the state window), 40 tasks, 12 finished traces, 5 concurrent
+live runs and one 200-reply thread. Used by `scripts/perf/measure.py`; never
+imported by production code.
+"""
+import json
+import pathlib
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+INDEX = ROOT / "web" / "index.html"
+
+
+def trace(task_id, tool):
+    lines = [
+        f"#{task_id} · 41s · turn 2 · {tool}",
+        "+0s runner pi (pi-json) started · silence 600s · cap 3600s",
+        "+0s :: session relay-pi-od",
+    ]
+    for i in range(40):
+        lines.append(f"+{i + 1}s -> bash · step {i} of the pipeline")
+        lines.append(f"+{i + 1}s <- bash ok 12ms · {i} records processed")
+        lines.append(f"+{i + 1}s | line {i} of output")
+    lines.append("+41s >> working through the plan; next is the migration step.")
+    return "\n".join(lines)
+
+
+def build_state():
+    now = int(time.time() * 1000)
+    agents = ["pi-od", "pi-go", "agy-dev"]
+    messages = []
+    for t in range(40):
+        tid = 4000 + t
+        messages.append({"id": tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                         "ts": now - 3_600_000 + t * 1000, "reply_to": 0,
+                         "body": f"task {t}: review the mailbox change and report evidence"})
+        if t < 12:
+            agent = agents[t % 3]
+            messages.append({"id": 5000 + t * 3, "from": agent, "to": ["#chatroom"], "kind": "progress",
+                             "ts": now - 3_500_000 + t * 1000, "reply_to": tid, "body": trace(tid, "bash make test")})
+            messages.append({"id": 5000 + t * 3 + 1, "from": agent, "to": ["#chatroom"], "kind": "report",
+                             "ts": now - 3_400_000 + t * 1000, "reply_to": tid,
+                             "body": f"## Result {t}\n\n- checked {t + 3} cases\n- **all passed**\n\n```bash\nmake test\n```"})
+    root = 5000_000
+    messages.append({"id": root, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 600_000, "reply_to": 0,
+                     "body": "long thread: keep iterating until the renderer is smooth"})
+    mid = 900_000
+    for i in range(200):
+        messages.append({"id": mid + i, "from": agents[i % 3], "to": ["#chatroom"],
+                         "kind": "report" if i % 25 == 24 else "msg",
+                         "ts": now - 590_000 + i * 1000,
+                         "reply_to": root if i % 5 == 0 else mid + i - 1,
+                         "body": f"## checkpoint {i}\n\n- iteration {i} verified" if i % 25 == 24
+                                 else f"note {i}: still iterating on the renderer"})
+    for i in range(5):
+        tid = 7000 + i
+        messages.append({"id": tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                         "ts": now - 60_000 - i * 1000, "reply_to": 0, "body": f"live task {i}"})
+        messages.append({"id": 7100 + i, "from": agents[i % 3], "to": ["#chatroom"], "kind": "progress",
+                         "ts": now - 50_000, "reply_to": tid, "body": trace(tid, "bash npm run build")})
+    messages.sort(key=lambda m: m["id"])
+    return {
+        "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
+        "groups": [{"name": "chatroom", "members": agents}],
+        "agents": [
+            {"name": "pi-od", "harness": "pi · design-qa", "caps": ["design-qa"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
+            {"name": "pi-go", "harness": "pi · frontend", "caps": ["frontend"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
+            {"name": "agy-dev", "harness": "agy · backend", "caps": ["backend"], "groups": ["chatroom"], "online": True, "pending": 1, "closed": 0, "slots": 1},
+        ],
+        "messages": messages[-300:],
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    state = build_state()
+
+    def log_message(self, *args):
+        pass
+
+    def _json(self, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = self.path.split("?")[0]
+        if url == "/":
+            body = INDEX.read_bytes()
+            self.send_response(200)
+            self.send_header("content-type", "text/html; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if url == "/api/auth/status":
+            return self._json({"authenticated": True, "otp_configured": True})
+        if url == "/api/state":
+            return self._json(self.state)
+        if url == "/api/metrics":
+            return self._json({"mailbox": {"messages_total": 300, "message_body_bytes": 900000,
+                                           "active_conns": 9, "feedback_open": 0, "feedback_total": 0}, "ops": {}})
+        if url == "/api/feedback":
+            return self._json({"feedback": []})
+        if url.startswith("/api/messages/"):
+            root = int(url.rsplit("/", 1)[-1])
+            msgs = [m for m in self.state["messages"] if m["id"] == root or m.get("reply_to") == root]
+            return self._json({"root": root, "has_more": False, "messages": msgs})
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        self._json({"ok": True, "id": 9999})
+
+
+def serve(port=18792):
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return server
+
+
+if __name__ == "__main__":
+    srv = serve()
+    print(f"load fixture on http://127.0.0.1:{srv.server_address[1]}/")
+    srv.serve_forever()

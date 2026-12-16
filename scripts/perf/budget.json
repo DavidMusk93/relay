@@ -1,0 +1,4 @@
+{
+  "desktop": { "firstPaintMs": 1600, "renderMs": 120, "scrollP95": 40 },
+  "mobile": { "firstPaintMs": 1600, "renderMs": 120, "scrollP95": 45 }
+}
