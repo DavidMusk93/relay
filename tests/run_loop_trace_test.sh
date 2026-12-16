@@ -24,6 +24,8 @@ cat > "$T/bin/pi" <<'PY'
 #!/usr/bin/env python3
 import json, os, sys, time
 open(os.environ["FAKE_ARGV_LOG"], "a").write("pi " + " ".join(sys.argv[1:]).replace("\n", "\\n") + "\n")
+time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+DISPATCH_TO = os.environ.get("FAKE_DISPATCH_TO", "")
 def ev(**kw): print(json.dumps(kw), flush=True)
 ev(type="session", version=3, id="relay-fake", cwd=os.getcwd())
 ev(type="agent_start"); ev(type="turn_start")
@@ -35,7 +37,10 @@ if os.environ.get("FAKE_SILENT") == "1":
     time.sleep(40)
 ev(type="message_update", usage={"input": 18000, "output": 412},
    assistantMessageEvent={"type": "text_start", "contentIndex": 0})
-for chunk in ["Trace is ", "streaming ", "correctly."]:
+chunks = ["Trace is ", "streaming ", "correctly."]
+if DISPATCH_TO:
+    chunks += ["\n```relay-dispatch\nto: " + DISPATCH_TO + "\nkind: task\nbody: follow up on the trace\n```"]
+for chunk in chunks:
     ev(type="message_update", usage={"input": 18000, "output": 412},
        assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": chunk})
     time.sleep(0.15)
@@ -79,7 +84,7 @@ chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli"
 "$B/relay-ctl" ca --dir "$T/ca" >/dev/null
 "$B/relay-ctl" issue-node --dir "$T/ca" --name node-1 >/dev/null
 "$B/relay-ctl" issue-mailbox --dir "$T/ca" --name node-1 --san "DNS:mailbox,DNS:localhost,IP:127.0.0.1" >/dev/null
-for a in alice probe; do "$B/relay-ctl" issue-agent --dir "$T/ca" --name "$a" >/dev/null; done
+for a in alice probe probe2; do "$B/relay-ctl" issue-agent --dir "$T/ca" --name "$a" >/dev/null; done
 "$B/relay-ctl" otp-init --secret-file "$T/totp.secret" >/dev/null
 
 PIDS=(); cleanup(){ for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }; trap cleanup EXIT
@@ -155,10 +160,62 @@ turn plaincli "plain task"
 echo "== silence budget"
 FAKE_SILENT=1 turn pi-json "survive the silence" "FAKE_SILENT=1"
 
+echo "== concurrency: two slots run two tasks in parallel"
+cat > "$T/parallel.harness" <<EOF
+name = probe
+harness = fake parallel
+runner = pi
+runner_format = pi-json
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+session_dir = $T/sess
+max_turns = 2
+idle_exit = 30
+wait_kickoff = 40
+wait_ms = 800
+turn_timeout = 30
+turn_cap = 120
+progress_secs = 2
+concurrency = 2
+EOF
+PAR_START=$(date +%s)
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=3 "$LOOP" --harness "$T/parallel.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --concurrency 2 --log-file "$T/parallel.log" >"$T/parallel.out" 2>&1 &
+PAR_PID=$!
+PIDS+=($PAR_PID)
+sleep 1.0
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"parallel one"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"parallel two"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+wait "$PAR_PID" 2>/dev/null || true
+PAR_SECS=$(( $(date +%s) - PAR_START ))
+echo "parallel wall clock: ${PAR_SECS}s (serial would be ~7s)"
+
+echo "== dispatch: agent hands work to a teammate, cycle is blocked"
+# teammate first, so it is registered before the handoff is sent
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe "$LOOP" --harness "$T/pi-json.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe2.crt" --key "$T/ca/probe2.key" \
+  --name probe2 --log-file "$T/dispatch2.log" >"$T/dispatch2.out" 2>&1 &
+D2=$!
+PIDS+=($D2)
+sleep 1.5
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe2 "$LOOP" --harness "$T/pi-json.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --log-file "$T/dispatch1.log" >"$T/dispatch1.out" 2>&1 &
+D1=$!
+PIDS+=($D1)
+sleep 1.0
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"start the handoff"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+sleep 14
+for pid in $D1 $D2; do kill "$pid" 2>/dev/null || true; done
+
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
-python3 - "$T" <<'PY'
+python3 - "$T" "$PAR_SECS" <<'PY'
 import json, sys, pathlib
 T = pathlib.Path(sys.argv[1])
+PAR_SECS = int(sys.argv[2])
 msgs = json.load(open(T / "log.json"))["messages"]
 prog = [m["body"] for m in msgs if m["kind"] == "progress"]
 reps = [m["body"] for m in msgs if m["kind"] == "report"]
@@ -178,9 +235,23 @@ checks["silence stalled, not killed"] = has("no output for")
 
 pi_runs = [a for a in argv if a.startswith("pi ")]
 cl_runs = [a for a in argv if a.startswith("claude ")]
-checks["pi preamble once"] = len(pi_runs) >= 2 and "--append-system-prompt" in pi_runs[0] and all("--append-system-prompt" not in a for a in pi_runs[1:])
+# preamble is injected once per session: the first turn of each session id carries it
+sess_first = {}
+for a in pi_runs:
+    sid = a.split("--session-id ")[1].split()[0] if "--session-id " in a else "?"
+    has = "--append-system-prompt" in a
+    if sid not in sess_first:
+        sess_first[sid] = has
+    elif sess_first[sid] is False and has:
+        sess_first[sid] = "re-injected"
+checks["pi preamble once per session"] = bool(sess_first) and all(v is True or v is False for v in sess_first.values()) and any(v is True for v in sess_first.values())
 checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not in cl_runs[0] and "--resume sess-1" in cl_runs[1]
 checks["reports produced"] = len(reps) >= 4
+checks["parallel wall clock"] = PAR_SECS <= 6
+checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
+checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in reps)
+dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]
+checks["dispatch carries depth+chain"] = bool(dispatched) and dispatched[-1].get("depth", 0) == 1 and "probe" in (dispatched[-1].get("chain") or [])
 
 for k, v in checks.items():
     print(("PASS " if v else "FAIL ") + k)

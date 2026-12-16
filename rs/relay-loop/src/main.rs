@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,12 +29,15 @@ struct MbpMsg {
     ts: i64,
     reply_to: i64,
     recipients: *mut c_char,
+    depth: c_int,
+    chain: *mut c_char,
 }
 
 extern "C" {
     fn mbp_new(base_url: *const c_char, ca: *const c_char, cert: *const c_char, key: *const c_char, server_cn: *const c_char) -> *mut MbpClient;
     fn mbp_free(c: *mut MbpClient);
-    fn mbp_register(c: *mut MbpClient, name: *const c_char, harness: *const c_char, caps: *const c_char, groups: *const c_char, topics: *const c_char) -> c_int;
+    fn mbp_register_slots(c: *mut MbpClient, name: *const c_char, harness: *const c_char, caps: *const c_char, groups: *const c_char, topics: *const c_char, slots: c_int) -> c_int;
+    fn mbp_send_ex(c: *mut MbpClient, from: *const c_char, to: *const c_char, body: *const c_char, kind: *const c_char, reply_to: i64, depth: c_int, chain: *const c_char) -> i64;
     fn mbp_send(c: *mut MbpClient, from: *const c_char, to: *const c_char, body: *const c_char, kind: *const c_char, reply_to: i64) -> i64;
     fn mbp_poll(c: *mut MbpClient, agent: *const c_char, wait_ms: c_int, max: c_int, out_msgs: *mut *mut MbpMsg, out_n: *mut c_int) -> c_int;
     fn mbp_ack(c: *mut MbpClient, agent: *const c_char, ids: *const i64, n: c_int) -> c_int;
@@ -67,6 +71,10 @@ struct Config {
     preamble: String,
     nmem_hint: String,
     trigger_kinds: String,
+    concurrency: u32,
+    allow_dispatch: bool,
+    max_dispatch_depth: u32,
+    max_dispatch_per_turn: usize,
     max_turns: i64,
     idle_exit_secs: u64,
     wait_kickoff_secs: u64,
@@ -90,6 +98,7 @@ impl Default for Config {
             workdir: String::new(), session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
+            concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 300, turn_cap_secs: 3600, progress_secs: 15, log_file: None,
         }
@@ -118,6 +127,7 @@ fn usage() -> ! {
         "usage: relay-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, preamble_mode, model, caps, groups, topics,\n\
+         concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -160,6 +170,10 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "cert" => cfg.cert = v,
         "key" => cfg.key = v,
         "server_cn" | "server-cn" => cfg.server_cn = v,
+        "concurrency" | "slots" => cfg.concurrency = v.parse().unwrap_or(cfg.concurrency).clamp(1, 16),
+        "allow_dispatch" | "allow-dispatch" => cfg.allow_dispatch = !matches!(v.trim(), "0" | "false" | "no"),
+        "max_dispatch_depth" | "max-dispatch-depth" => cfg.max_dispatch_depth = v.parse().unwrap_or(cfg.max_dispatch_depth).min(8),
+        "max_dispatch_per_turn" | "max-dispatch-per-turn" => cfg.max_dispatch_per_turn = v.parse().unwrap_or(cfg.max_dispatch_per_turn).min(8),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
         "idle_exit" | "idle-exit" => cfg.idle_exit_secs = v.parse().unwrap_or(cfg.idle_exit_secs),
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
@@ -224,7 +238,9 @@ fn parse_args() -> Config {
             args[i + 1].clone()
         };
         let key = match k {
-            "--name" => "name", "--runner" => "runner", "--runner-format" => "runner-format",
+            "--name" => "name", "--concurrency" => "concurrency", "--allow-dispatch" => "allow-dispatch",
+            "--max-dispatch-depth" => "max-dispatch-depth", "--max-dispatch-per-turn" => "max-dispatch-per-turn",
+            "--runner" => "runner", "--runner-format" => "runner-format",
             "--runner-args" => "runner-args", "--claude-permission-mode" => "claude-permission-mode",
             "--claude-tools" => "claude-tools", "--preamble-mode" => "preamble-mode", "--model" => "model", "--caps" => "caps",
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
@@ -259,6 +275,16 @@ fn last_err(c: *mut MbpClient) -> String {
     unsafe { let p = mbp_last_error(c); if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().to_string() } }
 }
 
+fn retry_send_ex(c: *mut MbpClient, from: &str, to: &str, body: &str, kind: &str, reply_to: i64, depth: i32, chain: &str, log: &mut Logger) -> Option<i64> {
+    let cfrom = cstr(from); let cto = cstr(to); let cbody = cstr(body); let ckind = cstr(kind); let cchain = cstr(chain);
+    for attempt in 1..=10 {
+        let id = unsafe { mbp_send_ex(c, cfrom.as_ptr(), cto.as_ptr(), cbody.as_ptr(), ckind.as_ptr(), reply_to, depth, cchain.as_ptr()) };
+        if id > 0 { return Some(id); }
+        log.log(&format!("send failed (attempt {}): {}", attempt, last_err(c)));
+        thread::sleep(Duration::from_millis(500));
+    }
+    None
+}
 fn retry_send(c: *mut MbpClient, from: &str, to: &str, body: &str, kind: &str, reply_to: i64, log: &mut Logger) -> Option<i64> {
     let cfrom = cstr(from); let cto = cstr(to); let cbody = cstr(body); let ckind = cstr(kind);
     for attempt in 1..=10 {
@@ -450,48 +476,54 @@ fn runner_bin(cfg: &Config) -> String {
     cfg.runner.clone()
 }
 
-fn session_id_path(cfg: &Config) -> String {
-    format!("{}/{}.session", cfg.session_dir, cfg.name)
+/// Slot 0 keeps the historical session names so existing agents keep their
+/// context; clones get their own session per slot.
+fn slot_suffix(slot: u32) -> String {
+    if slot == 0 { String::new() } else { format!(".s{}", slot) }
+}
+
+fn session_id_path(cfg: &Config, slot: u32) -> String {
+    format!("{}/{}{}.session", cfg.session_dir, cfg.name, slot_suffix(slot))
 }
 
 fn supports_resume(f: Flavor) -> bool { f == Flavor::ClaudeJson }
 
-fn read_session_id(cfg: &Config) -> Option<String> {
-    fs::read_to_string(session_id_path(cfg)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+fn read_session_id(cfg: &Config, slot: u32) -> Option<String> {
+    fs::read_to_string(session_id_path(cfg, slot)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn write_session_id(cfg: &Config, id: &str) {
+fn write_session_id(cfg: &Config, slot: u32, id: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(session_id_path(cfg), format!("{}\n", one_line(id, 200)));
+    let _ = fs::write(session_id_path(cfg, slot), format!("{}\n", one_line(id, 200)));
 }
 
-fn clear_session_id(cfg: &Config) {
-    let _ = fs::remove_file(session_id_path(cfg));
+fn clear_session_id(cfg: &Config, slot: u32) {
+    let _ = fs::remove_file(session_id_path(cfg, slot));
 }
 
 /// Marker proving the team preamble has already entered this session's context.
-fn seed_path(cfg: &Config) -> String {
-    format!("{}/{}.seeded", cfg.session_dir, cfg.name)
+fn seed_path(cfg: &Config, slot: u32) -> String {
+    format!("{}/{}{}.seeded", cfg.session_dir, cfg.name, slot_suffix(slot))
 }
 
-fn preamble_due(cfg: &Config) -> bool {
+fn preamble_due(cfg: &Config, slot: u32) -> bool {
     let pre = full_preamble(cfg);
     if pre.trim().is_empty() { return false; }
     match cfg.preamble_mode.as_str() {
         "never" => false,
         "every" => true,
-        _ => !Path::new(&seed_path(cfg)).exists(),
+        _ => !Path::new(&seed_path(cfg, slot)).exists(),
     }
 }
 
-fn mark_seeded(cfg: &Config) {
+fn mark_seeded(cfg: &Config, slot: u32) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(seed_path(cfg), "1\n");
+    let _ = fs::write(seed_path(cfg, slot), "1\n");
 }
 
 /// Build the runner command for one turn. Every adapter keeps the same
 /// contract: prompt on argv, events on stdout, diagnostics on stderr.
-fn build_command(cfg: &Config, resume_sid: Option<&str>, prompt: &str) -> Command {
+fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str) -> Command {
     let f = flavor(cfg);
     if !cfg.runner_args.trim().is_empty() {
         // Generic adapter: `{prompt}` is substituted (or the prompt appended).
@@ -513,10 +545,11 @@ fn build_command(cfg: &Config, resume_sid: Option<&str>, prompt: &str) -> Comman
             let mut cmd = Command::new(runner_bin(cfg));
             cmd.arg("--mode").arg("json").arg("-p");
             if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
-            cmd.arg("--session-id").arg(format!("relay-{}", cfg.name));
+            let sid = if slot == 0 { format!("relay-{}", cfg.name) } else { format!("relay-{}-s{}", cfg.name, slot) };
+            cmd.arg("--session-id").arg(sid);
             cmd.arg("--session-dir").arg(&cfg.session_dir);
             cmd.arg("--approve");
-            if preamble_due(cfg) {
+            if preamble_due(cfg, slot) {
                 let pre = full_preamble(cfg);
                 if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
             }
@@ -553,10 +586,10 @@ fn build_command(cfg: &Config, resume_sid: Option<&str>, prompt: &str) -> Comman
     }
 }
 
-fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut Logger) -> RunResult {
+fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
-    let resume_sid = if supports_resume(f) { read_session_id(cfg) } else { None };
-    let mut cmd = build_command(cfg, resume_sid.as_deref(), prompt);
+    let resume_sid = if supports_resume(f) { read_session_id(cfg, slot) } else { None };
+    let mut cmd = build_command(cfg, slot, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
         .env("RELAY_SERVER", &cfg.server)
@@ -690,13 +723,13 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
         if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
     }
     if supports_resume(f) {
-        if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, sid); }
+        if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, slot, sid); }
     }
-    if preamble_due(cfg) { mark_seeded(cfg); }
+    if preamble_due(cfg, slot) { mark_seeded(cfg, slot); }
     let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     if !succeeded && resume_sid.is_some() {
         // A dead session id must not poison every later turn.
-        clear_session_id(cfg);
+        clear_session_id(cfg, slot);
         log.log("resumed session failed; dropped the stored session id");
     }
     let stderr_tail: String = String::from_utf8_lossy(&err)
@@ -706,6 +739,232 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
     RunResult { output, succeeded, timed_out, spawn_error: None, stderr_tail, trace_tail }
+}
+
+#[derive(Clone, Debug)]
+struct Task {
+    id: i64,
+    from: String,
+    kind: String,
+    body: String,
+    reply_to: i64,
+    depth: i32,
+    chain: Vec<String>,
+}
+
+/// A structured handoff an agent can ask the loop to deliver:
+///
+/// ```text
+/// ```relay-dispatch
+/// to: @pi-go
+/// kind: task
+/// body: run the migration test and report the failing case
+/// ```
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+struct Dispatch {
+    to: String,
+    kind: String,
+    body: String,
+}
+
+fn dispatch_target_ok(target: &str) -> bool {
+    let Some(name) = target.strip_prefix('@') else { return false };
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Parse every `relay-dispatch` fenced block in the agent's final text.
+fn parse_dispatches(output: &str) -> Vec<Dispatch> {
+    let mut out = Vec::new();
+    let mut cur: Option<Dispatch> = None;
+    for line in output.lines() {
+        let t = line.trim();
+        if cur.is_none() {
+            if t == "```relay-dispatch" || t == "``` relay-dispatch" {
+                cur = Some(Dispatch { to: String::new(), kind: "task".into(), body: String::new() });
+            }
+            continue;
+        }
+        if t == "```" {
+            if let Some(d) = cur.take() {
+                if !d.to.trim().is_empty() { out.push(d); }
+            }
+            continue;
+        }
+        let d = cur.as_mut().unwrap();
+        for (key, field) in [("to:", 0usize), ("kind:", 1)] {
+            if let Some(rest) = t.strip_prefix(key) {
+                let v = rest.trim().to_string();
+                if field == 0 { d.to = v; } else { d.kind = v; }
+                continue;
+            }
+        }
+        if let Some(rest) = t.strip_prefix("body:") {
+            d.body = rest.trim().to_string();
+        } else if !d.body.is_empty() || !t.is_empty() {
+            if !d.body.is_empty() { d.body.push('\n'); }
+            d.body.push_str(line);
+        }
+    }
+    // an unclosed block is still useful if it has a target
+    if let Some(d) = cur { if !d.to.trim().is_empty() { out.push(d); } }
+    out.retain(|d| !d.body.trim().is_empty());
+    out
+}
+
+/// Guardrails that make agent-to-agent dispatch safe: a target, no self-send,
+/// a depth budget, a chain without repeats, and a per-turn count.
+fn check_dispatch(
+    d: &Dispatch,
+    self_name: &str,
+    depth: i32,
+    chain: &[String],
+    index: usize,
+    cfg: &Config,
+) -> Result<(), String> {
+    let to = d.to.trim();
+    if !dispatch_target_ok(to) {
+        return Err(format!("invalid target {:?} (use @name)", to));
+    }
+    let name = to.trim_start_matches('@');
+    if name == self_name {
+        return Err("self dispatch is not allowed".into());
+    }
+    if index >= cfg.max_dispatch_per_turn {
+        return Err(format!("per-turn dispatch cap reached ({})", cfg.max_dispatch_per_turn));
+    }
+    let next_depth = depth + 1;
+    if next_depth > cfg.max_dispatch_depth as i32 || next_depth > 8 {
+        return Err(format!("depth {} exceeds budget {}", next_depth, cfg.max_dispatch_depth.min(8)));
+    }
+    if chain.len() >= 16 {
+        return Err("chain too long (16)".into());
+    }
+    if chain.iter().any(|c| c == name) {
+        return Err(format!("cycle: {} already in the chain", name));
+    }
+    if d.body.len() > 15000 {
+        return Err("dispatch body too large".into());
+    }
+    Ok(())
+}
+
+fn chain_csv(chain: &[String]) -> String {
+    chain.join(",")
+}
+
+fn prompt_for(cfg: &Config, t: &Task) -> String {
+    let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
+    let handoff = if t.depth > 0 {
+        format!("\nThis task was handed off by {} (depth {}{}). Treat the work above as context you inherited.",
+            t.from, t.depth,
+            if t.chain.is_empty() { String::new() } else { format!(", chain: {}", t.chain.join(" -> ")) })
+    } else {
+        String::new()
+    };
+    format!(
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
+    )
+}
+
+/// Run one task end to end: prompt, trace, dispatches, report, ack.
+fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut Logger) -> bool {
+    let prompt = prompt_for(cfg, t);
+    let t0 = Instant::now();
+    if cfg.progress_secs > 0 {
+        let note = format!("Started working on #{} ({}{})…", t.id, cfg.harness_name,
+            if cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
+        post_progress(c, &cfg.name, &cfg.reply_to, &note, t.id);
+    }
+    let result = run_cli(cfg, c, t.id, &prompt, slot, log);
+    if let Some(err) = result.spawn_error.as_ref() {
+        log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", t.id, err));
+        thread::sleep(Duration::from_secs(5));
+        return false;
+    }
+    log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={}",
+        t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot));
+
+    let mut notes: Vec<String> = Vec::new();
+    if cfg.allow_dispatch && !result.output.trim().is_empty() {
+        let mut next_chain = t.chain.clone();
+        if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
+        for (i, d) in parse_dispatches(&result.output).into_iter().enumerate() {
+            match check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, cfg) {
+                Ok(()) => {
+                    let to = d.to.trim().to_string();
+                    let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
+                    match retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id,
+                                        t.depth + 1, &chain_csv(&next_chain), log) {
+                        Some(id) => {
+                            log.log(&format!("dispatched #{} -> {} (depth {})", id, to, t.depth + 1));
+                            notes.push(format!("dispatched {} (depth {}, message #{})", to, t.depth + 1, id));
+                        }
+                        None => notes.push(format!("dispatch to {} failed to send", to)),
+                    }
+                }
+                Err(why) => {
+                    log.log(&format!("dispatch blocked: {} ({})", d.to, why));
+                    notes.push(format!("dispatch to {} blocked: {}", d.to.trim(), why));
+                }
+            }
+        }
+    }
+
+    let mut reply = format_turn_reply(&cfg.name, &result);
+    if !notes.is_empty() {
+        reply.push_str("\n\n---\n");
+        reply.push_str(&notes.join("\n"));
+    }
+    match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
+        Some(rid) => {
+            log.log(&format!("posted report #{} replying to #{}", rid, t.id));
+            retry_ack(c, &cfg.name, t.id, log);
+            true
+        }
+        None => {
+            log.log("could not post report; leaving message unacked");
+            thread::sleep(Duration::from_secs(2));
+            false
+        }
+    }
+}
+
+struct SendClient(*mut MbpClient);
+unsafe impl Send for SendClient {}
+
+fn worker_loop(
+    cfg: Config,
+    slot: u32,
+    rx: Arc<Mutex<mpsc::Receiver<Task>>>,
+    active: Arc<AtomicUsize>,
+    turns: Arc<AtomicI64>,
+    last_activity: Arc<Mutex<Instant>>,
+    stop: Arc<AtomicBool>,
+    in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
+) {
+    let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+    let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+    if raw.is_null() { eprintln!("worker {}: mbp_new failed", slot); return; }
+    let client = SendClient(raw);
+    let mut log = Logger::new(&cfg.log_file);
+    loop {
+        let task = {
+            let guard = rx.lock().unwrap();
+            guard.recv()
+        };
+        let Ok(task) = task else { break };
+        let ok = process_task(&cfg, client.0, &task, slot, &mut log);
+        if ok { turns.fetch_add(1, Ordering::SeqCst); }
+        *last_activity.lock().unwrap() = Instant::now();
+        in_flight.lock().unwrap().remove(&task.id);
+        active.fetch_sub(1, Ordering::SeqCst);
+        if stop.load(Ordering::SeqCst) { break; }
+    }
+    unsafe { mbp_free(client.0) };
 }
 
 fn main() {
@@ -718,30 +977,49 @@ fn main() {
         log.log(&format!("preflight failed: runner '{}' not found in PATH; refusing to register", bin));
         std::process::exit(1);
     }
-    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={}",
-                     cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to));
+    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={}",
+                     cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency));
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let c = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if c.is_null() { eprintln!("mbp_new failed"); std::process::exit(1); }
     let (cname, charness, ccaps, cgroups, ctopics) = (cstr(&cfg.name), cstr(&cfg.harness_name), cstr(&cfg.caps), cstr(&cfg.groups), cstr(&cfg.topics));
     let mut registered = false;
     for attempt in 1..=30 {
-        let rc = unsafe { mbp_register(c, cname.as_ptr(), charness.as_ptr(), ccaps.as_ptr(), cgroups.as_ptr(), ctopics.as_ptr()) };
+        let rc = unsafe { mbp_register_slots(c, cname.as_ptr(), charness.as_ptr(), ccaps.as_ptr(),
+                                             cgroups.as_ptr(), ctopics.as_ptr(), cfg.concurrency as c_int) };
         if rc == 0 { registered = true; break; }
         log.log(&format!("register attempt {} failed: {}", attempt, last_err(c)));
         thread::sleep(Duration::from_millis(1000));
     }
     if !registered { log.log("could not register; giving up"); unsafe { mbp_free(c) }; std::process::exit(1); }
-    log.log("registered; waiting for tasks");
+    log.log(&format!("registered with {} slot(s); waiting for tasks", cfg.concurrency));
 
-    let mut turns: i64 = 0;
-    let mut last_activity = Instant::now();
+    let (tx, rx) = mpsc::channel::<Task>();
+    let rx = Arc::new(Mutex::new(rx));
+    let active = Arc::new(AtomicUsize::new(0));
+    let turns = Arc::new(AtomicI64::new(0));
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let stop = Arc::new(AtomicBool::new(false));
+    // The mailbox hands out unacked messages, so a task stays visible to later
+    // polls while a worker runs it. Track what is already in flight.
+    let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<i64>::new()));
+    let mut workers = Vec::new();
+    for slot in 0..cfg.concurrency {
+        let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
+        let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
+        let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
+        let inflight_w = Arc::clone(&in_flight);
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w)));
+    }
+
     let mut first_started: Option<Instant> = None;
     loop {
-        if self_exit_due(turns, cfg.max_turns, last_activity, first_started, cfg.idle_exit_secs, cfg.wait_kickoff_secs) {
-            if cfg.max_turns > 0 && turns >= cfg.max_turns {
+        let done = turns.load(Ordering::SeqCst);
+        let idle_since = *last_activity.lock().unwrap();
+        if self_exit_due(done, cfg.max_turns, idle_since, first_started, cfg.idle_exit_secs, cfg.wait_kickoff_secs) {
+            if cfg.max_turns > 0 && done >= cfg.max_turns {
                 log.log(&format!("reached max turns ({})", cfg.max_turns));
-            } else if turns > 0 {
+            } else if done > 0 {
                 log.log("idle; exiting");
             } else {
                 log.log("no kickoff; exiting");
@@ -749,58 +1027,77 @@ fn main() {
             break;
         }
         if first_started.is_none() { first_started = Some(Instant::now()); }
+        let free = (cfg.concurrency as usize).saturating_sub(active.load(Ordering::SeqCst));
+        let inflight_n = in_flight.lock().unwrap().len();
+        // Ask for in-flight + free messages: unacked messages stay at the queue
+        // head, so a smaller window would starve the tasks behind them.
+        let want = (free + inflight_n).clamp(1, 100) as c_int;
         let mut msgs: *mut MbpMsg = std::ptr::null_mut();
         let mut n: c_int = 0;
-        let rc = unsafe { mbp_poll(c, cname.as_ptr(), cfg.wait_ms as c_int, 1, &mut msgs, &mut n) };
+        // With every slot busy, poll with max=0: it refreshes presence without
+        // claiming a task, so a saturated agent never reads as offline.
+        let rc = if free == 0 {
+            let r = unsafe { mbp_poll(c, cname.as_ptr(), 0, 0, &mut msgs, &mut n) };
+            thread::sleep(Duration::from_millis(250));
+            r
+        } else {
+            unsafe { mbp_poll(c, cname.as_ptr(), cfg.wait_ms as c_int, want, &mut msgs, &mut n) }
+        };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
         if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
         if n <= 0 || msgs.is_null() { continue; }
-        let (id, from, kind, body, reply_to) = unsafe {
-            let m = &*msgs;
-            let r = (m.id, CStr::from_ptr(m.from).to_string_lossy().to_string(), CStr::from_ptr(m.kind).to_string_lossy().to_string(),
-                     CStr::from_ptr(m.body).to_string_lossy().to_string(), m.reply_to);
-            mbp_msgs_free(msgs, n);
-            r
-        };
-        log.log(&format!("message #{} from={} kind={} reply_to={} bytes={}", id, from, kind, reply_to, body.len()));
-        if kind == "shutdown" {
-            log.log(&format!("shutdown message #{} received; exiting", id));
-            retry_ack(c, &cfg.name, id, &mut log);
-            break;
+        let mut dispatched = 0usize;
+        for i in 0..n as usize {
+            let (id, from, kind, body, reply_to, depth, chain) = unsafe {
+                let m = &*msgs.add(i);
+                let cstr_or = |p: *mut c_char| if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().to_string() };
+                (m.id, cstr_or(m.from), cstr_or(m.kind), cstr_or(m.body), m.reply_to, m.depth as i32,
+                 cstr_or(m.chain).split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>())
+            };
+            log.log(&format!("message #{} from={} kind={} reply_to={} depth={} bytes={}",
+                             id, from, kind, reply_to, depth, body.len()));
+            if kind == "shutdown" {
+                log.log(&format!("shutdown message #{} received; exiting", id));
+                retry_ack(c, &cfg.name, id, &mut log);
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
+                log.log(&format!("skip message #{} (kind {})", id, kind));
+                retry_ack(c, &cfg.name, id, &mut log);
+                continue;
+            }
+            if !should_trigger_for_mentions(&cfg.name, &body) {
+                log.log(&format!("skip message #{} (addressed to other @mentions)", id));
+                retry_ack(c, &cfg.name, id, &mut log);
+                continue;
+            }
+            let mut seen = in_flight.lock().unwrap();
+            if !seen.insert(id) {
+                log.log(&format!("skip message #{} (already in flight)", id));
+                continue;
+            }
+            drop(seen);
+            active.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain }) {
+                log.log(&format!("worker channel closed: {}", e));
+                active.fetch_sub(1, Ordering::SeqCst);
+                in_flight.lock().unwrap().remove(&id);
+                break;
+            }
+            dispatched += 1;
         }
-        if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
-            log.log(&format!("skip message #{} (kind {})", id, kind));
-            if !retry_ack(c, &cfg.name, id, &mut log) { thread::sleep(Duration::from_secs(1)); }
-            continue;
-        }
-        if !should_trigger_for_mentions(&cfg.name, &body) {
-            log.log(&format!("skip message #{} (addressed to other @mentions)", id));
-            if !retry_ack(c, &cfg.name, id, &mut log) { thread::sleep(Duration::from_secs(1)); }
-            continue;
-        }
-        let prompt = format!(
-            "[relay mailbox message #{} from {} · kind {}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
-            id, from, kind, body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
-        );
-        let t0 = Instant::now();
-        if cfg.progress_secs > 0 {
-            let start_note = format!("Started working on #{} ({})…", id, cfg.harness_name);
-            post_progress(c, &cfg.name, &cfg.reply_to, &start_note, id);
-        }
-        let result = run_cli(&cfg, c, id, &prompt, &mut log);
-        if let Some(err) = result.spawn_error.as_ref() {
-            log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", id, err));
-            thread::sleep(Duration::from_secs(5));
-            continue;
-        }
-        log.log(&format!("turn {} done in {}s succeeded={} out_bytes={}", turns + 1, t0.elapsed().as_secs(), result.succeeded, result.output.len()));
-        let reply = format_turn_reply(&cfg.name, &result);
-        match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", id, &mut log) {
-            Some(rid) => { log.log(&format!("posted report #{} replying to #{}", rid, id)); retry_ack(c, &cfg.name, id, &mut log); turns += 1; last_activity = Instant::now(); }
-            None => { log.log("could not post report; leaving message unacked"); thread::sleep(Duration::from_secs(2)); }
-        }
+        unsafe { mbp_msgs_free(msgs, n) };
+        // Every returned message was already in flight: back off instead of
+        // spinning on the same queue head.
+        if dispatched == 0 { thread::sleep(Duration::from_millis(150)); }
+        if stop.load(Ordering::SeqCst) { break; }
     }
-    log.log(&format!("done: turns={}", turns));
+
+    stop.store(true, Ordering::SeqCst);
+    drop(tx);
+    for w in workers { let _ = w.join(); }
+    log.log(&format!("done: turns={} slots={}", turns.load(Ordering::SeqCst), cfg.concurrency));
     unsafe { mbp_free(c) };
 }
 
@@ -918,6 +1215,63 @@ mod tests {
         assert!(!should_trigger_for_mentions("agy-dev", "@pi-go fix css"));
         assert!(should_trigger_for_mentions("agy-dev", "@all status check"));
         assert!(should_trigger_for_mentions("agy-dev", "no mentions means broadcast"));
+    }
+
+    fn dispatch_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.name = "pi-od".into();
+        cfg.max_dispatch_depth = 3;
+        cfg.max_dispatch_per_turn = 2;
+        cfg
+    }
+
+    #[test]
+    fn parses_dispatch_blocks_and_ignores_plain_text() {
+        let out = "Done.\n\n```relay-dispatch\nto: @pi-go\nkind: task\nbody: run the migration test\n```\n\nmore text";
+        let d = parse_dispatches(out);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].to, "@pi-go");
+        assert_eq!(d[0].kind, "task");
+        assert_eq!(d[0].body, "run the migration test");
+        assert!(parse_dispatches("no blocks here").is_empty());
+    }
+
+    #[test]
+    fn dispatch_body_keeps_following_lines() {
+        let out = "```relay-dispatch\nto: @agy-dev\nbody: first line\nsecond line\n```";
+        let d = parse_dispatches(out);
+        assert_eq!(d[0].body, "first line\nsecond line");
+    }
+
+    #[test]
+    fn dispatch_guardrails_block_self_cycle_depth_and_caps() {
+        let cfg = dispatch_cfg();
+        let chain = vec!["lead".to_string(), "pi-od".to_string()];
+        let d = |to: &str| Dispatch { to: to.into(), kind: "task".into(), body: "x".into() };
+        assert!(check_dispatch(&d("@pi-go"), "pi-od", 0, &chain, 0, &cfg).is_ok());
+        // self
+        assert!(check_dispatch(&d("@pi-od"), "pi-od", 0, &chain, 0, &cfg).unwrap_err().contains("self"));
+        // malformed target
+        assert!(check_dispatch(&d("pi-go"), "pi-od", 0, &chain, 0, &cfg).is_err());
+        // cycle: target already in the chain
+        assert!(check_dispatch(&d("@lead"), "pi-od", 0, &chain, 0, &cfg).unwrap_err().contains("cycle"));
+        // depth budget
+        assert!(check_dispatch(&d("@pi-go"), "pi-od", 3, &chain, 0, &cfg).unwrap_err().contains("depth"));
+        // per-turn cap
+        assert!(check_dispatch(&d("@pi-go"), "pi-od", 0, &chain, 2, &cfg).unwrap_err().contains("cap"));
+    }
+
+    #[test]
+    fn concurrency_is_clamped_to_the_supported_range() {
+        let mut cfg = Config::default();
+        apply_kv(&mut cfg, "concurrency", "0");
+        assert_eq!(cfg.concurrency, 1);
+        apply_kv(&mut cfg, "concurrency", "99");
+        assert_eq!(cfg.concurrency, 16);
+        apply_kv(&mut cfg, "slots", "4");
+        assert_eq!(cfg.concurrency, 4);
+        apply_kv(&mut cfg, "allow_dispatch", "false");
+        assert!(!cfg.allow_dispatch);
     }
 
     #[test]
