@@ -71,13 +71,16 @@ static char *enc_path(const char *s) {
     return b.s;
 }
 int mbp_register(mbp_client *c, const char *name, const char *harness, const char *caps_csv, const char *groups_csv, const char *topics_csv) {
+    return mbp_register_slots(c, name, harness, caps_csv, groups_csv, topics_csv, 1);
+}
+int mbp_register_slots(mbp_client *c, const char *name, const char *harness, const char *caps_csv, const char *groups_csv, const char *topics_csv, int slots) {
     sb b; sb_init(&b);
     sb_puts(&b, "{\"name\":"); sb_json_str(&b, name, strlen(name));
     sb_puts(&b, ",\"harness\":"); sb_json_str(&b, harness ? harness : "", strlen(harness ? harness : ""));
     sb_puts(&b, ",\"caps\":"); csv_to_json(&b, caps_csv);
     sb_puts(&b, ",\"groups\":"); csv_to_json(&b, groups_csv);
     sb_puts(&b, ",\"topics\":"); csv_to_json(&b, topics_csv);
-    sb_putc(&b, '}');
+    sb_printf(&b, ",\"slots\":%d}", slots < 1 ? 1 : (slots > 16 ? 16 : slots));
     int status = 0; char *resp = NULL; size_t len = 0;
     int rc = mp_http(c, "POST", "/v1/agents", b.s, 8000, &status, &resp, &len);
     sb_free(&b);
@@ -109,12 +112,17 @@ int mbp_group_create(mbp_client *c, const char *name, const char *members_csv) {
     return out;
 }
 long long mbp_send(mbp_client *c, const char *from, const char *to_csv, const char *body, const char *kind, long long reply_to) {
+    return mbp_send_ex(c, from, to_csv, body, kind, reply_to, 0, NULL);
+}
+long long mbp_send_ex(mbp_client *c, const char *from, const char *to_csv, const char *body, const char *kind, long long reply_to, int depth, const char *chain_csv) {
     sb b; sb_init(&b);
     sb_puts(&b, "{\"from\":"); sb_json_str(&b, from, strlen(from));
     sb_puts(&b, ",\"to\":"); csv_to_json(&b, to_csv);
     sb_puts(&b, ",\"kind\":"); sb_json_str(&b, kind ? kind : "msg", strlen(kind ? kind : "msg"));
     sb_puts(&b, ",\"body\":"); sb_json_str(&b, body, strlen(body));
-    sb_printf(&b, ",\"reply_to\":%lld}", reply_to);
+    sb_printf(&b, ",\"reply_to\":%lld,\"depth\":%d", reply_to, depth);
+    if (chain_csv && *chain_csv) { sb_puts(&b, ",\"chain\":"); csv_to_json(&b, chain_csv); }
+    sb_putc(&b, '}');
     int status = 0; char *resp = NULL; size_t len = 0;
     int rc = mp_http(c, "POST", "/v1/messages", b.s, 12000, &status, &resp, &len);
     sb_free(&b);
@@ -134,7 +142,7 @@ int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **o
     char *enc = enc_path(agent);
     int wait_s = wait_ms <= 0 ? 0 : (wait_ms + 999) / 1000;
     char path[768];
-    snprintf(path, sizeof(path), "/v1/agents/%s/poll?wait=%d&max=%d", enc, wait_s, max > 0 ? max : 10);
+    snprintf(path, sizeof(path), "/v1/agents/%s/poll?wait=%d&max=%d", enc, wait_s, max >= 0 ? max : 10);
     free(enc);
     int status = 0; char *resp = NULL; size_t len = 0;
     int rc = mp_http(c, "GET", path, NULL, wait_ms + 10000, &status, &resp, &len);
@@ -160,6 +168,11 @@ int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **o
             const jval *ra = j_get(m, "recipients");
             for (int k = 0; k < j_len(ra); k++) { if (k) sb_putc(&rec, ','); sb_puts(&rec, j_str(j_at(ra, k), "")); }
             msgs[i].recipients = rec.s;
+            msgs[i].depth = (int)j_int(j_get(m, "depth"), 0);
+            sb ch; sb_init(&ch);
+            const jval *ca = j_get(m, "chain");
+            for (int k = 0; k < j_len(ca); k++) { if (k) sb_putc(&ch, ','); sb_puts(&ch, j_str(j_at(ca, k), "")); }
+            msgs[i].chain = ch.s;
         }
         if (out_msgs) *out_msgs = msgs;
         if (out_n) *out_n = n;
@@ -169,7 +182,7 @@ int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **o
 }
 void mbp_msgs_free(mbp_msg *msgs, int n) {
     if (!msgs) return;
-    for (int i = 0; i < n; i++) { free(msgs[i].from); free(msgs[i].kind); free(msgs[i].body); free(msgs[i].recipients); }
+    for (int i = 0; i < n; i++) { free(msgs[i].from); free(msgs[i].kind); free(msgs[i].body); free(msgs[i].recipients); free(msgs[i].chain); }
     free(msgs);
 }
 int mbp_ack(mbp_client *c, const char *agent, const long long *ids, int n) {

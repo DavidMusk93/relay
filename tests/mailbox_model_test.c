@@ -23,7 +23,7 @@ int main(void) {
     mailbox *b = mailbox_new(&cfg);
     mailbox *c = mailbox_new(&cfg);
     const char *cmds[] = {
-        "{\"op\":\"agent\",\"name\":\"alice\",\"harness\":\"agy\",\"caps\":[\"backend\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"]}",
+        "{\"op\":\"agent\",\"name\":\"alice\",\"harness\":\"agy\",\"caps\":[\"backend\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"],\"slots\":3}",
         "{\"op\":\"agent\",\"name\":\"bob\",\"harness\":\"pi\",\"caps\":[\"frontend\"],\"groups\":[\"chatroom\"],\"topics\":[]}",
         "{\"op\":\"group\",\"name\":\"chatroom\",\"members\":[\"alice\",\"bob\"]}",
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"hello\",\"ts\":1}",
@@ -31,11 +31,12 @@ int main(void) {
         "{\"op\":\"agent\",\"name\":\"carol\",\"harness\":\"od\",\"caps\":[\"qa\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"]}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"topic:ops\"],\"kind\":\"msg\",\"body\":\"topic ops\",\"ts\":3}",
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"direct\",\"ts\":4}",
+        "{\"op\":\"send\",\"from\":\"carol\",\"to\":[\"@alice\"],\"kind\":\"task\",\"body\":\"handoff\",\"ts\":9,\"depth\":1,\"chain\":[\"carol\"]}",
         "{\"op\":\"ack\",\"agent\":\"bob\",\"ids\":[4]}",
         "{\"op\":\"close\",\"name\":\"bob\",\"ts\":5}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"dropped after close\",\"ts\":6}",
         "{\"op\":\"feedback\",\"from\":\"alice\",\"category\":\"perf\",\"severity\":\"high\",\"title\":\"poll latency\",\"body\":\"batch state diffs\",\"ts\":7}",
-        "{\"op\":\"feedback_status\",\"id\":12,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
+        "{\"op\":\"feedback_status\",\"id\":13,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -53,6 +54,8 @@ int main(void) {
     CHECK(strstr(sa, "\"body\":\"dropped after close\"") != NULL && strstr(sa, "\"recipients\":[]") != NULL, "closed bob should be skipped");
     CHECK(strstr(sa, "\"kind\":\"shutdown\"") != NULL, "close must queue shutdown message");
     CHECK(strstr(sa, "\"closed\":1") != NULL, "bob closed flag missing");
+    CHECK(strstr(sa, "\"slots\":3") != NULL, "agent slots missing from snapshot");
+    CHECK(strstr(sa, "\"depth\":1") != NULL && strstr(sa, "\"chain\":[\"carol\"]") != NULL, "handoff depth/chain missing from snapshot");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");

@@ -36,6 +36,8 @@
 #define MAX_GROUP_MEMBERS 64
 #define SESSION_TTL_MS (14LL * 24 * 3600 * 1000)
 #define ONLINE_WINDOW_MS 45000
+#define MAX_AGENT_SLOTS 16
+#define MAX_DEPTH 8
 #define METRIC_SAMPLES 256
 
 enum metric_id {
@@ -80,6 +82,7 @@ typedef struct {
     int qn, qcap;
     long long reg_idx;
     int closed;
+    int slots;              /* declared parallel workers, 1..MAX_AGENT_SLOTS */
     long long last_seen_ms;
 } agent_t;
 
@@ -91,6 +94,8 @@ typedef struct {
     strlist to, recipients;
     char *kind, *body;
     long long ts, reply_to;
+    int depth;              /* handoff depth: 0 = human/root task */
+    strlist chain;          /* agents already involved, root first */
 } message_t;
 
 typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
@@ -278,6 +283,7 @@ static feedback_t *find_feedback(mailbox *m, long long id) {
 static void message_free(message_t *msg) {
     free(msg->from); free(msg->kind); free(msg->body);
     sl_free(&msg->to); sl_free(&msg->recipients);
+    sl_free(&msg->chain);
     free(msg);
 }
 static void clear_state(mailbox *m) {
@@ -307,6 +313,8 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             agent_t *a = ensure_agent(m, name);
             free(a->harness);
             a->harness = xstrdup(j_str(j_get(cmd, "harness"), ""));
+            long long slots = j_int(j_get(cmd, "slots"), 1);
+            a->slots = slots < 1 ? 1 : (slots > MAX_AGENT_SLOTS ? MAX_AGENT_SLOTS : (int)slots);
             sl_from_jval(&a->caps, j_get(cmd, "caps"));
             sl_from_jval(&a->groups, j_get(cmd, "groups"));
             sl_from_jval(&a->topics, j_get(cmd, "topics"));
@@ -334,6 +342,8 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         msg->body = xstrdup(body);
         msg->ts = ts;
         msg->reply_to = reply_to;
+        msg->depth = (int)j_int(j_get(cmd, "depth"), 0);
+        sl_from_jval(&msg->chain, j_get(cmd, "chain"));
         sl_from_jval(&msg->to, j_get(cmd, "to"));
         int is_shutdown = !strcmp(kind, "shutdown");
         for (int i = 0; i < msg->to.n; i++) {
@@ -463,7 +473,8 @@ static void sb_message(sb *b, const message_t *msg) {
     sb_puts(b, ",\"to\":"); sb_strlist(b, &msg->to);
     sb_puts(b, ",\"recipients\":"); sb_strlist(b, &msg->recipients);
     sb_puts(b, ",\"body\":"); sb_json_str(b, msg->body, strlen(msg->body));
-    sb_printf(b, ",\"ts\":%lld,\"reply_to\":%lld}", msg->ts, msg->reply_to);
+    sb_puts(b, ",\"chain\":"); sb_strlist(b, &msg->chain);
+    sb_printf(b, ",\"ts\":%lld,\"reply_to\":%lld,\"depth\":%d}", msg->ts, msg->reply_to, msg->depth);
 }
 static void sb_agent(sb *b, const agent_t *a) {
     sb_puts(b, "{\"name\":"); sb_json_str(b, a->name, strlen(a->name));
@@ -471,7 +482,7 @@ static void sb_agent(sb *b, const agent_t *a) {
     sb_puts(b, ",\"caps\":"); sb_strlist(b, &a->caps);
     sb_puts(b, ",\"groups\":"); sb_strlist(b, &a->groups);
     sb_puts(b, ",\"topics\":"); sb_strlist(b, &a->topics);
-    sb_printf(b, ",\"closed\":%d,\"reg_idx\":%lld,\"q\":[", a->closed, a->reg_idx);
+    sb_printf(b, ",\"closed\":%d,\"reg_idx\":%lld,\"slots\":%d,\"q\":[", a->closed, a->reg_idx, a->slots);
     for (int i = 0; i < a->qn; i++) { if (i) sb_putc(b, ','); sb_printf(b, "%lld", a->q[i]); }
     sb_puts(b, "]}");
 }
@@ -528,6 +539,8 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         msg->body = xstrdup(j_str(j_get(jm, "body"), ""));
         msg->ts = j_int(j_get(jm, "ts"), 0);
         msg->reply_to = j_int(j_get(jm, "reply_to"), 0);
+        msg->depth = (int)j_int(j_get(jm, "depth"), 0);
+        sl_from_jval(&msg->chain, j_get(jm, "chain"));
         sl_from_jval(&msg->to, j_get(jm, "to"));
         sl_from_jval(&msg->recipients, j_get(jm, "recipients"));
         if (m->n_msgs == m->cap_msgs) {
@@ -543,6 +556,7 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         agent_t *a = ensure_agent(m, name);
         free(a->harness);
         a->harness = xstrdup(j_str(j_get(ja, "harness"), ""));
+        a->slots = (int)j_int(j_get(ja, "slots"), 1);
         sl_from_jval(&a->caps, j_get(ja, "caps"));
         sl_from_jval(&a->groups, j_get(ja, "groups"));
         sl_from_jval(&a->topics, j_get(ja, "topics"));
@@ -939,6 +953,8 @@ static void handle_register(hctx *x, const jval *b) {
     if (!x->is_admin && strcmp(x->principal, name) != 0) { send_err(x->c, 403, "cert CN must match agent name"); return; }
     const char *harness = j_str(j_get(b, "harness"), "");
     if (strlen(harness) > 128) { send_err(x->c, 400, "harness too long (max 128)"); return; }
+    long long slots = j_int(j_get(b, "slots"), 1);
+    if (slots < 1 || slots > MAX_AGENT_SLOTS) { send_err(x->c, 400, "slots must be 1-16"); return; }
     strlist caps = {0}, groups = {0}, topics = {0};
     sl_from_jval(&caps, j_get(b, "caps"));
     sl_from_jval(&groups, j_get(b, "groups"));
@@ -952,7 +968,7 @@ static void handle_register(hctx *x, const jval *b) {
     sb_puts(&cmd, ",\"caps\":"); sb_strlist(&cmd, &caps);
     sb_puts(&cmd, ",\"groups\":"); sb_strlist(&cmd, &groups);
     sb_puts(&cmd, ",\"topics\":"); sb_strlist(&cmd, &topics);
-    sb_putc(&cmd, '}');
+    sb_printf(&cmd, ",\"slots\":%lld}", slots);
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
@@ -1007,6 +1023,11 @@ static void handle_send(hctx *x, const jval *b) {
     if (!valid_kind(kind)) { send_err(x->c, 400, "invalid kind (1-32 chars of A-Za-z0-9._-)"); return; }
     if (!x->is_admin && !strcmp(kind, "shutdown")) { send_err(x->c, 403, "shutdown kind requires admin"); return; }
     if (reply_to < 0) { send_err(x->c, 400, "invalid reply_to"); return; }
+    long long depth = j_int(j_get(b, "depth"), 0);
+    if (depth < 0 || depth > MAX_DEPTH) { send_err(x->c, 400, "invalid depth (0-8)"); return; }
+    strlist chain = {0};
+    sl_from_jval(&chain, j_get(b, "chain"));
+    if (!valid_list(&chain, 16)) { sl_free(&chain); send_err(x->c, 400, "invalid chain (max 16 names)"); return; }
     strlist to = {0};
     sl_from_jval(&to, j_get(b, "to"));
     if (to.n == 0) { sl_free(&to); send_err(x->c, 400, "to required"); return; }
@@ -1019,8 +1040,10 @@ static void handle_send(hctx *x, const jval *b) {
     sb_puts(&cmd, ",\"to\":"); sb_strlist(&cmd, &to);
     sb_puts(&cmd, ",\"kind\":"); sb_json_str(&cmd, kind, strlen(kind));
     sb_puts(&cmd, ",\"body\":"); sb_json_str(&cmd, body, strlen(body));
-    sb_printf(&cmd, ",\"ts\":%lld,\"reply_to\":%lld}", wall_ms(), reply_to);
+    sb_puts(&cmd, ",\"chain\":"); sb_strlist(&cmd, &chain);
+    sb_printf(&cmd, ",\"ts\":%lld,\"reply_to\":%lld,\"depth\":%lld}", wall_ms(), reply_to, depth);
     sl_free(&to);
+    sl_free(&chain);
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
@@ -1096,7 +1119,7 @@ static void handle_poll(hctx *x, const char *name) {
     if (wait_ms < 0) wait_ms = 0;
     if (wait_ms > 60000) wait_ms = 60000;
     int max = mbuf[0] ? atoi(mbuf) : 10;
-    if (max < 1) max = 1;
+    if (max < 0) max = 0;   /* 0 = presence-only poll (refresh last_seen, return nothing) */
     if (max > 100) max = 100;
     pthread_mutex_lock(&m->mu);
     long long deadline = now_ms() + wait_ms;
@@ -1105,7 +1128,7 @@ static void handle_poll(hctx *x, const char *name) {
         if (m->stop) break;
         agent_t *a = find_agent(m, name);
         if (a) a->last_seen_ms = now_ms();
-        if (a && a->qn > 0) break;
+        if (a && a->qn > 0 && max > 0) break;
         if (a && a->closed) { closed_empty = 1; break; }
         long long now = now_ms();
         if (now >= deadline) break;
@@ -1164,8 +1187,8 @@ static void handle_state(hctx *x) {
         sb_puts(&out, ",\"groups\":"); sb_strlist(&out, &a->groups);
         sb_puts(&out, ",\"topics\":"); sb_strlist(&out, &a->topics);
         int online = !a->closed && a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS;
-        sb_printf(&out, ",\"pending\":%d,\"closed\":%s,\"online\":%s,\"reg_idx\":%lld}",
-                  a->qn, a->closed ? "true" : "false", online ? "true" : "false", a->reg_idx);
+        sb_printf(&out, ",\"pending\":%d,\"closed\":%s,\"online\":%s,\"reg_idx\":%lld,\"slots\":%d}",
+                  a->qn, a->closed ? "true" : "false", online ? "true" : "false", a->reg_idx, a->slots);
     }
     sb_puts(&out, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
