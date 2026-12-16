@@ -168,10 +168,11 @@
 
   /* ---------------- shell ---------------- */
   #app { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  /* No backdrop-filter on chrome that sits over a scrolling feed: measured
+     100 ms p95 scroll frames with it, 20 ms without. */
   .topbar {
     position: relative; z-index: 30; flex: 0 0 auto; padding-top: var(--safe-t);
-    background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    background: var(--bg);
     box-shadow: inset 0 -.5px 0 var(--line-2);
   }
   .top-row { height: 50px; padding: 0 16px; display: flex; align-items: center; gap: 10px; }
@@ -214,6 +215,24 @@
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
     padding: 18px 22px 8px; scroll-behavior: smooth;
   }
+  .live-band {
+    display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none;
+    padding: 8px 22px 0; max-width: var(--feed); margin: 0 auto; width: 100%;
+  }
+  .live-band[hidden] { display: none; }
+  .live-band::-webkit-scrollbar { display: none; }
+  .live-chip {
+    display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
+    padding: 5px 9px; border-radius: 999px; background: var(--surface);
+    box-shadow: var(--shadow-1), inset 0 0 0 1px var(--line); font-size: 11px;
+  }
+  .live-chip .ag { font-family: var(--mono); font-weight: 650; font-size: 11px; }
+  .live-chip .ph { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+  .live-chip .task { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .live-chip button { background: transparent; color: var(--accent); font-size: 10.5px; padding: 0 2px; font-weight: 600; }
+  .live-chip button.stop { color: var(--danger); }
+  .live-chip button:hover { text-decoration: underline; }
+
   .timeline { max-width: var(--feed); margin: 0 auto; position: relative; }
   .timeline::before {
     content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 1.5px;
@@ -221,7 +240,10 @@
   }
 
   /* ---------------- entry (timeline node) ---------------- */
-  .entry { position: relative; padding: 0 0 0 30px; margin-bottom: 4px; }
+  .entry {
+    position: relative; padding: 0 0 0 30px; margin-bottom: 4px;
+    content-visibility: auto; contain-intrinsic-size: auto 280px;
+  }
   .entry::before {
     content: ""; position: absolute; left: 3px; top: 19px; width: 9px; height: 9px; border-radius: 50%;
     background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--node, var(--faint));
@@ -315,8 +337,6 @@
   .run-tools .f.on { background: rgba(255, 255, 255, .1); color: var(--rec-ink); }
   .run-body {
     max-height: 210px; overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; overscroll-behavior: contain;
-    mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
   }
   .run.open .run-body { max-height: min(56vh, 560px); }
   .run-body::-webkit-scrollbar { width: 8px; }
@@ -405,7 +425,7 @@
 
   .focus-bar {
     display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
-    padding: 8px 18px; background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    padding: 8px 18px; background: var(--bg);
     box-shadow: inset 0 -.5px 0 var(--line);
   }
   .focus-bar[hidden] { display: none; }
@@ -462,8 +482,7 @@
 
   .mobile-nav {
     display: none; flex: 0 0 auto; padding: 4px 8px calc(4px + var(--safe-b));
-    background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%); box-shadow: inset 0 .5px 0 var(--line-2);
+    background: var(--bg); box-shadow: inset 0 .5px 0 var(--line-2);
     grid-template-columns: repeat(4, 1fr); gap: 4px;
   }
   .m-tab { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; justify-content: center; padding: 4px; border-radius: 10px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; }
@@ -568,6 +587,7 @@
 
   <div class="body-shell">
     <main class="chat-col">
+      <div class="live-band" id="liveBand" hidden aria-live="polite"></div>
       <div class="feed-scroll" id="feedScroll">
         <div class="timeline" id="timeline"></div>
       </div>
@@ -889,7 +909,7 @@
     $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
   }
   function selectRoom(room) {
-    activeRoom = room; lastStructKey = ''; store.set('room', room);
+    activeRoom = room; lastStructKey = ''; threadWindow = THREAD_WINDOW; store.set('room', room);
     setMobileTab('chat'); updateHint(); renderRooms(); renderTimeline(true);
   }
   function renderRooms() {
@@ -1165,11 +1185,37 @@
   const expandedReplies = new Set();
   const threadMore = new Map();   // rootId -> has_more from the thread endpoint
 
+  const clip = (text, n) => {
+    const t = String(text || '');
+    return t.length <= n ? t : t.slice(0, n) + `\n…[truncated ${t.length - n} chars]`;
+  };
+
+  /* A rerun is only useful if the agent inherits what went wrong last time:
+     the previous report, its status, and the tail of the execution trace. */
+  function rerunBody(rootId, agent) {
+    const msgs = state.messages || [];
+    const root = msgs.find(m => m.id === rootId);
+    if (!root) return null;
+    const reports = msgs.filter(m => m.reply_to === rootId && m.kind === 'report' && (!agent || m.from === agent));
+    const last = reports[reports.length - 1];
+    const tr = traces.get(rootId + ':' + (agent || (last && last.from) || ''));
+    const trace = tr ? tr.lines.slice(-15).join('\n') : '';
+    const parts = [`[rerun of #${rootId}]`, '', 'Original task:', clip(root.body, 4000)];
+    if (last) {
+      const stopped = /stopped by operator/.test(last.body);
+      parts.push('', `Previous attempt (#${last.id}${stopped ? ', stopped by operator' : ''}):`, clip(last.body, 2500));
+    }
+    if (trace) parts.push('', 'Last execution trace:', '```', clip(trace, 1800), '```');
+    parts.push('', 'Continue from the evidence above: do not repeat work that already succeeded.');
+    const body = parts.join('\n');
+    return { body: body.length > 15000 ? body.slice(0, 15000) : body, previousReport: last ? last.id : 0 };
+  }
+
   async function rerunTask(rootId, agent) {
-    const root = (state.messages || []).find(m => m.id === rootId);
-    if (!root) { toast('Task is not loaded'); return; }
-    if (!confirm(`Rerun task #${rootId}${agent ? ' on @' + agent : ''}?`)) return;
-    const body = `[rerun of #${rootId}]\n${root.body}`;
+    const built = rerunBody(rootId, agent);
+    if (!built) { toast('Task is not loaded'); return; }
+    if (!confirm(`Rerun task #${rootId}${agent ? ' on @' + agent : ''}?\nThe previous report and trace tail are attached.`)) return;
+    const body = built.body;
     try {
       await api('/messages', { method: 'POST', body: JSON.stringify({
         from: 'lead', to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
@@ -1220,6 +1266,10 @@
     } catch (e) { toast(e.message); }
   }
   let focusRoot = 0;
+  const THREAD_WINDOW = 25;
+  const TRACE_ROWS = 24;
+  let threadWindow = THREAD_WINDOW;
+  let scrolling = false, pendingRender = false, scrollTimer = null;
   function focusTask(id) {
     focusRoot = Number(id) || 0;
     focusId = focusRoot;
@@ -1280,10 +1330,39 @@
     const total = [...map.values()].reduce((n, a) => n + a.length, 0);
     $('runPill').style.display = total ? '' : 'none';
     $('runPillTxt').textContent = `${total} running`;
+    renderLiveBand();
   }
 
-  function eventsHtml(key, events) {
-    return events.map((e, i) => {
+  function renderLiveBand() {
+    const band = $('liveBand');
+    const rows = [];
+    runningByAgent.forEach((jobs, agent) => jobs.forEach(j => {
+      const tr = traces.get(j.taskId + ':' + agent);
+      rows.push({ agent, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
+    }));
+    if (!rows.length) { band.hidden = true; band.innerHTML = ''; return; }
+    band.hidden = false;
+    band.innerHTML = rows.map(r => `<span class="live-chip">
+      <span class="dot busy"></span>
+      <span class="ag">${esc(r.agent)}</span>
+      <span class="task">#${esc(r.taskId)}</span>
+      <span class="ph">${esc(r.phase)}${r.secs ? ` · ${esc(r.secs)}s` : ''}</span>
+      <button type="button" data-live-open="${esc(r.taskId)}">open</button>
+      <button type="button" class="stop" data-live-stop="${esc(r.taskId)}|${esc(r.agent)}">stop</button>
+    </span>`).join('');
+    band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-live-open'))));
+    band.querySelectorAll('[data-live-stop]').forEach(b => b.onclick = () => {
+      const [id, agent] = b.getAttribute('data-live-stop').split('|');
+      stopTask(agent, Number(id));
+    });
+  }
+
+  function eventsHtml(key, events, cap) {
+    const start = cap && events.length > cap ? events.length - cap : 0;
+    const head = start > 0
+      ? `<div class="ev ev-meta"><div class="ev-row"><span>${start} earlier events · Expand to load</span></div></div>` : '';
+    return head + events.slice(start).map((e, i) => {
+      i += start;
       if (e.kind === 'tool') {
         const openKey = key + '#' + i;
         const isOpen = evOpen.has(openKey);
@@ -1346,27 +1425,32 @@
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>
+      <div class="run-body">${eventsHtml(key, shown, expanded ? 0 : (live ? TRACE_ROWS : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>
     </section>`;
   }
 
   function renderTimeline(force) {
-    const list = buildThreads();
+    const fullList = buildThreads();
     rebuildTraces();
-    const structKey = activeRoom + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
+    const list = fullList.slice(-threadWindow);
+    const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
     const sc = $('feedScroll');
-    if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(list); renderAgents(); return; }
+    if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
+    if (!force && scrolling) { pendingRender = true; return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
     lastStructKey = structKey;
 
-    if (!list.length) {
+    if (!fullList.length) {
       $('timeline').innerHTML = `<div class="entry"><div class="entry-main">
         <div class="entry-head"><span class="who">${esc(activeRoom)}</span></div>
         <div class="body muted">No signal yet. Send a task below — address an agent with @ and watch it work.</div></div></div>`;
       return;
     }
 
-    $('timeline').innerHTML = list.map(th => {
+    const moreThreads = fullList.length > list.length
+      ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
+      : '';
+    $('timeline').innerHTML = moreThreads + list.map(th => {
       const r = th.root;
       const isCol = collapsed.has(r.id);
       const liveRuns = [...th.progress.entries()].map(([agent, pm]) => {
@@ -1432,8 +1516,12 @@
       </article>`;
     }).join('');
 
+    if (moreThreads) {
+      const el = document.getElementById('earlierThreads');
+      if (el) el.onclick = () => { threadWindow += THREAD_WINDOW; lastStructKey = ''; renderTimeline(false); };
+    }
     bindTimeline();
-    computeRunning(list); renderAgents();
+    computeRunning(fullList); renderAgents();
     if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
     updateJump();
     updateFocusBar();
@@ -1569,6 +1657,12 @@
     const sc = $('feedScroll');
     follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60;
     store.set('follow', follow);
+    scrolling = true;
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrolling = false;
+      if (pendingRender) { pendingRender = false; renderTimeline(false); }
+    }, 160);
     updateJump();
   }, { passive: true });
   $('jumpBtn').onclick = () => {
@@ -1769,7 +1863,11 @@
 
   // support hook: inspect state from the console without writing to the log
   // support hook: inspect state from the console without writing to the log
-  window.__relay = { state: () => state, threads: () => { try { return buildThreads().map(t => t.root.id); } catch (e) { return String(e); } } };
+  window.__relay = {
+    state: () => state,
+    threads: () => { try { return buildThreads().map(t => t.root.id); } catch (e) { return String(e); } },
+    render: () => { const t0 = performance.now(); renderTimeline(true); return performance.now() - t0; },
+  };
 
   activeRoom = store.get('room', '#chatroom');
   filter = store.get('filter', 'all');

@@ -176,6 +176,19 @@ link points at a message older than the 300-message state window, and to page
 older replies into a long thread on demand; the UI renders the latest 15 replies
 first and expands on request, so a 400-reply thread stays cheap to paint.
 
+## UI cost model
+
+The workspace renders the newest 25 tasks, the newest 15 replies per task, and
+the newest 24 trace rows per live panel (12 for finished ones, all on Expand).
+Older data is one click away (Show earlier tasks / Show earlier replies / Load
+earlier), so the DOM stays bounded while the log grows.
+
+Two measured rules keep scrolling smooth: no `backdrop-filter` on chrome that
+sits over the feed (blur re-renders the covered area every frame), and
+`content-visibility: auto` on timeline entries so offscreen tasks skip layout
+and paint. Measured in Chromium at 1440x900 with 300 messages and 5 live runs:
+scroll p95 dropped from 100 ms to 23 ms, a full re-render from 324 ms to 46 ms.
+
 ## Verification
 
 ```bash

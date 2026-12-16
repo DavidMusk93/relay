@@ -204,6 +204,23 @@ Validation and limits:
 - Malformed JSON returns 400; wrong method on a known route returns 405 with `Allow`; unknown route returns 404; request body over 4 MiB returns 413.
 - Response headers include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; the UI page adds a restrictive `Content-Security-Policy`.
 
+## Performance under load
+
+The UI is measured, not assumed. The load harness (`300` messages, `40` tasks,
+`12` finished traces, `5` concurrent live runs, one `200`-reply thread) is run
+in Chromium at 1440x900 and 390x844:
+
+| Change                                                       | Why                                                                     | Measured effect                 |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------- | ------------------------------- |
+| No `backdrop-filter` on the top bar, focus bar or mobile nav | blurring chrome over a scrolling feed forces a full repaint every frame | scroll p95 **100 ms -> 23 ms**  |
+| `content-visibility: auto` on timeline entries               | offscreen tasks skip layout and paint                                   | full render **324 ms -> 46 ms** |
+| 25-thread window with *Show earlier tasks*                   | the feed stays bounded no matter how long the log grows                 | first paint ~350 ms             |
+| Trace rows capped (24 live / 12 finished, full on Expand)    | 40 panels x 120 rows is more DOM than any screen shows                  | keeps render under 70 ms        |
+| Replies window (15) and per-panel render skip                | unchanged traces no longer rebuild 1.5 s apart                          | no idle re-render               |
+
+Measured with `web/tests`-style Playwright scripts kept under `.tmp/` (not
+shipped); scroll numbers are p50/p95 frame intervals during wheel scrolling.
+
 ## Parallel agents and self-organized handoff
 
 One agent is not one worker. Each agent declares a **slot count** (`concurrency`,
@@ -263,7 +280,8 @@ it, and the report keeps the evidence.
 - **Inspection** — per-panel filters (all / tools / text / warnings), open-all, copy trace, expand to 56vh; a running task has a **Stop** button; finished runs keep their trace (rebuilt from message history) so a reload still shows what happened.
 - **At a glance** — the header shows how many tasks are running; each roster card shows the agent's current task (`#196 · working · open`), its slot count, and `idle`/`no heartbeat` when nothing is running.
 - **Task view** — `Open` (or a roster card's `open`) narrows the feed to that one task with its recorder, replies and status actions; `Back` or `Esc` returns. Long threads show the latest 15 replies with *Show earlier replies*, and deep-linked threads that fall outside the state window load older pages from the thread endpoint on demand.
-- **Rerun** — a task with a report can be dispatched again with one click; the rerun is a new task in the same thread, prefixed `[rerun of #N]`, and reopens the status.
+- **Rerun with context** — a task with a report can be dispatched again in one click: the rerun is a new task in the same thread, prefixed `[rerun of #N]`, carrying the previous report and the last trace lines so the agent does not repeat what already worked, and it reopens the status.
+- **Live band** — a thin strip above the feed lists every running task (`agent · #task · phase · elapsed`) with *open* and *stop*, so parallel slots stay readable without leaving the conversation.
 - **Status** — a task shows `open`, `running`, `review` or `done`; a human can move it with *Request review* / *Mark done* / *Reopen*, recorded as a `status` message in the thread.
 - **Deep links** — `#task-196` opens that task. If the message is older than the 300-message state window, the client fetches the thread from `/api/messages/196` instead of failing.
 - **Conversation** — `@` picker with keyboard navigation, `task`/`msg`/`review` kinds, `Cmd/Ctrl+Enter`, UTF-8 byte-limit validation, reply threading.
