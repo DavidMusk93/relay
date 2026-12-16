@@ -70,6 +70,9 @@ ROOT_ID=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); pr
 curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/carol.crt" --key "$T/ca/carol.key" \
   -X POST -d "{\"from\":\"carol\",\"to\":[\"@alice\"],\"kind\":\"msg\",\"body\":\"thread reply\",\"reply_to\":$ROOT_ID}" \
   "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages" >/dev/null
+curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/carol.crt" --key "$T/ca/carol.key" \
+  -X POST -d "{\"from\":\"carol\",\"to\":[\"@alice\"],\"kind\":\"msg\",\"body\":\"second reply\",\"reply_to\":$ROOT_ID}" \
+  "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages" >/dev/null
 THREAD=$(curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages/$ROOT_ID")
 echo "$THREAD" | grep -q '"root":' || { echo "FAIL: thread fetch missing root: $THREAD"; exit 1; }
 echo "$THREAD" | python3 -c "
@@ -79,6 +82,24 @@ ids=[m['id'] for m in d['messages']]
 assert d['root']==$ROOT_ID, d['root']
 assert any(m.get('reply_to')==$ROOT_ID for m in d['messages']), ids
 " || { echo "FAIL: thread fetch did not include the reply"; exit 1; }
+# paging: limit=1 returns the newest one message, has_more tells the client to go back
+PAGE=$(curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages/$ROOT_ID?limit=1")
+echo "$PAGE" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert any(m['id']==d['root'] for m in d['messages']), d
+assert d['has_more'] is True, d
+" || { echo "FAIL: paging limit=1: $PAGE"; exit 1; }
+FIRST=$(echo "$PAGE" | python3 -c "import json,sys; print(max(m['id'] for m in json.load(sys.stdin)['messages']))")
+OLDER=$(curl -s -m 5 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  "https://127.0.0.1:$((18810 + LEADER))/team/v1/messages/$ROOT_ID?limit=2&before=$FIRST")
+echo "$OLDER" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+ids=[m['id'] for m in d['messages']]
+assert ids and max(ids) < $FIRST, (ids, $FIRST)
+" || { echo "FAIL: paging before=: $OLDER"; exit 1; }
 IDS=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(str(m["id"]) for m in d["messages"]))')
 curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" -X POST -d "{\"ids\":[$IDS]}" "https://127.0.0.1:18811/team/v1/agents/bob/ack" >/dev/null
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" "https://127.0.0.1:18811/team/v1/agents/bob/poll?wait=0&max=10")

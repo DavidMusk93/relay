@@ -1214,25 +1214,53 @@ static long long msg_root(mailbox *m, long long id) {
 static void handle_message_thread(hctx *x, long long id) {
     mailbox *m = x->m;
     if (id <= 0) { send_err(x->c, 400, "invalid message id"); return; }
+    long long before = 0, limit = 200;
+    char qb[32] = {0}, ql[32] = {0};
+    if (query_param(x->r->query, "before", qb, sizeof(qb))) before = strtoll(qb, NULL, 10);
+    if (query_param(x->r->query, "limit", ql, sizeof(ql))) limit = strtoll(ql, NULL, 10);
+    if (limit < 1) limit = 1;
+    if (limit > 400) limit = 400;
     pthread_mutex_lock(&m->mu);
     message_t *any = find_msg(m, id);
     if (!any) { pthread_mutex_unlock(&m->mu); send_err(x->c, 404, "not found"); return; }
     long long root = msg_root(m, id);
-    sb out; sb_init(&out);
-    sb_puts(&out, "{\"root\":");
-    sb_printf(&out, "%lld", root);
-    sb_puts(&out, ",\"messages\":[");
-    int cnt = 0;
-    for (int i = 0; i < m->n_msgs && cnt < 400; i++) {
+    /* thread members in id order */
+    int n_thread = 0;
+    for (int i = 0; i < m->n_msgs; i++) {
         message_t *msg = m->msgs[i];
-        /* include the root and every message whose chain reaches it */
-        long long r = msg_root(m, msg->id);
-        if (msg->id != root && r != root) continue;
+        if (msg->id == root || msg_root(m, msg->id) == root) n_thread++;
+    }
+    int *idx = xcalloc((size_t)(n_thread ? n_thread : 1), sizeof(int));
+    int k = 0, has_more = 0;
+    for (int i = 0; i < m->n_msgs; i++) {
+        message_t *msg = m->msgs[i];
+        if (msg->id != root && msg_root(m, msg->id) != root) continue;
+        if (before > 0 && msg->id >= before) continue;
+        idx[k++] = i;
+    }
+    /* keep the newest `limit` of the selected window */
+    int start_i = k > (int)limit ? k - (int)limit : 0;
+    if (start_i > 0) {
+        /* the root alone does not make a page "older"; a real reply does */
+        for (int j = 0; j < start_i; j++) {
+            if (m->msgs[idx[j]]->id != root) { has_more = 1; break; }
+        }
+    }
+    sb out; sb_init(&out);
+    sb_printf(&out, "{\"root\":%lld,\"has_more\":%s,\"messages\":[", root, has_more ? "true" : "false");
+    int cnt = 0;
+    /* the root is the anchor of the thread: always include it */
+    message_t *root_msg = find_msg(m, root);
+    if (root_msg) { sb_message(&out, root_msg); cnt++; }
+    for (int j = start_i; j < k; j++) {
+        message_t *msg = m->msgs[idx[j]];
+        if (msg->id == root) continue;
         if (cnt) sb_putc(&out, ',');
         sb_message(&out, msg);
         cnt++;
     }
     sb_puts(&out, "]}");
+    free(idx);
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);
 }

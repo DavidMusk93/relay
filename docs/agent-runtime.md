@@ -169,9 +169,12 @@ Status is a message, not a new consensus command: a `status` reply
 latest one wins. That keeps the state machine in the same log as the work, so
 it survives snapshots and replicates like everything else.
 
-`GET /v1/messages/{id}` returns the root of a thread plus its descendants. The
-web client uses it when a `#task-N` link points at a message older than the
-300-message state window, so a pasted link keeps working.
+`GET /v1/messages/{id}` returns the root of a thread plus its descendants, with
+`?before=<id>&limit=<n>` paging backwards (the root is always included as the
+anchor) and `has_more` in the response. The web client uses it when a `#task-N`
+link points at a message older than the 300-message state window, and to page
+older replies into a long thread on demand; the UI renders the latest 15 replies
+first and expands on request, so a 400-reply thread stays cheap to paint.
 
 ## Verification
 
