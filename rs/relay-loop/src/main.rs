@@ -5,13 +5,16 @@
 use std::env;
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod runner;
+use runner::{Flavor, StreamState, format_progress, trace_tail, one_line};
 
 #[repr(C)]
 struct MbpClient { _private: [u8; 0] }
@@ -49,6 +52,11 @@ struct Config {
     key: String,
     server_cn: String,
     runner: String,
+    runner_format: String,
+    runner_args: String,
+    claude_permission_mode: String,
+    claude_tools: String,
+    preamble_mode: String,
     model: String,
     caps: String,
     groups: String,
@@ -74,7 +82,10 @@ impl Default for Config {
         Config {
             name: String::new(), harness_name: String::new(), harness_file: String::new(),
             server: String::new(), ca: String::new(), cert: String::new(), key: String::new(),
-            server_cn: "mailbox".into(), runner: "pi".into(), model: String::new(),
+            server_cn: "mailbox".into(), runner: "pi".into(), runner_format: String::new(),
+            runner_args: String::new(), claude_permission_mode: "acceptEdits".into(),
+            claude_tools: "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch".into(),
+            preamble_mode: "first".into(), model: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
@@ -105,10 +116,13 @@ impl Logger {
 fn usage() -> ! {
     eprintln!(
         "usage: relay-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
-         config keys (file or flags): name, harness, runner(agy|pi), model, caps, groups, topics,\n\
+         config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
+         claude_permission_mode, claude_tools, preamble_mode, model, caps, groups, topics,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
+         runner_format: pi-json | claude-json | lines (default: pi for runner=pi, lines otherwise)\n\
+         preamble_mode: first (inject team preamble only when the session is new) | every | never\n\
          turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
          turn_cap is the hard wall-clock cap that kills the runner.\n\
          flags use dashes: --reply-to --workdir --session-dir --system-file --log-file\n\
@@ -123,6 +137,11 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "name" => cfg.name = v,
         "harness" => cfg.harness_name = v,
         "runner" => cfg.runner = v,
+        "runner_format" | "runner-format" => cfg.runner_format = v,
+        "runner_args" | "runner-args" => cfg.runner_args = v,
+        "claude_permission_mode" | "claude-permission-mode" => cfg.claude_permission_mode = v,
+        "claude_tools" | "claude-tools" => cfg.claude_tools = v,
+        "preamble_mode" | "preamble-mode" => cfg.preamble_mode = v,
         "model" => cfg.model = v,
         "caps" => cfg.caps = v,
         "groups" => cfg.groups = v,
@@ -205,7 +224,9 @@ fn parse_args() -> Config {
             args[i + 1].clone()
         };
         let key = match k {
-            "--name" => "name", "--runner" => "runner", "--model" => "model", "--caps" => "caps",
+            "--name" => "name", "--runner" => "runner", "--runner-format" => "runner-format",
+            "--runner-args" => "runner-args", "--claude-permission-mode" => "claude-permission-mode",
+            "--claude-tools" => "claude-tools", "--preamble-mode" => "preamble-mode", "--model" => "model", "--caps" => "caps",
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
             "--workdir" => "workdir", "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
@@ -300,7 +321,7 @@ struct RunResult {
 }
 
 fn runner_binary(cfg: &Config) -> &str {
-    if cfg.runner == "agy" { "agy" } else { "pi" }
+    cfg.runner.as_str()
 }
 
 fn runner_in_path(bin: &str) -> bool {
@@ -337,354 +358,6 @@ fn format_turn_reply(name: &str, result: &RunResult) -> String {
         return truncate_reply(&with_trace(format!("(agent {} failed: {})", name, result.stderr_tail.trim())), 6000);
     }
     truncate_reply(&with_trace(format!("(agent {} produced no output; succeeded={})", name, result.succeeded)), 6000)
-}
-
-fn skip_ws(s: &[u8], i: &mut usize) {
-    while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\n' | b'\r') { *i += 1; }
-}
-
-fn read_hex4(s: &[u8], i: usize) -> Option<u32> {
-    if i + 4 > s.len() { return None; }
-    let mut v = 0u32;
-    for k in 0..4 {
-        let d = match s[i + k] {
-            b'0'..=b'9' => s[i + k] - b'0',
-            b'a'..=b'f' => s[i + k] - b'a' + 10,
-            b'A'..=b'F' => s[i + k] - b'A' + 10,
-            _ => return None,
-        };
-        v = v * 16 + d as u32;
-    }
-    Some(v)
-}
-
-/// Read one JSON string at `*i` (which must point at the opening quote).
-fn read_json_string(s: &[u8], i: &mut usize) -> Option<String> {
-    if s.get(*i) != Some(&b'"') { return None; }
-    *i += 1;
-    let mut out = String::new();
-    while *i < s.len() {
-        match s[*i] {
-            b'"' => { *i += 1; return Some(out); }
-            b'\\' => {
-                *i += 1;
-                match *s.get(*i)? {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\u{8}'),
-                    b'f' => out.push('\u{c}'),
-                    b'u' => {
-                        let cp = read_hex4(s, *i + 1)?;
-                        *i += 4;
-                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                    }
-                    _ => {}
-                }
-                *i += 1;
-            }
-            _ => {
-                let rest = &s[*i..];
-                let ch = std::str::from_utf8(rest).ok()
-                    .and_then(|t| t.chars().next())
-                    .unwrap_or('\u{fffd}');
-                out.push(ch);
-                *i += ch.len_utf8();
-            }
-        }
-    }
-    None
-}
-
-/// Skip one JSON value (string, literal, array or object) at `*i`.
-fn skip_json_value(s: &[u8], i: &mut usize) -> Option<()> {
-    skip_ws(s, i);
-    match *s.get(*i)? {
-        b'"' => { read_json_string(s, i)?; Some(()) }
-        b'{' | b'[' => {
-            let mut depth = 0i32;
-            while *i < s.len() {
-                match s[*i] {
-                    b'"' => { read_json_string(s, i)?; continue; }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => { depth -= 1; if depth == 0 { *i += 1; return Some(()); } }
-                    _ => {}
-                }
-                *i += 1;
-            }
-            None
-        }
-        _ => {
-            while *i < s.len() && !matches!(s[*i], b',' | b'}' | b']') { *i += 1; }
-            Some(())
-        }
-    }
-}
-
-/// Index of the `"key"` token that is followed by `:` (not a value that happens to contain the text).
-fn find_key(s: &str, key: &str) -> Option<usize> {
-    let pat = format!("\"{}\"", key);
-    let mut from = 0;
-    while let Some(p) = s[from..].find(&pat) {
-        let at = from + p;
-        let bytes = s.as_bytes();
-        let mut i = at + pat.len();
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) == Some(&b':') { return Some(at); }
-        from = at + pat.len();
-    }
-    None
-}
-
-fn json_str_field(line: &str, key: &str) -> Option<String> {
-    let at = find_key(line, key)?;
-    let bytes = line.as_bytes();
-    let mut i = at + key.len() + 2;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) == Some(&b':') { i += 1; }
-    skip_ws(bytes, &mut i);
-    read_json_string(bytes, &mut i)
-}
-
-fn json_number_field(line: &str, key: &str) -> Option<i64> {
-    let at = find_key(line, key)?;
-    let bytes = line.as_bytes();
-    let mut i = at + key.len() + 2;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) == Some(&b':') { i += 1; }
-    skip_ws(bytes, &mut i);
-    let start = i;
-    while i < bytes.len() && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) { i += 1; }
-    line.get(start..i)?.parse().ok()
-}
-
-/// String-valued keys of a nested object, e.g. the `args` object of a tool call.
-fn json_object_strings(line: &str, obj: &str) -> Vec<(String, String)> {
-    let Some(at) = find_key(line, obj) else { return Vec::new() };
-    let bytes = line.as_bytes();
-    let mut i = at + obj.len() + 2;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) != Some(&b':') { return Vec::new(); }
-    i += 1;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) != Some(&b'{') { return Vec::new(); }
-    i += 1;
-    let mut out = Vec::new();
-    loop {
-        skip_ws(bytes, &mut i);
-        match bytes.get(i) {
-            Some(b'}') | None => break,
-            Some(b',') => { i += 1; continue; }
-            Some(b'"') => {}
-            _ => break,
-        }
-        let Some(k) = read_json_string(bytes, &mut i) else { break };
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) != Some(&b':') { break; }
-        i += 1;
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) == Some(&b'"') {
-            match read_json_string(bytes, &mut i) {
-                Some(v) => out.push((k, v)),
-                None => break,
-            }
-        } else if skip_json_value(bytes, &mut i).is_none() {
-            break;
-        }
-    }
-    out
-}
-
-/// First `"text"` value inside the object stored under `key` (tool results / partial results).
-fn json_text_after(line: &str, key: &str) -> Option<String> {
-    let at = find_key(line, key)?;
-    let sub = line.get(at..)?;
-    let t = find_key(sub, "text")?;
-    let bytes = sub.as_bytes();
-    let mut i = t + 6;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) != Some(&b':') { return None; }
-    i += 1;
-    skip_ws(bytes, &mut i);
-    read_json_string(bytes, &mut i)
-}
-
-fn is_noise_stderr(line: &str) -> bool {
-    let l = line.trim();
-    l.is_empty()
-        || l.starts_with("[tok-speed]")
-        || l.starts_with("[nmem-memory]")
-        || l.starts_with("[clipvault-session]")
-        || l.starts_with("Warning: No project session found")
-}
-
-/// Collapse a value into one short trace line (no control characters, bounded length).
-fn one_line(s: &str, max: usize) -> String {
-    let flat: String = s.chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-        .collect();
-    let mut squeezed = String::with_capacity(flat.len());
-    let mut prev_space = false;
-    for c in flat.chars() {
-        let is_space = c == ' ';
-        if is_space && prev_space { continue; }
-        prev_space = is_space;
-        squeezed.push(c);
-    }
-    let trimmed = squeezed.trim();
-    if trimmed.chars().count() <= max { return trimmed.to_string(); }
-    trimmed.chars().take(max).collect::<String>() + "…"
-}
-
-fn tool_detail(args: &[(String, String)]) -> String {
-    for key in ["command", "path", "pattern", "query", "url", "file_path", "description"] {
-        if let Some((_, v)) = args.iter().find(|(k, _)| k == key) {
-            if !v.trim().is_empty() { return one_line(v, 200); }
-        }
-    }
-    args.iter()
-        .find(|(_, v)| !v.trim().is_empty())
-        .map(|(_, v)| one_line(v, 120))
-        .unwrap_or_default()
-}
-
-fn push_trace(st: &mut PiStreamState, text: &str) {
-    let line = format!("+{}s {}", st.started.elapsed().as_secs(), text);
-    st.trace.push(one_line(&line, 220));
-    if st.trace.len() > 160 { st.trace.drain(..st.trace.len() - 160); }
-}
-
-struct PiStreamState {
-    turns: u32,
-    text: String,
-    status: String,
-    trace: Vec<String>,
-    started: Instant,
-    silence: Instant,
-    tool_started: Option<Instant>,
-    last_tool: String,
-    tool_calls: u32,
-    text_started: bool,
-}
-
-impl PiStreamState {
-    fn new() -> Self {
-        let now = Instant::now();
-        PiStreamState {
-            turns: 0, text: String::new(), status: String::new(), trace: Vec::new(),
-            started: now, silence: now, tool_started: None, last_tool: String::new(),
-            tool_calls: 0, text_started: false,
-        }
-    }
-    fn touch(&mut self) { self.silence = Instant::now(); }
-    fn turn_label(&self) -> String { format!("turn {}", self.turns.max(1)) }
-}
-
-fn handle_pi_json_line(line: &str, st: &mut PiStreamState) {
-    let Some(t) = json_str_field(line, "type") else { return };
-    st.touch();
-    match t.as_str() {
-        "turn_start" => {
-            st.turns += 1;
-            st.text_started = false;
-            st.status = format!("{} · thinking", st.turn_label());
-            push_trace(st, &format!("turn {} started", st.turns));
-        }
-        "tool_execution_start" => {
-            let tool = json_str_field(line, "toolName")
-                .or_else(|| json_str_field(line, "name"))
-                .unwrap_or_else(|| "tool".into());
-            let args = json_object_strings(line, "args");
-            let detail = tool_detail(&args);
-            st.tool_calls += 1;
-            st.last_tool = tool.clone();
-            st.tool_started = Some(Instant::now());
-            st.status = if detail.is_empty() {
-                format!("{} · running {}", st.turn_label(), tool)
-            } else {
-                format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 90))
-            };
-            if detail.is_empty() {
-                push_trace(st, &format!("-> {}", tool));
-            } else {
-                push_trace(st, &format!("-> {}: {}", tool, detail));
-            }
-        }
-        "tool_execution_update" => {
-            if let Some(txt) = json_text_after(line, "partialResult") {
-                if let Some(last) = txt.lines().rev().find(|l| !l.trim().is_empty()) {
-                    st.status = format!("{} · {} {}", st.turn_label(), st.last_tool, one_line(last, 90));
-                }
-            }
-        }
-        "tool_execution_end" => {
-            let tool = json_str_field(line, "toolName").unwrap_or_else(|| st.last_tool.clone());
-            let failed = line.contains("\"isError\":true");
-            let dur_ms = json_number_field(line, "durationMs").or_else(|| {
-                st.tool_started.map(|t| t.elapsed().as_millis() as i64)
-            });
-            let preview = json_text_after(line, "result")
-                .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(|l| one_line(l, 120)))
-                .unwrap_or_default();
-            let mut line_out = format!("<- {} {} ", tool, if failed { "failed" } else { "ok" });
-            if let Some(ms) = dur_ms {
-                if ms >= 1000 { line_out.push_str(&format!("{:.1}s", ms as f64 / 1000.0)); }
-                else { line_out.push_str(&format!("{}ms", ms)); }
-            }
-            if !preview.is_empty() { line_out.push_str(&format!(" · {}", preview)); }
-            push_trace(st, line_out.trim_end());
-            st.status = format!("{} · finished {}", st.turn_label(), tool);
-            st.tool_started = None;
-        }
-        "message_update" => {
-            if line.contains("\"text_start\"") {
-                st.text_started = true;
-                push_trace(st, "writing response");
-            }
-            if line.contains("\"text_delta\"") {
-                if let Some(delta) = json_str_field(line, "delta") {
-                    st.text.push_str(&delta);
-                    st.text_started = true;
-                    st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
-                }
-            } else if line.contains("\"thinking_delta\"") {
-                st.status = format!("{} · reasoning…", st.turn_label());
-            }
-        }
-        _ => {}
-    }
-}
-
-const PROGRESS_BUDGET: usize = 2400;
-
-/// Multi-line progress body: one header line plus the newest trace lines and the
-/// assistant text tail, so the web UI can render what the agent is actually doing.
-fn format_progress(msg_id: i64, st: &PiStreamState) -> String {
-    let elapsed = st.started.elapsed().as_secs();
-    let status = st.status.trim();
-    let mut head = format!("#{} · {}s", msg_id, elapsed);
-    if !status.is_empty() { head.push_str(" · "); head.push_str(status); }
-    let head = one_line(&head, 300);
-
-    let mut newest: Vec<String> = Vec::new();
-    for l in st.text.lines().rev().take(4) { newest.push(format!("» {}", one_line(l, 190))); }
-    for l in st.trace.iter().rev() { newest.push(l.clone()); }
-
-    let mut kept: Vec<String> = Vec::new();
-    let mut total = head.len();
-    for l in newest {
-        if total + l.len() + 1 > PROGRESS_BUDGET { break; }
-        total += l.len() + 1;
-        kept.push(l);
-    }
-    kept.reverse();
-
-    let mut out = head;
-    for l in kept { out.push('\n'); out.push_str(&l); }
-    out
 }
 
 fn post_progress(c: *mut MbpClient, from: &str, to: &str, body: &str, reply_to: i64) {
@@ -748,27 +421,142 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
     out
 }
 
+fn is_noise_stderr(line: &str) -> bool {
+    let l = line.trim();
+    l.is_empty()
+        || l.starts_with("[tok-speed]")
+        || l.starts_with("[nmem-memory]")
+        || l.starts_with("[clipvault-session]")
+        || l.starts_with("Warning: No project session found")
+}
+
+// ---- runner adapters: format + session ownership ----------------------------
+
+fn flavor(cfg: &Config) -> Flavor {
+    if !cfg.runner_format.trim().is_empty() {
+        if let Some(f) = Flavor::parse_name(&cfg.runner_format) {
+            return f;
+        }
+    }
+    match cfg.runner.as_str() {
+        "pi" => Flavor::PiJson,
+        "claude" | "claude-code" => Flavor::ClaudeJson,
+        _ => Flavor::Lines,
+    }
+}
+
+fn runner_bin(cfg: &Config) -> String {
+    // `runner` may be a bare binary name or a path.
+    cfg.runner.clone()
+}
+
+fn session_id_path(cfg: &Config) -> String {
+    format!("{}/{}.session", cfg.session_dir, cfg.name)
+}
+
+fn supports_resume(f: Flavor) -> bool { f == Flavor::ClaudeJson }
+
+fn read_session_id(cfg: &Config) -> Option<String> {
+    fs::read_to_string(session_id_path(cfg)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn write_session_id(cfg: &Config, id: &str) {
+    let _ = fs::create_dir_all(&cfg.session_dir);
+    let _ = fs::write(session_id_path(cfg), format!("{}\n", one_line(id, 200)));
+}
+
+fn clear_session_id(cfg: &Config) {
+    let _ = fs::remove_file(session_id_path(cfg));
+}
+
+/// Marker proving the team preamble has already entered this session's context.
+fn seed_path(cfg: &Config) -> String {
+    format!("{}/{}.seeded", cfg.session_dir, cfg.name)
+}
+
+fn preamble_due(cfg: &Config) -> bool {
+    let pre = full_preamble(cfg);
+    if pre.trim().is_empty() { return false; }
+    match cfg.preamble_mode.as_str() {
+        "never" => false,
+        "every" => true,
+        _ => !Path::new(&seed_path(cfg)).exists(),
+    }
+}
+
+fn mark_seeded(cfg: &Config) {
+    let _ = fs::create_dir_all(&cfg.session_dir);
+    let _ = fs::write(seed_path(cfg), "1\n");
+}
+
+/// Build the runner command for one turn. Every adapter keeps the same
+/// contract: prompt on argv, events on stdout, diagnostics on stderr.
+fn build_command(cfg: &Config, resume_sid: Option<&str>, prompt: &str) -> Command {
+    let f = flavor(cfg);
+    if !cfg.runner_args.trim().is_empty() {
+        // Generic adapter: `{prompt}` is substituted (or the prompt appended).
+        let mut cmd = Command::new(runner_bin(cfg));
+        let mut saw_prompt = false;
+        for raw in cfg.runner_args.split_whitespace() {
+            let arg = raw
+                .replace("{prompt}", prompt)
+                .replace("{model}", &cfg.model)
+                .replace("{session}", resume_sid.unwrap_or(""));
+            if raw.contains("{prompt}") { saw_prompt = true; }
+            cmd.arg(arg);
+        }
+        if !saw_prompt { cmd.arg(prompt); }
+        return cmd;
+    }
+    match f {
+        Flavor::PiJson => {
+            let mut cmd = Command::new(runner_bin(cfg));
+            cmd.arg("--mode").arg("json").arg("-p");
+            if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+            cmd.arg("--session-id").arg(format!("relay-{}", cfg.name));
+            cmd.arg("--session-dir").arg(&cfg.session_dir);
+            cmd.arg("--approve");
+            if preamble_due(cfg) {
+                let pre = full_preamble(cfg);
+                if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
+            }
+            cmd.arg("--").arg(prompt);
+            cmd
+        }
+        Flavor::ClaudeJson => {
+            let mut cmd = Command::new(runner_bin(cfg));
+            cmd.arg("-p").arg(prompt);
+            cmd.arg("--output-format").arg("stream-json");
+            cmd.arg("--verbose").arg("--include-partial-messages");
+            if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+            if !cfg.claude_permission_mode.trim().is_empty() {
+                cmd.arg("--permission-mode").arg(&cfg.claude_permission_mode);
+            }
+            if !cfg.claude_tools.trim().is_empty() {
+                cmd.arg("--allowedTools").arg(&cfg.claude_tools);
+            }
+            if let Some(sid) = resume_sid { cmd.arg("--resume").arg(sid); }
+            cmd
+        }
+        Flavor::Lines => {
+            let mut cmd = Command::new(runner_bin(cfg));
+            if cfg.runner == "agy" {
+                cmd.arg("--dangerously-skip-permissions");
+                if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+                cmd.arg("-c").arg("-p").arg(build_agy_prompt(cfg, prompt));
+            } else {
+                if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+                cmd.arg("-p").arg(prompt);
+            }
+            cmd
+        }
+    }
+}
+
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut Logger) -> RunResult {
-    let is_pi = cfg.runner != "agy";
-    let mut cmd = if !is_pi {
-        let mut cmd = Command::new("agy");
-        cmd.arg("--dangerously-skip-permissions");
-        if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
-        let agy_prompt = build_agy_prompt(cfg, prompt);
-        cmd.arg("-c").arg("-p").arg(agy_prompt);
-        cmd
-    } else {
-        let mut cmd = Command::new("pi");
-        cmd.arg("--mode").arg("json").arg("-p");
-        if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
-        cmd.arg("--session-id").arg(format!("relay-{}", cfg.name));
-        cmd.arg("--session-dir").arg(&cfg.session_dir);
-        cmd.arg("--approve");
-        let pre = full_preamble(cfg);
-        if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
-        cmd.arg("--").arg(prompt);
-        cmd
-    };
+    let f = flavor(cfg);
+    let resume_sid = if supports_resume(f) { read_session_id(cfg) } else { None };
+    let mut cmd = build_command(cfg, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
         .env("RELAY_SERVER", &cfg.server)
@@ -793,53 +581,22 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
             };
         }
     };
-    let pi_state = Arc::new(Mutex::new(PiStreamState::new()));
-    let pi_state_w = Arc::clone(&pi_state);
+    let state = Arc::new(Mutex::new(StreamState::new()));
+    let state_w = Arc::clone(&state);
     let live_err = Arc::new(Mutex::new(String::new()));
     let live_err_w = Arc::clone(&live_err);
 
     let out_pipe = child.stdout.take().unwrap();
     let err_pipe = child.stderr.take().unwrap();
     let out_thread = thread::spawn(move || {
-        let mut b = Vec::new();
-        const MAX_OUT: usize = 256 * 1024;
-        if is_pi {
-            let mut r = BufReader::new(out_pipe);
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Ok(mut st) = pi_state_w.lock() {
-                    handle_pi_json_line(&line, &mut st);
-                }
-                line.clear();
+        let mut r = BufReader::new(out_pipe);
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(mut st) = state_w.lock() {
+                f.parse_line(&line, &mut st);
             }
-        } else {
-            let mut pipe = out_pipe;
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if b.len() < MAX_OUT {
-                            let take = n.min(MAX_OUT - b.len());
-                            b.extend_from_slice(&chunk[..take]);
-                        }
-                        if let Ok(mut st) = pi_state_w.lock() {
-                            st.touch();
-                            let s = String::from_utf8_lossy(&chunk[..n]);
-                            if let Some(l) = s.lines().rev().find(|l| !l.trim().is_empty()) {
-                                let line = one_line(l, 120);
-                                if line != st.last_tool || st.trace.is_empty() {
-                                    push_trace(&mut st, &format!("| {}", line));
-                                    st.last_tool = line.clone();
-                                }
-                                st.status = line;
-                            }
-                        }
-                    }
-                }
-            }
+            line.clear();
         }
-        b
     });
     let err_thread = thread::spawn(move || {
         let mut b = Vec::new(); let mut r = BufReader::new(err_pipe); let mut line = String::new();
@@ -858,9 +615,14 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
     // wall-clock ceiling that bounds a genuinely stuck runner.
     let silence_limit = Duration::from_secs(cfg.turn_timeout_secs.max(30));
     let hard_cap = Duration::from_secs(cfg.turn_cap_secs.max(cfg.turn_timeout_secs + 60));
-    if let Ok(mut st) = pi_state.lock() {
-        push_trace(&mut st, &format!("runner {} started (silence limit {}s, hard cap {}s)",
-            cfg.runner, silence_limit.as_secs(), hard_cap.as_secs()));
+    if let Ok(mut st) = state.lock() {
+        runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s · cap {}s",
+            cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
+        if let Some(sid) = resume_sid.as_deref() {
+            runner::push_trace(&mut st, &format!("resuming session {}", one_line(sid, 40)));
+        } else if f == Flavor::ClaudeJson {
+            runner::push_trace(&mut st, "new session");
+        }
     }
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
     let mut last_progress = Instant::now();
@@ -873,12 +635,12 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                let last_event = pi_state.lock().map(|g| g.silence).unwrap_or(start);
+                let last_event = state.lock().map(|g| g.silence).unwrap_or(start);
                 match turn_state(start, last_event, silence_limit, hard_cap) {
                     TurnState::CapExceeded => {
                         timed_out = true;
-                        if let Ok(mut st) = pi_state.lock() {
-                            push_trace(&mut st, &format!("hard cap {}s reached — stopping runner", hard_cap.as_secs()));
+                        if let Ok(mut st) = state.lock() {
+                            runner::push_trace(&mut st, &format!("hard cap {}s reached — stopping runner", hard_cap.as_secs()));
                         }
                         let _ = child.kill(); let _ = child.wait(); break None;
                     }
@@ -887,8 +649,8 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                         if due {
                             stall_noted = Some(Instant::now());
                             let silent_for = last_event.elapsed();
-                            if let Ok(mut st) = pi_state.lock() {
-                                push_trace(&mut st, &format!("no output for {}s — still running (cap {}s)", silent_for.as_secs(), hard_cap.as_secs()));
+                            if let Ok(mut st) = state.lock() {
+                                runner::push_trace(&mut st, &format!("no output for {}s — still running (cap {}s)", silent_for.as_secs(), hard_cap.as_secs()));
                                 st.status = format!("{} · waiting on runner", st.turn_label());
                             }
                         }
@@ -896,16 +658,15 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                     TurnState::Running => { stall_noted = None; }
                 }
                 let first_activity = !first_posted
-                    && pi_state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
+                    && state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
                 if first_activity || (cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv) {
                     last_progress = Instant::now();
-                    let body = pi_state.lock().map(|st| format_progress(msg_id, &st)).unwrap_or_default();
+                    let body = state.lock().map(|st| format_progress(msg_id, &st)).unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
                     let body = if body.lines().count() <= 1 && !err_line.is_empty() {
-                        format!("{}\n! {}", body, one_line(&err_line, 200))
+                        format!("{}\n!! {}", body, one_line(&err_line, 200))
                     } else { body };
-                    // Keep the heartbeat well inside the mailbox ONLINE_WINDOW_MS (45s)
-                    // so an agent does not flicker offline during a long silent turn.
+                    // Keep the heartbeat inside the mailbox ONLINE_WINDOW_MS (45s).
                     if first_activity || body != last_sent_body || last_sent_at.elapsed() > Duration::from_secs(25) {
                         first_posted = true;
                         last_sent_body = body.clone();
@@ -918,24 +679,29 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
             Err(_) => { let _ = child.kill(); break None; }
         }
     };
-    let out = out_thread.join().unwrap_or_default();
+    out_thread.join().ok();
     let err = err_thread.join().unwrap_or_default();
-    let output = if is_pi {
-        pi_state.lock().map(|g| g.text.trim().to_string()).unwrap_or_default()
-    } else {
-        String::from_utf8_lossy(&out).trim().to_string()
-    };
-    let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
-    let stderr_tail: String = String::from_utf8_lossy(&err)
-        .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    if let Ok(st) = pi_state.lock() {
+    let (output, session_seen) = state.lock()
+        .map(|g| (g.text.trim().to_string(), g.session_id.clone()))
+        .unwrap_or_default();
+    // Persist the final trace so short runs (and reloads) still show what happened.
+    if let Ok(st) = state.lock() {
         let body = format_progress(msg_id, &st);
         if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
     }
-    let trace_tail = pi_state.lock().map(|g| {
-        let lines: Vec<String> = g.trace.iter().rev().take(14).cloned().collect();
-        lines.into_iter().rev().collect::<Vec<_>>().join("\n")
-    }).unwrap_or_default();
+    if supports_resume(f) {
+        if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, sid); }
+    }
+    if preamble_due(cfg) { mark_seeded(cfg); }
+    let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
+    if !succeeded && resume_sid.is_some() {
+        // A dead session id must not poison every later turn.
+        clear_session_id(cfg);
+        log.log("resumed session failed; dropped the stored session id");
+    }
+    let stderr_tail: String = String::from_utf8_lossy(&err)
+        .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    let trace_tail = state.lock().map(|g| trace_tail(&g, 14)).unwrap_or_default();
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
@@ -1145,53 +911,6 @@ mod tests {
         assert_eq!(turn_state(now - Duration::from_secs(3601), now - Duration::from_secs(1), idle, cap), TurnState::CapExceeded);
     }
 
-    #[test]
-    fn json_scanner_reads_nested_args_and_escaped_text() {
-        let line = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"cd /tmp && echo \"hi\"\nls","timeout":10}}"#;
-        assert_eq!(json_str_field(line, "type").as_deref(), Some("tool_execution_start"));
-        assert_eq!(json_str_field(line, "toolName").as_deref(), Some("bash"));
-        let args = json_object_strings(line, "args");
-        assert_eq!(args.len(), 1);
-        assert_eq!(args[0].0, "command");
-        assert_eq!(args[0].1, "cd /tmp && echo \"hi\"\nls");
-        assert_eq!(tool_detail(&args), "cd /tmp && echo \"hi\" ls");
-        let end = r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"total 4\nfile.txt"}],"details":{}},"isError":false,"durationMs":1234}"#;
-        assert_eq!(json_text_after(end, "result").as_deref(), Some("total 4\nfile.txt"));
-        assert_eq!(json_number_field(end, "durationMs"), Some(1234));
-    }
-
-    #[test]
-    fn trace_tracks_tools_text_and_progress_body() {
-        let mut st = PiStreamState::new();
-        handle_pi_json_line(r#"{"type":"turn_start"}"#, &mut st);
-        handle_pi_json_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"ls -la /tmp"}}"#, &mut st);
-        assert!(st.status.contains("bash"));
-        handle_pi_json_line(r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"drwxr-xr-x"}]},"isError":false,"durationMs":8}"#, &mut st);
-        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}"#, &mut st);
-        handle_pi_json_line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello\nworld"}}"#, &mut st);
-        assert_eq!(st.text, "Hello\nworld");
-        assert_eq!(st.tool_calls, 1);
-        let body = format_progress(20, &st);
-        let lines: Vec<&str> = body.lines().collect();
-        assert!(lines[0].starts_with("#20 · "), "header: {}", lines[0]);
-        assert!(lines[0].contains("turn 1"));
-        assert!(body.contains("-> bash: ls -la /tmp"), "{}", body);
-        assert!(body.contains("<- bash ok"), "{}", body);
-        assert!(body.contains("» Hello"), "{}", body);
-        assert!(body.len() <= PROGRESS_BUDGET + 300);
-    }
-
-    #[test]
-    fn progress_body_stays_bounded_and_keeps_newest_lines() {
-        let mut st = PiStreamState::new();
-        for i in 0..400 {
-            push_trace(&mut st, &format!("-> tool{}: {}", i, "x".repeat(180)));
-        }
-        let body = format_progress(1, &st);
-        assert!(body.len() <= PROGRESS_BUDGET + 300, "len={}", body.len());
-        assert!(body.contains("tool399"));
-        assert!(!body.contains("tool0:"), "old trace lines are dropped");
-    }
     #[test]
     fn mention_routing_triggers_only_mentioned_agents() {
         assert_eq!(extract_mentions("hey @pi-go and @pi-od!"), vec!["pi-go", "pi-od"]);

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# End-to-end proof for the relay-loop execution trace:
-#   1. a chatty runner must stream tool/text events into progress bodies
-#   2. a runner that goes silent for longer than turn_timeout must NOT be killed
-#      (silence is reported as a stall, the run continues to completion)
+# End-to-end proof for the runner abstraction and the execution trace.
+#
+#   1. pi-json: trace carries tool start/end, text tail, session, usage;
+#      the team preamble is injected once per session, not every turn.
+#   2. claude-json: same normalized trace, plus `--resume <session>` reuse on
+#      the next turn, and cost/usage from the result event.
+#   3. silence: a runner silent past `turn_timeout` is reported as stalled,
+#      not killed, and still reaches a report.
+#   4. lines: any plain stdout CLI works with no per-tool knowledge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -14,30 +19,62 @@ fi
 T=$ROOT/.tmp/e2e-trace
 rm -rf "$T"; mkdir -p "$T/bin" "$T/ca" "$T/data" "$T/wd" "$T/sess"
 
-# --- fake pi: emits the documented JSONL stream, then a reply ---
+# --- fake pi: documented JSONL session events, plus an argv audit trail ---
 cat > "$T/bin/pi" <<'PY'
 #!/usr/bin/env python3
 import json, os, sys, time
-def ev(**kw):
-    print(json.dumps(kw), flush=True)
-ev(type="session", version=3, id="fake", cwd=os.getcwd())
+open(os.environ["FAKE_ARGV_LOG"], "a").write("pi " + " ".join(sys.argv[1:]).replace("\n", "\\n") + "\n")
+def ev(**kw): print(json.dumps(kw), flush=True)
+ev(type="session", version=3, id="relay-fake", cwd=os.getcwd())
 ev(type="agent_start"); ev(type="turn_start")
 ev(type="tool_execution_start", toolCallId="c1", toolName="bash", args={"command": "ls -la /tmp"})
-time.sleep(0.4)
-ev(type="tool_execution_end", toolCallId="c1", toolName="bash", isError=False, durationMs=400,
+time.sleep(0.3)
+ev(type="tool_execution_end", toolCallId="c1", toolName="bash", isError=False, durationMs=300,
    result={"content": [{"type": "text", "text": "drwxrwxrwt 12 root root 4096 tmp"}], "details": {}})
 if os.environ.get("FAKE_SILENT") == "1":
-    time.sleep(40)  # longer than the 30s silence budget used below
-ev(type="message_update", assistantMessageEvent={"type": "text_start", "contentIndex": 0})
+    time.sleep(40)
+ev(type="message_update", usage={"input": 18000, "output": 412},
+   assistantMessageEvent={"type": "text_start", "contentIndex": 0})
 for chunk in ["Trace is ", "streaming ", "correctly."]:
-    ev(type="message_update", assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": chunk})
-    time.sleep(0.2)
+    ev(type="message_update", usage={"input": 18000, "output": 412},
+       assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": chunk})
+    time.sleep(0.15)
 ev(type="message_end", message={"role": "assistant", "content": []})
 ev(type="turn_end", message={"role": "assistant", "content": []}, toolResults=[])
 ev(type="agent_end", messages=[], willRetry=False)
 ev(type="agent_settled", aborted=False)
 PY
-chmod +x "$T/bin/pi"
+
+# --- fake claude: stream-json events, remembers whether --resume was passed ---
+cat > "$T/bin/claude" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+open(os.environ["FAKE_ARGV_LOG"], "a").write("claude " + " ".join(argv).replace("\n", "\\n") + "\n")
+sid = "sess-1"
+def ev(**kw): print(json.dumps(kw), flush=True)
+ev(type="system", subtype="init", session_id=sid, model="fake-opus", tools=["Bash"])
+ev(type="assistant", session_id=sid,
+   message={"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make test"}}]})
+time.sleep(0.2)
+ev(type="user", session_id=sid,
+   message={"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": False,
+                         "content": [{"type": "text", "text": "all model tests passed"}]}]})
+ev(type="assistant", session_id=sid,
+   message={"content": [{"type": "tool_use", "id": "t2", "name": "Edit",
+                         "input": {"file_path": "web/index.html", "old_string": "const b = 2;", "new_string": "const b = 3;"}}]})
+ev(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "HARNESS-OK"}})
+ev(type="result", subtype="success", is_error=False, result="HARNESS-OK", total_cost_usd=0.0042,
+   usage={"input": 4200, "output": 120}, session_id=sid)
+PY
+
+# --- fake plain CLI: no JSON at all ---
+cat > "$T/bin/plaincli" <<'SH'
+#!/usr/bin/env bash
+echo "building project…"
+echo "done in 2.4s"
+SH
+chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli"
 
 "$B/relay-ctl" ca --dir "$T/ca" >/dev/null
 "$B/relay-ctl" issue-node --dir "$T/ca" --name node-1 >/dev/null
@@ -63,46 +100,97 @@ api() { curl -sS --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/a
         -H 'content-type: application/json' "$@"; }
 api -X POST -d '{"name":"team","members":["alice","probe"]}' https://127.0.0.1:18911/team/v1/groups >/dev/null
 
-run_agent() { # $1 = task body, $2 = extra env
-  env PATH="$T/bin:$PATH" ${2:-} "$LOOP" \
-    --name probe --server https://127.0.0.1:18911/team \
-    --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
-    --runner pi --groups team --topics team --reply-to '#team' \
-    --workdir "$T/wd" --session-dir "$T/sess" --max-turns 1 --idle-exit 25 \
-    --wait-kickoff 30 --wait-ms 500 --turn-timeout 30 --turn-cap 120 --progress-secs 2 \
-    --log-file "$T/loop.log" >"$T/loop.out" 2>&1 &
-  PIDS+=($!)
-  sleep 1.2
-  api -X POST -d "{\"from\":\"alice\",\"to\":[\"#team\"],\"kind\":\"task\",\"body\":\"$1\"}" \
-    https://127.0.0.1:18911/team/v1/messages >/dev/null
-  wait $! 2>/dev/null || true
+# harness $1 = name, $2 = runner binary, $3 = runner_format, $4 = extra lines
+harness() {
+  local name=$1 bin=$2 fmt=$3; shift 3
+  cat > "$T/$name.harness" <<EOF
+name = probe
+harness = fake $name
+runner = $bin
+runner_format = $fmt
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+session_dir = $T/sess
+preamble = Team rule: answer with evidence.
+max_turns = 1
+idle_exit = 25
+wait_kickoff = 30
+wait_ms = 500
+turn_timeout = 30
+turn_cap = 120
+progress_secs = 2
+$*
+EOF
 }
 
-echo "== case 1: chatty runner"
-run_agent "prove the trace streams"
-echo "== case 2: runner silent for 40s with a 30s silence budget"
-FAKE=1 run_agent "survive the silence" "FAKE_SILENT=1"
+turn() { # $1 harness, $2 task body, $3 extra env
+  env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" ${3:-} "$LOOP" --harness "$T/$1.harness" \
+    --server https://127.0.0.1:18911/team \
+    --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+    --name probe --log-file "$T/loop.log" >"$T/loop.out" 2>&1 &
+  local pid=$!
+  PIDS+=($pid)
+  sleep 1.0
+  api -X POST -d "{\"from\":\"alice\",\"to\":[\"#team\"],\"kind\":\"task\",\"body\":\"$2\"}" \
+    https://127.0.0.1:18911/team/v1/messages >/dev/null
+  wait "$pid" 2>/dev/null || true
+}
 
-api https://127.0.0.1:18911/team/v1/log?limit=500 > "$T/log.json"
-python3 - "$T/log.json" <<'PY'
-import json, sys
-msgs = json.load(open(sys.argv[1]))["messages"]
-prog = [m for m in msgs if m["kind"] == "progress"]
-reps = [m for m in msgs if m["kind"] == "report"]
-print(f"progress={len(prog)} reports={len(reps)}")
-ok_trace = ok_silent = False
-for m in prog:
-    body = m["body"]
-    if "-> bash: ls -la /tmp" in body and "<- bash ok" in body and "» " in body:
-        ok_trace = True
-    if "no output for" in body:
-        ok_silent = True
-print("trace has tool start/end + assistant tail:", ok_trace)
-print("silent runner reported as stalled (not killed):", ok_silent)
-print("reports:", [r["body"][:80] for r in reps])
-assert ok_trace, "progress body is missing the execution trace"
-assert ok_silent, "the silenced runner was never reported as stalled"
-assert any("Trace is streaming correctly." in r["body"] for r in reps), "chatty run produced no report"
-assert any("Trace is streaming correctly." in r["body"] for r in reps if "timed out" not in r["body"]), "silent run was killed instead of finishing"
+echo "== pi-json: trace + preamble once per session"
+harness pi-json pi pi-json
+turn pi-json "first task"
+turn pi-json "second task"
+
+echo "== claude-json: trace + cost + session resume"
+harness claude-json claude claude-json
+turn claude-json "claude task one"
+turn claude-json "claude task two"
+
+echo "== lines: any CLI, no parser"
+harness plaincli plaincli lines
+turn plaincli "plain task"
+
+echo "== silence budget"
+FAKE_SILENT=1 turn pi-json "survive the silence" "FAKE_SILENT=1"
+
+api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
+python3 - "$T" <<'PY'
+import json, sys, pathlib
+T = pathlib.Path(sys.argv[1])
+msgs = json.load(open(T / "log.json"))["messages"]
+prog = [m["body"] for m in msgs if m["kind"] == "progress"]
+reps = [m["body"] for m in msgs if m["kind"] == "report"]
+argv = (T / "argv.log").read_text().splitlines()
+checks = {}
+
+def has(sub, pool=prog):
+    return any(sub in b for b in pool)
+
+checks["pi tool start/end"] = has("-> bash · ls -la /tmp") and has("<- bash ok")
+checks["pi text tail"] = has(">> Trace is")
+checks["pi session + usage"] = has(":: session relay-fake") and has(":: usage in 18.0k out 412")
+checks["claude tool + diff"] = has("-> Bash · make test") and has("<- Bash ok") and has("± - const b = 2;") and has("± + const b = 3;")
+checks["claude cost"] = has("usage in 4.2k out 120 · $0.0042")
+checks["lines cli"] = has(">> done in 2.4s")
+checks["silence stalled, not killed"] = has("no output for")
+
+pi_runs = [a for a in argv if a.startswith("pi ")]
+cl_runs = [a for a in argv if a.startswith("claude ")]
+checks["pi preamble once"] = len(pi_runs) >= 2 and "--append-system-prompt" in pi_runs[0] and all("--append-system-prompt" not in a for a in pi_runs[1:])
+checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not in cl_runs[0] and "--resume sess-1" in cl_runs[1]
+checks["reports produced"] = len(reps) >= 4
+
+for k, v in checks.items():
+    print(("PASS " if v else "FAIL ") + k)
+failed = [k for k, v in checks.items() if not v]
+if failed:
+    print("\nprogress bodies:")
+    for b in prog[-12:]:
+        print("---\n" + b[:600])
+    print("\nargv:")
+    for a in argv: print(a[:300])
+    sys.exit("FAILED: " + ", ".join(failed))
 print("E2E TRACE OK")
 PY

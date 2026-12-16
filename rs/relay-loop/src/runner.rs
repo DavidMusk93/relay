@@ -1,0 +1,802 @@
+//! Runner flavours: one normalized event stream for every agent CLI.
+//!
+//! relay-loop never assumes a specific CLI. A *flavour* knows how to read one
+//! output format (`pi --mode json`, `claude -p --output-format stream-json`,
+//! or plain line output from anything else) and turns it into the same typed
+//! trace that the web UI renders and the mailbox stores as progress messages.
+//!
+//! Trace line grammar (one event per line, newest last):
+//!
+//! ```text
+//! +3s   -> tool · detail            tool execution started
+//! +9s   <- tool ok 1.2s · preview   tool execution finished
+//! +9s   ±  - removed line           diff line for an edit
+//! +9s   ±  + added line
+//! +12s  >> assistant text           streamed response text
+//! +14s  :: usage in 18.4k out 412 · $0.0031
+//! +15s  !! warning / stall note
+//! ```
+
+use std::time::Instant;
+
+/// How to read a runner's stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// `pi --mode json` (JSONL session events, see pi docs/json.md).
+    PiJson,
+    /// `claude -p --output-format stream-json --verbose --include-partial-messages`.
+    ClaudeJson,
+    /// Any process that prints plain lines; each line becomes output text.
+    Lines,
+}
+
+impl Flavor {
+    pub fn parse_name(s: &str) -> Option<Flavor> {
+        match s.trim() {
+            "pi" | "pi-json" | "pi_json" => Some(Flavor::PiJson),
+            "claude" | "claude-json" | "claude_json" | "claude-code" => Some(Flavor::ClaudeJson),
+            "lines" | "text" | "plain" => Some(Flavor::Lines),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Flavor::PiJson => "pi-json",
+            Flavor::ClaudeJson => "claude-json",
+            Flavor::Lines => "lines",
+        }
+    }
+
+    /// Feed one stdout line into the stream state.
+    pub fn parse_line(self, line: &str, st: &mut StreamState) {
+        match self {
+            Flavor::PiJson => pi_line(line, st),
+            Flavor::ClaudeJson => claude_line(line, st),
+            Flavor::Lines => line_output(line, st),
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON scanning (std only, tolerant: unknown or missing keys = skip)  */
+/* ------------------------------------------------------------------ */
+
+fn skip_ws(s: &[u8], i: &mut usize) {
+    while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\n' | b'\r') { *i += 1; }
+}
+
+fn read_hex4(s: &[u8], i: usize) -> Option<u32> {
+    if i + 4 > s.len() { return None; }
+    let mut v = 0u32;
+    for k in 0..4 {
+        let d = match s[i + k] {
+            b'0'..=b'9' => s[i + k] - b'0',
+            b'a'..=b'f' => s[i + k] - b'a' + 10,
+            b'A'..=b'F' => s[i + k] - b'A' + 10,
+            _ => return None,
+        };
+        v = v * 16 + d as u32;
+    }
+    Some(v)
+}
+
+/// Read one JSON string at `*i` (must point at the opening quote).
+pub(crate) fn read_json_string(s: &[u8], i: &mut usize) -> Option<String> {
+    if s.get(*i) != Some(&b'"') { return None; }
+    *i += 1;
+    let mut out = String::new();
+    while *i < s.len() {
+        match s[*i] {
+            b'"' => { *i += 1; return Some(out); }
+            b'\\' => {
+                *i += 1;
+                match *s.get(*i)? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'u' => {
+                        let cp = read_hex4(s, *i + 1)?;
+                        *i += 4;
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            _ => {
+                let rest = &s[*i..];
+                let ch = std::str::from_utf8(rest).ok()
+                    .and_then(|t| t.chars().next())
+                    .unwrap_or('\u{fffd}');
+                out.push(ch);
+                *i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_value(s: &[u8], i: &mut usize) -> Option<()> {
+    skip_ws(s, i);
+    match *s.get(*i)? {
+        b'"' => { read_json_string(s, i)?; Some(()) }
+        b'{' | b'[' => {
+            let mut depth = 0i32;
+            while *i < s.len() {
+                match s[*i] {
+                    b'"' => { read_json_string(s, i)?; continue; }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => { depth -= 1; if depth == 0 { *i += 1; return Some(()); } }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            None
+        }
+        _ => {
+            while *i < s.len() && !matches!(s[*i], b',' | b'}' | b']') { *i += 1; }
+            Some(())
+        }
+    }
+}
+
+/// Index of the `"key"` token followed by `:` (skips string values that merely contain it).
+pub(crate) fn find_key(s: &str, key: &str) -> Option<usize> { find_key_from(s, key, 0) }
+
+pub(crate) fn find_key_from(s: &str, key: &str, from: usize) -> Option<usize> {
+    let pat = format!("\"{}\"", key);
+    let mut at = from;
+    while let Some(p) = s[at..].find(&pat) {
+        let idx = at + p;
+        let bytes = s.as_bytes();
+        let mut i = idx + pat.len();
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b':') { return Some(idx); }
+        at = idx + pat.len();
+    }
+    None
+}
+
+pub(crate) fn json_str_field(line: &str, key: &str) -> Option<String> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    read_json_string(bytes, &mut i)
+}
+
+/// Index of the key whose string value equals `want`, tolerating whitespace
+/// around the colon (`"type": "tool_use"` and `"type":"tool_use"` both match).
+fn find_string_value(s: &str, key: &str, want: &str, from: usize) -> Option<usize> {
+    let mut at = from;
+    while let Some(idx) = find_key_from(s, key, at) {
+        let bytes = s.as_bytes();
+        let mut i = idx + key.len() + 2;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b':') { i += 1; }
+        skip_ws(bytes, &mut i);
+        if let Some(v) = read_json_string(bytes, &mut i) {
+            if v == want { return Some(idx); }
+        }
+        at = idx + key.len() + 2;
+    }
+    None
+}
+
+fn json_str_field_from(line: &str, key: &str, from: usize) -> Option<String> {
+    let at = find_key_from(line, key, from)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    read_json_string(bytes, &mut i)
+}
+
+fn json_number_field(line: &str, key: &str) -> Option<i64> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    let start = i;
+    while i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'.' || bytes[i].is_ascii_digit()) { i += 1; }
+    line.get(start..i)?.parse().ok()
+}
+
+fn json_float_field(line: &str, key: &str) -> Option<f64> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    let start = i;
+    while i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'.' || bytes[i] == b'e' || bytes[i] == b'E' || bytes[i].is_ascii_digit()) { i += 1; }
+    line.get(start..i)?.parse().ok()
+}
+
+/// String-valued keys of a nested object, e.g. the `args` object of a tool call.
+fn json_object_strings(line: &str, obj: &str) -> Vec<(String, String)> {
+    let Some(at) = find_key(line, obj) else { return Vec::new() };
+    let bytes = line.as_bytes();
+    let mut i = at + obj.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b':') { return Vec::new(); }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') { return Vec::new(); }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(b'}') | None => break,
+            Some(b',') => { i += 1; continue; }
+            Some(b'"') => {}
+            _ => break,
+        }
+        let Some(k) = read_json_string(bytes, &mut i) else { break };
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') { break; }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'"') {
+            match read_json_string(bytes, &mut i) {
+                Some(v) => out.push((k, v)),
+                None => break,
+            }
+        } else if skip_json_value(bytes, &mut i).is_none() {
+            break;
+        }
+    }
+    out
+}
+
+/// First `"text"` value inside the object stored under `key` (tool results).
+fn json_text_after(line: &str, key: &str) -> Option<String> {
+    let at = find_key(line, key)?;
+    let sub = line.get(at..)?;
+    let t = find_key(sub, "text")?;
+    let bytes = sub.as_bytes();
+    let mut i = t + 6;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b':') { return None; }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    read_json_string(bytes, &mut i)
+}
+
+/* ------------------------------------------------------------------ */
+/* Trace formatting                                                    */
+/* ------------------------------------------------------------------ */
+
+/// Collapse a value into one bounded, control-character free trace line.
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let mut squeezed = String::with_capacity(flat.len());
+    let mut prev_space = false;
+    for c in flat.chars() {
+        let is_space = c == ' ';
+        if is_space && prev_space { continue; }
+        prev_space = is_space;
+        squeezed.push(c);
+    }
+    let trimmed = squeezed.trim();
+    if trimmed.chars().count() <= max { return trimmed.to_string(); }
+    trimmed.chars().take(max).collect::<String>() + "…"
+}
+
+/// Short, human-meaningful argument for a tool call.
+fn tool_detail(args: &[(String, String)]) -> String {
+    for key in ["command", "path", "file_path", "pattern", "query", "url", "description"] {
+        if let Some((_, v)) = args.iter().find(|(k, _)| k == key) {
+            if !v.trim().is_empty() { return one_line(v, 200); }
+        }
+    }
+    args.iter()
+        .find(|(_, v)| !v.trim().is_empty())
+        .map(|(_, v)| one_line(v, 120))
+        .unwrap_or_default()
+}
+
+/// Up to `max` non-empty output lines of a tool result, each as `| …`.
+fn push_output_block(st: &mut StreamState, text: &str, max: usize) {
+    for l in text.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).take(max) {
+        push_raw_trace(st, "|", &one_line(l, 180));
+    }
+}
+
+fn human_tokens(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1_000_000.0) }
+    else if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) }
+    else { n.to_string() }
+}
+
+/* ------------------------------------------------------------------ */
+/* Stream state                                                        */
+/* ------------------------------------------------------------------ */
+
+#[derive(Debug)]
+pub struct StreamState {
+    pub started: Instant,
+    pub silence: Instant,
+    pub turns: u32,
+    pub text: String,
+    pub status: String,
+    pub trace: Vec<String>,
+    pub tool_started: Option<Instant>,
+    pub last_tool: String,
+    pub tool_calls: u32,
+    pub session_id: Option<String>,
+    pub usage_in: u64,
+    pub usage_out: u64,
+    pub cost_usd: f64,
+    usage_reported: bool,
+}
+
+impl Default for StreamState { fn default() -> Self { Self::new() } }
+
+impl StreamState {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        StreamState {
+            started: now, silence: now, turns: 0, text: String::new(), status: String::new(),
+            trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
+            session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, usage_reported: false,
+        }
+    }
+    pub fn touch(&mut self) { self.silence = Instant::now(); }
+    pub fn turn_label(&self) -> String { format!("turn {}", self.turns.max(1)) }
+}
+
+pub fn push_trace(st: &mut StreamState, text: &str) {
+    let line = format!("+{}s {}", st.started.elapsed().as_secs(), text);
+    st.trace.push(one_line(&line, 240));
+    if st.trace.len() > 200 { st.trace.drain(..st.trace.len() - 200); }
+}
+
+fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
+    let line = format!("+{}s {} {}", st.started.elapsed().as_secs(), tag, body);
+    st.trace.push(one_line(&line, 240));
+    if st.trace.len() > 200 { st.trace.drain(..st.trace.len() - 200); }
+}
+
+/* ------------------------------------------------------------------ */
+/* pi --mode json                                                      */
+/* ------------------------------------------------------------------ */
+
+fn pi_line(line: &str, st: &mut StreamState) {
+    let Some(t) = json_str_field(line, "type") else { return };
+    st.touch();
+    match t.as_str() {
+        "session" => note_session(st, json_str_field(line, "id"), json_str_field(line, "version")),
+        "turn_start" => {
+            st.turns += 1;
+            st.status = format!("{} · thinking", st.turn_label());
+            push_raw_trace(st, "::", &format!("turn {} started", st.turns));
+        }
+        "tool_execution_start" => {
+            let tool = json_str_field(line, "toolName")
+                .or_else(|| json_str_field(line, "name"))
+                .unwrap_or_else(|| "tool".into());
+            let args = json_object_strings(line, "args");
+            let detail = tool_detail(&args);
+            st.tool_calls += 1;
+            st.last_tool = tool.clone();
+            st.tool_started = Some(Instant::now());
+            st.status = if detail.is_empty() {
+                format!("{} · running {}", st.turn_label(), tool)
+            } else {
+                format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 90))
+            };
+            push_raw_trace(st, "->", &format!("{} · {}", tool, detail).trim_end_matches(" · ").to_string());
+            if matches!(tool.as_str(), "edit" | "write" | "multi_edit") {
+                emit_edit_diff(line, st);
+            }
+        }
+        "tool_execution_update" => {
+            if let Some(txt) = json_text_after(line, "partialResult") {
+                if let Some(last) = txt.lines().rev().find(|l| !l.trim().is_empty()) {
+                    st.status = format!("{} · {} {}", st.turn_label(), st.last_tool, one_line(last, 90));
+                }
+            }
+        }
+        "tool_execution_end" => {
+            let tool = json_str_field(line, "toolName").unwrap_or_else(|| st.last_tool.clone());
+            let failed = line.contains("\"isError\":true");
+            let dur_ms = json_number_field(line, "durationMs")
+                .or_else(|| st.tool_started.map(|t| t.elapsed().as_millis() as i64));
+            let result_text = json_text_after(line, "result").unwrap_or_default();
+            let preview = result_text.lines().find(|l| !l.trim().is_empty())
+                .map(|l| one_line(l, 120)).unwrap_or_default();
+            let mut out = format!("<- {} {} ", tool, if failed { "failed" } else { "ok" });
+            if let Some(ms) = dur_ms {
+                if ms >= 1000 { out.push_str(&format!("{:.1}s", ms as f64 / 1000.0)); }
+                else { out.push_str(&format!("{}ms", ms)); }
+            }
+            if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
+            push_raw_trace(st, "", out.trim_end());
+            push_output_block(st, &result_text, 4);
+            st.status = format!("{} · finished {}", st.turn_label(), tool);
+            st.tool_started = None;
+        }
+        "message_update" => {
+            let usage = read_usage(line, "usage");
+            if usage.0 > 0 || usage.1 > 0 { st.usage_in = usage.0; st.usage_out = usage.1; }
+            let cost = read_cost(line, "cost");
+            if cost > 0.0 { st.cost_usd = cost; }
+            if line.contains("\"text_start\"") {
+                push_raw_trace(st, "::", "writing response");
+            }
+            if line.contains("\"text_delta\"") {
+                if let Some(delta) = json_str_field(line, "delta") {
+                    st.text.push_str(&delta);
+                    st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
+                }
+            } else if line.contains("\"thinking_delta\"") {
+                st.status = format!("{} · reasoning…", st.turn_label());
+            }
+        }
+        "result" | "agent_settled" => report_usage(st),
+        _ => {}
+    }
+}
+
+fn emit_edit_diff(line: &str, st: &mut StreamState) {
+    // pi's edit args carry oldText/newText (top level or inside edits[]).
+    let old = json_str_field(line, "oldText");
+    let new = json_str_field(line, "newText");
+    let (Some(old), Some(new)) = (old, new) else { return };
+    if old == new { return; }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut shown = 0;
+    for l in &old_lines {
+        if shown >= 3 { break; }
+        if !new_lines.iter().any(|n| n == l) {
+            push_raw_trace(st, "±", &format!("- {}", one_line(l, 160)));
+            shown += 1;
+        }
+    }
+    shown = 0;
+    for l in &new_lines {
+        if shown >= 3 { break; }
+        if !old_lines.iter().any(|o| o == l) {
+            push_raw_trace(st, "±", &format!("+ {}", one_line(l, 160)));
+            shown += 1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* claude -p --output-format stream-json                               */
+/* ------------------------------------------------------------------ */
+
+fn claude_line(line: &str, st: &mut StreamState) {
+    let Some(t) = json_str_field(line, "type") else { return };
+    st.touch();
+    match t.as_str() {
+        "system" => {
+            if let Some(sid) = json_str_field(line, "session_id") { note_session(st, Some(sid), None); }
+            if let Some(model) = json_str_field(line, "model") {
+                if st.trace.len() < 4 { push_raw_trace(st, "::", &format!("model {}", one_line(&model, 80))); }
+            }
+            if let Some(sub) = json_str_field(line, "subtype") {
+                if sub == "api_retry" {
+                    let attempt = json_number_field(line, "attempt").unwrap_or(1);
+                    let max = json_number_field(line, "max_retries").unwrap_or(0);
+                    push_raw_trace(st, "!!", &format!("api retry {}/{}", attempt, max));
+                    st.status = format!("retrying (attempt {})", attempt);
+                }
+            }
+        }
+        "assistant" => {
+            // Tool calls live in message.content[].type == "tool_use".
+            let mut from = 0;
+            while let Some(idx) = find_string_value(line, "type", "tool_use", from) {
+                from = idx + 8;
+                let Some(name) = json_str_field_from(line, "name", idx) else { continue };
+                let args = json_object_strings(&line[idx..], "input");
+                let detail = tool_detail(&args);
+                st.tool_calls += 1;
+                st.last_tool = name.clone();
+                st.status = if detail.is_empty() {
+                    format!("{} · running {}", st.turn_label(), name)
+                } else {
+                    format!("{} · {} {}", st.turn_label(), name, one_line(&detail, 90))
+                };
+                push_raw_trace(st, "->", &format!("{} · {}", name, detail).trim_end_matches(" · ").to_string());
+                if matches!(name.as_str(), "Edit" | "Write" | "MultiEdit") {
+                    if let (Some(old), Some(new)) = (json_str_field(&line[idx..], "old_string"), json_str_field(&line[idx..], "new_string")) {
+                        emit_diff_pair(&old, &new, st);
+                    }
+                }
+            }
+        }
+        "user" => {
+            // tool_result blocks: report status + first line of output.
+            let failed = line.contains("\"is_error\":true");
+            let mut from = 0;
+            while let Some(idx) = find_string_value(line, "type", "tool_result", from) {
+                from = idx + 8;
+                let result_text = json_text_after(&line[idx..], "content")
+                    .or_else(|| json_text_after(&line[idx..], "tool_result"))
+                    .unwrap_or_default();
+                let preview = result_text.lines().find(|l| !l.trim().is_empty())
+                    .map(|l| one_line(l, 120)).unwrap_or_default();
+                let tool = if st.last_tool.is_empty() { "tool".to_string() } else { st.last_tool.clone() };
+                let mut out = format!("<- {} {} ", tool, if failed { "failed" } else { "ok" });
+                if !preview.is_empty() { out.push_str(&format!("· {}", preview)); }
+                push_raw_trace(st, "", out.trim_end());
+                push_output_block(st, &result_text, 4);
+            }
+        }
+        "stream_event" => {
+            if line.contains("\"text_delta\"") {
+                if let Some(delta) = json_str_field(line, "text") {
+                    st.text.push_str(&delta);
+                    st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
+                }
+            }
+        }
+        "result" => {
+            let usage = read_usage(line, "usage");
+            if usage.0 > 0 || usage.1 > 0 { st.usage_in = usage.0; st.usage_out = usage.1; }
+            if let Some(c) = json_float_field(line, "total_cost_usd") { st.cost_usd = c; }
+            if st.text.trim().is_empty() {
+                if let Some(r) = json_str_field(line, "result") { st.text = r; }
+            }
+            if let Some(sid) = json_str_field(line, "session_id") { note_session(st, Some(sid), None); }
+            report_usage(st);
+        }
+        _ => {}
+    }
+}
+
+fn emit_diff_pair(old: &str, new: &str, st: &mut StreamState) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut shown = 0;
+    for l in &old_lines {
+        if shown >= 3 { break; }
+        if !new_lines.iter().any(|n| n == l) { push_raw_trace(st, "±", &format!("- {}", one_line(l, 160))); shown += 1; }
+    }
+    shown = 0;
+    for l in &new_lines {
+        if shown >= 3 { break; }
+        if !old_lines.iter().any(|o| o == l) { push_raw_trace(st, "±", &format!("+ {}", one_line(l, 160))); shown += 1; }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* plain lines                                                         */
+/* ------------------------------------------------------------------ */
+
+fn line_output(line: &str, st: &mut StreamState) {
+    st.touch();
+    let l = line.trim_end();
+    if l.is_empty() { return; }
+    st.status = one_line(l, 120);
+    let last = st.trace.last().map(|t| t.ends_with(&format!(">> {}", one_line(l, 200)))).unwrap_or(false);
+    if !last { push_raw_trace(st, ">>", &one_line(l, 200)); }
+    st.text.push_str(l);
+    st.text.push('\n');
+}
+
+/* ------------------------------------------------------------------ */
+/* shared helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+fn note_session(st: &mut StreamState, id: Option<String>, version: Option<String>) {
+    let Some(id) = id else { return };
+    if st.session_id.as_deref() == Some(id.as_str()) { return; }
+    st.session_id = Some(id.clone());
+    let mut note = format!("session {}", one_line(&id, 40));
+    if let Some(v) = version { note.push_str(&format!(" · v{}", one_line(&v, 12))); }
+    push_raw_trace(st, "::", &note);
+}
+
+fn read_usage(line: &str, key: &str) -> (u64, u64) {
+    let Some(at) = find_key(line, key) else { return (0, 0) };
+    let sub = &line[at..];
+    let inp = json_number_field(sub, "input").unwrap_or(0).max(0) as u64
+        + json_number_field(sub, "cache_read_input_tokens").unwrap_or(0).max(0) as u64;
+    let out = json_number_field(sub, "output").unwrap_or(0).max(0) as u64;
+    let total = json_number_field(sub, "totalTokens").unwrap_or(0).max(0) as u64;
+    if total > 0 && inp == 0 && out == 0 { (total, 0) } else { (inp, out) }
+}
+
+fn read_cost(line: &str, key: &str) -> f64 {
+    let Some(at) = find_key(line, key) else { return 0.0 };
+    let sub = &line[at..];
+    json_float_field(sub, "total").unwrap_or(0.0)
+}
+
+fn report_usage(st: &mut StreamState) {
+    if st.usage_reported || (st.usage_in == 0 && st.usage_out == 0 && st.cost_usd == 0.0) { return; }
+    st.usage_reported = true;
+    let mut note = format!("usage in {} out {}", human_tokens(st.usage_in), human_tokens(st.usage_out));
+    if st.cost_usd > 0.0 { note.push_str(&format!(" · ${:.4}", st.cost_usd)); }
+    push_raw_trace(st, "::", &note);
+}
+
+/* ------------------------------------------------------------------ */
+/* Progress bodies                                                     */
+/* ------------------------------------------------------------------ */
+
+pub const PROGRESS_BUDGET: usize = 2400;
+
+/// Header line + newest trace lines. The header is what the UI shows while the
+/// body scrolls; the body is what proves *what* the agent is doing.
+pub fn format_progress(msg_id: i64, st: &StreamState) -> String {
+    let elapsed = st.started.elapsed().as_secs();
+    let status = st.status.trim();
+    let mut head = format!("#{} · {}s", msg_id, elapsed);
+    if !status.is_empty() { head.push_str(" · "); head.push_str(status); }
+    let head = one_line(&head, 300);
+
+    let mut newest: Vec<String> = Vec::new();
+    for l in st.text.lines().rev().take(4) { newest.push(format!(">> {}", one_line(l, 190))); }
+    for l in st.trace.iter().rev() { newest.push(l.clone()); }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = head.len();
+    for l in newest {
+        if total + l.len() + 1 > PROGRESS_BUDGET { break; }
+        total += l.len() + 1;
+        kept.push(l);
+    }
+    kept.reverse();
+
+    let mut out = head;
+    for l in kept { out.push('\n'); out.push_str(&l); }
+    out
+}
+
+/// Last N trace lines, for a timeout report.
+pub fn trace_tail(st: &StreamState, n: usize) -> String {
+    st.trace.iter().rev().take(n).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    fn tags(st: &StreamState) -> Vec<String> {
+        st.trace.iter().map(|l| {
+            let (_, rest) = l.split_once(' ').unwrap_or(("", ""));
+            rest.chars().take(2).collect::<String>().trim().to_string()
+        }).collect()
+    }
+
+    #[test]
+    fn pi_stream_yields_typed_trace_lines() {
+        let mut st = StreamState::new();
+        Flavor::PiJson.parse_line(r#"{"type":"session","id":"relay-pi-go","version":3}"#, &mut st);
+        assert_eq!(st.session_id.as_deref(), Some("relay-pi-go"));
+        Flavor::PiJson.parse_line(r#"{"type":"turn_start"}"#, &mut st);
+        Flavor::PiJson.parse_line(
+            r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls -la /tmp"}}"#, &mut st);
+        Flavor::PiJson.parse_line(
+            r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"drwxr-xr-x"}]},"isError":false,"durationMs":820}"#, &mut st);
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_update","usage":{"input":18000,"output":412},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello\nworld"}}"#, &mut st);
+        assert_eq!(st.text, "Hello\nworld");
+        assert_eq!(st.tool_calls, 1);
+        let body = format_progress(20, &st);
+        assert!(body.starts_with("#20 · "), "{}", body);
+        assert!(body.contains("-> bash · ls -la /tmp"), "{}", body);
+        assert!(body.contains("<- bash ok 820ms"), "{}", body);
+        assert!(body.contains(">> Hello"), "{}", body);
+        assert!(body.contains(":: session relay-pi-go"), "{}", body);
+        st.turns = 1;
+        report_usage(&mut st);
+        assert!(format_progress(20, &st).contains(":: usage in 18.0k out 412"));
+    }
+
+    #[test]
+    fn claude_stream_yields_tool_text_and_cost() {
+        let mut st = StreamState::new();
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"system","subtype":"init","session_id":"8f3a2c","model":"claude-opus-4-5","tools":["Bash"]}"#, &mut st);
+        assert_eq!(st.session_id.as_deref(), Some("8f3a2c"));
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make test"}}]},"session_id":"8f3a2c"}"#, &mut st);
+        assert_eq!(st.tool_calls, 1);
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":[{"type":"text","text":"all model tests passed"}]}]},"session_id":"8f3a2c"}"#, &mut st);
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done."}}}"#, &mut st);
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":12400,"result":"Done.","total_cost_usd":0.0123,"usage":{"input":21000,"output":640},"session_id":"8f3a2c"}"#, &mut st);
+        assert_eq!(st.text, "Done.");
+        assert!((st.cost_usd - 0.0123).abs() < 1e-9);
+        let body = format_progress(7, &st);
+        assert!(body.contains("-> Bash · make test"), "{}", body);
+        assert!(body.contains("<- Bash ok"), "{}", body);
+        assert!(body.contains(">> Done."), "{}", body);
+        assert!(body.contains("usage in 21.0k out 640 · $0.0123"), "{}", body);
+    }
+
+    #[test]
+    fn claude_edit_arguments_become_diff_lines() {
+        let mut st = StreamState::new();
+        Flavor::ClaudeJson.parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"web/index.html","old_string":"const a = 1;\nconst b = 2;","new_string":"const a = 1;\nconst b = 3;"}}]}}"#, &mut st);
+        let body = format_progress(1, &st);
+        assert!(body.contains("-> Edit · web/index.html"), "{}", body);
+        assert!(body.contains("± - const b = 2;"), "{}", body);
+        assert!(body.contains("± + const b = 3;"), "{}", body);
+    }
+
+    #[test]
+    fn tool_results_carry_expandable_output_lines() {
+        let mut st = StreamState::new();
+        Flavor::PiJson.parse_line(
+            r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"line one\nline two\nline three\nline four\nline five"}]},"isError":false,"durationMs":90}"#, &mut st);
+        let out: Vec<&String> = st.trace.iter().filter(|l| l.contains(" | ")).collect();
+        assert_eq!(out.len(), 4, "{:?}", st.trace);
+        assert!(out[0].ends_with("| line one"));
+        assert!(out[3].ends_with("| line four"), "bounded to four lines");
+    }
+
+    #[test]
+    fn plain_lines_become_output_text() {
+        let mut st = StreamState::new();
+        Flavor::Lines.parse_line("building project…", &mut st);
+        Flavor::Lines.parse_line("  done in 2.4s  ", &mut st);
+        assert_eq!(st.text, "building project…\n  done in 2.4s\n");
+        assert!(format_progress(3, &st).contains(">> done in 2.4s"));
+        assert!(format_progress(3, &st).contains(">> done in 2.4s"));
+    }
+
+    #[test]
+    fn trace_stays_bounded_and_keeps_newest_lines() {
+        let mut st = StreamState::new();
+        for i in 0..400 { push_trace(&mut st, &format!("-> tool{}: {}", i, "x".repeat(180))); }
+        let body = format_progress(1, &st);
+        assert!(body.len() <= PROGRESS_BUDGET + 300, "len={}", body.len());
+        assert!(body.contains("tool399"));
+        assert!(!body.contains("tool0:"), "old trace lines are dropped");
+        assert_eq!(st.trace.len(), 200);
+    }
+
+    #[test]
+    fn flavor_names_round_trip() {
+        for (s, f) in [("pi", Flavor::PiJson), ("pi-json", Flavor::PiJson), ("claude", Flavor::ClaudeJson),
+                       ("claude-json", Flavor::ClaudeJson), ("lines", Flavor::Lines), ("text", Flavor::Lines)] {
+            assert_eq!(Flavor::parse_name(s), Some(f), "{}", s);
+        }
+        assert_eq!(Flavor::parse_name("nope"), None);
+        assert_eq!(Flavor::PiJson.name(), "pi-json");
+    }
+
+    #[test]
+    fn json_scanner_reads_nested_args_and_escaped_text() {
+        let line = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"cd /tmp && echo \"hi\"\nls","timeout":10}}"#;
+        assert_eq!(json_str_field(line, "type").as_deref(), Some("tool_execution_start"));
+        let args = json_object_strings(line, "args");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].1, "cd /tmp && echo \"hi\"\nls");
+        assert_eq!(tool_detail(&args), "cd /tmp && echo \"hi\" ls");
+        let end = r#"{"type":"tool_execution_end","result":{"content":[{"type":"text","text":"total 4\nfile.txt"}]},"durationMs":1234}"#;
+        assert_eq!(json_text_after(end, "result").as_deref(), Some("total 4\nfile.txt"));
+        assert_eq!(json_number_field(end, "durationMs"), Some(1234));
+    }
+}
