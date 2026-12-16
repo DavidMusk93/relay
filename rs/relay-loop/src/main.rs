@@ -259,6 +259,24 @@ fn retry_ack(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
     false
 }
 
+/// Whether the supervisor loop should stop on its own. A zero budget means
+/// "no limit": a long-lived agent must only exit on shutdown/410, not because
+/// it sat idle for a while.
+fn self_exit_due(
+    turns: i64,
+    max_turns: i64,
+    last_activity: Instant,
+    first_started: Option<Instant>,
+    idle_exit_secs: u64,
+    wait_kickoff_secs: u64,
+) -> bool {
+    if max_turns > 0 && turns >= max_turns { return true; }
+    let Some(fs) = first_started else { return false; };
+    if turns > 0 && idle_exit_secs > 0 && last_activity.elapsed().as_secs() > idle_exit_secs { return true; }
+    if turns == 0 && wait_kickoff_secs > 0 && fs.elapsed().as_secs() > wait_kickoff_secs { return true; }
+    false
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum TurnState { Running, Stalled, CapExceeded }
 
@@ -886,7 +904,9 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, log: &mut
                     let body = if body.lines().count() <= 1 && !err_line.is_empty() {
                         format!("{}\n! {}", body, one_line(&err_line, 200))
                     } else { body };
-                    if first_activity || body != last_sent_body || last_sent_at.elapsed() > Duration::from_secs(45) {
+                    // Keep the heartbeat well inside the mailbox ONLINE_WINDOW_MS (45s)
+                    // so an agent does not flicker offline during a long silent turn.
+                    if first_activity || body != last_sent_body || last_sent_at.elapsed() > Duration::from_secs(25) {
                         first_posted = true;
                         last_sent_body = body.clone();
                         last_sent_at = Instant::now();
@@ -952,11 +972,17 @@ fn main() {
     let mut last_activity = Instant::now();
     let mut first_started: Option<Instant> = None;
     loop {
-        if turns >= cfg.max_turns { log.log(&format!("reached max turns ({})", cfg.max_turns)); break; }
-        if let Some(fs) = first_started {
-            if turns > 0 && last_activity.elapsed() > Duration::from_secs(cfg.idle_exit_secs) { log.log("idle; exiting"); break; }
-            if turns == 0 && fs.elapsed() > Duration::from_secs(cfg.wait_kickoff_secs) { log.log("no kickoff; exiting"); break; }
-        } else { first_started = Some(Instant::now()); }
+        if self_exit_due(turns, cfg.max_turns, last_activity, first_started, cfg.idle_exit_secs, cfg.wait_kickoff_secs) {
+            if cfg.max_turns > 0 && turns >= cfg.max_turns {
+                log.log(&format!("reached max turns ({})", cfg.max_turns));
+            } else if turns > 0 {
+                log.log("idle; exiting");
+            } else {
+                log.log("no kickoff; exiting");
+            }
+            break;
+        }
+        if first_started.is_none() { first_started = Some(Instant::now()); }
         let mut msgs: *mut MbpMsg = std::ptr::null_mut();
         let mut n: c_int = 0;
         let rc = unsafe { mbp_poll(c, cname.as_ptr(), cfg.wait_ms as c_int, 1, &mut msgs, &mut n) };
@@ -1088,6 +1114,22 @@ mod tests {
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
         let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+    }
+
+    #[test]
+    fn zero_budgets_mean_run_forever() {
+        let now = Instant::now();
+        let idle_long_ago = now - Duration::from_secs(86_400);
+        let started_long_ago = Some(now - Duration::from_secs(86_400));
+        // all budgets zero -> never self-exit, even after a day of silence
+        assert!(!self_exit_due(3, 0, idle_long_ago, started_long_ago, 0, 0));
+        assert!(!self_exit_due(0, 0, idle_long_ago, started_long_ago, 0, 0));
+        // explicit budgets still fire
+        assert!(self_exit_due(3, 0, idle_long_ago, started_long_ago, 7200, 0));
+        assert!(self_exit_due(0, 0, now, started_long_ago, 0, 7200));
+        assert!(self_exit_due(100, 100, now, started_long_ago, 0, 0));
+        // idle only applies after at least one turn
+        assert!(!self_exit_due(0, 0, idle_long_ago, started_long_ago, 7200, 0));
     }
 
     #[test]
