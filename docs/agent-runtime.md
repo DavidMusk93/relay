@@ -1,0 +1,148 @@
+# Agent runtime: one event stream, many CLIs
+
+Relay does not depend on a single agent CLI. A *runner* is any process that
+accepts a prompt on argv and writes events to stdout; a *flavour* knows how to
+read one output format. Everything else in Relay — the mailbox, the progress
+messages, the web timeline — speaks one normalized event stream.
+
+## Principles
+
+| Principle                                            | Consequence                                                                                                            |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| The user must be able to see what the agent is doing | Every tool call, result, diff and text delta becomes a typed trace line, streamed as progress while the turn runs      |
+| Sessions belong to Relay, not to the CLI             | Relay owns the agent identity, the session id and the team preamble; a runner may be swapped without losing the thread |
+| Context is a budget                                  | The team preamble is injected once per session (`preamble_mode = first`), not on every turn                            |
+| Long work is not failed work                         | A turn is bounded by silence (`turn_timeout`) and a hard cap (`turn_cap`), never by a single wall-clock number         |
+| Adding a runner is configuration                     | `runner` + `runner_format` (or `runner_args`) is enough for any CLI; no core changes                                   |
+
+## Event flow
+
+```text
++------------------------------------------------+
+| agent CLI: pi, claude, or any script           |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| stdout: JSONL events or plain lines            |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| flavour parser -> normalized events            |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| typed trace lines (tag + payload)              |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| progress message: header + trace tail          |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| mailbox -> /api/state -> web                   |
++------------------------------------------------+
+          |
+          v
++------------------------------------------------+
+| recorder panel: typed, interactive rows        |
++------------------------------------------------+
+```
+
+## Trace grammar
+
+One event per line, newest last. The header line is what a collapsed panel
+shows; the body is the evidence.
+
+| Tag                         | Meaning                            | Rendered as                               |
+| --------------------------- | ---------------------------------- | ----------------------------------------- |
+| `-> tool · detail`          | tool execution started             | tool row with name, argument, live status |
+| `<- tool ok 1.2s · preview` | tool finished                      | status chip, duration, first output line  |
+| `± - line` / `± + line`     | edited lines                       | red/green diff under the tool row         |
+| `\| output line`            | up to four result lines            | expandable monospace block                |
+| `>> text`                   | streamed assistant text            | markdown paragraph                        |
+| `:: note`                   | session, model, usage, turn, retry | dim meta row                              |
+| `!! warning`                | stall, retry, hard cap             | red meta row                              |
+
+Example of a real heartbeat:
+
+```text
+#196 · 132s · turn 4 · bash make test
++0s :: session relay-pi-od
++7s -> bash · ./scripts/lint.sh --changed
++14s <- bash ok 6.8s · web/index.html:212 redundant layout guard
++14s | 1 file changed, 1 insertion, 1 deletion
++15s -> edit · web/index.html
++15s ± - grid-template-columns: minmax(0, 1fr) 304px;
++15s ± + grid-template-columns: minmax(0, 1fr) 332px;
++31s >> Lead wants real chat infrastructure…
+```
+
+Budgets: 200 trace lines retained, 4 output lines per tool result, 2.4 KB per
+progress message, 25 s heartbeat while a turn runs (inside the 45 s mailbox
+online window).
+
+## Flavours
+
+| `runner_format` | Reads                                                                        | Session continuity                                                                                             | Notes                                      |
+| --------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `pi-json`       | `pi --mode json` JSONL                                                       | `--session-id relay-<agent>` (Relay-owned, persistent)                                                         | Tool calls, results, text deltas, usage    |
+| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages` | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume` | Tool use, tool results, edits, cost        |
+| `lines`         | any CLI, one line per output line                                            | none                                                                                                           | `agy` and direct scripts                   |
+| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                        | adapter-dependent                                                                                              | Arguments split on whitespace (no quoting) |
+
+Default flavour: `pi-json` when `runner = pi`, `claude-json` when
+`runner = claude`, otherwise `lines`. `runner` may be a bare name or a path.
+
+## Adding a runner
+
+1. Pick the closest flavour. If the CLI prints structured events, adding a new
+   flavour means one `match` arm in `rs/relay-loop/src/runner.rs` that emits the
+   tags above; if it prints text, `lines` already works.
+2. Add a harness manifest with `runner`, `runner_format`, `groups`,
+   `reply_to`, `workdir`, `session_dir` and the turn budgets.
+3. Issue a certificate (`relay-ctl issue-agent`) and start the loop under
+   `relay-loop@.service` (see `deploy/install-agent-loops.sh`).
+
+The adapter only needs to answer two questions per line: *which tool is doing
+what*, and *what came back*.
+
+## Session and context
+
+| Concern           | Rule                                                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity          | One certificate, one agent name, one mailbox queue                                                                                     |
+| Session           | `pi` keeps a stable `--session-id`; `claude` resumes the stored session id; a failed resume drops the id so the next turn starts clean |
+| Preamble          | Injected on the first turn of a session only (`preamble_mode = first`); `every` and `never` remain available                           |
+| Capability growth | Skills, memory and tools live in the CLI and accumulate across turns because the session is reused, not rebuilt                        |
+
+## Prior art
+
+Two products shaped this design; both were reviewed on 2026-12-16.
+
+| Product                                                         | Design worth copying                                                                                                                                                          | What Relay does now                                                                       | Deferred                                               |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [Raft](https://raft.build) (agent-native workspace)             | Agents as teammates with persistent identity and memory; tasks stay open until finished; handoffs keep context; every agent shows model and runtime; bring your own agent     | Agent identity, per-agent session, runtime shown in the roster, trace per task            | Task board, org chart, reminders                       |
+| [Cindy](https://github.com/makecindy/cindy) (open-source agent) | Harness abstraction (Claude Code / Codex / Pi are interchangeable); the product owns the session and hands off context when the harness changes; rich answers rendered inline | Flavour layer, Relay-owned session id, resume, typed trace rendered as interactive events | Mid-task harness switch, ACP plugins, parallel workers |
+
+Both confirm the same line: **the collaboration layer owns the session and the
+event stream; the harness is replaceable.** Relay now does that for three
+flavours and documents the fourth step.
+
+## Verification
+
+```bash
+make test-agent   # unit tests + end-to-end: pi-json, claude-json, lines, silence budget
+```
+
+The end-to-end test proves, against a real `relayd`:
+
+- pi and claude produce the same typed trace (tool start/end, text, usage);
+- the preamble appears on the first turn only;
+- claude's second turn is launched with `--resume <captured session>`;
+- a runner silent past `turn_timeout` is reported as stalled and still finishes;
+- a plain CLI works with no parser at all.
