@@ -52,6 +52,13 @@ make docs-check    # Markdown layout gate
 - Key material is 0600 in 0700 directories and must never be printed by the daemon or web API.
 - Validate all untrusted input before proposing Raft commands (names, kinds, targets, body size, list lengths).
 
+## Design stance
+
+Relay is sized to the machine it runs on, not to a hypothetical cloud: measure
+cores, memory and message caps first, then design. Ambition goes into what the
+user can see. See [docs/philosophy.md](docs/philosophy.md) before adding a
+service, a queue, or a build step.
+
 ## Workflow
 
 - Scratch files, downloads, certificates, logs, and generated DB files go under `.tmp/` (gitignored). Do not commit them.

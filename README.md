@@ -61,6 +61,29 @@ Names follow one rule: common words with an obvious purpose; no invented metapho
 
 v1 used the names `oar`, `mbox`, and `mproto`; v2.2 renamed the product and binaries from `crew` to `relay`.
 
+## Design and development philosophy
+
+**Play the hand you are dealt, then do something out of proportion with it.**
+Relay is built on machines that are already busy, by one operator. So the rule
+is: measure the box, size the design to it, and spend the saved complexity on
+what the user can see.
+
+| Measured constraint                                            | Design answer                                                                                       |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 4 cores, 3.8 GiB on the busiest node, relayd resident ≈ 7.6 MB | one mailbox process per host, deterministic single-threaded Raft core, threads only in the runtime  |
+| 16 KiB per mailbox message                                     | progress is a 2.4 KB tail with a header; reports are separate messages                              |
+| Consensus already exists                                       | control, progress and feedback ride the Raft log; no queue, no side channel                         |
+| Agent CLIs are already installed and licensed                  | a flavour layer adapts `pi`, `claude` or any script; no new agent runtime                           |
+| Sessions cost money and context                                | Relay owns the session id, injects team context once per session, and resumes instead of rebuilding |
+| One operator, no on-call                                       | TOTP for humans, mTLS for agents, systemd for supervision                                           |
+| No build step in production                                    | the workspace is one HTML file served by `relayd`                                                   |
+
+Ambition is not rationed: any agent should join with one configuration change,
+and its work should be legible while it runs. The house rules — measure first,
+change one thing at a time, reuse the transport you have, degrade before you
+scale, keep it reversible, spend the savings on the user — are in
+[docs/philosophy.md](docs/philosophy.md).
+
 ## Components
 
 | Component      | Language           | Responsibility                                                                                                                                                                                                                                                                                                                          |
