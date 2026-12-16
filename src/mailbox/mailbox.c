@@ -1200,6 +1200,43 @@ static void handle_state(hctx *x) {
     send_json(x->c, 200, out.s); sb_free(&out);
     metric_record(m, M_STATE, now_ms() - t0, 0);
 }
+static long long msg_root(mailbox *m, long long id) {
+    message_t *cur = find_msg(m, id);
+    int guard = 0;
+    while (cur && cur->reply_to > 0 && guard++ < 32) {
+        message_t *parent = find_msg(m, cur->reply_to);
+        if (!parent) break;
+        cur = parent;
+    }
+    return cur ? cur->id : id;
+}
+
+static void handle_message_thread(hctx *x, long long id) {
+    mailbox *m = x->m;
+    if (id <= 0) { send_err(x->c, 400, "invalid message id"); return; }
+    pthread_mutex_lock(&m->mu);
+    message_t *any = find_msg(m, id);
+    if (!any) { pthread_mutex_unlock(&m->mu); send_err(x->c, 404, "not found"); return; }
+    long long root = msg_root(m, id);
+    sb out; sb_init(&out);
+    sb_puts(&out, "{\"root\":");
+    sb_printf(&out, "%lld", root);
+    sb_puts(&out, ",\"messages\":[");
+    int cnt = 0;
+    for (int i = 0; i < m->n_msgs && cnt < 400; i++) {
+        message_t *msg = m->msgs[i];
+        /* include the root and every message whose chain reaches it */
+        long long r = msg_root(m, msg->id);
+        if (msg->id != root && r != root) continue;
+        if (cnt) sb_putc(&out, ',');
+        sb_message(&out, msg);
+        cnt++;
+    }
+    sb_puts(&out, "]}");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+
 static void handle_feedback_list(hctx *x) {
     mailbox *m = x->m;
     sb out; sb_init(&out); sb_puts(&out, "{\"feedback\":[");
@@ -1675,6 +1712,12 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     if (!strncmp(rest, "/v1/messages/", 13)) {
         const char *p = rest + 13;
         const char *slash = strchr(p, '/');
+        if (!slash && !strcmp(method, "GET")) {
+            long long id = 0;
+            if (!parse_pos_id(p, p + strlen(p), &id)) { send_err(c, 400, "invalid message id"); return; }
+            handle_message_thread(&x, id);
+            return;
+        }
         if (slash && !strcmp(slash, "/ack")) {
             if (!strcmp(method, "POST")) {
                 long long id = 0;

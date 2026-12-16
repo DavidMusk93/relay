@@ -403,6 +403,27 @@
   .send svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
   .hint { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--faint); text-transform: uppercase; }
 
+  .focus-sheet { display: none; position: fixed; inset: 0; z-index: 60; background: var(--bg); flex-direction: column; }
+  body.focused .focus-sheet { display: flex; }
+  body.focused .composer-wrap, body.focused .jump { display: none; }
+  .focus-head {
+    display: flex; align-items: center; gap: 8px; padding: calc(8px + var(--safe-t)) 12px 8px;
+    background: var(--glass); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    box-shadow: inset 0 -.5px 0 var(--line-2); flex: 0 0 auto;
+  }
+  .focus-head .mono { font-size: 12px; color: var(--muted); }
+  .focus-actions { display: flex; gap: 6px; }
+  .focus-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px calc(24px + var(--safe-b)); }
+  .focus-body .entry { padding-left: 0; }
+  .focus-body .entry::before { display: none; }
+  .focus-body .timeline { max-width: 900px; margin: 0 auto; }
+  .focus-body .entry-main { border-bottom: 0; }
+  .focus-body [data-open] { display: none; }
+  .status-chip { font-family: var(--mono); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; }
+  .status-chip.running { color: var(--signal); background: var(--signal-soft); }
+  .status-chip.done { color: var(--ok); background: var(--ok-soft); }
+  .status-chip.review { color: var(--warn); background: var(--warn-soft); }
+  .status-chip.open { color: var(--muted); background: var(--surface-2); }
   .jump {
     position: absolute; right: 26px; bottom: 108px; z-index: 5;
     background: var(--ink); color: var(--bg); font-size: 11.5px; padding: 5px 11px;
@@ -555,6 +576,15 @@
         <div class="timeline" id="timeline"></div>
       </div>
       <button type="button" class="jump" id="jumpBtn">Jump to latest ↓</button>
+      <div class="focus-sheet" id="focusSheet" role="dialog" aria-modal="true" aria-label="Task detail">
+        <header class="focus-head">
+          <button type="button" class="ghost sm" id="focusBack">← Back</button>
+          <span class="mono" id="focusTitle">Task</span>
+          <div class="spacer"></div>
+          <div class="focus-actions" id="focusActions"></div>
+        </header>
+        <div class="focus-body" id="focusBody"></div>
+      </div>
 
       <div class="composer-wrap">
         <div class="composer">
@@ -1066,6 +1096,7 @@
       const th = threads.get(r.id);
       if (m.id === r.id) return;
       if (m.kind === 'progress') th.progress.set(m.from, m);
+      else if (m.kind === 'status') { th.status = m.body.trim(); }
       else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
     });
     return [...threads.values()]
@@ -1135,6 +1166,73 @@
   /* Which agents are working on what, derived from the message log: a progress
      without a report means the task is still running. */
   let runningByAgent = new Map();
+  let focusId = 0;
+  const pinned = new Map();   // messages fetched for a deep link outside the state window
+
+  function statusOf(th) {
+    if (th.status) return ['open', 'review', 'done'].includes(th.status) ? th.status : 'open';
+    if (th.progress.size) return 'running';
+    if (th.replies.some(x => x.kind === 'report')) return 'done';
+    return 'open';
+  }
+  function statusChip(status) {
+    const s = status === 'running' ? 'running' : status;
+    return `<span class="status-chip ${s}">${esc(s)}</span>`;
+  }
+  async function postStatus(taskId, status, agent) {
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead',
+        to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
+        kind: 'status', body: status, reply_to: taskId }) });
+      toast(`Marked #${taskId} ${status}`);
+      lastStructKey = '';
+      await load();
+    } catch (e) { toast(e.message); }
+  }
+  function focusTask(id) {
+    focusId = Number(id) || 0;
+    document.body.classList.toggle('focused', !!focusId);
+    if (focusId) {
+      location.hash = `task-${focusId}`;
+      $('focusTitle').textContent = `Task #${focusId}`;
+      applyFocus();
+    }
+  }
+  function applyFocus() {
+    if (!focusId) return;
+    const live = document.querySelector(`#timeline > .entry[data-task="${CSS.escape(String(focusId))}"]`);
+    const body = $('focusBody');
+    if (!live) { body.innerHTML = '<div class="timeline"></div>'; $('focusActions').innerHTML = ''; return; }
+    let inner = body.querySelector('.timeline');
+    if (!inner) { body.innerHTML = '<div class="timeline"></div>'; inner = body.querySelector('.timeline'); }
+    if (live.parentElement !== inner) inner.appendChild(live);
+    const status = live.getAttribute('data-status') || 'open';
+    const agent = live.getAttribute('data-agent') || '';
+    $('focusActions').innerHTML = status === 'done'
+      ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
+         <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
+      : `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
+         <button type="button" class="ghost sm" data-set-status="done">Mark done</button>`;
+    $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () =>
+      postStatus(focusId, b.getAttribute('data-set-status'), agent));
+  }
+  function closeFocus() {
+    if (!focusId) return;
+    const moved = document.querySelector(`#focusBody .entry[data-task="${CSS.escape(String(focusId))}"]`);
+    if (moved && $('timeline')) {
+      const timeline = $('timeline');
+      const after = [...timeline.querySelectorAll('.entry')].find(e => Number(e.getAttribute('data-task')) > focusId);
+      timeline.insertBefore(moved, after || null);
+    }
+    $('focusBody').innerHTML = '';
+    focusId = 0;
+    document.body.classList.remove('focused');
+    if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname);
+    lastStructKey = '';
+  }
+  $('focusBack').onclick = closeFocus;
+
   function computeRunning(list) {
     const map = new Map();
     list.forEach(th => th.progress.forEach((pm, agent) => {
@@ -1265,11 +1363,15 @@
           <div class="foot"><button type="button" class="act" data-reply="${esc(c.id)}">Reply</button><button type="button" class="act" data-copy="${esc(c.id)}">Copy</button></div>
         </div>`;
       }).join('')}</div>` : '';
-      return `<article class="entry ${th.progress.size ? 'live' : ''}" data-task="${esc(r.id)}" style="--node:${hue(r.from)}">
+      const status = statusOf(th);
+      const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
+      return `<article class="entry ${th.progress.size ? 'live' : ''}" data-task="${esc(r.id)}"
+        data-status="${esc(status)}" data-agent="${esc(agent)}" style="--node:${hue(r.from)}">
         <div class="entry-main">
           <div class="entry-head">
             <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
+            ${statusChip(status)}
             ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
             <div class="spacer"></div>
@@ -1279,6 +1381,7 @@
           ${liveRuns}${doneRuns}
           <div class="foot">
             ${th.replies.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${th.replies.length} ${th.replies.length === 1 ? 'reply' : 'replies'}</button>` : ''}
+            <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
           </div>
@@ -1291,6 +1394,7 @@
     computeRunning(list); renderAgents();
     if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
     updateJump();
+    applyFocus();
     if (firstLoad && hashTask()) setTimeout(() => focusTask(hashTask()), 60);
   }
 
@@ -1302,6 +1406,7 @@
       collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
       lastStructKey = ''; renderTimeline(false);
     });
+    tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-open'))));
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); });
     tl.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} } });
     tl.querySelectorAll('[data-at]').forEach(el => el.onclick = () => { const n = el.getAttribute('data-at'); if (n && n !== 'lead' && n !== 'system') insertMention(n); });
@@ -1324,9 +1429,7 @@
       const open = sec.querySelector('.run-open');
       if (open) open.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
-        const id = Number(sec.getAttribute('data-run').split(':')[0]);
-        location.hash = `task-${id}`;
-        focusTask(id);
+        focusTask(Number(sec.getAttribute('data-run').split(':')[0]));
       };
       const stopBtn = sec.querySelector('.run-stop');
       if (stopBtn) stopBtn.onclick = (e) => {
@@ -1453,11 +1556,8 @@
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
       </div>`).join('') : '<div class="card muted" style="text-align:center">No agents connected.</div>';
-    $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () => {
-      const id = Number(b.getAttribute('data-focus'));
-      location.hash = `task-${id}`;
-      focusTask(id);
-    });
+    $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () =>
+      focusTask(Number(b.getAttribute('data-focus'))));
     $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
     $('panelAgents').querySelectorAll('[data-dm]').forEach(b => b.onclick = () => selectRoom(b.getAttribute('data-dm')));
     $('panelAgents').querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
@@ -1564,11 +1664,19 @@
     }
     if (e.key === 'f') { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); }
     if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
-    if (e.key === 'Escape') { hideMention(); $('groupSheet').classList.remove('show'); $('moreSheet').classList.remove('show'); }
+    if (e.key === 'Escape') {
+      if (focusId) { closeFocus(); return; }
+      hideMention(); $('groupSheet').classList.remove('show'); $('moreSheet').classList.remove('show');
+    }
   });
 
   /* ---------- loop ---------- */
   function renderState(s) {
+    if (pinned.size) {
+      const known = new Set((s.messages || []).map(m => m.id));
+      const extra = [...pinned.values()].filter(m => !known.has(m.id));
+      if (extra.length) s.messages = [...(s.messages || []), ...extra].sort((a, b) => a.id - b.id);
+    }
     state = s;
     const c = s.cluster || {};
     const online = (s.agents || []).filter(a => a.online && !a.closed).length;
@@ -1592,12 +1700,30 @@
     finally { busy = false; }
   }
 
+  async function openDeepLink() {
+    const id = hashTask();
+    if (!id) return;
+    if ((state.messages || []).some(m => m.id === id)) { focusTask(id); return; }
+    try {
+      const d = await api('/messages/' + id);
+      (d.messages || []).forEach(m => pinned.set(m.id, m));
+      lastStructKey = '';
+      renderTimeline(true);
+      focusTask(id);
+    } catch (e) { /* link no longer available */ }
+  }
+
   activeRoom = store.get('room', '#chatroom');
   filter = store.get('filter', 'all');
   follow = store.get('follow', true);
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
-    .then(st => { if (st.authenticated) { showApp(); load(); } else showLogin(st.otp_configured ? '' : 'OTP not configured.'); })
+    .then(st => {
+      if (st.authenticated) {
+        showApp();
+        load().then(() => openDeepLink());
+      } else showLogin(st.otp_configured ? '' : 'OTP not configured.');
+    })
     .catch(() => showLogin('Control plane unreachable.'));
 })();
 </script>

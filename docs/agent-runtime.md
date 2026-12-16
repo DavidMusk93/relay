@@ -162,6 +162,17 @@ Control messages are handled by the supervisor thread, which always polls with
 a window of at least one message even when every slot is busy, so a saturated
 agent can still be stopped.
 
+## Task status and history
+
+Status is a message, not a new consensus command: a `status` reply
+(`open` / `review` / `done`) on the task root becomes the task's chip, and the
+latest one wins. That keeps the state machine in the same log as the work, so
+it survives snapshots and replicates like everything else.
+
+`GET /v1/messages/{id}` returns the root of a thread plus its descendants. The
+web client uses it when a `#task-N` link points at a message older than the
+300-message state window, so a pasted link keeps working.
+
 ## Verification
 
 ```bash
