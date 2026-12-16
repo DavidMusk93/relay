@@ -18,39 +18,31 @@ messages, the web timeline — speaks one normalized event stream.
 ## Event flow
 
 ```text
-+------------------------------------------------+
-| agent CLI: pi, claude, or any script           |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| stdout: JSONL events or plain lines            |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| flavour parser -> normalized events            |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| typed trace lines (tag + payload)              |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| progress message: header + trace tail          |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| mailbox -> /api/state -> web                   |
-+------------------------------------------------+
-          |
-          v
-+------------------------------------------------+
-| recorder panel: typed, interactive rows        |
-+------------------------------------------------+
+  source         +--------------------------+
+                 | agent CLI                |
+                 | pi / claude / script     |
+                 +--------------------------+
+                              | JSONL or plain lines
+                              v
+  parse          +--------------------------+
+                 | flavour parser           |
+                 | pi-json / claude-json    |
+                 | lines                    |
+                 +--------------------------+
+                              | typed events
+                              v
+  emit           +--------------------------+
+                 | progress message         |
+                 | header + trace tail      |
+                 | 2.4 KB budget            |
+                 +--------------------------+
+                              | Raft log
+                              v
+  view           +--------------------------+
+                 | recorder panel           |
+                 | typed rows, filters      |
+                 | expandable output        |
+                 +--------------------------+
 ```
 
 ## Trace grammar

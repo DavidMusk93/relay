@@ -11,28 +11,25 @@ A small, reviewable system for composing agents into an interactive team over pl
 All user-facing text (UI, API errors, docs, scripts) is English.
 
 ```text
-Clients
-+----------------------------------------------+          +----------------------------------------------+
-| Web browser                                  |          | Agent runtime                                |
-| TOTP cookie via TLS terminator               |          | relay-loop + harness, mTLS :8791             |
-+----------------------------------------------+          +----------------------------------------------+
-                       |                                                         |
-                       v                                                         v
-relayd — one process per node
-+----------------------------------------------+          +----------------------------------------------+
-| libmailbox                                   |          | libraft                                      |
-| state machine, routing, sessions             |          | deterministic core + runtime                 |
-| snapshots, HTTP/API listeners                |          | PreVote, ReadIndex, raft :9790               |
-+----------------------------------------------+          +----------------------------------------------+
-
-                                                                                 |
-                                                                                 v
-Storage and cluster
-+----------------------------------------------+          +----------------------------------------------+
-| per-host ostore                              |          | three voters                                 |
-| meta + log/%010d + snap                      |          | node-1, node-2, node-3                       |
-| file or HTTP object store                    |          | quorum 2 of 3                                |
-+----------------------------------------------+          +----------------------------------------------+
+  clients        +--------------------------+        +--------------------------+
+                 | Web browser              |        | Agent runtime            |
+                 | TOTP cookie via TLS      |        | relay-loop + harness     |
+                 +--------------------------+        +--------------------------+
+                              |                                   |
+                              | HTTPS :8790                       | mTLS :8791
+                              v                                   v
+  relayd         +--------------------------+        +--------------------------+
+  one process    | libmailbox               |        | libraft                  |
+  per node       | routing, sessions        |        | deterministic core       |
+                 | snapshots, HTTP/API      |        | PreVote, ReadIndex       |
+                 +--------------------------+        +--------------------------+
+                              |                                   |
+                              | blob write                        | append entries
+                              v                                   v
+  storage        +--------------------------+        +--------------------------+
+                 | per-host ostore          |        | three voters             |
+                 | meta + log + snap        |        | node-1..3, quorum 2/3    |
+                 +--------------------------+        +--------------------------+
 ```
 
 ## Naming
@@ -105,26 +102,24 @@ scale, keep it reversible, spend the savings on the user — are in
 `tests/dst_raft.c` runs the production consensus core in one thread with a seeded event heap:
 
 ```text
-Simulation driver
-+----------------------------------------------+          +----------------------------------------------+
-| Seeded event heap                            |          | Simulated clock                              |
-| ticks, messages, chaos                       |          | deterministic scheduling                     |
-+----------------------------------------------+          +----------------------------------------------+
-                       |                                                         |
-                       v                                                         v
-Faults and storage
-+----------------------------------------------+          +----------------------------------------------+
-| Fault injector                               |          | In-memory object store                       |
-| drop, duplicate, reorder, partition          |          | crash keeps persisted objects                |
-+----------------------------------------------+          +----------------------------------------------+
-
-                       |
-                       v
-raft core — production code, single thread
-+----------------------------------------------+          +----------------------------------------------+
-| Consensus state machine                      |          | Apply + snapshot                             |
-| PreVote, AppendEntries, commit               |          | FNV-1a digest of applied ops                 |
-+----------------------------------------------+          +----------------------------------------------+
+  driver         +--------------------------+
+                 | seeded event heap        |
+                 | deterministic clock      |
+                 +--------------------------+
+                              | ticks, messages, chaos
+                              v
+  faults         +--------------------------+
+                 | fault injector           |
+                 | drop, duplicate, reorder |
+                 +--------------------------+
+                              | deliver
+                              v
+  core           +--------------------------+
+                 | raft core, single thread |
+                 | PreVote, AppendEntries   |
+                 | state in memory, crashes |
+                 | leave persisted objects  |
+                 +--------------------------+
 ```
 
 Coverage: 3 and 5 node clusters, random crashes (including long outages that force `InstallSnapshot` catch-up), partitions, loss/duplication/reordering, client writes, snapshot compaction and restore, and final convergence to identical key/value state.

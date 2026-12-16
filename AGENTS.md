@@ -19,7 +19,11 @@ make docs-format   # canonically format tables and declared boxes
 
 - Do not hand-align tables. Let `md-lint format --write` produce canonical layout.
 - ASCII diagrams live in fenced `text` blocks and are governed by md-lint (box alignment, connector columns, trailing spaces). Run `md-lint check` after editing them.
-- Diagram policy: every entity is wrapped in a box (`+---+` borders), and boxes are siblings — never put a box inside another box. Express layers by vertical order: a plain caption line names the tier, the tier's boxes sit side by side, then aligned connectors lead to the next tier. Do not use bracket chains such as `[A] --> [B] --> [C]`.
+- Diagram policy: every entity is wrapped in a box (`+---+` borders), and boxes are siblings — never put a box inside another box.
+  Express a layer with a label in the left gutter (aligned with that layer's boxes), not with a container:
+  `clients`, `relayd`, `storage`. Every connector between layers carries a label saying what flows over it
+  (protocol, port, or operation); an unlabeled connector is noise. Do not use bracket chains such as
+  `[A] --> [B] --> [C]`, and do not add a caption row above a tier that repeats what the gutter already says.
 - Privacy: documentation, comments, tests, and committed configuration must not contain personal information: real domains, public or private host IP addresses, personal hostnames, account names, email addresses, or operator-specific home paths. Use placeholders such as `mailbox.example.com`, `node-1`, `node-2`, `node-3`, RFC 5737 documentation IPs (`192.0.2.0/24`), and relative paths. Deployment values stay in untracked local configuration (`/root/.relay-deploy.conf` or `.tmp/`).
 
 ## Build and verification gates
