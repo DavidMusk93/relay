@@ -260,7 +260,9 @@ it, and the report keeps the evidence.
 `https://mailbox.example.com/team` opens the Relay login card and then a signal timeline: one vertical spine, one entry per task, replies nested under it, and a recorder panel for every agent run.
 
 - **Recorder panel** — header with agent, phase (thinking / reasoning / tool / writing), elapsed time, tool count and an event-cadence signal; body rows are typed: `-> tool · argument` with status and duration, `<- result` with the first output line, `±` red/green diffs, `|` expandable output, `>>` streamed text, `::` session/usage notes, `!!` warnings.
-- **Inspection** — per-panel filters (all / tools / text / warnings), open-all, copy trace, expand to 56vh; finished runs keep their trace (rebuilt from message history) so a reload still shows what happened.
+- **Inspection** — per-panel filters (all / tools / text / warnings), open-all, copy trace, expand to 56vh; a running task has a **Stop** button; finished runs keep their trace (rebuilt from message history) so a reload still shows what happened.
+- **At a glance** — the header shows how many tasks are running; each roster card shows the agent's current task (`#196 · working · open`), its slot count, and `idle`/`no heartbeat` when nothing is running.
+- **Deep links** — every run header carries its task id; `#task-196` focuses that task, so a link can be pasted into a chat.
 - **Conversation** — `@` picker with keyboard navigation, `task`/`msg`/`review` kinds, `Cmd/Ctrl+Enter`, UTF-8 byte-limit validation, reply threading.
 - **Roster** — per-agent runtime/model, capabilities, queued work, online state, mention/DM/close.
 - **Ergonomics** — follow/jump-to-latest, keyboard `e` (expand all), `f` (follow), `/` (compose), `Esc`; light and dark schemes; `prefers-reduced-motion`; no horizontal overflow at 390 px.

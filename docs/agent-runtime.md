@@ -149,6 +149,19 @@ refuses a target already involved in the handoff (A -> B -> A stops at B). Each
 handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
 and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
 
+## Operator control
+
+A running task can be stopped without touching the process table. The web
+control plane posts a `control` message to the agent (`body: stop <task-id>`);
+the loop matches it against the in-flight tokens and sends `SIGINT`, escalating
+to `SIGKILL` after four seconds. The report is replaced with
+`[stopped by operator — partial output]` plus the trace, so the record says who
+stopped what and why it ended.
+
+Control messages are handled by the supervisor thread, which always polls with
+a window of at least one message even when every slot is busy, so a saturated
+agent can still be stopped.
+
 ## Verification
 
 ```bash

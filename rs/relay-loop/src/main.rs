@@ -341,6 +341,7 @@ struct RunResult {
     output: String,
     succeeded: bool,
     timed_out: bool,
+    cancelled: bool,
     spawn_error: Option<String>,
     stderr_tail: String,
     trace_tail: String,
@@ -367,6 +368,11 @@ fn format_turn_reply(name: &str, result: &RunResult) -> String {
         if trace.is_empty() { head }
         else { format!("{}\n\n--- execution trace (last lines) ---\n{}", head, trace) }
     };
+    if result.cancelled {
+        let head = if result.output.trim().is_empty() { "(stopped by operator)".to_string() }
+                   else { format!("[stopped by operator — partial output]\n{}", truncate_reply(result.output.trim(), 12000)) };
+        return truncate_reply(&with_trace(head), 16000);
+    }
     if !result.output.trim().is_empty() {
         let body = truncate_reply(result.output.trim(), 12000);
         if result.timed_out {
@@ -586,7 +592,10 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
     }
 }
 
-fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32, log: &mut Logger) -> RunResult {
+extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+
+fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32,
+           cancel: Arc<AtomicBool>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
     let resume_sid = if supports_resume(f) { read_session_id(cfg, slot) } else { None };
     let mut cmd = build_command(cfg, slot, resume_sid.as_deref(), prompt);
@@ -608,6 +617,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
                 output: String::new(),
                 succeeded: false,
                 timed_out: false,
+                cancelled: false,
                 spawn_error: Some(e.to_string()),
                 stderr_tail: String::new(),
                 trace_tail: String::new(),
@@ -664,10 +674,30 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     let mut stall_noted: Option<Instant> = None;
     let mut first_posted = false;
     let mut timed_out = false;
+    let mut cancelled = false;
+    let mut interrupt_sent: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    if interrupt_sent.is_none() {
+                        interrupt_sent = Some(Instant::now());
+                        if let Ok(mut st) = state.lock() {
+                            runner::push_trace(&mut st, "stop requested — sending SIGINT");
+                            st.status = format!("{} · stopping", st.turn_label());
+                        }
+                        if let Some(pid) = child.id().try_into().ok().map(|p: i32| p) {
+                            unsafe { kill(pid, 2) }; // SIGINT
+                        }
+                    } else if interrupt_sent.map(|t| t.elapsed() > Duration::from_secs(4)).unwrap_or(false) {
+                        cancelled = true;
+                        if let Ok(mut st) = state.lock() {
+                            runner::push_trace(&mut st, "runner ignored SIGINT — killing");
+                        }
+                        let _ = child.kill(); let _ = child.wait(); break None;
+                    }
+                }
                 let last_event = state.lock().map(|g| g.silence).unwrap_or(start);
                 match turn_state(start, last_event, silence_limit, hard_cap) {
                     TurnState::CapExceeded => {
@@ -738,10 +768,14 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
-    RunResult { output, succeeded, timed_out, spawn_error: None, stderr_tail, trace_tail }
+    let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out);
+    if cancelled {
+        log.log(&format!("task #{} stopped by operator", msg_id));
+    }
+    RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, stderr_tail, trace_tail }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Task {
     id: i64,
     from: String,
@@ -750,6 +784,7 @@ struct Task {
     reply_to: i64,
     depth: i32,
     chain: Vec<String>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A structured handoff an agent can ask the loop to deliver:
@@ -879,7 +914,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
             if cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
         post_progress(c, &cfg.name, &cfg.reply_to, &note, t.id);
     }
-    let result = run_cli(cfg, c, t.id, &prompt, slot, log);
+    let result = run_cli(cfg, c, t.id, &prompt, slot, Arc::clone(&t.cancel), log);
     if let Some(err) = result.spawn_error.as_ref() {
         log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", t.id, err));
         thread::sleep(Duration::from_secs(5));
@@ -945,6 +980,7 @@ fn worker_loop(
     last_activity: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
+    cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -961,6 +997,7 @@ fn worker_loop(
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
         *last_activity.lock().unwrap() = Instant::now();
         in_flight.lock().unwrap().remove(&task.id);
+        cancels.lock().unwrap().remove(&task.id);
         active.fetch_sub(1, Ordering::SeqCst);
         if stop.load(Ordering::SeqCst) { break; }
     }
@@ -1003,13 +1040,16 @@ fn main() {
     // The mailbox hands out unacked messages, so a task stays visible to later
     // polls while a worker runs it. Track what is already in flight.
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<i64>::new()));
+    let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
     let mut workers = Vec::new();
     for slot in 0..cfg.concurrency {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
         let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
         let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
         let inflight_w = Arc::clone(&in_flight);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w)));
+        let cancels_w = Arc::clone(&cancels);
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w)));
     }
 
     let mut first_started: Option<Instant> = None;
@@ -1031,18 +1071,15 @@ fn main() {
         let inflight_n = in_flight.lock().unwrap().len();
         // Ask for in-flight + free messages: unacked messages stay at the queue
         // head, so a smaller window would starve the tasks behind them.
-        let want = (free + inflight_n).clamp(1, 100) as c_int;
+        // +1 so a control message queued behind in-flight tasks is still visible.
+        let want = (free + inflight_n + 1).clamp(1, 100) as c_int;
         let mut msgs: *mut MbpMsg = std::ptr::null_mut();
         let mut n: c_int = 0;
         // With every slot busy, poll with max=0: it refreshes presence without
         // claiming a task, so a saturated agent never reads as offline.
-        let rc = if free == 0 {
-            let r = unsafe { mbp_poll(c, cname.as_ptr(), 0, 0, &mut msgs, &mut n) };
-            thread::sleep(Duration::from_millis(250));
-            r
-        } else {
-            unsafe { mbp_poll(c, cname.as_ptr(), cfg.wait_ms as c_int, want, &mut msgs, &mut n) }
-        };
+        // Always poll with a window >= 1: control messages must reach a fully
+        // saturated agent, and in-flight tasks are skipped below.
+        let rc = unsafe { mbp_poll(c, cname.as_ptr(), if free == 0 { 0 } else { cfg.wait_ms as c_int }, want, &mut msgs, &mut n) };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
         if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
         if n <= 0 || msgs.is_null() { continue; }
@@ -1062,6 +1099,26 @@ fn main() {
                 stop.store(true, Ordering::SeqCst);
                 break;
             }
+            if kind == "control" {
+                // "stop <task-id>" interrupts the runner for that task.
+                let target = body.split_whitespace()
+                    .find_map(|w| w.trim_start_matches('#').parse::<i64>().ok());
+                match target {
+                    Some(tid) => {
+                        let hit = cancels.lock().unwrap().get(&tid).cloned();
+                        match hit {
+                            Some(tok) => {
+                                tok.store(true, Ordering::SeqCst);
+                                log.log(&format!("control #{}: stop requested for task #{}", id, tid));
+                            }
+                            None => log.log(&format!("control #{}: task #{} is not running", id, tid)),
+                        }
+                    }
+                    None => log.log(&format!("control #{}: unrecognized body {:?}", id, body)),
+                }
+                retry_ack(c, &cfg.name, id, &mut log);
+                continue;
+            }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
                 log.log(&format!("skip message #{} (kind {})", id, kind));
                 retry_ack(c, &cfg.name, id, &mut log);
@@ -1072,14 +1129,22 @@ fn main() {
                 retry_ack(c, &cfg.name, id, &mut log);
                 continue;
             }
-            let mut seen = in_flight.lock().unwrap();
-            if !seen.insert(id) {
-                log.log(&format!("skip message #{} (already in flight)", id));
+            if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {
+                // Every slot is busy: leave new tasks queued instead of overshooting.
+                log.log(&format!("skip message #{} (no free slot)", id));
                 continue;
             }
-            drop(seen);
+            {
+                let mut seen = in_flight.lock().unwrap();
+                if !seen.insert(id) {
+                    log.log(&format!("skip message #{} (already in flight)", id));
+                    continue;
+                }
+            }
             active.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain }) {
+            let token = Arc::new(AtomicBool::new(false));
+            cancels.lock().unwrap().insert(id, Arc::clone(&token));
+            if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain, cancel: token }) {
                 log.log(&format!("worker channel closed: {}", e));
                 active.fetch_sub(1, Ordering::SeqCst);
                 in_flight.lock().unwrap().remove(&id);
@@ -1162,7 +1227,7 @@ mod tests {
     #[test]
     fn format_turn_reply_surfaces_timeout_and_stderr() {
         let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
-            output: output.into(), succeeded: false, timed_out, spawn_error: None,
+            output: output.into(), succeeded: false, timed_out, cancelled: false, spawn_error: None,
             stderr_tail: err.into(), trace_tail: trace.into(),
         };
         let r_to = base("", true, "", "+1s turn 1 started\n+3s -> bash: ls");
@@ -1175,7 +1240,7 @@ mod tests {
         assert!(body.contains("execution trace"));
         let r_err = base("", false, "auth failed", "");
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
-        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
+        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
     }
 

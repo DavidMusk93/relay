@@ -211,11 +211,47 @@ api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"start the 
 sleep 14
 for pid in $D1 $D2; do kill "$pid" 2>/dev/null || true; done
 
+echo "== stop: operator interrupts a running task"
+cat > "$T/stoppable.harness" <<EOF
+name = probe
+harness = fake slow
+runner = pi
+runner_format = pi-json
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+session_dir = $T/sess
+max_turns = 1
+idle_exit = 30
+wait_kickoff = 40
+wait_ms = 500
+turn_timeout = 30
+turn_cap = 120
+progress_secs = 2
+EOF
+STOP_START=$(date +%s)
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/stoppable.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --log-file "$T/stop.log" >"$T/stop.out" 2>&1 &
+STOP_PID=$!
+PIDS+=($STOP_PID)
+sleep 1.0
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"long task to interrupt"}' https://127.0.0.1:18911/team/v1/messages >"$T/task.json"
+TASK_ID=$(python3 -c "import json,sys; print(json.load(open('$T/task.json')).get('id'))")
+sleep 2
+api -X POST -d "{\"from\":\"alice\",\"to\":[\"@probe\"],\"kind\":\"control\",\"body\":\"stop $TASK_ID\"}" \
+  https://127.0.0.1:18911/team/v1/messages >/dev/null
+wait "$STOP_PID" 2>/dev/null || true
+STOP_SECS=$(( $(date +%s) - STOP_START ))
+echo "stop latency: ${STOP_SECS}s"
+
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
-python3 - "$T" "$PAR_SECS" <<'PY'
+python3 - "$T" "$PAR_SECS" "$STOP_SECS" <<'PY'
 import json, sys, pathlib
 T = pathlib.Path(sys.argv[1])
 PAR_SECS = int(sys.argv[2])
+STOP_SECS = int(sys.argv[3])
 msgs = json.load(open(T / "log.json"))["messages"]
 prog = [m["body"] for m in msgs if m["kind"] == "progress"]
 reps = [m["body"] for m in msgs if m["kind"] == "report"]
@@ -252,6 +288,7 @@ checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
 checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in reps)
 dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]
 checks["dispatch carries depth+chain"] = bool(dispatched) and dispatched[-1].get("depth", 0) == 1 and "probe" in (dispatched[-1].get("chain") or [])
+checks["operator stop"] = any("stopped by operator" in r for r in reps) and STOP_SECS <= 15
 
 for k, v in checks.items():
     print(("PASS " if v else "FAIL ") + k)

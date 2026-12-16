@@ -306,6 +306,8 @@
     background: rgba(255, 255, 255, .07); color: var(--rec-ink); font-size: 10.5px; padding: 3px 8px; flex: 0 0 auto;
   }
   .run-head button:hover { background: rgba(255, 255, 255, .14); }
+  .run-head .run-open { background: transparent; color: var(--rec-dim); font-family: var(--mono); font-size: 10px; padding: 2px 6px; }
+  .run-head .run-open:hover { color: var(--rec-ink); background: rgba(255, 255, 255, .1); }
   .run-tools { display: flex; align-items: center; gap: 4px; padding: 5px 9px; box-shadow: inset 0 -.5px 0 var(--rec-line); }
   .run-tools .f {
     background: transparent; color: var(--rec-dim); font-size: 10.5px; padding: 2px 7px; font-weight: 600;
@@ -402,7 +404,7 @@
   .hint { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--faint); text-transform: uppercase; }
 
   .jump {
-    position: absolute; right: 26px; bottom: 96px; z-index: 20;
+    position: absolute; right: 26px; bottom: 108px; z-index: 5;
     background: var(--ink); color: var(--bg); font-size: 11.5px; padding: 5px 11px;
     border-radius: 999px; box-shadow: var(--shadow-2); opacity: 0; pointer-events: none;
     transition: opacity .2s var(--ease), transform .2s var(--ease); transform: translateY(6px);
@@ -411,6 +413,18 @@
 
   /* inspector */
   .insp { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px; padding: 16px 16px 22px 4px; }
+  .agent-status { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+  .agent-status.busy { color: var(--signal); }
+  .agent-status button { background: transparent; color: var(--accent); padding: 0; font-size: 10.5px; font-weight: 600; }
+  .agent-status button:hover { text-decoration: underline; }
+  .stop-btn { background: var(--danger-soft); color: var(--danger); font-size: 10.5px; padding: 3px 8px; }
+  .stop-btn:hover { background: var(--danger); color: #fff; }
+  .entry.flash .entry-main { box-shadow: inset 3px 0 0 var(--signal); background: var(--signal-soft); border-radius: 0 10px 10px 0; }
+  .offline-bar {
+    display: none; align-items: center; gap: 8px; padding: 5px 10px; margin: 0 22px;
+    border-radius: 8px; background: var(--warn-soft); color: var(--warn); font-size: 12px;
+  }
+  .offline-bar.show { display: flex; }
   .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px; background: var(--surface-2); border-radius: 999px; }
   .tabs button { background: transparent; color: var(--muted); padding: 6px; font-size: 12px; font-weight: 600; border-radius: 999px; }
   .tabs button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
@@ -524,6 +538,7 @@
         <span class="word">Relay<i>signal</i></span>
       </div>
       <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
+      <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
@@ -531,6 +546,8 @@
     </div>
     <div class="rooms"><div class="room-strip" id="roomStrip" role="tablist"></div></div>
   </header>
+
+  <div class="offline-bar" id="offlineBar"><span class="dot busy"></span><span id="offlineTxt">Reconnecting…</span></div>
 
   <div class="body-shell">
     <main class="chat-col">
@@ -734,6 +751,10 @@
   let serverMetrics = null;
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
   const traces = new Map();   // "rootId:agent" -> { lines, status, secs, ... }
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('relay.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
+  };
 
   async function api(path, opts = {}) {
     const t0 = performance.now();
@@ -756,10 +777,23 @@
     $('loginMsg').textContent = msg || '';
     const f = document.querySelector('.otp-row input'); if (f) f.focus();
   }
+  let pollDelay = 1500;
   function showApp() {
     authenticated = true; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
     $('login').classList.remove('show'); $('app').classList.remove('hide');
-    if (!timer) timer = setInterval(load, 1500);
+    if (!timer) { pollDelay = 1500; scheduleNext(); }
+  }
+  function scheduleNext() {
+    timer = setTimeout(async () => {
+      timer = null;
+      if (!authenticated) return;
+      await load();
+      const failing = metrics.pollsErr > 0 && metrics.pollsOk === 0;
+      $('offlineBar').classList.toggle('show', failing);
+      if (failing) $('offlineTxt').textContent = `Reconnecting… (${metrics.pollsErr} failed polls)`;
+      pollDelay = failing ? Math.min(pollDelay * 2, 10000) : 1500;
+      if (authenticated) scheduleNext();
+    }, pollDelay);
   }
 
   /* ---------- login ---------- */
@@ -832,7 +866,7 @@
     $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
   }
   function selectRoom(room) {
-    activeRoom = room; lastStructKey = '';
+    activeRoom = room; lastStructKey = ''; store.set('room', room);
     setMobileTab('chat'); updateHint(); renderRooms(); renderTimeline(true);
   }
   function renderRooms() {
@@ -1073,6 +1107,48 @@
   }
 
   /* ---------- rendering ---------- */
+  async function stopTask(agent, taskId) {
+    if (!confirm(`Stop task #${taskId} on @${agent}?`)) return;
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead', to: ['@' + agent], kind: 'control', body: `stop ${taskId}`, reply_to: taskId }) });
+      toast(`Stop requested for #${taskId}`);
+    } catch (e) { toast(e.message); }
+  }
+
+  function focusTask(id, flash = true) {
+    const el = document.querySelector(`.entry[data-task="${CSS.escape(String(id))}"]`);
+    if (!el) return;
+    follow = false; updateJump();
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (flash) {
+      el.classList.add('flash');
+      setTimeout(() => el.classList.remove('flash'), 1800);
+    }
+  }
+
+  function hashTask() {
+    const m = location.hash.match(/^#task-(\d+)$/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  /* Which agents are working on what, derived from the message log: a progress
+     without a report means the task is still running. */
+  let runningByAgent = new Map();
+  function computeRunning(list) {
+    const map = new Map();
+    list.forEach(th => th.progress.forEach((pm, agent) => {
+      const tr = traces.get(th.root.id + ':' + agent);
+      const arr = map.get(agent) || [];
+      arr.push({ taskId: th.root.id, status: tr ? tr.status : '' });
+      map.set(agent, arr);
+    }));
+    runningByAgent = map;
+    const total = [...map.values()].reduce((n, a) => n + a.length, 0);
+    $('runPill').style.display = total ? '' : 'none';
+    $('runPillTxt').textContent = `${total} running`;
+  }
+
   function eventsHtml(key, events) {
     return events.map((e, i) => {
       if (e.kind === 'tool') {
@@ -1121,12 +1197,14 @@
         <span class="tick"></span>
         <span class="agent">${esc(agent)}</span>
         <span class="phase">${esc(phase)}</span>
+        <button type="button" class="run-open" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
         <span class="signal" aria-hidden="true">${signalBars(stamps)}</span>
         <div class="spacer"></div>
         <span class="chips">
           ${secs ? `<span class="chip">${secs}s</span>` : ''}
           <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
         </span>
+        ${live ? `<button type="button" class="stop-btn run-stop">Stop</button>` : ''}
         <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
         <button type="button" class="run-copy">Copy</button>
       </header>
@@ -1144,7 +1222,7 @@
     rebuildTraces();
     const structKey = activeRoom + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
     const sc = $('feedScroll');
-    if (!force && structKey === lastStructKey) { patchRuns(list); return; }
+    if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(list); renderAgents(); return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
     lastStructKey = structKey;
 
@@ -1187,7 +1265,7 @@
           <div class="foot"><button type="button" class="act" data-reply="${esc(c.id)}">Reply</button><button type="button" class="act" data-copy="${esc(c.id)}">Copy</button></div>
         </div>`;
       }).join('')}</div>` : '';
-      return `<article class="entry ${th.progress.size ? 'live' : ''}" style="--node:${hue(r.from)}">
+      return `<article class="entry ${th.progress.size ? 'live' : ''}" data-task="${esc(r.id)}" style="--node:${hue(r.from)}">
         <div class="entry-main">
           <div class="entry-head">
             <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
@@ -1210,8 +1288,10 @@
     }).join('');
 
     bindTimeline();
+    computeRunning(list); renderAgents();
     if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
     updateJump();
+    if (firstLoad && hashTask()) setTimeout(() => focusTask(hashTask()), 60);
   }
 
   function bindTimeline() {
@@ -1241,13 +1321,26 @@
         sec.classList.toggle('open', runOpen.has(key));
         toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
       };
+      const open = sec.querySelector('.run-open');
+      if (open) open.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const id = Number(sec.getAttribute('data-run').split(':')[0]);
+        location.hash = `task-${id}`;
+        focusTask(id);
+      };
+      const stopBtn = sec.querySelector('.run-stop');
+      if (stopBtn) stopBtn.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const [id, agent] = sec.getAttribute('data-run').split(':');
+        stopTask(agent, Number(id));
+      };
       const copy = sec.querySelector('.run-copy');
       if (copy) copy.onclick = async (e) => {
         e.preventDefault(); e.stopPropagation();
         const tr = traces.get(key);
         try { await navigator.clipboard.writeText((tr ? tr.lines : []).join('\n')); toast('Trace copied'); } catch (err) {}
       };
-      sec.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => { filter = b.getAttribute('data-filter'); lastStructKey = ''; renderTimeline(false); });
+      sec.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => { filter = b.getAttribute('data-filter'); store.set('filter', filter); lastStructKey = ''; renderTimeline(false); });
       sec.querySelectorAll('[data-expand]').forEach(b => b.onclick = () => {
         const tr = traces.get(key);
         if (!tr) return;
@@ -1322,6 +1415,7 @@
   $('feedScroll').addEventListener('scroll', () => {
     const sc = $('feedScroll');
     follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60;
+    store.set('follow', follow);
     updateJump();
   }, { passive: true });
   $('jumpBtn').onclick = () => {
@@ -1340,6 +1434,13 @@
           <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
         </div>
         <div class="muted mono" style="font-size:11px">${esc(a.harness || 'agent')}</div>
+        ${(() => {
+          const jobs = runningByAgent.get(a.name) || [];
+          if (!jobs.length) return `<div class="agent-status">${a.online ? 'idle' : 'no heartbeat'}</div>`;
+          return jobs.slice(0, a.slots || 1).map(j =>
+            `<div class="agent-status busy">#${esc(j.taskId)} · ${esc(phaseOf(j.status))} ·
+               <button type="button" data-focus="${esc(j.taskId)}">open</button></div>`).join('');
+        })()}
         <div class="pills">
           ${(a.slots || 1) > 1 ? `<span class="pill">${esc(a.slots)} slots</span>` : ''}
           ${(a.caps || []).map(c => `<span class="pill cap">${esc(c)}</span>`).join('')}
@@ -1352,6 +1453,11 @@
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
       </div>`).join('') : '<div class="card muted" style="text-align:center">No agents connected.</div>';
+    $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () => {
+      const id = Number(b.getAttribute('data-focus'));
+      location.hash = `task-${id}`;
+      focusTask(id);
+    });
     $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
     $('panelAgents').querySelectorAll('[data-dm]').forEach(b => b.onclick = () => selectRoom(b.getAttribute('data-dm')));
     $('panelAgents').querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
@@ -1481,11 +1587,14 @@
   async function load() {
     if (!authenticated || busy || document.hidden) return;
     busy = true;
-    try { const s = await api('/state'); metrics.pollsOk++; renderState(s); }
+    try { const s = await api('/state'); metrics.pollsOk++; metrics.pollsErr = 0; renderState(s); }
     catch (e) { metrics.pollsErr++; }
     finally { busy = false; }
   }
 
+  activeRoom = store.get('room', '#chatroom');
+  filter = store.get('filter', 'all');
+  follow = store.get('follow', true);
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(st => { if (st.authenticated) { showApp(); load(); } else showLogin(st.otp_configured ? '' : 'OTP not configured.'); })
