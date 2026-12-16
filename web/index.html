@@ -4,545 +4,477 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0f11" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Relay</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4500'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
+<title>Relay — signal</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #f5f5f7;
-    --bg-elev: #ffffff;
-    --surface: #ffffff;
-    --surface-2: #f2f2f5;
-    --surface-3: #e9e9ee;
-    --hover: #ececf1;
-    --ink: #1c1c1e;
-    --ink-2: #3a3a3c;
-    --muted: #6e6e73;
-    --faint: #9a9aa1;
-    --line: rgba(0, 0, 0, .075);
-    --line-2: rgba(0, 0, 0, .13);
-    --hairline: rgba(255, 255, 255, .72);
-    --brand: #ff4500;
-    --brand-ink: #ffffff;
-    --brand-soft: rgba(255, 69, 0, .10);
-    --accent: #0071e3;
-    --accent-soft: rgba(0, 113, 227, .10);
-    --ok: #1f8f4e;
-    --ok-soft: rgba(31, 143, 78, .12);
-    --warn: #a86400;
-    --warn-soft: rgba(200, 122, 0, .13);
-    --danger: #c9241c;
-    --danger-soft: rgba(201, 36, 28, .10);
-    --code-bg: rgba(0, 0, 0, .045);
-    --term-bg: #12141a;
-    --term-ink: #d7dbe4;
-    --term-dim: #7d8595;
-    --term-cmd: #8cc4ff;
-    --term-ok: #6fd08c;
-    --term-err: #ff8a80;
-    --shadow-s: 0 1px 2px rgba(0, 0, 0, .05), 0 0 0 .5px rgba(0, 0, 0, .04);
-    --shadow-m: 0 8px 28px rgba(0, 0, 0, .10), 0 0 0 .5px rgba(0, 0, 0, .06);
-    --shadow-l: 0 24px 64px rgba(0, 0, 0, .18), 0 0 0 .5px rgba(0, 0, 0, .08);
-    --glass: rgba(255, 255, 255, .72);
-    --glass-strong: rgba(255, 255, 255, .86);
-    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
+    --bg: #f6f5f2;
+    --surface: #fffdfa;
+    --surface-2: #f0eee9;
+    --surface-3: #e7e4dd;
+    --ink: #16171a;
+    --ink-2: #3d3f44;
+    --muted: #6d7077;
+    --faint: #9a9da4;
+    --line: rgba(22, 23, 26, .09);
+    --line-2: rgba(22, 23, 26, .16);
+    --signal: #ff4a00;
+    --signal-soft: rgba(255, 74, 0, .10);
+    --accent: #0b5fff;
+    --accent-soft: rgba(11, 95, 255, .10);
+    --ok: #0f9d6e;
+    --ok-soft: rgba(15, 157, 110, .11);
+    --warn: #a86a00;
+    --warn-soft: rgba(168, 106, 0, .12);
+    --danger: #c42b1c;
+    --danger-soft: rgba(196, 43, 28, .10);
+    --code-bg: rgba(22, 23, 26, .05);
+    --rail: rgba(22, 23, 26, .16);
+    --rec: #17181c;
+    --rec-ink: #e7e6e2;
+    --rec-dim: #8d9199;
+    --rec-line: rgba(255, 255, 255, .09);
+    --rec-ok: #5fd39a;
+    --rec-err: #ff8d7a;
+    --rec-cmd: #8cc4ff;
+    --rec-diff-add: rgba(95, 211, 154, .14);
+    --rec-diff-del: rgba(255, 141, 122, .14);
+    --glass: rgba(250, 249, 246, .78);
+    --shadow-1: 0 1px 2px rgba(22, 23, 26, .06), 0 0 0 .5px rgba(22, 23, 26, .05);
+    --shadow-2: 0 10px 30px rgba(22, 23, 26, .10), 0 0 0 .5px rgba(22, 23, 26, .06);
+    --shadow-3: 0 28px 70px rgba(22, 23, 26, .18), 0 0 0 .5px rgba(22, 23, 26, .08);
     --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto, "Noto Sans", sans-serif;
-    --r-xs: 8px; --r-sm: 11px; --r-md: 14px; --r-lg: 18px; --r-xl: 24px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
     --ease: cubic-bezier(.32, .72, 0, 1);
     --safe-b: env(safe-area-inset-bottom, 0px);
     --safe-t: env(safe-area-inset-top, 0px);
-    --feed-max: 960px;
-    --side-w: 340px;
+    --feed: 920px;
+    --insp: 332px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0b0d10;
-      --bg-elev: #101318;
-      --surface: #15181e;
-      --surface-2: #1b1f26;
-      --surface-3: #232830;
-      --hover: #232830;
-      --ink: #f2f4f8;
-      --ink-2: #c9cfda;
-      --muted: #939baa;
-      --faint: #6b7280;
-      --line: rgba(255, 255, 255, .07);
-      --line-2: rgba(255, 255, 255, .14);
-      --hairline: rgba(255, 255, 255, .06);
-      --brand: #ff5c24;
-      --brand-soft: rgba(255, 92, 36, .16);
-      --accent: #4c9aff;
-      --accent-soft: rgba(76, 154, 255, .16);
-      --ok: #4ad07f;
-      --ok-soft: rgba(74, 208, 127, .14);
-      --warn: #f2b34b;
-      --warn-soft: rgba(242, 179, 75, .14);
-      --danger: #ff6b60;
-      --danger-soft: rgba(255, 107, 96, .14);
+      --bg: #0d0f11;
+      --surface: #15181c;
+      --surface-2: #1b1f24;
+      --surface-3: #23282e;
+      --ink: #ecebe6;
+      --ink-2: #c3c6cc;
+      --muted: #8b9099;
+      --faint: #62676f;
+      --line: rgba(255, 255, 255, .075);
+      --line-2: rgba(255, 255, 255, .15);
+      --signal: #ff5c1a;
+      --signal-soft: rgba(255, 92, 26, .16);
+      --accent: #79aaff;
+      --accent-soft: rgba(121, 170, 255, .16);
+      --ok: #4fd39a;
+      --ok-soft: rgba(79, 211, 154, .13);
+      --warn: #f0b44c;
+      --warn-soft: rgba(240, 180, 76, .13);
+      --danger: #ff7a6b;
+      --danger-soft: rgba(255, 122, 107, .13);
       --code-bg: rgba(255, 255, 255, .06);
-      --term-bg: #0d1117;
-      --shadow-s: 0 1px 2px rgba(0, 0, 0, .5), 0 0 0 .5px rgba(255, 255, 255, .05);
-      --shadow-m: 0 10px 34px rgba(0, 0, 0, .55), 0 0 0 .5px rgba(255, 255, 255, .06);
-      --shadow-l: 0 28px 70px rgba(0, 0, 0, .7), 0 0 0 .5px rgba(255, 255, 255, .08);
-      --glass: rgba(18, 21, 26, .72);
-      --glass-strong: rgba(18, 21, 26, .9);
+      --rail: rgba(255, 255, 255, .17);
+      --rec: #0f1216;
+      --glass: rgba(16, 19, 23, .78);
+      --shadow-1: 0 1px 2px rgba(0, 0, 0, .5), 0 0 0 .5px rgba(255, 255, 255, .05);
+      --shadow-2: 0 12px 34px rgba(0, 0, 0, .55), 0 0 0 .5px rgba(255, 255, 255, .06);
+      --shadow-3: 0 30px 80px rgba(0, 0, 0, .7), 0 0 0 .5px rgba(255, 255, 255, .08);
     }
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; height: 100%; height: 100dvh; background: var(--bg); color: var(--ink);
-    font: 15px/1.5 var(--sans);
-    font-feature-settings: "kern" 1, "liga" 1, "cv11" 1, "tnum" 1;
+    font: 15px/1.52 var(--sans);
+    font-feature-settings: "kern" 1, "liga" 1, "tnum" 1, "cv11" 1;
     -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
     overscroll-behavior-y: none;
   }
   button, input, textarea, select { font: inherit; color: var(--ink); touch-action: manipulation; }
   button {
-    border: 0; border-radius: 999px; padding: 7px 15px; cursor: pointer;
-    font-weight: 600; font-size: 13.5px; letter-spacing: -.005em;
-    background: var(--brand); color: var(--brand-ink);
+    border: 0; border-radius: 999px; padding: 7px 14px; cursor: pointer;
+    font-weight: 600; font-size: 13px; letter-spacing: -.005em;
+    background: var(--signal); color: #fff;
     transition: background .16s var(--ease), opacity .16s var(--ease), transform .1s var(--ease);
   }
   button:active:not(:disabled) { transform: scale(.97); }
   button:disabled { opacity: .34; cursor: default; }
   button.ghost { background: var(--surface-2); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line); }
-  button.ghost:hover:not(:disabled) { background: var(--hover); }
-  button.text { background: transparent; color: var(--muted); padding: 5px 10px; font-size: 13px; font-weight: 500; }
-  button.text:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+  button.ghost:hover:not(:disabled) { background: var(--surface-3); }
+  button.quiet { background: transparent; color: var(--muted); padding: 5px 9px; font-size: 12.5px; }
+  button.quiet:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
   button.danger { background: var(--danger-soft); color: var(--danger); }
-  button.sm { padding: 5px 11px; font-size: 12.5px; }
+  button.sm { padding: 5px 10px; font-size: 12px; }
   input, textarea, select {
-    background: var(--surface-2); border: 0; border-radius: var(--r-sm);
-    padding: 9px 12px; outline: none; box-shadow: inset 0 0 0 1px var(--line-2);
-    transition: box-shadow .16s var(--ease);
+    background: var(--surface-2); border: 0; border-radius: 10px; padding: 9px 11px; outline: none;
+    box-shadow: inset 0 0 0 1px var(--line-2); transition: box-shadow .16s var(--ease);
   }
   input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
     box-shadow: 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent); outline: none;
   }
-  ::selection { background: rgba(255, 69, 0, .18); }
+  ::selection { background: var(--signal-soft); }
   .mono { font-family: var(--mono); font-variant-ligatures: none; }
   .muted { color: var(--muted); }
   .spacer { flex: 1; }
-  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .label { font-family: var(--mono); font-size: 10px; letter-spacing: .09em; text-transform: uppercase; color: var(--faint); }
 
   .toast {
-    position: fixed; left: 50%; top: calc(14px + var(--safe-t));
-    transform: translate(-50%, -18px) scale(.96); transform-origin: top center;
-    background: var(--glass-strong); color: var(--ink); padding: 9px 16px; border-radius: 999px;
-    font-size: 13px; font-weight: 600; opacity: 0; pointer-events: none; z-index: 120;
-    box-shadow: var(--shadow-m); backdrop-filter: blur(24px) saturate(180%);
+    position: fixed; left: 50%; top: calc(14px + var(--safe-t)); z-index: 120;
+    transform: translate(-50%, -16px) scale(.97); transform-origin: top center;
+    background: var(--glass); color: var(--ink); padding: 8px 15px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
+    box-shadow: var(--shadow-2); backdrop-filter: blur(24px) saturate(180%);
     -webkit-backdrop-filter: blur(24px) saturate(180%);
-    transition: opacity .2s var(--ease), transform .28s var(--ease);
+    transition: opacity .2s var(--ease), transform .26s var(--ease);
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0) scale(1); }
 
-  /* ---------- Login ---------- */
+  /* ---------------- login ---------------- */
   #login {
     display: none; min-height: 100dvh; align-items: center; justify-content: center;
     padding: calc(24px + var(--safe-t)) 20px calc(24px + var(--safe-b));
     background:
-      radial-gradient(900px 500px at 50% -10%, rgba(255, 69, 0, .10), transparent 70%),
+      radial-gradient(760px 420px at 50% -12%, var(--signal-soft), transparent 70%),
+      repeating-linear-gradient(90deg, transparent 0 63px, var(--line) 63px 64px),
       var(--bg);
   }
   #login.show { display: flex; }
   #app.hide { display: none; }
   .login-card {
-    width: 100%; max-width: 392px; background: var(--glass-strong);
+    width: 100%; max-width: 380px; background: var(--glass);
     backdrop-filter: blur(30px) saturate(180%); -webkit-backdrop-filter: blur(30px) saturate(180%);
-    box-shadow: var(--shadow-l); border-radius: var(--r-xl); padding: 40px 28px 28px;
-    text-align: center; box-shadow: var(--shadow-l), inset 0 .5px 0 var(--hairline);
+    border-radius: 24px; padding: 38px 26px 26px; text-align: center;
+    box-shadow: var(--shadow-3), inset 0 .5px 0 rgba(255, 255, 255, .5);
     animation: rise .5s var(--ease) both;
   }
-  @keyframes rise { from { opacity: 0; transform: translateY(14px) scale(.985); } }
-  .login-logo { width: 56px; height: 56px; margin: 0 auto 16px; display: block; border-radius: 15px; box-shadow: 0 8px 22px rgba(255, 69, 0, .28); }
-  .login-card h1 { margin: 0 0 6px; font-size: 27px; font-weight: 700; letter-spacing: -.035em; }
-  .login-card .sub { margin: 0 0 26px; color: var(--muted); font-size: 14px; }
-  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 20px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.985); } }
+  .login-logo { width: 52px; height: 52px; margin: 0 auto 14px; display: block; border-radius: 14px; box-shadow: 0 10px 26px rgba(255, 74, 0, .3); }
+  .login-card h1 { margin: 0 0 4px; font-size: 26px; font-weight: 700; letter-spacing: -.035em; }
+  .login-card .sub { margin: 0 0 24px; color: var(--muted); font-size: 13.5px; }
+  .otp-row { display: flex; gap: 8px; justify-content: center; margin-bottom: 18px; }
   .otp-row input {
-    width: 46px; height: 56px; text-align: center; font-size: 25px; font-weight: 600;
-    font-family: var(--mono); padding: 0; border-radius: var(--r-md);
-    background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-2);
+    width: 44px; height: 54px; text-align: center; font-size: 24px; font-weight: 600;
+    font-family: var(--mono); padding: 0; border-radius: 12px; background: var(--surface);
   }
-  .otp-row input:focus { box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 4px var(--accent-soft); }
-  .login-card button.primary { width: 100%; padding: 13px; font-size: 15.5px; border-radius: var(--r-md); }
-  .login-msg { min-height: 20px; margin-top: 12px; font-size: 13px; color: var(--danger); }
-  .login-foot { margin-top: 16px; font-size: 11px; color: var(--faint); font-family: var(--mono); letter-spacing: .01em; }
+  .login-card button.primary { width: 100%; padding: 12px; font-size: 15px; border-radius: 12px; }
+  .login-msg { min-height: 18px; margin-top: 10px; font-size: 12.5px; color: var(--danger); }
+  .login-foot { margin-top: 14px; font-family: var(--mono); font-size: 10.5px; letter-spacing: .06em; color: var(--faint); text-transform: uppercase; }
   .shake { animation: shake .32s var(--ease); }
   @keyframes shake { 0%,100%{transform:translateX(0)} 22%{transform:translateX(-7px)} 62%{transform:translateX(5px)} }
 
-  /* ---------- Shell ---------- */
+  /* ---------------- shell ---------------- */
   #app { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
   .topbar {
-    position: relative; z-index: 30; flex: 0 0 auto;
+    position: relative; z-index: 30; flex: 0 0 auto; padding-top: var(--safe-t);
     background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
     -webkit-backdrop-filter: blur(24px) saturate(180%);
-    padding-top: var(--safe-t);
+    box-shadow: inset 0 -.5px 0 var(--line-2);
   }
-  .topbar::after {
-    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: .5px;
-    background: var(--line-2);
-  }
-  .top-row {
-    height: 52px; padding: 0 14px;
-    display: flex; align-items: center; gap: 10px;
-  }
-  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 16.5px; letter-spacing: -.03em; }
-  .brand svg { width: 26px; height: 26px; border-radius: 7px; }
+  .top-row { height: 50px; padding: 0 16px; display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 16px; letter-spacing: -.03em; }
+  .brand svg { width: 24px; height: 24px; border-radius: 7px; }
+  .brand .word { display: inline-flex; align-items: baseline; gap: 6px; }
+  .brand .word i { font-style: normal; font-family: var(--mono); font-size: 9.5px; letter-spacing: .14em; color: var(--faint); text-transform: uppercase; }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600;
-    padding: 3px 10px; border-radius: 999px; background: var(--ok-soft); color: var(--ok);
-    font-family: var(--mono); letter-spacing: -.01em; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+    background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line);
+    font-family: var(--mono); font-size: 11px; color: var(--muted); letter-spacing: -.01em; white-space: nowrap;
   }
-  .status-pill.down { background: var(--danger-soft); color: var(--danger); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); display: inline-block; flex: 0 0 auto; }
+  .status-pill b { color: var(--ink); font-weight: 600; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); display: inline-block; flex: 0 0 auto; }
   .dot.on { background: var(--ok); }
-  .dot.busy { background: var(--brand); animation: pulse 1.4s var(--ease) infinite; }
-  .dot.closed { background: var(--danger); opacity: .7; }
-  @keyframes pulse { 0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.35; transform:scale(.82)} }
+  .dot.busy { background: var(--signal); animation: pulse 1.5s var(--ease) infinite; }
+  .dot.closed { background: var(--danger); opacity: .8; }
+  @keyframes pulse { 0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.4; transform:scale(.8)} }
 
-  .only-sm { display: none !important; }
-  @media (max-width: 860px) {
-    .hide-sm { display: none !important; }
-    .only-sm { display: inline-flex !important; }
-    .status-pill { max-width: 38vw; overflow: hidden; text-overflow: ellipsis; }
-    .top-row { gap: 8px; }
-  }
-
-  /* Room rail: channels + agents, one scrollable line */
-  .room-rail { position: relative; padding: 0 14px 10px; display: flex; align-items: center; gap: 8px; }
-  .room-strip {
-    display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
-    -webkit-overflow-scrolling: touch; padding: 1px;
-  }
-  .room-strip::-webkit-scrollbar { display: none; }
-  .room-rail::after {
-    content: ""; position: absolute; right: 8px; top: 0; bottom: 0; width: 34px; pointer-events: none;
+  .rooms { position: relative; padding: 0 16px 9px; display: flex; align-items: center; gap: 6px; }
+  .rooms::after {
+    content: ""; position: absolute; right: 10px; top: 0; bottom: 0; width: 36px; pointer-events: none;
     background: linear-gradient(to right, transparent, var(--bg));
   }
-  @media (prefers-color-scheme: dark) { .room-rail::after { background: linear-gradient(to right, transparent, var(--bg)); } }
+  .room-strip { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .room-strip::-webkit-scrollbar { display: none; }
   .r-chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; min-height: 32px;
-    border-radius: 999px; background: var(--surface-2); color: var(--ink-2);
-    font-size: 13px; font-weight: 550; white-space: nowrap; flex: 0 0 auto;
-    box-shadow: inset 0 0 0 1px var(--line);
-    transition: background .16s var(--ease), color .16s var(--ease), transform .1s var(--ease);
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; min-height: 30px;
+    border-radius: 999px; background: transparent; color: var(--muted);
+    font-family: var(--mono); font-size: 12px; font-weight: 500; white-space: nowrap; flex: 0 0 auto;
+    transition: background .14s var(--ease), color .14s var(--ease);
   }
-  .r-chip:hover { background: var(--hover); }
-  .r-chip:active { transform: scale(.97); }
-  .r-chip.active { background: var(--ink); color: var(--bg); box-shadow: none; }
-  .r-chip .cnt { font-family: var(--mono); font-size: 11px; opacity: .6; }
+  .r-chip:hover { background: var(--surface-2); color: var(--ink); }
+  .r-chip.active { background: var(--ink); color: var(--bg); }
+  .r-chip .n { font-size: 10px; opacity: .6; }
 
-  /* ---------- Body ---------- */
-  .body-shell {
-    flex: 1; min-height: 0; display: grid;
-    grid-template-columns: minmax(0, 1fr) var(--side-w); gap: 0;
-  }
+  .body-shell { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--insp); }
   .chat-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
   .feed-scroll {
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 16px 20px 8px; scroll-behavior: smooth;
-    mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 10px), transparent 100%);
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 10px), transparent 100%);
+    padding: 18px 22px 8px; scroll-behavior: smooth;
   }
-  .thread-list { max-width: var(--feed-max); margin: 0 auto; display: flex; flex-direction: column; gap: 10px; padding-bottom: 6px; }
+  .timeline { max-width: var(--feed); margin: 0 auto; position: relative; }
+  .timeline::before {
+    content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 1.5px;
+    background: linear-gradient(to bottom, transparent, var(--rail) 24px, var(--rail) calc(100% - 24px), transparent);
+  }
 
-  /* Thread card */
-  .post {
-    background: var(--surface); border-radius: var(--r-lg); padding: 13px 15px 10px;
-    display: flex; flex-direction: column; gap: 8px;
-    box-shadow: var(--shadow-s), inset 0 .5px 0 var(--hairline);
+  /* ---------------- entry (timeline node) ---------------- */
+  .entry { position: relative; padding: 0 0 0 30px; margin-bottom: 4px; }
+  .entry::before {
+    content: ""; position: absolute; left: 3px; top: 19px; width: 9px; height: 9px; border-radius: 50%;
+    background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--node, var(--faint));
   }
-  .post.mine { background: linear-gradient(180deg, var(--brand-soft), transparent 120px), var(--surface); }
-  .post.sys-post { background: linear-gradient(180deg, var(--danger-soft), transparent 120px), var(--surface); }
-  .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
-  .av {
-    width: 26px; height: 26px; border-radius: 999px; display: grid; place-items: center;
-    font-size: 10.5px; font-weight: 700; color: #fff; flex: 0 0 26px; letter-spacing: -.02em;
-    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .28);
+  .entry.live::before { background: var(--node); animation: pulse 1.6s var(--ease) infinite; }
+  .entry-main { padding: 10px 0 12px; border-bottom: .5px solid var(--line); }
+  .entry:last-child .entry-main { border-bottom: 0; }
+  .entry-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .who { display: inline-flex; align-items: center; gap: 7px; font-weight: 650; color: var(--ink); font-size: 13.5px; letter-spacing: -.01em; cursor: pointer; }
+  .who:hover { color: var(--signal); }
+  .sigil {
+    width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; color: #fff; flex: 0 0 20px;
+    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .25);
   }
-  .author { font-weight: 650; color: var(--ink); font-size: 13.5px; cursor: pointer; letter-spacing: -.01em; }
-  .author:hover { color: var(--accent); }
-  .flair {
-    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .045em;
-    padding: 2px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted);
+  .kind {
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase;
+    padding: 2px 6px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-weight: 600;
   }
-  .flair.task { background: var(--brand-soft); color: var(--brand); }
-  .flair.report { background: var(--ok-soft); color: var(--ok); }
-  .flair.report.bad { background: var(--warn-soft); color: var(--warn); }
-  .flair.review { background: var(--warn-soft); color: var(--warn); }
-  .flair.shutdown { background: var(--danger-soft); color: var(--danger); }
-  .meta { font-family: var(--mono); font-size: 11px; color: var(--faint); letter-spacing: -.01em; }
+  .kind.task { color: var(--signal); background: var(--signal-soft); }
+  .kind.report { color: var(--ok); background: var(--ok-soft); }
+  .kind.report.bad { color: var(--warn); background: var(--warn-soft); }
+  .kind.shutdown { color: var(--danger); background: var(--danger-soft); }
+  .id { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 
-  .post-body { font-size: 14.8px; line-height: 1.56; color: var(--ink); overflow-wrap: anywhere; white-space: normal; }
-  .post-body.clamp, .comment-body.clamp { max-height: 340px; overflow: hidden; position: relative; }
-  .post-body.clamp::after, .comment-body.clamp::after {
-    content: ""; position: absolute; inset: auto 0 0; height: 72px; pointer-events: none;
+  .body { margin-top: 7px; font-size: 15px; line-height: 1.58; color: var(--ink); overflow-wrap: anywhere; }
+  .body.clamp { max-height: 320px; overflow: hidden; position: relative; }
+  .body.clamp::after, .reply-body.clamp::after {
+    content: ""; position: absolute; inset: auto 0 0; height: 64px; pointer-events: none;
     background: linear-gradient(transparent, var(--surface));
   }
-  .post-body p, .comment-body p { margin: 0 0 9px; }
-  .post-body p:last-child, .comment-body p:last-child { margin-bottom: 0; }
-  .post-body h1, .post-body h2, .post-body h3, .post-body h4 {
-    margin: 14px 0 6px; line-height: 1.28; letter-spacing: -.022em; font-weight: 650;
+  .body p, .reply-body p { margin: 0 0 8px; }
+  .body p:last-child, .reply-body p:last-child { margin-bottom: 0; }
+  .body h1, .body h2, .body h3, .body h4,
+  .reply-body h1, .reply-body h2, .reply-body h3, .reply-body h4 {
+    margin: 14px 0 6px; letter-spacing: -.02em; font-weight: 650; line-height: 1.3;
   }
-  .post-body h1 { font-size: 20px; } .post-body h2 { font-size: 18px; } .post-body h3 { font-size: 16.5px; } .post-body h4 { font-size: 15px; }
-  .post-body ul, .post-body ol { margin: 6px 0; padding-left: 22px; }
-  .post-body li { margin: 3px 0; }
-  .post-body blockquote {
-    margin: 8px 0; padding: 8px 12px; border-left: 2.5px solid var(--line-2);
-    color: var(--ink-2); background: var(--surface-2); border-radius: 0 var(--r-xs) var(--r-xs) 0;
-  }
-  .post-body hr { border: 0; height: .5px; background: var(--line-2); margin: 14px 0; }
-  .post-body strong { font-weight: 650; }
-  .post-body code, .comment-body code {
-    font-family: var(--mono); font-size: 12.6px; background: var(--code-bg);
-    padding: 1.5px 5px; border-radius: 5px;
-  }
-  .mention {
-    color: var(--accent); background: var(--accent-soft); border-radius: 5px;
-    padding: 0 4px; font-weight: 600; font-family: var(--mono); font-size: 13px; cursor: pointer;
-  }
-  .code {
-    margin: 9px 0; border-radius: var(--r-sm); overflow: hidden;
-    background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line);
-  }
+  .body h1, .reply-body h1 { font-size: 19px } .body h2, .reply-body h2 { font-size: 17px }
+  .body h3, .reply-body h3 { font-size: 15.5px } .body h4, .reply-body h4 { font-size: 14.5px }
+  .body ul, .body ol, .reply-body ul, .reply-body ol { margin: 6px 0; padding-left: 20px; }
+  .body blockquote, .reply-body blockquote { margin: 8px 0; padding: 6px 12px; border-left: 2px solid var(--line-2); color: var(--ink-2); }
+  .body hr, .reply-body hr { border: 0; height: .5px; background: var(--line-2); margin: 12px 0; }
+  .body code, .reply-body code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 1.5px 5px; border-radius: 4px; }
+  .mention { color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 4px; font-family: var(--mono); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+  .code { margin: 9px 0; border-radius: 10px; overflow: hidden; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); }
   .code figcaption {
-    display: flex; align-items: center; gap: 8px; padding: 5px 10px;
-    font-family: var(--mono); font-size: 10.5px; letter-spacing: .03em; text-transform: uppercase;
-    color: var(--muted); background: var(--surface-3); white-space: normal;
+    display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-family: var(--mono);
+    font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); background: var(--surface-3);
   }
-  .code figcaption button { margin-left: auto; background: transparent; color: var(--muted); padding: 2px 7px; font-size: 10.5px; }
-  .code figcaption button:hover { background: var(--hover); color: var(--ink); }
-  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; white-space: pre; }
-  .code code { background: none; padding: 0; font-size: 12.4px; line-height: 1.5; }
+  .code figcaption button { margin-left: auto; background: transparent; color: var(--muted); padding: 1px 6px; font-size: 10px; }
+  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; }
+  .code code { background: none; padding: 0; font-size: 12.3px; line-height: 1.5; }
 
-  /* ---------- Live execution panel ---------- */
-  .exec {
-    border-radius: var(--r-md); overflow: hidden; background: var(--term-bg);
-    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .09), 0 6px 18px rgba(0, 0, 0, .10);
+  /* ---------------- run recorder ---------------- */
+  .run {
+    margin-top: 10px; border-radius: 12px; overflow: hidden; background: var(--rec); color: var(--rec-ink);
+    box-shadow: var(--shadow-1), inset 0 0 0 .5px rgba(255, 255, 255, .06);
   }
-  .exec-head {
-    display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 11px;
-    background: linear-gradient(180deg, rgba(255, 255, 255, .05), transparent);
-    box-shadow: inset 0 -.5px 0 rgba(255, 255, 255, .07);
-    color: var(--term-ink); font-size: 12px; min-height: 34px;
+  .run-head {
+    display: flex; align-items: center; gap: 8px; padding: 7px 9px 7px 11px; min-height: 36px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .045), transparent);
+    box-shadow: inset 0 -.5px 0 var(--rec-line); font-size: 11.5px;
   }
-  .exec-head .who { font-family: var(--mono); font-weight: 650; font-size: 12px; letter-spacing: -.01em; white-space: nowrap; flex: 0 0 auto; }
-  .exec-head .state { font-family: var(--mono); font-size: 11.5px; color: var(--term-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .exec-head .tick {
-    width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; background: var(--term-ok);
-    box-shadow: 0 0 0 3px rgba(111, 208, 140, .16);
+  .run-head .agent { font-family: var(--mono); font-weight: 650; font-size: 11.5px; letter-spacing: -.01em; white-space: nowrap; }
+  .run-head .phase { font-family: var(--mono); font-size: 11px; color: var(--rec-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .run-head .tick { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--rec-dim); }
+  .run.live .tick { background: #ffb340; box-shadow: 0 0 0 3px rgba(255, 179, 64, .16); animation: pulse 1.6s var(--ease) infinite; }
+  .run.done .tick { background: var(--rec-ok); }
+  .run.failed .tick { background: var(--rec-err); }
+  .signal { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 14px; flex: 0 0 auto; }
+  .signal i { width: 2px; background: rgba(255, 255, 255, .16); border-radius: 1px; }
+  .signal i.hot { background: #ffb340; }
+  .signal i.on { background: rgba(255, 255, 255, .62); }
+  .chips { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+  .chip {
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em; padding: 1.5px 5px;
+    border-radius: 4px; background: rgba(255, 255, 255, .08); color: var(--rec-dim); white-space: nowrap;
   }
-  .exec-head .tick.live { background: #ffb340; box-shadow: 0 0 0 3px rgba(255, 179, 64, .18); animation: pulse 1.6s var(--ease) infinite; }
-  .exec-head .tick.dead { background: var(--term-dim); box-shadow: none; }
-  .exec-head button {
-    background: rgba(255, 255, 255, .07); color: var(--term-ink); font-size: 11px;
-    padding: 3px 9px; font-weight: 600; flex: 0 0 auto;
+  .chip.ok { color: var(--rec-ok); background: rgba(95, 211, 154, .12); }
+  .chip.err { color: var(--rec-err); background: rgba(255, 141, 122, .12); }
+  .run-head button {
+    background: rgba(255, 255, 255, .07); color: var(--rec-ink); font-size: 10.5px; padding: 3px 8px; flex: 0 0 auto;
   }
-  .exec-head button:hover { background: rgba(255, 255, 255, .14); }
-  .exec-body {
-    max-height: 168px; overflow: auto; padding: 7px 11px 9px;
-    mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
-    font-family: var(--mono); font-size: 11.8px; line-height: 1.5;
-    color: var(--term-ink); scrollbar-width: thin;
-    overscroll-behavior: contain;
-    transition: max-height .32s var(--ease);
+  .run-head button:hover { background: rgba(255, 255, 255, .14); }
+  .run-tools { display: flex; align-items: center; gap: 4px; padding: 5px 9px; box-shadow: inset 0 -.5px 0 var(--rec-line); }
+  .run-tools .f {
+    background: transparent; color: var(--rec-dim); font-size: 10.5px; padding: 2px 7px; font-weight: 600;
   }
-  .exec.expanded .exec-body { max-height: min(52vh, 520px); }
-  .exec-body::-webkit-scrollbar { width: 8px; }
-  .exec-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 999px; }
-  .tl { display: flex; gap: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .tl + .tl { margin-top: 1px; }
-  .tl .t { color: var(--term-dim); flex: 0 0 auto; font-size: 10.5px; padding-top: 1px; }
-  .tl.cmd .m { color: var(--term-cmd); }
-  .tl.ok .m { color: var(--term-ok); }
-  .tl.err .m { color: var(--term-err); }
-  .tl.out .m { color: #e8e2d4; font-style: italic; }
-  .tl.note .m { color: var(--term-dim); }
-  .exec-foot {
-    display: flex; align-items: center; gap: 6px; padding: 0 11px 8px;
-    color: var(--term-dim); font-family: var(--mono); font-size: 10.5px;
+  .run-tools .f.on { background: rgba(255, 255, 255, .1); color: var(--rec-ink); }
+  .run-body {
+    max-height: 210px; overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; overscroll-behavior: contain;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
   }
-  details.exec > summary { list-style: none; cursor: pointer; }
-  details.exec .chev { color: var(--term-dim); font-size: 9px; width: 8px; transition: transform .2s var(--ease); }
-  details.exec[open] .chev { transform: rotate(90deg); }
-  details.exec .exec-body { border-top: 1px solid rgba(255, 255, 255, .06); }
-  details.exec > summary::-webkit-details-marker { display: none; }
+  .run.open .run-body { max-height: min(56vh, 560px); }
+  .run-body::-webkit-scrollbar { width: 8px; }
+  .run-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 999px; }
 
-  /* Replies */
-  .replies {
-    margin-top: 3px; padding-left: 13px; border-left: 1.5px solid var(--line-2);
-    display: flex; flex-direction: column; gap: 10px;
-  }
+  .ev { padding: 1px 11px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; }
+  .ev-row { display: flex; gap: 7px; align-items: baseline; white-space: pre-wrap; overflow-wrap: anywhere; flex-wrap: wrap; }
+  .ev-row .status { font-size: 9.5px; letter-spacing: .04em; padding: 0 4px; border-radius: 3px; }
+  .ev-row .status.ok { color: var(--rec-ok); background: rgba(95, 211, 154, .12); }
+  .ev-row .status.err { color: var(--rec-err); background: rgba(255, 141, 122, .12); }
+  .ev-row .dur { color: var(--rec-dim); font-size: 10px; }
+  .ev-tool .detail { color: var(--rec-ink); opacity: .9; }
+  .ev-result { display: none; }
+  .ev-t { color: var(--rec-dim); font-size: 10px; flex: 0 0 auto; padding-top: 1px; }
+  .ev-tool { cursor: pointer; }
+  .ev-tool .name { color: var(--rec-cmd); font-weight: 600; }
+  .ev-tool .detail { color: var(--rec-ink); opacity: .92; }
+  .ev-tool .caret { color: var(--rec-dim); font-size: 9px; transition: transform .18s var(--ease); }
+  .ev-tool.open .caret { transform: rotate(90deg); }
+  .ev-result { color: var(--rec-dim); }
+  .ev-result.ok .status { color: var(--rec-ok); }
+  .ev-result.err .status { color: var(--rec-err); }
+  .ev-out { display: none; margin: 2px 0 4px 18px; padding: 5px 8px; border-radius: 6px; background: rgba(255, 255, 255, .045); white-space: pre-wrap; font-size: 11px; color: var(--rec-ink); opacity: .85; }
+  .ev-out.show { display: block; }
+  .ev-diff { display: none; margin: 2px 0 4px 18px; border-radius: 6px; overflow: hidden; font-size: 11px; }
+  .ev-diff.show { display: block; }
+  .ev-diff div { padding: 1px 8px; white-space: pre-wrap; }
+  .ev-diff .del { background: var(--rec-diff-del); color: var(--rec-err); }
+  .ev-diff .add { background: var(--rec-diff-add); color: var(--rec-ok); }
+  .ev-text { color: #ded9cd; font-family: var(--sans); font-size: 12.5px; line-height: 1.55; padding: 3px 11px 4px; }
+  .ev-meta { color: var(--rec-dim); font-size: 10.5px; }
+  .ev-warn { color: var(--rec-err); }
+  .ev-text p { margin: 0 0 4px; }
+  .ev-text p:last-child { margin: 0; }
+
+  /* replies */
+  .replies { margin-top: 8px; padding-left: 14px; border-left: 1.5px solid var(--line-2); display: flex; flex-direction: column; gap: 10px; }
   .replies.collapsed { display: none; }
-  .comment { display: flex; flex-direction: column; gap: 5px; }
-  .comment-body { font-size: 14px; line-height: 1.54; color: var(--ink-2); overflow-wrap: anywhere; white-space: normal; }
-  .post-foot { display: flex; align-items: center; gap: 6px; }
-  .p-act {
-    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; min-height: 28px;
-    border-radius: 999px; background: transparent; color: var(--muted);
-    font-size: 12px; font-weight: 600;
-  }
-  .p-act:hover { background: var(--surface-2); color: var(--ink); }
+  .reply { display: flex; flex-direction: column; gap: 4px; }
+  .reply-body { font-size: 14.5px; line-height: 1.56; color: var(--ink-2); overflow-wrap: anywhere; }
+  .foot { display: flex; align-items: center; gap: 2px; margin-top: 6px; }
+  .act { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; background: transparent; color: var(--faint); font-size: 11.5px; font-weight: 600; }
+  .act:hover { background: var(--surface-2); color: var(--ink); }
 
-  /* Composer */
-  .composer-area {
-    flex: 0 0 auto; position: relative; padding: 8px 20px calc(12px + var(--safe-b));
-    background: linear-gradient(to top, var(--bg) 42%, transparent);
-  }
-  .composer-inner { max-width: var(--feed-max); margin: 0 auto; position: relative; }
+  /* composer */
+  .composer-wrap { flex: 0 0 auto; padding: 8px 22px calc(12px + var(--safe-b)); background: linear-gradient(to top, var(--bg) 46%, transparent); position: relative; }
+  .composer { max-width: var(--feed); margin: 0 auto; position: relative; }
   .mention-menu {
-    display: none; position: absolute; left: 0; right: 0; bottom: calc(100% + 8px);
-    background: var(--glass-strong); backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    border-radius: var(--r-md); box-shadow: var(--shadow-m), inset 0 .5px 0 var(--hairline);
-    overflow: hidden; z-index: 40; max-height: 280px; overflow-y: auto;
-    transform-origin: bottom center; animation: sheet-in .22s var(--ease);
+    display: none; position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 40;
+    background: var(--glass); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border-radius: 12px; box-shadow: var(--shadow-2); overflow: hidden; max-height: 270px; overflow-y: auto;
+    transform-origin: bottom center; animation: pop .2s var(--ease);
   }
-  @keyframes sheet-in { from { opacity: 0; transform: translateY(6px) scale(.985); } }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.985); } }
   .mention-menu.show { display: block; }
-  .m-opt {
-    width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 12px;
-    background: transparent; border-radius: 0; text-align: left; color: var(--ink); font-weight: 500;
-    box-shadow: inset 0 -.5px 0 var(--line);
-  }
-  .m-opt:last-child { box-shadow: none; }
+  .m-opt { width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px 11px; background: transparent; color: var(--ink); text-align: left; font-weight: 500; box-shadow: inset 0 -.5px 0 var(--line); }
   .m-opt:hover, .m-opt.sel { background: var(--accent-soft); }
-  .m-opt .m-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; }
-  .m-opt .m-name { font-weight: 650; font-size: 13.5px; font-family: var(--mono); }
-  .m-opt .m-caps { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  .reply-bar {
-    display: none; align-items: center; gap: 8px; padding: 6px 10px; margin-bottom: 7px;
-    border-radius: var(--r-sm); background: var(--accent-soft); color: var(--accent); font-size: 12.5px;
-  }
+  .m-opt .meta { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+  .m-opt .nm { font-family: var(--mono); font-weight: 650; font-size: 13px; }
+  .m-opt .sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .reply-bar { display: none; align-items: center; gap: 8px; padding: 5px 9px; margin-bottom: 6px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-size: 12px; }
   .reply-bar.show { display: flex; }
   .reply-bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  .err-bar { font-size: 12.5px; color: var(--danger); margin: 0 2px 5px; min-height: 0; }
-  .err-bar:empty { display: none; }
+  .err-line { font-size: 12px; color: var(--danger); margin: 0 2px 5px; }
+  .err-line:empty { display: none; }
   .input-shell {
-    background: var(--glass-strong); backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    border-radius: var(--r-lg); padding: 8px 10px 7px;
-    box-shadow: var(--shadow-m), inset 0 .5px 0 var(--hairline);
-    display: flex; flex-direction: column; gap: 4px;
+    background: var(--surface); border-radius: 14px; padding: 8px 9px 7px;
+    box-shadow: var(--shadow-2), inset 0 .5px 0 rgba(255, 255, 255, .35);
+    display: flex; flex-direction: column; gap: 3px;
     transition: box-shadow .18s var(--ease);
   }
-  .input-shell:focus-within { box-shadow: var(--shadow-m), 0 0 0 3px var(--accent-soft), inset 0 .5px 0 var(--hairline); }
+  .input-shell:focus-within { box-shadow: var(--shadow-2), 0 0 0 3px var(--signal-soft); }
   .input-shell textarea {
-    border: 0; background: transparent; padding: 3px 2px; resize: none; width: 100%;
-    min-height: 24px; max-height: 168px; box-shadow: none !important;
+    border: 0; background: transparent; padding: 3px 3px; resize: none; width: 100%;
+    min-height: 24px; max-height: 160px; box-shadow: none !important;
     font-size: 15.5px; line-height: 1.45; letter-spacing: -.01em;
   }
-  .input-bar-foot { display: flex; align-items: center; gap: 6px; }
-  .kind-seg { display: flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--surface-2); }
-  .kind-seg button {
-    background: transparent; color: var(--muted); padding: 3px 9px; font-size: 11.5px; font-weight: 600;
-  }
-  .kind-seg button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-s); }
-  .at-btn {
-    min-width: 30px; height: 28px; padding: 0 9px; border-radius: 999px;
-    background: var(--surface-2); color: var(--accent);
-    font-family: var(--mono); font-weight: 700; font-size: 13.5px;
-  }
-  .at-btn:hover { background: var(--hover); }
-  .send-btn {
-    width: 34px; height: 34px; padding: 0; border-radius: 999px; display: grid; place-items: center;
-    background: var(--brand); color: #fff; box-shadow: 0 4px 12px rgba(255, 69, 0, .3);
-  }
-  .send-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-  .hint { font-size: 11px; color: var(--faint); font-family: var(--mono); }
+  .input-foot { display: flex; align-items: center; gap: 5px; }
+  .seg { display: flex; gap: 1px; padding: 2px; border-radius: 999px; background: var(--surface-2); }
+  .seg button { background: transparent; color: var(--muted); padding: 3px 9px; font-size: 11px; font-weight: 600; }
+  .seg button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
+  .at { min-width: 28px; height: 26px; padding: 0 8px; background: var(--surface-2); color: var(--accent); font-family: var(--mono); font-weight: 700; font-size: 13px; }
+  .send { width: 32px; height: 32px; padding: 0; display: grid; place-items: center; box-shadow: 0 4px 12px rgba(255, 74, 0, .28); }
+  .send svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+  .hint { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--faint); text-transform: uppercase; }
 
-  /* Inspector */
-  .side-col {
-    display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px;
-    padding: 16px 16px 20px 4px;
+  .jump {
+    position: absolute; right: 26px; bottom: 96px; z-index: 20;
+    background: var(--ink); color: var(--bg); font-size: 11.5px; padding: 5px 11px;
+    border-radius: 999px; box-shadow: var(--shadow-2); opacity: 0; pointer-events: none;
+    transition: opacity .2s var(--ease), transform .2s var(--ease); transform: translateY(6px);
   }
-  .seg {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px;
-    background: var(--surface-2); border-radius: 999px;
-  }
-  .seg button { background: transparent; color: var(--muted); padding: 6px; font-size: 12.5px; font-weight: 600; border-radius: 999px; }
-  .seg button.active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-s); }
+  .jump.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+
+  /* inspector */
+  .insp { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px; padding: 16px 16px 22px 4px; }
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px; background: var(--surface-2); border-radius: 999px; }
+  .tabs button { background: transparent; color: var(--muted); padding: 6px; font-size: 12px; font-weight: 600; border-radius: 999px; }
+  .tabs button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
   .panel { display: none; flex-direction: column; gap: 10px; }
-  .panel.show { display: flex; animation: fade .2s var(--ease); }
-  @keyframes fade { from { opacity: 0; } }
-  .card {
-    background: var(--surface); border-radius: var(--r-md); padding: 13px;
-    display: flex; flex-direction: column; gap: 9px;
-    box-shadow: var(--shadow-s), inset 0 .5px 0 var(--hairline);
-  }
-  .card h4 {
-    margin: 0; font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
-  }
-  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
-  .chip { font-size: 11px; font-family: var(--mono); padding: 2.5px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
-  .chip.cap { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .chip.warn { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
-  .chip.closed { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
-  .m-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12.5px; }
-  .m-row b { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .row-actions { display: flex; gap: 6px; }
-  .row-actions button { flex: 1; }
+  .panel.show { display: flex; animation: fade .18s var(--ease); }
+  @keyframes fade { from { opacity: 0 } }
+  .card { background: var(--surface); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--shadow-1); }
+  .card h4 { margin: 0; font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+  .pills { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pill { font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); color: var(--muted); }
+  .pill.cap { background: var(--accent-soft); color: var(--accent); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.closed { background: var(--danger-soft); color: var(--danger); }
+  .kv { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12.5px; }
+  .kv b { font-family: var(--mono); font-size: 11.5px; }
+  .row { display: flex; gap: 5px; }
+  .row button { flex: 1; }
 
-  /* Mobile nav */
   .mobile-nav {
-    display: none; flex: 0 0 auto;
+    display: none; flex: 0 0 auto; padding: 4px 8px calc(4px + var(--safe-b));
     background: var(--glass); backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    box-shadow: inset 0 .5px 0 var(--line-2);
-    padding: 4px 8px calc(4px + var(--safe-b)); grid-template-columns: repeat(4, 1fr); gap: 4px;
+    -webkit-backdrop-filter: blur(24px) saturate(180%); box-shadow: inset 0 .5px 0 var(--line-2);
+    grid-template-columns: repeat(4, 1fr); gap: 4px;
   }
-  .m-tab {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 2px; min-height: 44px; padding: 4px; border-radius: var(--r-sm);
-    background: transparent; color: var(--muted); font-size: 10.5px; font-weight: 600;
-  }
-  .m-tab svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
-  .m-tab.active { color: var(--brand); background: var(--brand-soft); }
+  .m-tab { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; justify-content: center; padding: 4px; border-radius: 10px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; }
+  .m-tab svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .m-tab.on { color: var(--signal); background: var(--signal-soft); }
 
-  /* Sheet */
-  .sheet-bg {
-    display: none; position: fixed; inset: 0; z-index: 80; padding: 20px;
-    align-items: flex-end; justify-content: center;
-    background: rgba(10, 12, 16, .42); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
-  }
-  .sheet-bg.show { display: flex; animation: fade .2s var(--ease); }
-  .sheet {
-    width: 100%; max-width: 460px; background: var(--bg-elev); border-radius: var(--r-xl);
-    padding: 20px; display: flex; flex-direction: column; gap: 11px;
-    box-shadow: var(--shadow-l); animation: sheet-up .32s var(--ease);
-  }
-  @keyframes sheet-up { from { opacity: 0; transform: translateY(18px) scale(.99); } }
+  .sheet-bg { display: none; position: fixed; inset: 0; z-index: 80; padding: 20px; align-items: flex-end; justify-content: center; background: rgba(10, 12, 14, .44); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .sheet-bg.show { display: flex; animation: fade .18s var(--ease); }
+  .sheet { width: 100%; max-width: 440px; background: var(--surface); border-radius: 20px; padding: 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-3); animation: up .3s var(--ease); }
+  @keyframes up { from { opacity: 0; transform: translateY(16px) scale(.99); } }
   .sheet-head { display: flex; align-items: center; gap: 8px; }
-  .sheet-head h3 { margin: 0; font-size: 17px; letter-spacing: -.022em; }
+  .sheet-head h3 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
+  .only-sm { display: none !important; }
 
-  @media (min-width: 1500px) { :root { --side-w: 380px; --feed-max: 1080px; } }
+  @media (min-width: 1500px) { :root { --insp: 372px; --feed: 1040px; } }
   @media (max-width: 1080px) {
-    :root { --side-w: 300px; }
+    :root { --insp: 300px; }
     .feed-scroll { padding: 14px 14px 6px; }
-    .composer-area { padding: 8px 14px calc(12px + var(--safe-b)); }
+    .composer-wrap { padding: 8px 14px calc(12px + var(--safe-b)); }
   }
   @media (max-width: 860px) {
     input, textarea, select { font-size: 16px !important; }
-    .top-row { height: 48px; padding: 0 12px; }
-    .room-rail { padding: 0 12px 8px; }
+    .hide-sm { display: none !important; }
+    .only-sm { display: inline-flex !important; }
+    .top-row { height: 48px; padding: 0 12px; gap: 8px; }
+    .status-pill { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; }
+    .rooms { padding: 0 12px 8px; }
     .body-shell { display: flex; flex-direction: column; }
-    .chat-col, .side-col { display: none; flex: 1; min-height: 0; }
-    .feed-scroll { padding: 10px 12px 4px; -webkit-mask-image: none; mask-image: none; }
-    .composer-area { padding: 6px 10px calc(8px + var(--safe-b)); background: var(--bg); }
-    .side-col { padding: 12px 12px 18px; }
-    .side-col .seg { display: none; }
+    .chat-col, .insp { display: none; flex: 1; min-height: 0; }
+    .feed-scroll { padding: 10px 12px 4px; }
+    .timeline { padding-left: 0; }
+    .timeline::before { left: 3px; }
+    .entry { padding-left: 20px; }
+    .entry::before { left: -1px; }
+    .composer-wrap { padding: 6px 10px calc(8px + var(--safe-b)); background: var(--bg); }
+    .insp { padding: 12px 12px 18px; }
+    .insp .tabs { display: none; }
     body[data-mtab="chat"] .chat-col { display: flex; }
-    body[data-mtab="agents"] .side-col,
-    body[data-mtab="feedback"] .side-col,
-    body[data-mtab="metrics"] .side-col { display: flex; }
+    body[data-mtab="agents"] .insp, body[data-mtab="feedback"] .insp, body[data-mtab="metrics"] .insp { display: flex; }
     .mobile-nav { display: grid; }
-    .exec-body { max-height: 140px; }
+    .run-body { max-height: 170px; }
+    .jump { right: 14px; bottom: 86px; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
@@ -551,11 +483,10 @@
 </head>
 <body data-mtab="chat">
 
-<!-- Login -->
 <div id="login" role="main">
   <div class="login-card" id="loginCard">
     <svg class="login-logo" viewBox="0 0 36 36" aria-hidden="true">
-      <rect width="36" height="36" rx="10" fill="#ff4500"/>
+      <rect width="36" height="36" rx="10" fill="#ff4a00"/>
       <path d="M11 23.5L18 11.5L25 23.5" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" opacity=".65"/>
       <path d="M11 23.5H25" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round"/>
       <circle cx="18" cy="11.5" r="3.1" fill="#fff"/>
@@ -563,73 +494,68 @@
       <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
     </svg>
     <h1>Relay</h1>
-    <p class="sub">Agent group chat &amp; control plane</p>
+    <p class="sub">A shared signal line for humans and agents</p>
     <div class="otp-row" role="group" aria-label="Six digit authenticator code">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="0" autocomplete="one-time-code" aria-label="Digit 1">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="1" aria-label="Digit 2">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="2" aria-label="Digit 3">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="3" aria-label="Digit 4">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="4" aria-label="Digit 5">
-      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" data-i="5" aria-label="Digit 6">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="one-time-code" aria-label="Digit 1">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 2">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 3">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 4">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 5">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 6">
     </div>
-    <button class="primary" id="loginBtn" type="button">Sign in</button>
+    <button class="primary" id="loginBtn" type="button">Enter relay</button>
     <div class="login-msg" id="loginMsg" role="status" aria-live="polite"></div>
-    <div class="login-foot">Relay · TOTP RFC 6238 · v2.2.0</div>
+    <div class="login-foot">TOTP · RFC 6238 · v2.2</div>
   </div>
 </div>
 
-<!-- App -->
 <div id="app" class="hide">
   <header class="topbar">
     <div class="top-row">
       <div class="brand">
         <svg viewBox="0 0 36 36" aria-hidden="true">
-          <rect width="36" height="36" rx="10" fill="#ff4500"/>
+          <rect width="36" height="36" rx="10" fill="#ff4a00"/>
           <path d="M11 23.5L18 11.5L25 23.5" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" opacity=".65"/>
           <path d="M11 23.5H25" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round"/>
           <circle cx="18" cy="11.5" r="3.1" fill="#fff"/>
           <circle cx="11" cy="23.5" r="3.1" fill="#fff"/>
           <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
         </svg>
-        <span>Relay</span>
+        <span class="word">Relay<i>signal</i></span>
       </div>
       <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
       <div class="spacer"></div>
-      <button class="ghost sm hide-sm" id="openGroupBtn" type="button">+ Channel</button>
-      <button class="text hide-sm" id="logout" type="button">Sign out</button>
+      <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
+      <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
       <button class="ghost sm only-sm" id="moreBtn" type="button" aria-label="More" aria-haspopup="dialog">⋯</button>
     </div>
-    <div class="room-rail">
-      <div class="room-strip" id="roomStrip" role="tablist" aria-label="Channels and agents"></div>
-    </div>
+    <div class="rooms"><div class="room-strip" id="roomStrip" role="tablist"></div></div>
   </header>
 
   <div class="body-shell">
     <main class="chat-col">
       <div class="feed-scroll" id="feedScroll">
-        <div class="thread-list" id="threads"></div>
+        <div class="timeline" id="timeline"></div>
       </div>
+      <button type="button" class="jump" id="jumpBtn">Jump to latest ↓</button>
 
-      <div class="composer-area">
-        <div class="composer-inner">
+      <div class="composer-wrap">
+        <div class="composer">
           <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
-          <div class="reply-bar" id="replyBar">
-            <span id="replyTxt"></span>
-            <button type="button" class="text" id="clearReply">Cancel</button>
-          </div>
-          <div class="err-bar" id="err" role="alert"></div>
+          <div class="reply-bar" id="replyBar"><span id="replyTxt"></span><button type="button" class="quiet" id="clearReply">Cancel</button></div>
+          <div class="err-line" id="err" role="alert"></div>
           <div class="input-shell">
-            <textarea id="c-body" rows="1" placeholder="Message #chatroom…  @ to mention an agent" aria-label="Message"></textarea>
-            <div class="input-bar-foot">
-              <button type="button" class="at-btn" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
-              <div class="kind-seg" id="kindSeg" role="group" aria-label="Message kind">
+            <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>
+            <div class="input-foot">
+              <button type="button" class="at" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <div class="seg" id="kindSeg" role="group" aria-label="Message kind">
                 <button type="button" class="on" data-kind="task">task</button>
                 <button type="button" data-kind="msg">msg</button>
                 <button type="button" data-kind="review">review</button>
               </div>
               <span class="hint" id="targetHint">#chatroom</span>
               <div class="spacer"></div>
-              <button type="button" class="send-btn" id="c-send" disabled aria-label="Send" title="Send (⌘↩)">
+              <button type="button" class="send" id="c-send" disabled aria-label="Send" title="Send (⌘↩)">
                 <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
               </button>
             </div>
@@ -638,9 +564,9 @@
       </div>
     </main>
 
-    <aside class="side-col">
-      <div class="seg" role="tablist">
-        <button type="button" class="active" id="tabAgents">Agents</button>
+    <aside class="insp">
+      <div class="tabs" role="tablist">
+        <button type="button" class="on" id="tabAgents">Agents</button>
         <button type="button" id="tabFeedback">Feedback</button>
         <button type="button" id="tabMetrics">Metrics</button>
       </div>
@@ -668,19 +594,19 @@
 
       <div class="panel" id="panelMetrics">
         <div class="card">
-          <h4>Client RTT</h4>
-          <div class="m-row"><span class="muted">Last / Avg / P95</span><b id="mRtt">–</b></div>
-          <div class="m-row"><span class="muted">Polls (ok / err)</span><b id="mPolls">0 / 0</b></div>
+          <h4>Client link</h4>
+          <div class="kv"><span class="muted">RTT last / avg / p95</span><b id="mRtt">–</b></div>
+          <div class="kv"><span class="muted">Polls ok / err</span><b id="mPolls">0 / 0</b></div>
         </div>
         <div class="card">
-          <h4>Server latency (p50 / p95 / max)</h4>
+          <h4>Server latency</h4>
           <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
         </div>
         <div class="card">
-          <h4>Cluster &amp; payload</h4>
-          <div class="m-row"><span class="muted">Raft</span><b id="mRaft">–</b></div>
-          <div class="m-row"><span class="muted">Messages / Body</span><b id="mMsgs">–</b></div>
-          <div class="m-row"><span class="muted">Conns / Feedback</span><b id="mConns">–</b></div>
+          <h4>Cluster</h4>
+          <div class="kv"><span class="muted">Raft</span><b id="mRaft">–</b></div>
+          <div class="kv"><span class="muted">Messages / body</span><b id="mMsgs">–</b></div>
+          <div class="kv"><span class="muted">Conns / feedback</span><b id="mConns">–</b></div>
         </div>
         <button type="button" class="ghost" id="copyMetrics">Copy metrics JSON</button>
       </div>
@@ -688,49 +614,29 @@
   </div>
 
   <nav class="mobile-nav" aria-label="Navigation">
-    <button type="button" class="m-tab active" data-mtab="chat">
-      <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-      <span>Chat</span>
-    </button>
-    <button type="button" class="m-tab" data-mtab="agents">
-      <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-      <span>Agents</span>
-    </button>
-    <button type="button" class="m-tab" data-mtab="feedback">
-      <svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
-      <span>Feedback</span>
-    </button>
-    <button type="button" class="m-tab" data-mtab="metrics">
-      <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-      <span>Metrics</span>
-    </button>
+    <button type="button" class="m-tab on" data-mtab="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Signal</span></button>
+    <button type="button" class="m-tab" data-mtab="agents"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Agents</span></button>
+    <button type="button" class="m-tab" data-mtab="feedback"><svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg><span>Feedback</span></button>
+    <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
   </nav>
 </div>
 
-<!-- Create Channel Sheet -->
 <div class="sheet-bg" id="groupSheet" role="dialog" aria-modal="true">
   <div class="sheet">
-    <div class="sheet-head">
-      <h3>New channel</h3>
-      <div class="spacer"></div>
-      <button type="button" class="text" id="closeGroup">Cancel</button>
-    </div>
-    <input id="g-name" placeholder="Name (e.g. frontend, review)" autocomplete="off">
-    <div class="chips" id="g-picks"></div>
+    <div class="sheet-head"><h3>New channel</h3><div class="spacer"></div><button type="button" class="quiet" id="closeGroup">Cancel</button></div>
+    <input id="g-name" placeholder="Name (e.g. release, design)" autocomplete="off">
+    <div class="pills" id="g-picks"></div>
     <input id="g-extra" placeholder="Extra members (comma-separated)" autocomplete="off">
-    <div class="err-bar" id="g-err"></div>
-    <div style="display:flex;justify-content:flex-end">
-      <button type="button" id="saveGroupBtn">Create channel</button>
-    </div>
+    <div class="err-line" id="g-err"></div>
+    <div style="display:flex;justify-content:flex-end"><button type="button" id="saveGroupBtn">Create</button></div>
   </div>
 </div>
 
-<!-- Mobile overflow -->
 <div class="sheet-bg" id="moreSheet" role="dialog" aria-modal="true" aria-label="Relay actions">
-  <div class="sheet" style="max-width:420px">
-    <div class="sheet-head"><h3>Relay</h3><div class="spacer"></div><button type="button" class="text" id="closeMore">Done</button></div>
-    <button type="button" class="ghost" id="moreChannel" style="padding:12px">New channel</button>
-    <button type="button" class="ghost" id="moreSignOut" style="padding:12px;color:var(--danger)">Sign out</button>
+  <div class="sheet" style="max-width:400px">
+    <div class="sheet-head"><h3>Relay</h3><div class="spacer"></div><button type="button" class="quiet" id="closeMore">Done</button></div>
+    <button type="button" class="ghost" id="moreChannel" style="padding:11px">New channel</button>
+    <button type="button" class="ghost" id="moreSignOut" style="padding:11px;color:var(--danger)">Sign out</button>
   </div>
 </div>
 
@@ -747,39 +653,36 @@
   const utf8Bytes = s => enc.encode(String(s || '')).length;
 
   let toastTimer = null;
-  function toast(msg) {
+  const toast = msg => {
     const el = $('toast'); el.textContent = msg; el.classList.add('show');
     clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
-  }
-  function relTime(ts) {
+  };
+  const relTime = ts => {
     if (!ts) return '';
     const d = Math.max(0, Math.floor((Date.now() - ts) / 1000));
     if (d < 60) return d + 's';
     if (d < 3600) return Math.floor(d / 60) + 'm';
     if (d < 86400) return Math.floor(d / 3600) + 'h';
     return Math.floor(d / 86400) + 'd';
-  }
-  const AV_COLORS = ['#0071e3', '#1f8f4e', '#8b5cf6', '#d2691e', '#0891b2', '#d6246e'];
-  function avColor(name) {
-    if (name === 'lead') return '#ff4500';
-    if (name === 'system') return '#c9241c';
+  };
+  const HUES = ['#0b5fff', '#0f9d6e', '#7c3aed', '#c2410c', '#0891b2', '#be185d'];
+  const hue = name => {
+    if (name === 'lead') return '#ff4a00';
+    if (name === 'system') return '#c42b1c';
     let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
-    return AV_COLORS[Math.abs(h) % AV_COLORS.length];
-  }
+    return HUES[Math.abs(h) % HUES.length];
+  };
 
-  /* ---- markdown-lite rendering (escape first, never trust input) ---- */
+  /* ---------- markdown-lite ---------- */
   const codeStore = new Map();
   let codeSeq = 0;
-  function mdInline(seg) {
-    return seg
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+|topic:[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
-  }
+  const mdInline = seg => seg
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
   function mdBlock(raw) {
     const lines = esc(raw).split('\n');
-    const out = [];
-    let list = null, para = [];
+    const out = []; let list = null, para = [];
     const flush = () => { if (para.length) { out.push('<p>' + para.join('<br>') + '</p>'); para = []; } };
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
     for (const line of lines) {
@@ -806,29 +709,31 @@
       if (i % 2 === 1) {
         const nl = seg.indexOf('\n');
         const lang = nl >= 0 ? seg.slice(0, nl).trim() : '';
-        const code = nl >= 0 ? seg.slice(nl + 1) : seg;
+        const code = (nl >= 0 ? seg.slice(nl + 1) : seg).replace(/\n$/, '');
         const id = 'c' + (++codeSeq);
-        codeStore.set(id, code.replace(/\n$/, ''));
-        html += `<figure class="code"><figcaption><span>${esc(lang || 'code')}</span><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></figure>`;
-      } else if (seg.trim()) {
-        html += mdBlock(seg);
-      }
+        codeStore.set(id, code);
+        html += `<figure class="code"><figcaption><span>${esc(lang || 'code')}</span><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${esc(code)}</code></pre></figure>`;
+      } else if (seg.trim()) html += mdBlock(seg);
     });
     return html;
   }
-  const isTimeoutBody = b => /^\[timed out|timed out before|timed out;/.test(String(b || '').trim());
+  const isTimeout = b => /^\[timed out|timed out before|timed out;/.test(String(b || '').trim());
 
+  /* ---------- state ---------- */
   let authenticated = false, timer = null, busy = false, firstLoad = true;
   let state = { cluster: {}, agents: [], groups: [], messages: [] };
   let activeRoom = '#chatroom';
   let replyTo = null;
   let kind = 'task';
   let collapsed = new Set();
-  let expanded = new Set();
+  let runOpen = new Set();
+  let evOpen = new Set();
+  let follow = true;
+  let filter = 'all';
   let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
   let serverMetrics = null;
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
-  const traces = new Map();   // "rootId:agent" -> { lines: [], meta, live }
+  const traces = new Map();   // "rootId:agent" -> { lines, status, secs, ... }
 
   async function api(path, opts = {}) {
     const t0 = performance.now();
@@ -845,7 +750,6 @@
     }
     return r.json();
   }
-
   function showLogin(msg) {
     authenticated = false; $('app').classList.add('hide'); $('login').classList.add('show');
     if (timer) { clearInterval(timer); timer = null; }
@@ -858,7 +762,7 @@
     if (!timer) timer = setInterval(load, 1500);
   }
 
-  /* OTP */
+  /* ---------- login ---------- */
   const boxes = [...document.querySelectorAll('.otp-row input')];
   const otp = () => boxes.map(b => b.value).join('');
   let submitting = false;
@@ -899,108 +803,85 @@
   $('loginBtn').onclick = submitLogin;
   $('logout').onclick = async () => { try { await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {} showLogin(''); };
 
-  /* Tabs */
-  function setSideTab(tab) {
+  /* ---------- panels ---------- */
+  function setTab(tab) {
     ['agents', 'feedback', 'metrics'].forEach(t => {
-      $('tab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === tab);
-      $('panel' + t[0].toUpperCase() + t.slice(1)).classList.toggle('show', t === tab);
+      const cap = t[0].toUpperCase() + t.slice(1);
+      $('tab' + cap).classList.toggle('on', t === tab);
+      $('panel' + cap).classList.toggle('show', t === tab);
     });
     if (tab === 'feedback') refreshFeedback();
     if (tab === 'metrics') refreshServerMetrics();
   }
-  $('tabAgents').onclick = () => setSideTab('agents');
-  $('tabFeedback').onclick = () => setSideTab('feedback');
-  $('tabMetrics').onclick = () => setSideTab('metrics');
-
+  $('tabAgents').onclick = () => setTab('agents');
+  $('tabFeedback').onclick = () => setTab('feedback');
+  $('tabMetrics').onclick = () => setTab('metrics');
   function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
-    document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('active', b.getAttribute('data-mtab') === tab));
-    if (tab !== 'chat') setSideTab(tab);
+    document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === tab));
+    if (tab !== 'chat') setTab(tab);
   }
   document.querySelectorAll('.m-tab').forEach(b => { b.onclick = () => setMobileTab(b.getAttribute('data-mtab')); });
 
-  /* Rooms */
-  function defaultTarget() {
-    if (activeRoom !== 'all') return activeRoom;
-    return (state.groups && state.groups[0]) ? ('#' + state.groups[0].name) : '*';
-  }
-  function updateTargetHint() {
+  /* ---------- rooms ---------- */
+  const defaultTarget = () => activeRoom !== 'all' ? activeRoom
+    : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
+  function updateHint() {
     const t = defaultTarget();
     $('targetHint').textContent = t;
-    $('c-body').placeholder = `Message ${t}…  @ to mention an agent`;
+    $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
   }
   function selectRoom(room) {
-    activeRoom = room;
-    lastStructKey = '';
-    setMobileTab('chat');
-    updateTargetHint();
-    renderRoomStrip();
-    renderThreads(true);
+    activeRoom = room; lastStructKey = '';
+    setMobileTab('chat'); updateHint(); renderRooms(); renderTimeline(true);
   }
-  function renderRoomStrip() {
-    const groups = state.groups || [];
-    const agents = state.agents || [];
-    const items = [{ id: 'all', label: 'All', dot: '' }];
-    groups.forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name, dot: '' }));
-    agents.filter(a => !a.closed).forEach(a => {
-      const st = a.pending ? 'busy' : (a.online ? 'on' : '');
-      items.push({ id: '@' + a.name, label: '@' + a.name, dot: st });
-    });
-    const mine = items.filter(i => i.id !== 'all');
-    $('roomStrip').innerHTML = [
-      `<button type="button" class="r-chip ${activeRoom === 'all' ? 'active' : ''}" data-room="all">All</button>`,
-      ...mine.map(i => `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`)
-    ].join('');
-    $('roomStrip').querySelectorAll('[data-room]').forEach(b => {
-      b.onclick = () => selectRoom(b.getAttribute('data-room'));
-    });
+  function renderRooms() {
+    const items = [{ id: 'all', label: 'All' }];
+    (state.groups || []).forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name }));
+    (state.agents || []).filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
+    $('roomStrip').innerHTML = items.map(i =>
+      `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`
+    ).join('');
+    $('roomStrip').querySelectorAll('[data-room]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-room')); });
   }
 
-  /* Composer */
+  /* ---------- composer ---------- */
   const bodyEl = $('c-body');
   function syncInput() {
     bodyEl.style.height = 'auto';
-    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 168) + 'px';
+    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 160) + 'px';
     $('c-send').disabled = !bodyEl.value.trim() || busy || !authenticated;
-    updateMentionMenu();
+    updateMention();
   }
   bodyEl.addEventListener('input', syncInput);
   bodyEl.addEventListener('keydown', e => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); sendMessage(); return; }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); send(); return; }
     if (menuOpen()) {
       if (e.key === 'ArrowDown') { e.preventDefault(); moveMention(1); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); moveMention(-1); return; }
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(mentionIdx); return; }
-      if (e.key === 'Escape') { hideMentionMenu(); return; }
+      if (e.key === 'Escape') { hideMention(); return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   $('atBtn').onclick = () => {
-    if (!bodyEl.value.endsWith('@') && !bodyEl.value.endsWith(' ')) bodyEl.value += ' ';
-    bodyEl.value += '@';
-    bodyEl.focus();
-    syncInput();
-    showMentionMenu();
+    if (bodyEl.value && !bodyEl.value.endsWith(' ')) bodyEl.value += ' ';
+    bodyEl.value += '@'; bodyEl.focus(); syncInput(); showMention();
   };
   $('kindSeg').querySelectorAll('[data-kind]').forEach(b => {
-    b.onclick = () => {
-      kind = b.getAttribute('data-kind');
-      $('kindSeg').querySelectorAll('[data-kind]').forEach(x => x.classList.toggle('on', x === b));
-    };
+    b.onclick = () => { kind = b.getAttribute('data-kind'); $('kindSeg').querySelectorAll('[data-kind]').forEach(x => x.classList.toggle('on', x === b)); };
   });
 
-  /* @mention picker */
   let mentionIdx = 0, mentionQuery = null;
-  const mentionCandidates = () => (state.agents || []).filter(a => !a.closed && a.name);
-  function menuOpen() { return $('mentionMenu').classList.contains('show'); }
-  function showMentionMenu() {
-    const items = mentionCandidates();
-    if (!items.length) { hideMentionMenu(); return; }
+  const candidates = () => (state.agents || []).filter(a => !a.closed && a.name);
+  const menuOpen = () => $('mentionMenu').classList.contains('show');
+  function showMention() {
+    const items = candidates(); if (!items.length) { hideMention(); return; }
     mentionIdx = Math.min(mentionIdx, items.length - 1);
     $('mentionMenu').innerHTML = items.map((a, i) => `
-      <button type="button" class="m-opt ${i === mentionIdx ? 'sel' : ''}" data-idx="${i}" role="option">
-        <span class="av" style="background:${avColor(a.name)}">${esc(initials(a.name))}</span>
-        <span class="m-meta"><span class="m-name">@${esc(a.name)}</span><span class="m-caps">${esc(a.harness || 'agent')}${(a.caps || []).length ? ' · ' + esc((a.caps || []).join(', ')) : ''}</span></span>
+      <button type="button" class="m-opt ${i === mentionIdx ? 'sel' : ''}" data-idx="${i}">
+        <span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>
+        <span class="meta"><span class="nm">@${esc(a.name)}</span><span class="sub">${esc(a.harness || 'agent')}</span></span>
         <span class="dot ${a.pending ? 'busy' : (a.online ? 'on' : '')}"></span>
       </button>`).join('');
     $('mentionMenu').querySelectorAll('[data-idx]').forEach(b => {
@@ -1008,478 +889,498 @@
     });
     $('mentionMenu').classList.add('show');
   }
-  function hideMentionMenu() { mentionQuery = null; $('mentionMenu').classList.remove('show'); }
-  function moveMention(delta) {
-    const n = mentionCandidates().length; if (!n) return;
-    mentionIdx = (mentionIdx + delta + n) % n;
-    showMentionMenu();
-  }
+  function hideMention() { mentionQuery = null; $('mentionMenu').classList.remove('show'); }
+  function moveMention(d) { const n = candidates().length; if (!n) return; mentionIdx = (mentionIdx + d + n) % n; showMention(); }
   function pickMention(i) {
-    const a = mentionCandidates()[i];
-    if (!a) return;
-    const val = bodyEl.value;
-    const at = val.lastIndexOf('@');
-    bodyEl.value = (at >= 0 ? val.slice(0, at) : val + ' ') + '@' + a.name + ' ';
-    hideMentionMenu();
-    bodyEl.focus();
-    syncInput();
+    const a = candidates()[i]; if (!a) return;
+    const v = bodyEl.value; const at = v.lastIndexOf('@');
+    bodyEl.value = (at >= 0 ? v.slice(0, at) : v + ' ') + '@' + a.name + ' ';
+    hideMention(); bodyEl.focus(); syncInput();
   }
-  function updateMentionMenu() {
-    const val = bodyEl.value;
-    const at = val.lastIndexOf('@');
-    const ok = at >= 0 && !/\s/.test(val.slice(at + 1));
-    if (!ok) { if (menuOpen()) hideMentionMenu(); return; }
-    const q = val.slice(at + 1).toLowerCase();
+  function updateMention() {
+    const v = bodyEl.value; const at = v.lastIndexOf('@');
+    if (at < 0 || /\s/.test(v.slice(at + 1))) { if (menuOpen()) hideMention(); return; }
+    const q = v.slice(at + 1).toLowerCase();
     if (q !== mentionQuery) { mentionQuery = q; mentionIdx = 0; }
-    const items = mentionCandidates().filter(a => a.name.toLowerCase().includes(q));
-    if (!items.length) { hideMentionMenu(); return; }
-    showMentionMenu();
+    if (!candidates().some(a => a.name.toLowerCase().includes(q))) { hideMention(); return; }
+    showMention();
   }
-
   function setReply(m) {
     replyTo = m || null;
     if (m) {
-      $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 70)}`;
+      $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
       $('replyBar').classList.add('show');
-      if (m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from)) {
-        insertMentionText(m.from);
-      } else {
-        bodyEl.focus();
-      }
-    } else {
-      $('replyBar').classList.remove('show');
-    }
+      if (m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from)) insertMention(m.from);
+      else bodyEl.focus();
+    } else $('replyBar').classList.remove('show');
   }
   $('clearReply').onclick = () => setReply(null);
-
-  function insertMentionText(name) {
+  function insertMention(name) {
     const v = bodyEl.value;
-    const sep = v && !v.endsWith(' ') ? ' ' : '';
-    bodyEl.value = v + sep + '@' + name + ' ';
-    bodyEl.focus();
-    syncInput();
+    bodyEl.value = v + (v && !v.endsWith(' ') ? ' ' : '') + '@' + name + ' ';
+    bodyEl.focus(); syncInput();
   }
-
-  async function sendMessage() {
+  async function send() {
     const body = bodyEl.value;
     if (!body.trim() || busy) return;
     if (utf8Bytes(body) > 16384) { $('err').textContent = 'Message exceeds 16384 bytes.'; return; }
-    let to = [];
-    if (activeRoom.startsWith('#')) { to = [activeRoom]; }
-    else if (activeRoom.startsWith('@')) { to = [activeRoom]; }
+    let to;
+    if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
     else {
-      const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]);
       const known = new Set((state.agents || []).map(a => a.name));
-      const matched = [...new Set(ms.filter(x => known.has(x)))];
-      to = matched.length ? matched.map(x => '@' + x) : [defaultTarget()];
+      const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
+      to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [defaultTarget()];
     }
-    $('c-send').disabled = true;
-    $('err').textContent = '';
+    $('c-send').disabled = true; $('err').textContent = '';
     try {
-      await api('/messages', {
-        method: 'POST',
-        body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : 0 })
-      });
-      bodyEl.value = '';
-      setReply(null);
-      hideMentionMenu();
-      syncInput();
-      lastStructKey = '';
+      await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : 0 }) });
+      bodyEl.value = ''; setReply(null); hideMention(); syncInput();
+      follow = true; lastStructKey = '';
       await load();
-      const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight;
-    } catch (e) {
-      $('err').textContent = e.message;
-      syncInput();
-    }
+    } catch (e) { $('err').textContent = e.message; syncInput(); }
   }
-  $('c-send').onclick = sendMessage;
+  $('c-send').onclick = send;
 
-  /* ---- Threads ---- */
-  function msgMatchesRoom(m, room) {
-    if (room === 'all') return true;
-    const to = m.to || [], rec = m.recipients || [];
-    if (room.startsWith('#')) return to.includes(room) || to.includes('*') || to.includes('all');
-    if (room.startsWith('@')) { const n = room.slice(1); return m.from === n || to.includes(room) || to.includes(n) || rec.includes(n); }
-    return true;
-  }
-
+  /* ---------- trace parsing ---------- */
   function parseProgress(body) {
-    const lines = String(body || '').split('\n');
-    const head = lines[0] || '';
-    // current format: "#250 · 36s · turn 1 · writing"
+    const rows = String(body || '').split('\n');
+    const head = rows[0] || '';
     const now = head.match(/^#(\d+)\s*·\s*(\d+)s\s*(?:·\s*(.*))?$/);
-    // legacy format: "#98 (135s) — turn 4 · running bash …"
     const old = head.match(/^#(\d+)\s*\((\d+)s\)\s*[—-]\s*(.*)$/);
     const m = now || old;
-    if (!m) return { meta: head, lines: lines.slice(1), secs: 0, taskId: 0, status: '' };
-    return { taskId: Number(m[1]), secs: Number(m[2]), status: (m[3] || '').trim(), meta: head, lines: lines.slice(1) };
+    return { secs: m ? Number(m[2]) : 0, status: m ? (m[3] || '').trim() : head, lines: rows.slice(1) };
   }
-
-  function mergeTrace(prev, next) {
-    const MAX = 600;
-    if (!prev.length) return next.slice(-MAX);
+  function merge(prev, next) {
+    if (!prev.length) return next.slice(-800);
     if (!next.length) return prev;
     for (let k = Math.min(prev.length, next.length); k > 0; k--) {
-      let match = true;
-      for (let i = 0; i < k; i++) {
-        if (prev[prev.length - k + i] !== next[i]) { match = false; break; }
-      }
-      if (match) return prev.concat(next.slice(k)).slice(-MAX);
+      let ok = true;
+      for (let i = 0; i < k; i++) if (prev[prev.length - k + i] !== next[i]) { ok = false; break; }
+      if (ok) return prev.concat(next.slice(k)).slice(-800);
     }
-    const seen = new Set(prev.slice(-MAX));
+    const seen = new Set(prev.slice(-200));
     const add = next.filter(l => !seen.has(l));
-    if (!add.length) return prev;
-    return prev.concat(add).slice(-MAX);
+    return add.length ? prev.concat(add).slice(-800) : prev;
+  }
+  const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
+  function parseEvents(lines) {
+    const events = [];
+    let cur = null;
+    for (const raw of lines) {
+      const m = raw.match(/^\+(\d+)s\s+(.*)$/);
+      const t = m ? Number(m[1]) : null;
+      const rest = m ? m[2] : raw;
+      let tag = '', body = rest;
+      for (const k of TAGS) if (rest.startsWith(k + ' ')) { tag = k; body = rest.slice(k.length + 1); break; }
+      if (tag === '->') {
+        const [name, ...d] = body.split(' · ');
+        cur = { kind: 'tool', t, name, detail: d.join(' · '), out: [], diff: [], result: null };
+        events.push(cur);
+      } else if (tag === '<-') {
+        if (!cur || cur.kind !== 'tool') { cur = { kind: 'tool', t, name: '', detail: '', out: [], diff: [], result: null }; events.push(cur); }
+        cur.result = body;
+        cur.kind = 'tool';
+        cur = null;
+      } else if (tag === '±') {
+        if (cur && cur.kind === 'tool') cur.diff.push(body);
+        else { cur = { kind: 'diff', t, lines: [body] }; events.push(cur); }
+      } else if (tag === '|') {
+        if (cur && cur.kind === 'tool') cur.out.push(body);
+        else { cur = { kind: 'out', t, lines: [body] }; events.push(cur); }
+      } else if (tag === '>>') {
+        if (events.length && events[events.length - 1].kind === 'text') events[events.length - 1].lines.push(body);
+        else events.push({ kind: 'text', t, lines: [body] });
+      } else if (tag === '::') {
+        events.push({ kind: 'meta', t, text: body });
+      } else if (tag === '!!') {
+        events.push({ kind: 'warn', t, text: body });
+      } else if (body.trim()) {
+        events.push({ kind: 'raw', t, text: body });
+      }
+    }
+    return events;
+  }
+  const PHASES = [
+    [/finished/, 'done'], [/writing/, 'writing'], [/reason/i, 'reasoning'], [/running (\S+)/, 'tool'],
+    [/waiting on runner/, 'stalled'], [/thinking/, 'thinking'],
+  ];
+  function phaseOf(status) {
+    for (const [re, label] of PHASES) {
+      const m = String(status || '').match(re);
+      if (m) return label === 'tool' ? `tool ${m[1]}` : label;
+    }
+    return 'working';
+  }
+  function signalBars(lines) {
+    const secs = lines.map(l => { const m = l.match(/^\+(\d+)s/); return m ? Number(m[1]) : 0; });
+    const span = Math.max(1, secs.length ? secs[secs.length - 1] : 1);
+    const buckets = new Array(24).fill(0);
+    secs.forEach(s => { buckets[Math.min(23, Math.floor((s / span) * 24))] += 1; });
+    const max = Math.max(1, ...buckets);
+    return buckets.map((n, i) => `<i class="${n ? 'on' : ''}${i >= 20 ? ' hot' : ''}" style="height:${3 + Math.round((n / max) * 9)}px"></i>`).join('');
   }
 
+  /* ---------- thread model ---------- */
   function buildThreads() {
     const msgs = state.messages || [];
     const byId = new Map(msgs.map(m => [m.id, m]));
-    function rootOf(m) {
-      let cur = m, guard = 0;
-      while (cur.reply_to && byId.has(cur.reply_to) && guard++ < 12) cur = byId.get(cur.reply_to);
-      return cur;
-    }
+    const rootOf = m => { let c = m, g = 0; while (c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
     const threads = new Map();
     msgs.forEach(m => {
       const r = rootOf(m);
-      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map(), finished: [] });
+      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map() });
       const th = threads.get(r.id);
       if (m.id === r.id) return;
       if (m.kind === 'progress') th.progress.set(m.from, m);
-      else {
-        th.replies.push(m);
-        if (m.kind === 'report') th.progress.delete(m.from);
-      }
+      else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
     });
     return [...threads.values()]
-      .filter(th => th.root.kind !== 'progress' && (activeRoom === 'all' || msgMatchesRoom(th.root, activeRoom) || th.replies.some(r => msgMatchesRoom(r, activeRoom))))
-      .sort((a, b) => a.root.id - b.root.id)
-      .slice(-80);
+      .filter(th => th.root.kind !== 'progress' && (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))))
+      .sort((a, b) => a.root.id - b.root.id).slice(-80);
   }
-
-  /* Rebuild traces from the message history so a reload still shows what an
-     agent did, and merge in anything older that the server-side tail dropped. */
-  function rebuildTraces(msgs, byId) {
-    const rootOf = (m) => {
-      let cur = m, guard = 0;
-      while (cur && cur.reply_to && byId.has(cur.reply_to) && guard++ < 12) cur = byId.get(cur.reply_to);
-      return cur;
-    };
+  function matches(m, room) {
+    if (room === 'all') return true;
+    const to = m.to || [], rec = m.recipients || [];
+    if (room.startsWith('#')) return to.includes(room) || to.includes('*') || to.includes('all');
+    const n = room.slice(1);
+    return m.from === n || to.includes(room) || to.includes(n) || rec.includes(n);
+  }
+  function rebuildTraces() {
+    const msgs = state.messages || [];
+    const byId = new Map(msgs.map(m => [m.id, m]));
+    const rootOf = m => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
     const seen = new Set();
     msgs.forEach(m => {
       if (m.kind !== 'progress' || !m.reply_to) return;
-      const root = rootOf(m);
-      if (!root) return;
+      const root = rootOf(m); if (!root) return;
       const key = root.id + ':' + m.from;
-      const parsed = parseProgress(m.body);
+      const p = parseProgress(m.body);
       const cur = traces.get(key) || { lines: [], agent: m.from, taskId: root.id, closed: false };
-      cur.lines = mergeTrace(cur.lines, parsed.lines);
-      if (parsed.secs) cur.secs = parsed.secs;
-      if (parsed.status) cur.status = parsed.status;
-      if (parsed.secs) cur.meta = parsed.meta;
-      cur.live = true;
-      cur.closed = false;
-      if (!cur.lastProgressId || m.id > cur.lastProgressId) cur.lastProgressId = m.id;
-      traces.set(key, cur);
-      seen.add(key);
+      cur.lines = merge(cur.lines, p.lines);
+      if (p.secs) cur.secs = p.secs;
+      if (p.status) cur.status = p.status;
+      cur.live = true; cur.closed = false;
+      if (!cur.lastId || m.id > cur.lastId) cur.lastId = m.id;
+      traces.set(key, cur); seen.add(key);
     });
     msgs.forEach(m => {
       if (m.kind !== 'report' || !m.reply_to) return;
-      const root = rootOf(m);
-      if (!root) return;
+      const root = rootOf(m); if (!root) return;
       const tr = traces.get(root.id + ':' + m.from);
-      if (tr && (!tr.lastProgressId || m.id > tr.lastProgressId)) tr.closed = true;
+      if (tr && (!tr.lastId || m.id > tr.lastId)) tr.closed = true;
     });
-    traces.forEach((tr, key) => {
-      if (!seen.has(key)) tr.closed = true;
-    });
+    traces.forEach((tr, k) => { if (!seen.has(k)) tr.closed = true; });
   }
 
-  function traceHtml(agent, key, live, status, secs) {
-    const tr = traces.get(key) || { lines: [] };
-    const rows = tr.lines.slice(live ? -160 : -200);
-    const body = rows.map(line => {
-      const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
-      const t = m ? m[1] : '';
-      const rest = m ? m[2] : line;
-      let cls = 'note';
-      if (rest.startsWith('->')) cls = 'cmd';
-      else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
-      else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
-      else if (rest.startsWith('!') || rest.startsWith('hard cap')) cls = 'err';
-      return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
+  /* ---------- rendering ---------- */
+  function eventsHtml(key, events) {
+    return events.map((e, i) => {
+      if (e.kind === 'tool') {
+        const openKey = key + '#' + i;
+        const isOpen = evOpen.has(openKey);
+        const hasMore = e.out.length || e.diff.length;
+        const failed = /failed/.test(e.result || '');
+        const dur = e.result ? (e.result.match(/(\d+(?:\.\d+)?(?:ms|s))/) || [])[1] : '';
+        return `<div class="ev ev-tool ${isOpen ? 'open' : ''}" data-ev="${esc(openKey)}"${hasMore ? '' : ' data-static="1"'}>
+          <div class="ev-row">
+            <span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span>
+            <span class="caret" style="opacity:${hasMore ? 1 : 0}">▸</span>
+            <span><span class="name">${esc(e.name || 'tool')}</span> <span class="detail">${esc(e.detail || '')}</span></span>
+            ${e.result ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}` : ''}
+            ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
+          </div>
+          ${e.out.length ? `<div class="ev-out ${isOpen ? 'show' : ''}">${e.out.map(l => esc(l)).join('\n')}</div>` : ''}
+          ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
+        </div>`;
+      }
+      if (e.kind === 'text') return `<div class="ev-text">${mdBlock(e.lines.join('\n'))}</div>`;
+      if (e.kind === 'meta') return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'warn') return `<div class="ev ev-warn"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'diff') return `<div class="ev"><div class="ev-diff show">${e.lines.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div></div>`;
+      if (e.kind === 'out') return `<div class="ev"><div class="ev-out show">${e.lines.map(esc).join('\n')}</div></div>`;
+      return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
     }).join('');
-    const isExp = expanded.has(key);
-    return `<section class="exec ${isExp ? 'expanded' : ''}" data-trace="${esc(key)}">
-      <header class="exec-head">
-        <span class="tick ${live ? 'live' : ''}"></span>
-        <span class="who">${esc(agent)}</span>
-        <span class="state">${esc(status || (live ? 'working…' : 'finished'))}${secs ? ` · ${secs}s` : ''}</span>
+  }
+
+  function runPanel(key, agent, live, status, secs, events, expanded) {
+    let shown = events;
+    if (filter !== 'all') {
+      const keep = events.filter(e =>
+        filter === 'tools' ? (e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out')
+          : filter === 'text' ? e.kind === 'text'
+            : (e.kind === 'warn' || (e.kind === 'tool' && /failed/.test(e.result || ''))));
+      shown = keep;
+    }
+    const toolCount = events.filter(e => e.kind === 'tool').length;
+    const lastTool = [...events].reverse().find(e => e.kind === 'tool');
+    const base = phaseOf(status);
+    const phase = !live && base === 'working' ? 'done' : (base === 'working' && lastTool ? lastTool.name : base);
+    const stamps = events.filter(e => e.t !== null).map(e => '+' + e.t + 's');
+    return `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
+      <header class="run-head">
+        <span class="tick"></span>
+        <span class="agent">${esc(agent)}</span>
+        <span class="phase">${esc(phase)}</span>
+        <span class="signal" aria-hidden="true">${signalBars(stamps)}</span>
         <div class="spacer"></div>
-        <button type="button" class="exec-toggle">${isExp ? 'Collapse' : 'Expand'}</button>
-        <button type="button" class="exec-copy">Copy</button>
+        <span class="chips">
+          ${secs ? `<span class="chip">${secs}s</span>` : ''}
+          <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
+        </span>
+        <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
+        <button type="button" class="run-copy">Copy</button>
       </header>
-      <div class="exec-body">${body || '<div class="tl note"><span class="m">waiting for the first event…</span></div>'}</div>
+      <div class="run-tools">
+        ${['all', 'tools', 'text', 'warn'].map(f => `<button type="button" class="f ${filter === f ? 'on' : ''}" data-filter="${f}">${f === 'warn' ? 'warnings' : f}</button>`).join('')}
+        <div class="spacer"></div>
+        <button type="button" class="f" data-expand="1">open all</button>
+      </div>
+      <div class="run-body">${eventsHtml(key, shown) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>
     </section>`;
   }
 
-  function bindTrace(root) {
-    root.querySelectorAll('[data-trace]').forEach(sec => {
-      const key = sec.getAttribute('data-trace');
-      const bodyEl2 = sec.querySelector('.exec-body');
-      const btn = sec.querySelector('.exec-toggle');
-      if (btn) btn.onclick = () => {
-        expanded.has(key) ? expanded.delete(key) : expanded.add(key);
-        sec.classList.toggle('expanded', expanded.has(key));
-        btn.textContent = expanded.has(key) ? 'Collapse' : 'Expand';
-        if (expanded.has(key) && bodyEl2) bodyEl2.scrollTop = bodyEl2.scrollHeight;
-      };
-      const copy = sec.querySelector('.exec-copy');
-      if (copy) copy.onclick = async (ev) => {
-        ev.preventDefault(); ev.stopPropagation();
+  function renderTimeline(force) {
+    const list = buildThreads();
+    rebuildTraces();
+    const structKey = activeRoom + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
+    const sc = $('feedScroll');
+    if (!force && structKey === lastStructKey) { patchRuns(list); return; }
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+    lastStructKey = structKey;
+
+    if (!list.length) {
+      $('timeline').innerHTML = `<div class="entry"><div class="entry-main">
+        <div class="entry-head"><span class="who">${esc(activeRoom)}</span></div>
+        <div class="body muted">No signal yet. Send a task below — address an agent with @ and watch it work.</div></div></div>`;
+      return;
+    }
+
+    $('timeline').innerHTML = list.map(th => {
+      const r = th.root;
+      const isCol = collapsed.has(r.id);
+      const liveRuns = [...th.progress.entries()].map(([agent, pm]) => {
+        const key = r.id + ':' + agent;
+        const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
+        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key));
+      }).join('');
+      const finished = [...new Map(th.replies.filter(x => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length).map(x => [x.from, x])).values()];
+      const doneRuns = finished.map(x => {
+        const key = r.id + ':' + x.from;
         const tr = traces.get(key);
-        const text = tr ? tr.lines.join('\n') : (bodyEl2 ? bodyEl2.innerText : '');
-        try { await navigator.clipboard.writeText(text); toast('Trace copied'); } catch (e) {}
-      };
-      if (bodyEl2) bodyEl2.scrollTop = bodyEl2.scrollHeight;
+        const node = { key, agent: x.from, live: false, status: 'finished', secs: tr.secs, events: parseEvents(tr.lines), expanded: runOpen.has(key) };
+        return runPanel(key, x.from, false, `finished${tr.secs ? ' · ' + tr.secs + 's' : ''}`, tr.secs, node.events, node.expanded);
+      }).join('');
+      const long = String(r.body || '').length > 2800;
+      const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">${th.replies.map(c => {
+        const bad = c.kind === 'report' && isTimeout(c.body);
+        const longC = String(c.body || '').length > 3600;
+        return `<div class="reply">
+          <div class="entry-head">
+            <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
+            <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
+            <div class="spacer"></div>
+            ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}">Full report</button>` : ''}
+          </div>
+          <div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(c.body)}</div>
+          <div class="foot"><button type="button" class="act" data-reply="${esc(c.id)}">Reply</button><button type="button" class="act" data-copy="${esc(c.id)}">Copy</button></div>
+        </div>`;
+      }).join('')}</div>` : '';
+      return `<article class="entry ${th.progress.size ? 'live' : ''}" style="--node:${hue(r.from)}">
+        <div class="entry-main">
+          <div class="entry-head">
+            <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
+            <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
+            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <div class="spacer"></div>
+            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Full report</button>` : ''}
+          </div>
+          <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}</div>
+          ${liveRuns}${doneRuns}
+          <div class="foot">
+            ${th.replies.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${th.replies.length} ${th.replies.length === 1 ? 'reply' : 'replies'}</button>` : ''}
+            <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
+          </div>
+          ${replies}
+        </div>
+      </article>`;
+    }).join('');
+
+    bindTimeline();
+    if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
+    updateJump();
+  }
+
+  function bindTimeline() {
+    const byId = new Map((state.messages || []).map(m => [m.id, m]));
+    const tl = $('timeline');
+    tl.querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => {
+      const id = Number(b.getAttribute('data-toggle'));
+      collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
+      lastStructKey = ''; renderTimeline(false);
     });
-    root.querySelectorAll('[data-body-toggle]').forEach(b => {
-      b.onclick = () => {
-        const body = document.getElementById(b.getAttribute('data-body-toggle'));
-        if (!body) return;
-        const clamped = body.classList.toggle('clamp');
-        b.textContent = clamped ? 'Show full report' : 'Collapse report';
-      };
+    tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); });
+    tl.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} } });
+    tl.querySelectorAll('[data-at]').forEach(el => el.onclick = () => { const n = el.getAttribute('data-at'); if (n && n !== 'lead' && n !== 'system') insertMention(n); });
+    tl.querySelectorAll('.mention[data-m]').forEach(el => el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMention(m.slice(1)); });
+    tl.querySelectorAll('[data-body-toggle]').forEach(b => b.onclick = () => {
+      const body = document.getElementById(b.getAttribute('data-body-toggle')); if (!body) return;
+      b.textContent = body.classList.toggle('clamp') ? 'Full report' : 'Collapse';
     });
-    root.querySelectorAll('.copy-code').forEach(b => {
-      b.onclick = async () => {
-        const code = codeStore.get(b.getAttribute('data-code')) || '';
-        try { await navigator.clipboard.writeText(code); toast('Code copied'); } catch (e) {}
+    tl.querySelectorAll('.copy-code').forEach(b => b.onclick = async () => {
+      try { await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || ''); toast('Code copied'); } catch (e) {}
+    });
+    tl.querySelectorAll('[data-run]').forEach(sec => {
+      const key = sec.getAttribute('data-run');
+      const toggle = sec.querySelector('.run-toggle');
+      if (toggle) toggle.onclick = () => {
+        runOpen.has(key) ? runOpen.delete(key) : runOpen.add(key);
+        sec.classList.toggle('open', runOpen.has(key));
+        toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
       };
+      const copy = sec.querySelector('.run-copy');
+      if (copy) copy.onclick = async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const tr = traces.get(key);
+        try { await navigator.clipboard.writeText((tr ? tr.lines : []).join('\n')); toast('Trace copied'); } catch (err) {}
+      };
+      sec.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => { filter = b.getAttribute('data-filter'); lastStructKey = ''; renderTimeline(false); });
+      sec.querySelectorAll('[data-expand]').forEach(b => b.onclick = () => {
+        const tr = traces.get(key);
+        if (!tr) return;
+        const n = parseEvents(tr.lines).length;
+        let any = false;
+        for (let i = 0; i < n; i++) { if (evOpen.has(key + '#' + i)) any = true; }
+        for (let i = 0; i < n; i++) { any ? evOpen.delete(key + '#' + i) : evOpen.add(key + '#' + i); }
+        b.textContent = any ? 'open all' : 'close all';
+        lastStructKey = ''; renderTimeline(false);
+      });
+      sec.querySelectorAll('[data-ev]').forEach(row => {
+        if (row.getAttribute('data-static')) return;
+        row.onclick = () => {
+          const k = row.getAttribute('data-ev');
+          evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+          row.classList.toggle('open');
+          row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+        };
+      });
+      const body = sec.querySelector('.run-body');
+      if (body) body.scrollTop = body.scrollHeight;
     });
   }
 
-  function updateLivePanels(list) {
+  /* live-only patch: update run bodies without rebuilding the feed */
+  function patchRuns(list) {
     list.forEach(th => {
       th.progress.forEach((pm, agent) => {
         const key = th.root.id + ':' + agent;
-        const sec = document.querySelector(`[data-trace="${CSS.escape(key)}"]`);
-        if (!sec) return;
-        const parsed = parseProgress(pm.body);
+        const sec = document.querySelector(`[data-run="${CSS.escape(key)}"]`);
         const tr = traces.get(key);
-        if (!tr) return;
-        const body = sec.querySelector('.exec-body');
+        if (!sec || !tr) return;
+        const body = sec.querySelector('.run-body');
         if (!body) return;
-        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-        const stateEl = sec.querySelector('.state');
-        if (stateEl) stateEl.textContent = `${parsed.status || 'working…'} · ${parsed.secs}s`;
-        body.innerHTML = tr.lines.slice(-160).map(line => {
-          const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
-          const t = m ? m[1] : '';
-          const rest = m ? m[2] : line;
-          let cls = 'note';
-          if (rest.startsWith('->')) cls = 'cmd';
-          else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
-          else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
-          else if (rest.startsWith('!')) cls = 'err';
-          return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
-        }).join('');
-        if (nearBottom || expanded.has(key)) body.scrollTop = body.scrollHeight;
+        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+        const evs = parseEvents(tr.lines);
+        const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
+        const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
+        const phaseEl = sec.querySelector('.phase');
+        if (phaseEl) phaseEl.textContent = phase;
+        const chips = sec.querySelectorAll('.chip');
+        if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
+        if (!evs.length) return;
+        const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
+        if (rebuild) {
+          body.innerHTML = eventsHtml(key, filter === 'all' ? evs : evs.filter(e => filter === 'tools' ? e.kind === 'tool' : filter === 'text' ? e.kind === 'text' : e.kind === 'warn'));
+        }
+        if (rebuild) {
+          evs.forEach((e, i) => {
+            if (e.kind !== 'tool') return;
+            const row = body.querySelector(`[data-ev="${CSS.escape(key + '#' + i)}"]`);
+            if (!row || row.getAttribute('data-static')) return;
+            const k = row.getAttribute('data-ev');
+            if (evOpen.has(k)) { row.classList.add('open'); row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.add('show')); }
+            row.onclick = () => {
+              evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+              row.classList.toggle('open');
+              row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+            };
+          });
+        }
+        if (nearBottom || follow) body.scrollTop = body.scrollHeight;
       });
     });
   }
 
-  function renderThreads(forceScroll) {
-    const list = buildThreads();
-    const byIdAll = new Map((state.messages || []).map(m => [m.id, m]));
-    rebuildTraces(state.messages || [], byIdAll);
-    const structKey = activeRoom + '|' + list.map(th =>
-      `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`
-    ).join(';');
-
-    if (!forceScroll && structKey === lastStructKey) {
-      updateLivePanels(list);
-      return;
-    }
-
+  function updateJump() {
     const sc = $('feedScroll');
-    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-    lastStructKey = structKey;
-
-    if (!list.length) {
-      $('threads').innerHTML = `<div class="card" style="text-align:center;padding:40px 18px;gap:6px">
-        <strong style="font-size:16px">No messages in ${esc(activeRoom)}</strong>
-        <span class="muted" style="font-size:13.5px">Type a task below, mention an agent with @, and watch its execution live.</span>
-      </div>`;
-      return;
-    }
-
-    $('threads').innerHTML = list.map(th => {
-      const r = th.root;
-      const isCol = collapsed.has(r.id);
-      const longBody = String(r.body || '').length > 2600;
-      const liveHtml = [...th.progress.entries()].map(([agent, pm]) => {
-        const parsed = parseProgress(pm.body);
-        return traceHtml(agent, r.id + ':' + agent, true, parsed.status, parsed.secs);
-      }).join('');
-      const finished = [...new Map(th.replies
-        .filter(x => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length)
-        .map(x => [x.from, x])).values()];
-      const finishedHtml = finished.map(x => {
-        const key = r.id + ':' + x.from;
-        const tr = traces.get(key);
-        const isExp = expanded.has(key);
-        return `<details class="exec done" ${isExp ? 'open' : ''} data-trace="${esc(key)}">
-          <summary class="exec-head">
-            <span class="chev" aria-hidden="true">▸</span>
-            <span class="tick dead"></span>
-            <span class="who">${esc(x.from)}</span>
-            <span class="state">trace${tr && tr.secs ? ` · ${tr.secs}s` : ''} · ${tr ? tr.lines.length : 0} events</span>
-            <div class="spacer"></div>
-            <button type="button" class="exec-copy">Copy</button>
-          </summary>
-          <div class="exec-body">${(tr ? tr.lines.slice(-200) : []).map(line => {
-            const m = line.match(/^(\+\d+s)\s([\s\S]*)$/);
-            const t = m ? m[1] : ''; const rest = m ? m[2] : line;
-            let cls = 'note';
-            if (rest.startsWith('->')) cls = 'cmd';
-            else if (rest.startsWith('<-')) cls = rest.includes('failed') ? 'err' : 'ok';
-            else if (rest.startsWith('»') || rest.startsWith('|')) cls = 'out';
-            return `<div class="tl ${cls}">${t ? `<span class="t">${esc(t)}</span>` : ''}<span class="m">${esc(rest)}</span></div>`;
-          }).join('')}</div>
-        </details>`;
-      }).join('');
-
-      const repliesHtml = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">${th.replies.map(c => {
-        const bad = c.kind === 'report' && isTimeoutBody(c.body);
-        const longC = String(c.body || '').length > 3600;
-        return `<div class="comment">
-          <div class="post-head">
-            <span class="av" style="background:${avColor(c.from)}">${esc(initials(c.from))}</span>
-            <span class="author" data-at="${esc(c.from)}">${esc(c.from)}</span>
-            <span class="flair ${['task','report','review','shutdown'].includes(c.kind) ? c.kind : ''} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
-            <span class="meta">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
-            <div class="spacer"></div>
-            ${longC ? `<button type="button" class="p-act" data-body-toggle="body-${esc(c.id)}">Show full report</button>` : ''}
-          </div>
-          <div class="comment-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(c.body)}</div>
-          <div class="post-foot">
-            <button type="button" class="p-act" data-reply="${esc(c.id)}">Reply</button>
-            <button type="button" class="p-act" data-copy="${esc(c.id)}">Copy</button>
-          </div>
-        </div>`;
-      }).join('')}</div>` : '';
-
-      return `<article class="post ${r.from === 'lead' ? 'mine' : ''} ${r.kind === 'shutdown' ? 'sys-post' : ''}">
-        <div class="post-head">
-          <span class="av" style="background:${avColor(r.from)}">${esc(initials(r.from))}</span>
-          <span class="author" data-at="${esc(r.from)}">${esc(r.from)}</span>
-          <span class="flair ${['task','report','review','shutdown'].includes(r.kind) ? r.kind : ''}">${esc(r.kind)}</span>
-          <span class="meta">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
-          <div class="spacer"></div>
-          ${longBody ? `<button type="button" class="p-act" data-body-toggle="body-${esc(r.id)}">Show full report</button>` : ''}
-        </div>
-        <div class="post-body ${longBody ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}</div>
-        ${liveHtml}
-        ${finishedHtml}
-        <div class="post-foot">
-          ${th.replies.length ? `<button type="button" class="p-act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${th.replies.length} ${th.replies.length === 1 ? 'reply' : 'replies'}</button>` : ''}
-          <button type="button" class="p-act" data-reply="${esc(r.id)}">Reply</button>
-          <button type="button" class="p-act" data-copy="${esc(r.id)}">Copy</button>
-        </div>
-        ${repliesHtml}
-      </article>`;
-    }).join('');
-
-    const byId = new Map((state.messages || []).map(m => [m.id, m]));
-    $('threads').querySelectorAll('[data-toggle]').forEach(b => {
-      b.onclick = () => { const id = Number(b.getAttribute('data-toggle')); collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); lastStructKey = ''; renderThreads(false); };
-    });
-    $('threads').querySelectorAll('[data-reply]').forEach(b => {
-      b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); };
-    });
-    $('threads').querySelectorAll('[data-copy]').forEach(b => {
-      b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} } };
-    });
-    $('threads').querySelectorAll('[data-at]').forEach(el => {
-      el.onclick = () => { const n = el.getAttribute('data-at'); if (n && n !== 'lead' && n !== 'system') insertMentionText(n); };
-    });
-    $('threads').querySelectorAll('.mention[data-m]').forEach(el => {
-      el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMentionText(m.slice(1)); };
-    });
-    bindTrace($('threads'));
-
-    if (forceScroll || firstLoad || atBottom) sc.scrollTop = sc.scrollHeight;
+    const far = sc.scrollHeight - sc.scrollTop - sc.clientHeight > 220;
+    $('jumpBtn').classList.toggle('show', far && !follow);
   }
+  $('feedScroll').addEventListener('scroll', () => {
+    const sc = $('feedScroll');
+    follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60;
+    updateJump();
+  }, { passive: true });
+  $('jumpBtn').onclick = () => {
+    follow = true; const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; updateJump();
+  };
 
-  /* Agents panel */
+  /* ---------- agents / feedback / metrics ---------- */
   function renderAgents() {
     const agents = state.agents || [];
     $('panelAgents').innerHTML = agents.length ? agents.map(a => `
       <div class="card">
-        <div class="post-head">
-          <span class="av" style="background:${avColor(a.name)}">${esc(initials(a.name))}</span>
-          <strong style="color:var(--ink);font-size:14.5px;letter-spacing:-.01em">${esc(a.name)}</strong>
+        <div class="entry-head">
+          <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
           <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
-          <span class="spacer"></span>
-          <span class="meta">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
+          <div class="spacer"></div>
+          <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
         </div>
-        <div class="muted mono" style="font-size:11.5px">${esc(a.harness || 'agent')}</div>
-        <div class="chips">
-          ${(a.caps || []).map(c => `<span class="chip cap">${esc(c)}</span>`).join('')}
-          ${(a.groups || []).map(g => `<span class="chip">#${esc(g)}</span>`).join('')}
-          ${a.pending ? `<span class="chip warn">queued ${esc(a.pending)}</span>` : ''}
-          ${a.closed ? `<span class="chip closed">closed</span>` : ''}
+        <div class="muted mono" style="font-size:11px">${esc(a.harness || 'agent')}</div>
+        <div class="pills">
+          ${(a.caps || []).map(c => `<span class="pill cap">${esc(c)}</span>`).join('')}
+          ${(a.groups || []).map(g => `<span class="pill">#${esc(g)}</span>`).join('')}
+          ${a.pending ? `<span class="pill warn">queued ${esc(a.pending)}</span>` : ''}
         </div>
-        <div class="row-actions">
+        <div class="row">
           <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
           <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
       </div>`).join('') : '<div class="card muted" style="text-align:center">No agents connected.</div>';
-
-    $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => { b.onclick = () => insertMentionText(b.getAttribute('data-at-agent')); });
-    $('panelAgents').querySelectorAll('[data-dm]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-dm')); });
-    $('panelAgents').querySelectorAll('[data-close]').forEach(b => {
-      b.onclick = async () => {
-        const name = b.getAttribute('data-close');
-        if (!confirm(`Close agent "${name}"?`)) return;
-        b.disabled = true;
-        try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); toast(`Closed ${name}`); load(); }
-        catch (e) { toast(e.message); b.disabled = false; }
-      };
+    $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
+    $('panelAgents').querySelectorAll('[data-dm]').forEach(b => b.onclick = () => selectRoom(b.getAttribute('data-dm')));
+    $('panelAgents').querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
+      const name = b.getAttribute('data-close');
+      if (!confirm(`Close agent "${name}"?`)) return;
+      b.disabled = true;
+      try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); toast(`Closed ${name}`); load(); }
+      catch (e) { toast(e.message); b.disabled = false; }
     });
   }
-
-  /* Feedback & metrics */
   async function refreshFeedback() {
     try {
       const d = await api('/feedback');
       const items = (d && d.feedback) ? d.feedback : [];
       $('fbList').innerHTML = items.length ? [...items].reverse().map(f => `
         <div class="card">
-          <div class="post-head">
-            <span class="flair ${f.status === 'accepted' || f.status === 'done' ? 'report' : 'task'}">${esc(f.status)}</span>
-            <span class="chip">${esc(f.category)}</span>
-            <span class="chip">${esc(f.severity)}</span>
-            <span class="meta">#${esc(f.id)} · ${esc(f.from)}</span>
+          <div class="entry-head">
+            <span class="kind ${f.status === 'accepted' || f.status === 'done' ? 'report' : 'task'}">${esc(f.status)}</span>
+            <span class="pill">${esc(f.category)}</span><span class="pill">${esc(f.severity)}</span>
+            <div class="spacer"></div><span class="id">#${esc(f.id)}</span>
           </div>
-          <strong style="font-size:13.5px;letter-spacing:-.01em">${esc(f.title)}</strong>
+          <strong style="font-size:13.5px">${esc(f.title)}</strong>
           <div class="muted" style="font-size:12.5px;white-space:pre-wrap">${esc(f.body)}</div>
-          <div class="row-actions">
+          <div class="row">
             <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
             <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="done">Done</button>
             <button type="button" class="danger sm" data-fbt="${esc(f.id)}" data-st="rejected">Reject</button>
           </div>
         </div>`).join('') : '<div class="card muted" style="text-align:center">No feedback yet.</div>';
-      $('fbList').querySelectorAll('[data-fbt]').forEach(b => {
-        b.onclick = async () => {
-          await api('/feedback/' + encodeURIComponent(b.getAttribute('data-fbt')) + '/status', {
-            method: 'POST', body: JSON.stringify({ status: b.getAttribute('data-st'), note: '' })
-          });
-          toast('Updated'); refreshFeedback();
-        };
+      $('fbList').querySelectorAll('[data-fbt]').forEach(b => b.onclick = async () => {
+        await api('/feedback/' + encodeURIComponent(b.getAttribute('data-fbt')) + '/status', { method: 'POST', body: JSON.stringify({ status: b.getAttribute('data-st'), note: '' }) });
+        toast('Updated'); refreshFeedback();
       });
     } catch (e) {}
   }
@@ -1493,7 +1394,6 @@
     } catch (e) { toast(e.message); }
     finally { $('fbSubmitBtn').disabled = false; }
   };
-
   async function refreshServerMetrics() {
     try { serverMetrics = await api('/metrics'); } catch (e) {}
     const r = [...metrics.rtts], s = [...r].sort((a, b) => a - b);
@@ -1508,25 +1408,19 @@
       $('mMsgs').textContent = `${mb.messages_total} · ${(mb.message_body_bytes / 1024).toFixed(1)} KB`;
       $('mConns').textContent = `${mb.active_conns} · ${mb.feedback_open}/${mb.feedback_total}`;
       const ops = serverMetrics.ops || {};
-      $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index', 'feedback']
-        .filter(k => ops[k]).map(k => `<div class="m-row"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
+      $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index'].filter(k => ops[k])
+        .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
     }
   }
   $('copyMetrics').onclick = async () => {
     try { await navigator.clipboard.writeText(JSON.stringify({ client: metrics, server: serverMetrics }, null, 2)); toast('Metrics copied'); } catch (e) {}
   };
 
-  /* Channel sheet */
-  $('moreBtn').onclick = () => $('moreSheet').classList.add('show');
-  $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
-  $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
-  $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
-  $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
+  /* ---------- sheets ---------- */
   $('openGroupBtn').onclick = () => {
     $('g-name').value = ''; $('g-extra').value = ''; $('g-err').textContent = '';
     $('g-picks').innerHTML = (state.agents || []).filter(a => !a.closed).map(a =>
-      `<label class="chip" style="cursor:pointer"><input type="checkbox" value="${esc(a.name)}" style="width:auto;margin-right:4px">${esc(a.name)}</label>`
-    ).join('');
+      `<label class="pill" style="cursor:pointer"><input type="checkbox" value="${esc(a.name)}" style="width:auto;margin-right:4px">${esc(a.name)}</label>`).join('');
     $('groupSheet').classList.add('show');
     setTimeout(() => $('g-name').focus(), 40);
   };
@@ -1535,45 +1429,52 @@
   $('saveGroupBtn').onclick = async () => {
     const name = $('g-name').value.trim().replace(/^#/, '');
     if (!name) { $('g-err').textContent = 'Name required.'; return; }
-    const members = [...new Set([
-      ...[...$('g-picks').querySelectorAll('input:checked')].map(i => i.value),
-      ...$('g-extra').value.split(/[\s,]+/).filter(Boolean)
-    ])];
+    const members = [...new Set([...[...$('g-picks').querySelectorAll('input:checked')].map(i => i.value), ...$('g-extra').value.split(/[\s,]+/).filter(Boolean)])];
     $('saveGroupBtn').disabled = true;
     try {
       await api('/groups', { method: 'POST', body: JSON.stringify({ name, members }) });
-      $('groupSheet').classList.remove('show');
-      toast(`#${name} created`);
-      await load();
-      selectRoom('#' + name);
+      $('groupSheet').classList.remove('show'); toast(`#${name} created`);
+      await load(); selectRoom('#' + name);
     } catch (e) { $('g-err').textContent = e.message; }
     finally { $('saveGroupBtn').disabled = false; }
   };
+  $('moreBtn').onclick = () => $('moreSheet').classList.add('show');
+  $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
+  $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
+  $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
+  $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
 
-  /* State loop */
+  /* ---------- keyboard ---------- */
+  document.addEventListener('keydown', e => {
+    if (e.target.matches('input, textarea, select')) return;
+    if (e.key === 'e') {
+      const keys = [...document.querySelectorAll('[data-run]')].map(x => x.getAttribute('data-run'));
+      const allOpen = keys.every(k => runOpen.has(k));
+      keys.forEach(k => allOpen ? runOpen.delete(k) : runOpen.add(k));
+      lastStructKey = ''; renderTimeline(false);
+    }
+    if (e.key === 'f') { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); }
+    if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
+    if (e.key === 'Escape') { hideMention(); $('groupSheet').classList.remove('show'); $('moreSheet').classList.remove('show'); }
+  });
+
+  /* ---------- loop ---------- */
   function renderState(s) {
     state = s;
     const c = s.cluster || {};
-    const onlineCnt = (s.agents || []).filter(a => a.online && !a.closed).length;
-    $('clusterTxt').textContent = `${onlineCnt} online · ${c.role || '–'}`;
+    const online = (s.agents || []).filter(a => a.online && !a.closed).length;
+    $('clusterTxt').innerHTML = `<b>${online}</b> online · ${esc(c.role || '–')}`;
     $('clusterPill').classList.toggle('down', !c.role);
     $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
-    if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) {
-      activeRoom = '#' + s.groups[0].name;
-    }
+    if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) activeRoom = '#' + s.groups[0].name;
     const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
-    if (stripKey !== lastStripKey) {
-      lastStripKey = stripKey;
-      renderRoomStrip();
-      updateTargetHint();
-    }
+    if (stripKey !== lastStripKey) { lastStripKey = stripKey; renderRooms(); updateHint(); }
     const agKey = JSON.stringify(s.agents || []);
     if (agKey !== lastAgentsKey) { lastAgentsKey = agKey; renderAgents(); }
     if ($('panelMetrics').classList.contains('show')) refreshServerMetrics();
-    renderThreads(false);
+    renderTimeline(false);
     firstLoad = false;
   }
-
   async function load() {
     if (!authenticated || busy || document.hidden) return;
     busy = true;
@@ -1582,7 +1483,6 @@
     finally { busy = false; }
   }
 
-  /* Boot */
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(st => { if (st.authenticated) { showApp(); load(); } else showLogin(st.otp_configured ? '' : 'OTP not configured.'); })
