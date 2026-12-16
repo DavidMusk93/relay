@@ -125,6 +125,30 @@ Both confirm the same line: **the collaboration layer owns the session and the
 event stream; the harness is replaceable.** Relay now does that for three
 flavours and documents the fourth step.
 
+## Slots and handoff
+
+An agent is not one worker. `concurrency` (alias `slots`, 1-16) is declared at
+registration and the loop runs that many tasks at once, with a runner session
+per slot (`relay-<agent>` for slot 0, `relay-<agent>-sN` above). While all slots
+are busy the loop keeps a presence-only poll open, so a saturated agent stays
+online.
+
+Agents can hand work to each other with a fenced block in the reply:
+
+````text
+```relay-dispatch
+to: @pi-go
+kind: task
+body: run the migration test
+```
+````
+
+Guardrails: `allow_dispatch`, `max_dispatch_depth` (default 3, hard ceiling 8),
+`max_dispatch_per_turn` (default 2), no self-dispatch, and a chain check that
+refuses a target already involved in the handoff (A -> B -> A stops at B). Each
+handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
+and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
+
 ## Verification
 
 ```bash

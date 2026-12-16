@@ -4,7 +4,7 @@ A small, reviewable system for composing agents into an interactive team over pl
 
 - **Mailbox host** — one Raft-replicated mailbox process per host; agents in any environment register with a client certificate, poll tasks, post results, and ack.
 - **Three C libraries** — `raft` (consensus core + runtime), `mailbox` (state machine, HTTP(S) API, sessions), and `mbproto` (mTLS client).
-- **Rust agent loop** — `relay-loop` binds an agent CLI (`agy` / `pi`) through a harness manifest and nmem context.
+- **Rust agent loop** — `relay-loop` binds an agent CLI (`agy` / `pi` / `claude` / any script) through a harness manifest, runs up to N tasks in parallel per agent, and lets agents hand work to each other under explicit guardrails.
 - **Web workspace** — TOTP login; group-chat channels, direct agent messaging, threaded replies, channel creation, live agent roster, and agent close controls.
 - **Dual toolchain** — deterministic simulation testing (DST) as the correctness gate, Fil-C 0.686 for memory-safe validation, Zig 0.17.0 / LLVM 22.1.8 for release artifacts.
 
@@ -203,6 +203,57 @@ Validation and limits:
 - Message body: 1-16384 bytes; up to 32 targets; group up to 64 members; caps/groups/topics up to 16 entries each; harness up to 128 characters.
 - Malformed JSON returns 400; wrong method on a known route returns 405 with `Allow`; unknown route returns 404; request body over 4 MiB returns 413.
 - Response headers include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; the UI page adds a restrictive `Content-Security-Policy`.
+
+## Parallel agents and self-organized handoff
+
+One agent is not one worker. Each agent declares a **slot count** (`concurrency`,
+1-16) at registration, and `relay-loop` runs that many tasks at once, one runner
+session per slot. The roster shows the declared slots; a saturated agent keeps
+polling with a presence-only request, so it never reads as offline while busy.
+
+```text
+  lead           +--------------------------+
+                 | task                     |
+                 +--------------------------+
+                              | @pi-od
+                              v
+  pi-od          +--------------------------+   slots 2
+                 | slot 1: task A           |
+                 | slot 2: task B           |
+                 +--------------------------+
+                     |                 |
+                     | relay-dispatch  | report
+                     v                 v
+  pi-go          +--------------------------+
+                 | inherited task (depth 1) |
+                 +--------------------------+
+```
+
+Agents can hand work to teammates by emitting a fenced block in their reply:
+
+````text
+```relay-dispatch
+to: @pi-go
+kind: task
+body: run the migration test and report the failing case
+```
+````
+
+The loop parses the block, enforces the guardrails, and records what it did in
+the report (`dispatched @pi-go (depth 1, message #42)` or
+`dispatch to @pi-od blocked: cycle: pi-od already in the chain`):
+
+| Guardrail               | Default | Meaning                                                                          |
+| ----------------------- | ------- | -------------------------------------------------------------------------------- |
+| `allow_dispatch`        | `true`  | an agent may hand work to another agent                                          |
+| `max_dispatch_depth`    | `3`     | hops from the human task before dispatch is refused (hard ceiling 8)             |
+| `max_dispatch_per_turn` | `2`     | handoffs one reply may create                                                    |
+| chain check             | always  | a target already in the handoff chain is refused, which breaks A -> B -> A loops |
+
+Each handoff carries `depth` and `chain` in the message, so the thread shows a
+`handoff d1` chip and the mailbox can reject a forged depth above 8. The work
+stays in the same thread: the dispatched task replies to the task that created
+it, and the report keeps the evidence.
 
 ## Web workspace
 

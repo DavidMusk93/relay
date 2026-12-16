@@ -1178,6 +1178,7 @@
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            ${c.depth ? `<span class="kind">handoff d${esc(c.depth)}</span>` : ''}
             <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
             <div class="spacer"></div>
             ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}">Full report</button>` : ''}
@@ -1191,6 +1192,7 @@
           <div class="entry-head">
             <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
+            ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
             <div class="spacer"></div>
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Full report</button>` : ''}
@@ -1339,6 +1341,7 @@
         </div>
         <div class="muted mono" style="font-size:11px">${esc(a.harness || 'agent')}</div>
         <div class="pills">
+          ${(a.slots || 1) > 1 ? `<span class="pill">${esc(a.slots)} slots</span>` : ''}
           ${(a.caps || []).map(c => `<span class="pill cap">${esc(c)}</span>`).join('')}
           ${(a.groups || []).map(g => `<span class="pill">#${esc(g)}</span>`).join('')}
           ${a.pending ? `<span class="pill warn">queued ${esc(a.pending)}</span>` : ''}
