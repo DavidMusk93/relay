@@ -171,6 +171,51 @@ def anchor_and_rows(page):
     return problems
 
 
+def trace_and_navigation(browser):
+    """A tool call is one row carrying its first output line, and navigation is
+    explicit: the feed goes to the bottom on a plain load and stays on the
+    focused task on a deep link."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(600)
+    stats = page.evaluate("""() => {
+        const run = document.querySelector('.run');
+        const rows = [...run.querySelectorAll('.ev-tool')];
+        const sc = document.getElementById('feedScroll');
+        return {rows: rows.length, inline: rows.filter(r => r.querySelector('.ev-first')).length,
+                standalone: run.querySelectorAll('.ev-outline').length,
+                gap: Math.round(sc.scrollHeight - sc.scrollTop - sc.clientHeight)};
+    }""")
+    if stats["rows"] and stats["inline"] != stats["rows"]:
+        problems.append(f"every tool row must carry its first output line ({stats['inline']}/{stats['rows']})")
+    if stats["standalone"]:
+        problems.append(f"output lines must attach to their tool row, {stats['standalone']} rendered standalone")
+    if stats["gap"] > 4:
+        problems.append(f"a plain load must sit at the newest task, gap to bottom {stats['gap']}px")
+    context.close()
+
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/#task-4010", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(700)
+    deep = page.evaluate("""() => {
+        const bar = document.getElementById('focusBar');
+        const entry = document.querySelector('.entry[data-task="4010"]');
+        return {focused: !!bar && !bar.hidden, top: entry ? Math.round(entry.getBoundingClientRect().top) : null,
+                entries: document.querySelectorAll('.entry').length};
+    }""")
+    if not deep["focused"]:
+        problems.append("a deep link must open in focus mode, not scroll to the bottom")
+    if deep["top"] is None or not (0 <= deep["top"] <= 200):
+        problems.append(f"the deep-linked task must be on screen, top={deep['top']}")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -192,6 +237,7 @@ def main():
         scope_problems += scope(check, "#chatroom", 3, 6)
         scope_problems += probe_and_density(check)
         scope_problems += anchor_and_rows(check)
+        scope_problems += trace_and_navigation(browser)
         browser.close()
     server.shutdown()
 

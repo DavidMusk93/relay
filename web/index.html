@@ -212,8 +212,11 @@
   .body-shell { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--insp); }
   .chat-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
   .feed-scroll {
+    /* No smooth scrolling: every programmatic scrollTop (anchoring, jump,
+       first paint) would animate, so the position is neither measurable nor
+       stable while the reader is trying to keep their line. */
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 18px 22px 8px; scroll-behavior: smooth;
+    padding: 18px 22px 8px;
   }
   .live-band {
     display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none;
@@ -349,6 +352,7 @@
   .ev { padding: 0 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; }
   .ev-tool .ev-row { padding: 1px 0; border-radius: 4px; }
   .ev-tool:hover .ev-row { background: rgba(255, 255, 255, .035); }
+  .ev-first { color: var(--rec-dim); opacity: .8; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ev-outline { display: flex; gap: 7px; }
   .ev-outline pre { margin: 0; padding: 0 0 1px; color: var(--rec-dim); font: inherit; font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .ev-row { display: flex; gap: 7px; align-items: baseline; white-space: pre-wrap; overflow-wrap: anywhere; flex-wrap: wrap; }
@@ -855,6 +859,12 @@
   let showProbes = true;
   let evOpen = new Set();
   let follow = true;
+  /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
+   * with the reader mid-feed must not yank the view. */
+  let stickBottom = false;
+  /* While following, the feed should track the bottom of the content even when
+   * the first paint was measured before fonts and the composer settled. */
+  let anchoring = false;
   let filter = 'all';
   let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
   let serverMetrics = null;
@@ -981,6 +991,14 @@
     });
     if (tab === 'feedback') refreshFeedback();
     if (tab === 'metrics') refreshServerMetrics();
+  }
+  if (typeof ResizeObserver === 'function') {
+    const followBottom = new ResizeObserver(() => {
+      if (!follow || anchoring) return;
+      const sc = $('feedScroll');
+      if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 400) sc.scrollTop = sc.scrollHeight;
+    });
+    followBottom.observe($('timeline'));
   }
   $('probeToggle').onclick = () => {
     showProbes = !showProbes; store.set('probes', showProbes);
@@ -1158,6 +1176,7 @@
   function parseEvents(lines) {
     const events = [];
     let cur = null;
+    let lastTool = null;
     for (const raw of lines) {
       const m = raw.match(/^\+(\d+)s\s+(.*)$/);
       const t = m ? Number(m[1]) : null;
@@ -1167,23 +1186,31 @@
       if (tag === '->') {
         const [name, ...d] = body.split(' · ');
         cur = { kind: 'tool', t, name, detail: d.join(' · '), out: [], diff: [], result: null };
+        lastTool = cur;
         events.push(cur);
       } else if (tag === '<-') {
         if (!cur || cur.kind !== 'tool') { cur = { kind: 'tool', t, name: '', detail: '', out: [], diff: [], result: null }; events.push(cur); }
         cur.result = body;
         cur.kind = 'tool';
+        // Output lines come after the result line in the trace grammar, so the
+        // tool stays the owner of what follows it until something else happens.
+        lastTool = cur;
         cur = null;
       } else if (tag === '±') {
         if (cur && cur.kind === 'tool') cur.diff.push(body);
+        else if (lastTool) lastTool.diff.push(body);
         else { cur = { kind: 'diff', t, lines: [body] }; events.push(cur); }
       } else if (tag === '|') {
         if (cur && cur.kind === 'tool') cur.out.push(body);
+        else if (lastTool) lastTool.out.push(body);
         else { cur = { kind: 'out', t, lines: [body] }; events.push(cur); }
       } else if (tag === '>>') {
         if (events.length && events[events.length - 1].kind === 'text') events[events.length - 1].lines.push(body);
         else events.push({ kind: 'text', t, lines: [body] });
+        lastTool = null;
       } else if (tag === '::') {
         events.push({ kind: 'meta', t, text: body });
+        lastTool = null;
       } else if (tag === '!!') {
         events.push({ kind: 'warn', t, text: body });
       } else if (body.trim()) {
@@ -1491,6 +1518,7 @@
             <span><span class="name">${esc(e.name || 'tool')}</span> <span class="detail">${esc(e.detail || '')}</span></span>
             ${e.result ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}` : ''}
             ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
+            ${e.out.length ? `<span class="ev-first">${esc(e.out[0])}${e.out.length > 1 ? ` +${e.out.length - 1}` : ''}</span>` : ''}
           </div>
           ${e.out.length ? `<div class="ev-out ${isOpen ? 'show' : ''}">${e.out.map(l => esc(l)).join('\n')}</div>` : ''}
           ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
@@ -1555,6 +1583,7 @@
   }
   function withAnchor(mutate) {
     const host = scrollHost();
+    anchoring = true;
     const entries = [...document.querySelectorAll('.entry[data-task]')];
     let anchor = null;
     for (const entry of entries) {
@@ -1573,6 +1602,7 @@
     }
     if (previous) host.style.scrollBehavior = previous;
     else host.style.removeProperty('scroll-behavior');
+    anchoring = false;
   }
 
   function renderTimeline(force) {
@@ -1695,7 +1725,13 @@
     }
     bindTimeline();
     computeRunning(fullList); renderAgents();
-    if (force || firstLoad || (follow && atBottom)) sc.scrollTop = sc.scrollHeight;
+    const stick = stickBottom || (follow && atBottom);
+    const settling = stick && firstLoad;
+    stickBottom = false;
+    if (stick) sc.scrollTop = sc.scrollHeight;
+    // The first paint is measured before fonts and the composer settle, so the
+    // feed would stop a hundred pixels short of the newest task.
+    if (settling) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
     updateJump();
     updateFocusBar();
     perf.push(perf.renderMs, Math.round((performance.now() - rt0) * 10) / 10, 40);
@@ -1854,7 +1890,8 @@
     updateJump();
   }, { passive: true });
   $('jumpBtn').onclick = () => {
-    follow = true; const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; updateJump();
+    follow = true; stickBottom = true;
+    const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; updateJump();
   };
 
   /* ---------- agents / feedback / metrics ---------- */
@@ -2114,6 +2151,8 @@
   showProbes = store.get('probes', true);
   filter = store.get('filter', 'all');
   follow = store.get('follow', true);
+  // A deep link or a restored focus is a destination: do not scroll past it.
+  stickBottom = !hashTask();
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(st => {
