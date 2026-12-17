@@ -406,8 +406,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
             m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
         }
-        if (msg->recipients.n == 0) {
-            /* Nobody has work to do: a log record, not a task. */
+        if (msg->recipients.n == 0 || is_record) {
+            /* Nobody has work to do, or the kind is a record for readers:
+             * a log entry, not a task. */
             free(msg->state); msg->state = xstrdup("done");
         }
         m->msgs[m->n_msgs++] = msg;
@@ -446,6 +447,19 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             msg->lease_until_ms = 0;
             /* A terminal task leaves every queue: the queue is an index of
              * work, and scanning done work forever is how a queue rots. */
+            for (int i = 0; i < msg->recipients.n; i++) {
+                agent_t *r = find_agent(m, msg->recipients.v[i]);
+                if (r) agent_queue_remove(r, msg->id);
+            }
+        }
+    } else if (!strcmp(op, "abandon")) {
+        long long id = j_int(j_get(cmd, "id"), 0);
+        message_t *msg = find_msg(m, id);
+        if (msg && strcmp(msg->state, "done") && strcmp(msg->state, "failed")) {
+            free(msg->state); msg->state = xstrdup("failed");
+            if (msg->owner) free(msg->owner);
+            msg->owner = xstrdup("");
+            msg->lease_until_ms = 0;
             for (int i = 0; i < msg->recipients.n; i++) {
                 agent_t *r = find_agent(m, msg->recipients.v[i]);
                 if (r) agent_queue_remove(r, msg->id);
@@ -1264,6 +1278,20 @@ static void handle_release(hctx *x, const char *agent, const jval *body) {
     else send_err(x->c, 500, "propose failed");
     sb_free(&cmd);
 }
+/* Abandon a task nobody should run (operator action). Admin only. */
+static void handle_abandon(hctx *x, long long id) {
+    mailbox *m = x->m;
+    if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_printf(&cmd, "{\"op\":\"abandon\",\"id\":%lld}", id);
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
+    else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+    sb_free(&cmd);
+}
+
 static void handle_close(hctx *x, const char *name) {
     mailbox *m = x->m;
     if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
@@ -1960,6 +1988,15 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
             if (!parse_pos_id(p, p + strlen(p), &id)) { send_err(c, 400, "invalid message id"); return; }
             handle_message_thread(&x, id);
             return;
+        }
+        if (slash && !strcmp(slash, "/abandon")) {
+            if (!strcmp(method, "POST")) {
+                long long id = 0;
+                if (!parse_pos_id(p, slash, &id)) { send_err(c, 400, "invalid message id"); return; }
+                handle_abandon(&x, id);
+                return;
+            }
+            send_err_allow(c, 405, "POST", "method not allowed"); return;
         }
     }
     send_err(c, 404, "not found");
