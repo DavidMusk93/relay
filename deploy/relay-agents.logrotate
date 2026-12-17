@@ -1,0 +1,21 @@
+# relay agent loop logs: bounded, compressed, no restart needed.
+/var/log/relay-agents/*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
+
+/var/log/relay-health.log {
+    weekly
+    rotate 5
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
