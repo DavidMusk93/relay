@@ -1134,6 +1134,7 @@ fn worker_loop(
     stop: Arc<AtomicBool>,
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
     cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>>,
+    threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -1152,6 +1153,7 @@ fn worker_loop(
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
         *last_activity.lock().unwrap() = Instant::now();
         in_flight.lock().unwrap().remove(&task.id);
+        threads.lock().unwrap().remove(&task.id);
         cancels.lock().unwrap().remove(&task.id);
         active.fetch_sub(1, Ordering::SeqCst);
         if stop.load(Ordering::SeqCst) { break; }
@@ -1195,6 +1197,9 @@ fn main() {
     // The mailbox hands out unacked messages, so a task stays visible to later
     // polls while a worker runs it. Track what is already in flight.
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<i64>::new()));
+    // Running message id -> the message it replies to, so a control message may
+    // name either the task or its thread root.
+    let threads_map = Arc::new(Mutex::new(std::collections::HashMap::<i64, i64>::new()));
 
     let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -1203,9 +1208,10 @@ fn main() {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
         let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
         let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
+        let threads_w = Arc::clone(&threads_map);
         let inflight_w = Arc::clone(&in_flight);
         let cancels_w = Arc::clone(&cancels);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w)));
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w)));
     }
 
     let mut first_started: Option<Instant> = None;
@@ -1261,7 +1267,15 @@ fn main() {
                     .find_map(|w| w.trim_start_matches('#').parse::<i64>().ok());
                 match target {
                     Some(tid) => {
-                        let hit = cancels.lock().unwrap().get(&tid).cloned();
+                        // The operator may name the thread root instead of the
+                        // running message; both mean "stop that work".
+                        let hit = {
+                            let cancels = cancels.lock().unwrap();
+                            let threads = threads_map.lock().unwrap();
+                            cancels.get(&tid).cloned()
+                                .or_else(|| threads.iter().find(|(_, root)| **root == tid)
+                                    .and_then(|(task, _)| cancels.get(task).cloned()))
+                        };
                         match hit {
                             Some(tok) => {
                                 tok.store(true, Ordering::SeqCst);
@@ -1307,6 +1321,7 @@ fn main() {
             active.fetch_add(1, Ordering::SeqCst);
             let token = Arc::new(AtomicBool::new(false));
             cancels.lock().unwrap().insert(id, Arc::clone(&token));
+            threads_map.lock().unwrap().insert(id, reply_to);
             if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain, cancel: token }) {
                 log.log(&format!("worker channel closed: {}", e));
                 active.fetch_sub(1, Ordering::SeqCst);

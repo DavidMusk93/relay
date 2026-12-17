@@ -1533,7 +1533,7 @@
     }).join('');
   }
 
-  function runPanel(key, agent, live, status, secs, events, expanded) {
+  function runPanel(key, agent, live, status, secs, events, expanded, stopId) {
     let shown = events;
     if (filter !== 'all') {
       const keep = events.filter(e =>
@@ -1559,7 +1559,7 @@
           ${secs ? `<span class="chip">${secs}s</span>` : ''}
           <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
         </span>
-        ${live ? `<button type="button" class="stop-btn run-stop">Stop</button>` : ''}
+        ${live ? `<button type="button" class="stop-btn run-stop" data-stop-id="${esc(stopId || String(key).split(':')[0])}">Stop</button>` : ''}
         <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
         <button type="button" class="run-copy">Copy</button>
       </header>
@@ -1633,7 +1633,8 @@
       const liveRuns = [...th.progress.entries()].map(([agent, pm]) => {
         const key = r.id + ':' + agent;
         const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
-        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key));
+        const runId = pm && pm.reply_to ? pm.reply_to : pm && pm.id;
+        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key), runId);
       }).join('');
       const finished = [...new Map(th.replies.filter(x => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length).map(x => [x.from, x])).values()];
       const doneRuns = finished.map(x => {
@@ -1786,8 +1787,11 @@
       const stopBtn = sec.querySelector('.run-stop');
       if (stopBtn) stopBtn.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
-        const [id, agent] = sec.getAttribute('data-run').split(':');
-        stopTask(agent, Number(id));
+        // The panel is keyed by the thread root; the runner owns the message
+        // that is actually executing, so stop that one.
+        const agent = sec.getAttribute('data-run').split(':')[1];
+        const id = Number(stopBtn.getAttribute('data-stop-id') || sec.getAttribute('data-run').split(':')[0]);
+        stopTask(agent, id);
       };
       const copy = sec.querySelector('.run-copy');
       if (copy) copy.onclick = async (e) => {
