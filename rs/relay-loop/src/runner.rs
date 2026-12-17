@@ -26,6 +26,8 @@ pub enum Flavor {
     PiJson,
     /// `claude -p --output-format stream-json --verbose --include-partial-messages`.
     ClaudeJson,
+    /// `codex exec --json` (thread/turn/item JSONL, also emitted by its forks).
+    CodexJson,
     /// Any process that prints plain lines; each line becomes output text.
     Lines,
 }
@@ -35,6 +37,7 @@ impl Flavor {
         match s.trim() {
             "pi" | "pi-json" | "pi_json" => Some(Flavor::PiJson),
             "claude" | "claude-json" | "claude_json" | "claude-code" => Some(Flavor::ClaudeJson),
+            "codex" | "codex-json" | "codex_json" | "codex-cli" => Some(Flavor::CodexJson),
             "lines" | "text" | "plain" => Some(Flavor::Lines),
             _ => None,
         }
@@ -44,6 +47,7 @@ impl Flavor {
         match self {
             Flavor::PiJson => "pi-json",
             Flavor::ClaudeJson => "claude-json",
+            Flavor::CodexJson => "codex-json",
             Flavor::Lines => "lines",
         }
     }
@@ -53,6 +57,7 @@ impl Flavor {
         match self {
             Flavor::PiJson => pi_line(line, st),
             Flavor::ClaudeJson => claude_line(line, st),
+            Flavor::CodexJson => codex_line(line, st),
             Flavor::Lines => line_output(line, st),
         }
     }
@@ -581,6 +586,174 @@ fn emit_diff_pair(old: &str, new: &str, st: &mut StreamState) {
 }
 
 /* ------------------------------------------------------------------ */
+/* codex exec --json (thread / turn / item events)                     */
+/* ------------------------------------------------------------------ */
+
+/// `type` of the nested `item` object (the outer event type is returned by
+/// `json_str_field(line, "type")`, so the item type needs its own lookup).
+fn codex_item_type(line: &str) -> Option<String> {
+    let at = find_key(line, "item")?;
+    let bytes = line.as_bytes();
+    let mut i = at + 6;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b':') { return None; }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') { return None; }
+    json_str_field_from(line, "type", i)
+}
+
+/// `changes: [{path, kind}]` of a file_change item, one trace row per file.
+fn codex_file_changes(line: &str, st: &mut StreamState) {
+    let mut from = 0;
+    while let Some(at) = find_key_from(line, "path", from) {
+        from = at + 6;
+        let bytes = line.as_bytes();
+        let mut i = from;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') { continue; }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        let Some(path) = read_json_string(bytes, &mut i) else { continue };
+        let kind = json_str_field_from(line, "kind", from).unwrap_or_else(|| "update".into());
+        let verb = match kind.as_str() { "add" => "write", "delete" => "delete", _ => "edit" };
+        st.tool_calls += 1;
+        st.last_tool = verb.to_string();
+        push_raw_trace(st, "->", &format!("{} · {}", verb, one_line(&path, 200)));
+    }
+}
+
+fn codex_line(line: &str, st: &mut StreamState) {
+    let Some(t) = json_str_field(line, "type") else { return };
+    st.touch();
+    match t.as_str() {
+        "thread.started" => note_session(st, json_str_field(line, "thread_id"), None),
+        "turn.started" => {
+            st.turns += 1;
+            st.status = format!("{} · thinking", st.turn_label());
+            push_raw_trace(st, "::", &format!("turn {} started", st.turns));
+        }
+        "item.started" | "item.updated" | "item.completed" => {
+            let Some(kind) = codex_item_type(line) else { return };
+            let done = t == "item.completed";
+            match kind.as_str() {
+                "command_execution" => {
+                    let command = json_str_field(line, "command").unwrap_or_default();
+                    if done {
+                        let exit = json_number_field(line, "exit_code");
+                        let failed = exit.map(|c| c != 0).unwrap_or(false)
+                            || line.contains("\"status\":\"failed\"");
+                        let dur = st.tool_started.map(|s| s.elapsed().as_millis() as i64);
+                        let out_text = json_str_field(line, "aggregated_output").unwrap_or_default();
+                        let preview = out_text.lines().find(|l| !l.trim().is_empty())
+                            .map(|l| one_line(l, 120)).unwrap_or_default();
+                        let mut out = format!("<- bash {} ", if failed { "failed" } else { "ok" });
+                        if let Some(ms) = dur {
+                            if ms >= 1000 { out.push_str(&format!("{:.1}s", ms as f64 / 1000.0)); }
+                            else { out.push_str(&format!("{}ms", ms)); }
+                        }
+                        if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
+                        push_raw_trace(st, "", out.trim_end());
+                        push_output_block(st, &out_text, 4);
+                        st.status = format!("{} · finished bash", st.turn_label());
+                        st.tool_started = None;
+                    } else {
+                        st.tool_calls += 1;
+                        st.last_tool = "bash".into();
+                        st.tool_started = Some(Instant::now());
+                        st.status = format!("{} · bash {}", st.turn_label(), one_line(&command, 90));
+                        push_raw_trace(st, "->", &format!("bash · {}", one_line(&command, 200)));
+                    }
+                }
+                "mcp_tool_call" => {
+                    let tool = codex_mcp_name(line);
+                    if done {
+                        let failed = line.contains("\"error\":{")
+                            || line.contains("\"status\":\"failed\"");
+                        let result = json_text_after(line, "result").unwrap_or_default();
+                        let preview = result.lines().find(|l| !l.trim().is_empty())
+                            .map(|l| one_line(l, 120)).unwrap_or_default();
+                        let dur = st.tool_started.map(|s| s.elapsed().as_millis() as i64);
+                        let mut out = format!("<- {} {} ", tool, if failed { "failed" } else { "ok" });
+                        if let Some(ms) = dur {
+                            if ms >= 1000 { out.push_str(&format!("{:.1}s", ms as f64 / 1000.0)); }
+                            else { out.push_str(&format!("{}ms", ms)); }
+                        }
+                        if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
+                        push_raw_trace(st, "", out.trim_end());
+                        push_output_block(st, &result, 3);
+                        st.status = format!("{} · finished {}", st.turn_label(), tool);
+                        st.tool_started = None;
+                    } else {
+                        let args = json_object_strings(line, "arguments");
+                        let detail = tool_detail(&args);
+                        st.tool_calls += 1;
+                        st.last_tool = tool.clone();
+                        st.tool_started = Some(Instant::now());
+                        st.status = if detail.is_empty() {
+                            format!("{} · running {}", st.turn_label(), tool)
+                        } else {
+                            format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 80))
+                        };
+                        push_raw_trace(st, "->", &format!("{} · {}", tool, detail).trim_end_matches(" · ").to_string());
+                    }
+                }
+                "file_change" => {
+                    if !done { codex_file_changes(line, st); }
+                    st.status = format!("{} · edited files", st.turn_label());
+                }
+                "agent_message" => {
+                    if let Some(text) = json_str_field(line, "text") {
+                        if !text.trim().is_empty() {
+                            st.text.push_str(&text);
+                            st.text.push('\n');
+                            st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
+                        }
+                    }
+                }
+                "reasoning" => {
+                    st.status = format!("{} · reasoning…", st.turn_label());
+                }
+                "error" => {
+                    let msg = json_str_field(line, "message").unwrap_or_default();
+                    push_raw_trace(st, "!!", &one_line(&msg, 180));
+                    st.status = format!("{} · warning", st.turn_label());
+                }
+                _ => {}
+            }
+        }
+        "turn.completed" => {
+            if let Some(at) = find_key(line, "usage") {
+                let sub = &line[at..];
+                let inp = json_number_field(sub, "input_tokens").unwrap_or(0).max(0) as u64;
+                let out = json_number_field(sub, "output_tokens").unwrap_or(0).max(0) as u64;
+                if inp > 0 || out > 0 { st.usage_in = inp; st.usage_out = out; }
+            }
+            report_usage(st);
+        }
+        "turn.failed" => {
+            push_raw_trace(st, "!!", "turn failed");
+            st.status = format!("{} · failed", st.turn_label());
+        }
+        "error" => {
+            let msg = json_str_field(line, "message").unwrap_or_default();
+            push_raw_trace(st, "!!", &one_line(&msg, 180));
+        }
+        _ => {}
+    }
+}
+
+/// `server.tool` when both are present, otherwise whichever exists.
+fn codex_mcp_name(line: &str) -> String {
+    match (json_str_field(line, "server"), json_str_field(line, "tool")) {
+        (Some(s), Some(t)) => format!("{}.{}", one_line(&s, 24), one_line(&t, 40)),
+        (None, Some(t)) => one_line(&t, 60),
+        (Some(s), None) => one_line(&s, 60),
+        _ => "mcp".into(),
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* plain lines                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -778,9 +951,50 @@ mod tests {
     }
 
     #[test]
+    fn codex_stream_yields_tools_messages_and_usage() {
+        let mut st = StreamState::new();
+        Flavor::CodexJson.parse_line(r#"{"type":"thread.started","thread_id":"01a2b3c4"}"#, &mut st);
+        assert_eq!(st.session_id.as_deref(), Some("01a2b3c4"));
+        Flavor::CodexJson.parse_line(r#"{"type":"turn.started"}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"make test","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"make test","aggregated_output":"64/64 seeds passed\n0 failures\n","exit_code":0,"status":"completed"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Tests pass."}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":91794,"cached_input_tokens":47872,"output_tokens":100}}"#, &mut st);
+        assert_eq!(st.tool_calls, 1);
+        assert_eq!(st.text.trim(), "Tests pass.");
+        let body = format_progress(11, &st);
+        assert!(body.contains("-> bash · make test"), "{}", body);
+        assert!(body.contains("<- bash ok"), "{}", body);
+        assert!(body.contains("| 64/64 seeds passed"), "{}", body);
+        assert!(body.contains(">> Tests pass."), "{}", body);
+        assert!(body.contains("usage in 91.8k out 100"), "{}", body);
+    }
+
+    #[test]
+    fn codex_mcp_and_file_change_items_are_typed_rows() {
+        let mut st = StreamState::new();
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.started","item":{"id":"i3","type":"mcp_tool_call","server":"nowledge-mem","tool":"read_working_memory","arguments":{},"result":null,"error":null,"status":"in_progress"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r##"{"type":"item.completed","item":{"id":"i3","type":"mcp_tool_call","server":"nowledge-mem","tool":"read_working_memory","arguments":{},"result":{"content":[{"type":"text","text":"# Working Memory"}]},"error":null,"status":"completed"}}"##, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.started","item":{"id":"i4","type":"file_change","changes":[{"path":"docs/a.md","kind":"add"},{"path":"src/b.rs","kind":"update"}],"status":"in_progress"}}"#, &mut st);
+        let body = format_progress(3, &st);
+        assert!(body.contains("-> nowledge-mem.read_working_memory"), "{}", body);
+        assert!(body.contains("<- nowledge-mem.read_working_memory ok"), "{}", body);
+        assert!(body.contains("-> write · docs/a.md"), "{}", body);
+        assert!(body.contains("-> edit · src/b.rs"), "{}", body);
+    }
+
+    #[test]
     fn flavor_names_round_trip() {
         for (s, f) in [("pi", Flavor::PiJson), ("pi-json", Flavor::PiJson), ("claude", Flavor::ClaudeJson),
-                       ("claude-json", Flavor::ClaudeJson), ("lines", Flavor::Lines), ("text", Flavor::Lines)] {
+                       ("claude-json", Flavor::ClaudeJson), ("codex", Flavor::CodexJson),
+                       ("codex-json", Flavor::CodexJson), ("lines", Flavor::Lines), ("text", Flavor::Lines)] {
             assert_eq!(Flavor::parse_name(s), Some(f), "{}", s);
         }
         assert_eq!(Flavor::parse_name("nope"), None);

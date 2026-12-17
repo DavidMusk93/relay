@@ -60,6 +60,7 @@ struct Config {
     runner_args: String,
     claude_permission_mode: String,
     claude_tools: String,
+    add_dirs: String,
     preamble_mode: String,
     model: String,
     caps: String,
@@ -93,6 +94,7 @@ impl Default for Config {
             server_cn: "mailbox".into(), runner: "pi".into(), runner_format: String::new(),
             runner_args: String::new(), claude_permission_mode: "acceptEdits".into(),
             claude_tools: "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch".into(),
+            add_dirs: String::new(),
             preamble_mode: "first".into(), model: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), session_dir: String::new(), preamble: String::new(),
@@ -126,12 +128,14 @@ fn usage() -> ! {
     eprintln!(
         "usage: relay-loop --harness FILE | (--name NAME --server URL --ca CA --cert CRT --key KEY ...)\n\
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
-         claude_permission_mode, claude_tools, preamble_mode, model, caps, groups, topics,\n\
+         claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
-         runner_format: pi-json | claude-json | lines (default: pi for runner=pi, lines otherwise)\n\
+         runner_format: pi-json | claude-json | codex-json | lines
+         (default: pi for runner=pi, claude for runner=claude*, codex for runner=codex*/traex,
+         lines otherwise); add_dirs: extra writable roots for the codex flavour\n\
          preamble_mode: first (inject team preamble only when the session is new) | every | never\n\
          turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
          turn_cap is the hard wall-clock cap that kills the runner.\n\
@@ -151,6 +155,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "runner_args" | "runner-args" => cfg.runner_args = v,
         "claude_permission_mode" | "claude-permission-mode" => cfg.claude_permission_mode = v,
         "claude_tools" | "claude-tools" => cfg.claude_tools = v,
+        "add_dirs" | "add-dirs" | "codex_add_dirs" | "codex-add-dirs" => cfg.add_dirs = v,
         "preamble_mode" | "preamble-mode" => cfg.preamble_mode = v,
         "model" => cfg.model = v,
         "caps" => cfg.caps = v,
@@ -473,6 +478,7 @@ fn flavor(cfg: &Config) -> Flavor {
     match cfg.runner.as_str() {
         "pi" => Flavor::PiJson,
         "claude" | "claude-code" => Flavor::ClaudeJson,
+        "codex" | "codex-cli" | "traex" | "traecli" => Flavor::CodexJson,
         _ => Flavor::Lines,
     }
 }
@@ -492,15 +498,26 @@ fn session_id_path(cfg: &Config, slot: u32) -> String {
     format!("{}/{}{}.session", cfg.session_dir, cfg.name, slot_suffix(slot))
 }
 
-fn supports_resume(f: Flavor) -> bool { f == Flavor::ClaudeJson }
+fn supports_resume(f: Flavor) -> bool { matches!(f, Flavor::ClaudeJson | Flavor::CodexJson) }
 
 fn read_session_id(cfg: &Config, slot: u32) -> Option<String> {
-    fs::read_to_string(session_id_path(cfg, slot)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    let f = flavor(cfg);
+    let raw = fs::read_to_string(session_id_path(cfg, slot)).ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    // A session id only means something to the runner that produced it, so the
+    // file carries the flavour. Untagged ids are legacy claude sessions.
+    match raw.split_once(' ') {
+        Some((tag, sid)) if tag == f.name() => Some(sid.trim().to_string()),
+        Some(_) => None,
+        None if f == Flavor::ClaudeJson => Some(raw.to_string()),
+        None => None,
+    }
 }
 
 fn write_session_id(cfg: &Config, slot: u32, id: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(session_id_path(cfg, slot), format!("{}\n", one_line(id, 200)));
+    let _ = fs::write(session_id_path(cfg, slot), format!("{} {}\n", flavor(cfg).name(), one_line(id, 200)));
 }
 
 fn clear_session_id(cfg: &Config, slot: u32) {
@@ -575,6 +592,31 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                 cmd.arg("--allowedTools").arg(&cfg.claude_tools);
             }
             if let Some(sid) = resume_sid { cmd.arg("--resume").arg(sid); }
+            cmd
+        }
+        Flavor::CodexJson => {
+            let mut cmd = Command::new(runner_bin(cfg));
+            cmd.arg("exec");
+            if let Some(sid) = resume_sid {
+                // `exec resume` has no workspace flags: cwd (set by the caller) wins.
+                cmd.arg("resume").arg(sid);
+            }
+            cmd.arg("--json");
+            cmd.arg("--skip-git-repo-check");
+            // Headless: there is nobody to answer an approval prompt (pi gets `--approve`).
+            cmd.arg("-y");
+            if !cfg.model.is_empty() { cmd.arg("-m").arg(&cfg.model); }
+            if resume_sid.is_none() {
+                if !cfg.workdir.is_empty() { cmd.arg("-C").arg(&cfg.workdir); }
+                for dir in cfg.add_dirs.split(|c: char| c == ',' || c.is_whitespace()) {
+                    if !dir.trim().is_empty() { cmd.arg("--add-dir").arg(dir.trim()); }
+                }
+            }
+            let text = if preamble_due(cfg, slot) {
+                let pre = full_preamble(cfg);
+                if pre.trim().is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
+            } else { prompt.to_string() };
+            cmd.arg(text);
             cmd
         }
         Flavor::Lines => {
@@ -663,7 +705,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
             cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
         if let Some(sid) = resume_sid.as_deref() {
             runner::push_trace(&mut st, &format!("resuming session {}", one_line(sid, 40)));
-        } else if f == Flavor::ClaudeJson {
+        } else if supports_resume(f) {
             runner::push_trace(&mut st, "new session");
         }
     }

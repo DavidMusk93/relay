@@ -27,6 +27,7 @@ messages, the web timeline — speaks one normalized event stream.
   parse          +--------------------------+
                  | flavour parser           |
                  | pi-json / claude-json    |
+                 | codex-json / lines       |
                  | lines                    |
                  +--------------------------+
                               | typed events
@@ -80,14 +81,19 @@ online window).
 
 ## Flavours
 
-| `runner_format` | Reads                                                                        | Session continuity                                                                                             | Notes                                      |
-| --------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `pi-json`       | `pi --mode json` JSONL                                                       | `--session-id relay-<agent>` (Relay-owned, persistent)                                                         | Tool calls, results, text deltas, usage    |
-| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages` | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume` | Tool use, tool results, edits, cost        |
-| `lines`         | any CLI, one line per output line                                            | none                                                                                                           | `agy` and direct scripts                   |
-| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                        | adapter-dependent                                                                                              | Arguments split on whitespace (no quoting) |
+| `runner_format` | Reads                                                                           | Session continuity                                                                                                                   | Notes                                                           |
+| --------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `pi-json`       | `pi --mode json` JSONL                                                          | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                         |
+| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`    | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                             |
+| `codex-json`    | `codex exec --json` (thread/turn/item JSONL; forks such as `traex exec --json`) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage |
+| `lines`         | any CLI, one line per output line                                               | none                                                                                                                                 | `agy` and direct scripts                                        |
+| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                           | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                      |
 
 Default flavour: `pi-json` when `runner = pi`, `claude-json` when
+`runner = claude*`, `codex-json` when `runner = codex*` or `traex`, `lines`
+otherwise. A stored session id is tagged with the flavour that produced it, so
+switching a harness to another CLI starts a clean session instead of replaying
+an id the new runner does not know.
 `runner = claude`, otherwise `lines`. `runner` may be a bare name or a path.
 
 ## Adding a runner
@@ -105,12 +111,12 @@ what*, and *what came back*.
 
 ## Session and context
 
-| Concern           | Rule                                                                                                                                   |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity          | One certificate, one agent name, one mailbox queue                                                                                     |
-| Session           | `pi` keeps a stable `--session-id`; `claude` resumes the stored session id; a failed resume drops the id so the next turn starts clean |
-| Preamble          | Injected on the first turn of a session only (`preamble_mode = first`); `every` and `never` remain available                           |
-| Capability growth | Skills, memory and tools live in the CLI and accumulate across turns because the session is reused, not rebuilt                        |
+| Concern           | Rule                                                                                                                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity          | One certificate, one agent name, one mailbox queue                                                                                                                                                |
+| Session           | `pi` keeps a stable `--session-id`; `claude` resumes the stored session id; `codex` resumes the captured thread id with `exec resume`; a failed resume drops the id so the next turn starts clean |
+| Preamble          | Injected on the first turn of a session only (`preamble_mode = first`); `every` and `never` remain available                                                                                      |
+| Capability growth | Skills, memory and tools live in the CLI and accumulate across turns because the session is reused, not rebuilt                                                                                   |
 
 ## Prior art
 
@@ -217,7 +223,7 @@ It requires Python Playwright, so it stays a local gate next to `make ci`.
 ## Verification
 
 ```bash
-make test-agent   # unit tests + end-to-end: pi-json, claude-json, lines, silence budget
+make test-agent   # unit tests + end-to-end: pi-json, claude-json, codex-json, lines, silence budget
 ```
 
 The end-to-end test proves, against a real `relayd`:

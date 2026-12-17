@@ -79,7 +79,35 @@ cat > "$T/bin/plaincli" <<'SH'
 echo "building project…"
 echo "done in 2.4s"
 SH
-chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli"
+# --- fake codex/traex: thread/turn/item events, resume via `exec resume <id>` ---
+cat > "$T/bin/traex" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+open(os.environ["FAKE_ARGV_LOG"], "a").write("traex " + " ".join(argv).replace("\n", "\\n") + "\n")
+def ev(**kw): print(json.dumps(kw), flush=True)
+if "resume" not in argv:
+    ev(type="thread.started", thread_id="thread-abc")
+ev(type="turn.started")
+ev(type="item.started", item={"id": "i1", "type": "command_execution", "command": "make test",
+                               "aggregated_output": "", "exit_code": None, "status": "in_progress"})
+time.sleep(0.2)
+ev(type="item.completed", item={"id": "i1", "type": "command_execution", "command": "make test",
+                                 "aggregated_output": "all model tests passed", "exit_code": 0, "status": "completed"})
+ev(type="item.started", item={"id": "i2", "type": "mcp_tool_call", "server": "nowledge-mem", "tool": "search",
+                               "arguments": {"query": "relay"}, "result": None, "error": None, "status": "in_progress"})
+ev(type="item.completed", item={"id": "i2", "type": "mcp_tool_call", "server": "nowledge-mem", "tool": "search",
+                                 "arguments": {"query": "relay"},
+                                 "result": {"content": [{"type": "text", "text": "3 memories"}]},
+                                 "error": None, "status": "completed"})
+ev(type="item.started", item={"id": "i3", "type": "file_change",
+                               "changes": [{"path": "docs/a.md", "kind": "add"}], "status": "in_progress"})
+ev(type="item.completed", item={"id": "i3", "type": "file_change",
+                                 "changes": [{"path": "docs/a.md", "kind": "add"}], "status": "completed"})
+ev(type="item.completed", item={"id": "i4", "type": "agent_message", "text": "CODEX-OK"})
+ev(type="turn.completed", usage={"input_tokens": 91794, "cached_input_tokens": 47872, "output_tokens": 100})
+PY
+chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli" "$T/bin/traex"
 
 "$B/relay-ctl" ca --dir "$T/ca" >/dev/null
 "$B/relay-ctl" issue-node --dir "$T/ca" --name node-1 >/dev/null
@@ -152,6 +180,11 @@ echo "== claude-json: trace + cost + session resume"
 harness claude-json claude claude-json
 turn claude-json "claude task one"
 turn claude-json "claude task two"
+
+echo "== codex-json: trace, mcp rows and session resume"
+harness codex-json traex codex-json
+turn codex-json "codex task one"
+turn codex-json "codex task two"
 
 echo "== lines: any CLI, no parser"
 harness plaincli plaincli lines
@@ -267,6 +300,8 @@ checks["pi session + usage"] = has(":: session relay-fake") and has(":: usage in
 checks["claude tool + diff"] = has("-> Bash · make test") and has("<- Bash ok") and has("± - const b = 2;") and has("± + const b = 3;")
 checks["claude cost"] = has("usage in 4.2k out 120 · $0.0042")
 checks["lines cli"] = has(">> done in 2.4s")
+checks["codex tool + mcp + edit"] = has("-> bash · make test") and has("<- bash ok") and has("<- nowledge-mem.search ok") and has("-> write · docs/a.md")
+checks["codex text + usage"] = has(">> CODEX-OK") and has("usage in 91.8k out 100")
 checks["silence stalled, not killed"] = has("no output for")
 
 pi_runs = [a for a in argv if a.startswith("pi ")]
@@ -282,6 +317,9 @@ for a in pi_runs:
         sess_first[sid] = "re-injected"
 checks["pi preamble once per session"] = bool(sess_first) and all(v is True or v is False for v in sess_first.values()) and any(v is True for v in sess_first.values())
 checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not in cl_runs[0] and "--resume sess-1" in cl_runs[1]
+cx_runs = [a for a in argv if a.startswith("traex ")]
+checks["codex resumes session"] = (len(cx_runs) >= 2 and "resume" not in cx_runs[0]
+                                   and "resume thread-abc" in cx_runs[1] and "--json" in cx_runs[0])
 checks["reports produced"] = len(reps) >= 4
 checks["parallel wall clock"] = PAR_SECS <= 6
 checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
