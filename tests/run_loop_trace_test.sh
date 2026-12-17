@@ -186,6 +186,11 @@ harness codex-json traex codex-json
 turn codex-json "codex task one"
 turn codex-json "codex task two"
 
+echo "== session budget: rotate after the configured turns"
+harness rot traex codex-json "max_session_turns = 1"
+turn rot "rotate one"
+turn rot "rotate two"
+
 echo "== lines: any CLI, no parser"
 harness plaincli plaincli lines
 turn plaincli "plain task"
@@ -310,16 +315,20 @@ cl_runs = [a for a in argv if a.startswith("claude ")]
 sess_first = {}
 for a in pi_runs:
     sid = a.split("--session-id ")[1].split()[0] if "--session-id " in a else "?"
-    has = "--append-system-prompt" in a
+    injected = "--append-system-prompt" in a
     if sid not in sess_first:
-        sess_first[sid] = has
-    elif sess_first[sid] is False and has:
+        sess_first[sid] = injected
+    elif sess_first[sid] is False and injected:
         sess_first[sid] = "re-injected"
 checks["pi preamble once per session"] = bool(sess_first) and all(v is True or v is False for v in sess_first.values()) and any(v is True for v in sess_first.values())
 checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not in cl_runs[0] and "--resume sess-1" in cl_runs[1]
 cx_runs = [a for a in argv if a.startswith("traex ")]
 checks["codex resumes session"] = (len(cx_runs) >= 2 and "resume" not in cx_runs[0]
                                    and "resume thread-abc" in cx_runs[1] and "--json" in cx_runs[0])
+rot_runs = [a for a in argv if "fake rot" in a]
+checks["session budget rotates"] = (len(rot_runs) >= 2 and "resume" not in rot_runs[0]
+                                    and "resume" not in rot_runs[1]
+                                    and has("session rotated after 1 turns"))
 checks["reports produced"] = len(reps) >= 4
 checks["parallel wall clock"] = PAR_SECS <= 6
 checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)

@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod runner;
-use runner::{Flavor, StreamState, format_progress, trace_tail, one_line};
+use runner::{Flavor, StreamState, format_progress, human_tokens, trace_tail, one_line};
 
 #[repr(C)]
 struct MbpClient { _private: [u8; 0] }
@@ -77,6 +77,8 @@ struct Config {
     max_dispatch_depth: u32,
     max_dispatch_per_turn: usize,
     max_turns: i64,
+    max_session_turns: u64,
+    max_session_tokens: u64,
     idle_exit_secs: u64,
     wait_kickoff_secs: u64,
     wait_ms: i64,
@@ -101,7 +103,8 @@ impl Default for Config {
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
-            max_turns: 6, idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
+            max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
+            idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 300, turn_cap_secs: 3600, progress_secs: 15, log_file: None,
         }
     }
@@ -130,13 +133,18 @@ fn usage() -> ! {
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
-         reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns, idle_exit,\n\
+         reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns,
+         max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
          runner_format: pi-json | claude-json | codex-json | lines
          (default: pi for runner=pi, claude for runner=claude*, codex for runner=codex*/traex,
          lines otherwise); add_dirs: extra writable roots for the codex flavour\n\
          preamble_mode: first (inject team preamble only when the session is new) | every | never\n\
+         max_session_turns / max_session_tokens rotate the runner session (0 = never): a
+         rotation drops the stored session id so the next turn starts clean and re-injects
+         the preamble; max_session_tokens compares the *last* turn's input size, which is
+         what a resumed session actually costs;
          turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
          turn_cap is the hard wall-clock cap that kills the runner.\n\
          flags use dashes: --reply-to --workdir --session-dir --system-file --log-file\n\
@@ -180,6 +188,8 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "max_dispatch_depth" | "max-dispatch-depth" => cfg.max_dispatch_depth = v.parse().unwrap_or(cfg.max_dispatch_depth).min(8),
         "max_dispatch_per_turn" | "max-dispatch-per-turn" => cfg.max_dispatch_per_turn = v.parse().unwrap_or(cfg.max_dispatch_per_turn).min(8),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
+        "max_session_turns" | "max-session-turns" => cfg.max_session_turns = v.parse().unwrap_or(cfg.max_session_turns),
+        "max_session_tokens" | "max-session-tokens" => cfg.max_session_tokens = v.parse().unwrap_or(cfg.max_session_tokens),
         "idle_exit" | "idle-exit" => cfg.idle_exit_secs = v.parse().unwrap_or(cfg.idle_exit_secs),
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
@@ -524,6 +534,38 @@ fn clear_session_id(cfg: &Config, slot: u32) {
     let _ = fs::remove_file(session_id_path(cfg, slot));
 }
 
+/// `turns_last tokens_last` for this slot's session: how many turns it has
+/// served and how large its last turn's input was (the cost driver of a
+/// resumed session). Absent file = a fresh session.
+fn budget_path(cfg: &Config, slot: u32) -> String {
+    format!("{}/{}{}.budget", cfg.session_dir, cfg.name, slot_suffix(slot))
+}
+
+fn read_budget(cfg: &Config, slot: u32) -> (u64, u64) {
+    let Ok(raw) = fs::read_to_string(budget_path(cfg, slot)) else { return (0, 0) };
+    let mut it = raw.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
+    (it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+fn write_budget(cfg: &Config, slot: u32, turns: u64, last_tokens: u64) {
+    let _ = fs::create_dir_all(&cfg.session_dir);
+    let _ = fs::write(budget_path(cfg, slot), format!("{} {}\n", turns, last_tokens));
+}
+
+/// A session is rotated when it has served `max_session_turns` turns or when
+/// its last turn's input size reached `max_session_tokens`. Zero disables.
+fn rotation_due(turns: u64, last_tokens: u64, max_turns: u64, max_tokens: u64) -> bool {
+    (max_turns > 0 && turns >= max_turns) || (max_tokens > 0 && last_tokens >= max_tokens)
+}
+
+/// Forget the session, its preamble seed and its budget so the next turn starts
+/// clean and gets the team rules again.
+fn rotate_session(cfg: &Config, slot: u32) {
+    clear_session_id(cfg, slot);
+    let _ = fs::remove_file(seed_path(cfg, slot));
+    let _ = fs::remove_file(budget_path(cfg, slot));
+}
+
 /// Marker proving the team preamble has already entered this session's context.
 fn seed_path(cfg: &Config, slot: u32) -> String {
     format!("{}/{}{}.seeded", cfg.session_dir, cfg.name, slot_suffix(slot))
@@ -639,6 +681,14 @@ extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32,
            cancel: Arc<AtomicBool>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
+    let (budget_turns, budget_tokens) = read_budget(cfg, slot);
+    let rotated = supports_resume(f)
+        && rotation_due(budget_turns, budget_tokens, cfg.max_session_turns, cfg.max_session_tokens);
+    if rotated {
+        log.log(&format!("slot {}: rotating session after {} turns (last input {} tokens)",
+                         slot, budget_turns, budget_tokens));
+        rotate_session(cfg, slot);
+    }
     let resume_sid = if supports_resume(f) { read_session_id(cfg, slot) } else { None };
     let mut cmd = build_command(cfg, slot, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
@@ -703,6 +753,10 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if let Ok(mut st) = state.lock() {
         runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s · cap {}s",
             cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
+        if rotated {
+            runner::push_trace(&mut st, &format!("session rotated after {} turns (last input {} tokens)",
+                                                 budget_turns, human_tokens(budget_tokens)));
+        }
         if let Some(sid) = resume_sid.as_deref() {
             runner::push_trace(&mut st, &format!("resuming session {}", one_line(sid, 40)));
         } else if supports_resume(f) {
@@ -798,6 +852,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, slot, sid); }
     }
     if preamble_due(cfg, slot) { mark_seeded(cfg, slot); }
+    if supports_resume(f) {
+        let (turns, _last) = read_budget(cfg, slot);
+        let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
+        write_budget(cfg, slot, if rotated { 1 } else { turns + 1 }, last_tokens);
+    }
     let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     if !succeeded && resume_sid.is_some() {
         // A dead session id must not poison every later turn.
@@ -1284,6 +1343,16 @@ mod tests {
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
         let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+    }
+
+    #[test]
+    fn session_rotation_honours_turn_and_token_budgets() {
+        assert!(!rotation_due(0, 0, 0, 0), "0/0 disables rotation");
+        assert!(!rotation_due(39, 599_999, 40, 600_000));
+        assert!(rotation_due(40, 0, 40, 600_000), "turn budget reached");
+        assert!(rotation_due(3, 600_000, 40, 600_000), "last turn's input reached the token budget");
+        assert!(!rotation_due(999, 999_999, 0, 0), "explicit 0 keeps one session forever");
+        assert!(rotation_due(5, 10, 5, 0), "turn budget alone is enough");
     }
 
     #[test]

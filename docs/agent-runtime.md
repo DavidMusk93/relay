@@ -227,6 +227,21 @@ It requires Python Playwright, so it stays a local gate next to `make ci`.
 make test-agent   # unit tests + end-to-end: pi-json, claude-json, codex-json, lines, silence budget
 ```
 
+A bounded session is the difference between a long-lived agent and an unbounded bill:
+every resume re-sends the thread, so cost grows with the session, not with the
+task. Rotate before that curve gets steep.
+
+```text
+ turn 1     turn 2     turn 3                 turn N
+ 45k in     91k in    137k in   ...            N x 45k in
+   |          |          |                      |
+   +----------+----------+--- budget reached ---+
+                                     |
+                                     v
+                       rotate: new session, preamble re-injected,
+                       thread re-read from nmem instead of the CLI
+```
+
 The end-to-end test proves, against a real `relayd`:
 
 - pi and claude produce the same typed trace (tool start/end, text, usage);
