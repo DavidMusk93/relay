@@ -55,7 +55,12 @@ int main(int argc, char **argv) {
     mbp_msgs_free(msgs, n); msgs = NULL; n = 0;
     CHECK(mbp_poll(alice, "alice", 0, 10, &msgs, &n) == 0 && n == 0, "sender alice must not get own group msg n=%d", n);
     mbp_msgs_free(msgs, n); msgs = NULL; n = 0;
-    { long long a[1] = { id1 }; CHECK(mbp_ack(bob, "bob", a, 1) == 0, "bob ack"); CHECK(mbp_ack(carol, "carol", a, 1) == 0, "carol ack"); }
+    /* lifecycle: bob claims the group task, carol loses the race, bob finishes it */
+    CHECK(mbp_claim(bob, "bob", id1, 60000) == 1, "bob must win the claim");
+    CHECK(mbp_claim(carol, "carol", id1, 60000) == 0, "carol must lose the claim");
+    CHECK(mbp_finish(bob, "bob", id1, 1) == 0, "bob finish");
+    CHECK(mbp_poll(carol, "carol", 0, 10, &msgs, &n) == 0 && n == 0, "a finished task must not be redelivered (n=%d)", n);
+    mbp_msgs_free(msgs, n); msgs = NULL; n = 0;
 
     /* topic routing excludes sender (alice has topic ops) */
     long long id2 = mbp_send(alice, "alice", "topic:ops", "ops msg", "msg", 0);
@@ -64,7 +69,7 @@ int main(int argc, char **argv) {
     mbp_msgs_free(msgs, n); msgs = NULL; n = 0;
     CHECK(mbp_poll(alice, "alice", 0, 10, &msgs, &n) == 0 && n == 0, "alice sender excluded from topic n=%d", n);
     mbp_msgs_free(msgs, n); msgs = NULL; n = 0;
-    { long long a[1] = { id2 }; mbp_ack(carol, "carol", a, 1); }
+    { CHECK(mbp_claim(carol, "carol", id2, 60000) == 1, "carol claims the topic task"); CHECK(mbp_finish(carol, "carol", id2, 1) == 0, "carol finishes it"); }
 
     /* cross-agent permission: bob cannot poll alice */
     CHECK(mbp_poll(bob, "alice", 0, 10, &msgs, &n) != 0, "bob polling alice must fail");
@@ -80,7 +85,7 @@ int main(int argc, char **argv) {
     CHECK(pa.rc == 0 && pa.n == 1 && pa.msgs[0].id == id3, "long poll n=%d rc=%d", pa.n, pa.rc);
     CHECK(pa.took_ms < 2500, "long poll took %lldms", pa.took_ms);
     mbp_msgs_free(pa.msgs, pa.n);
-    { long long a[1] = { id3 }; mbp_ack(bob, "bob", a, 1); }
+    { CHECK(mbp_claim(bob, "bob", id3, 60000) == 1, "bob claims the wakeup"); CHECK(mbp_finish(bob, "bob", id3, 1) == 0, "bob finishes it"); }
 
     /* input validation and method handling (raw HTTPS + mTLS) */
     {
@@ -108,7 +113,9 @@ int main(int argc, char **argv) {
         free(big);
         CHECK(mbp_send(alice, "alice", "not a target!", "hi", "msg", 0) < 0, "invalid target must be rejected");
         CHECK(mbp_send(alice, "alice", "@bob", "hi", "Bad Kind", 0) < 0, "invalid kind must be rejected");
-        CHECK(mbp_ack(alice, "alice", NULL, 0) < 0, "empty ack must be rejected");
+        CHECK(mbp_claim(alice, "alice", 0, 60000) < 0, "claim without an id must be rejected");
+        CHECK(mbp_claim(alice, "alice", 1, 10) < 0, "a sub-second lease must be rejected");
+        CHECK(mbp_claim(carol, "carol", id1, 60000) == 0, "a terminal task cannot be claimed again");
     }
     /* mTLS: no client cert must fail handshake */
     {

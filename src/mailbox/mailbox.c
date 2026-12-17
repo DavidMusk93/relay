@@ -96,6 +96,13 @@ typedef struct {
     long long ts, reply_to;
     int depth;              /* handoff depth: 0 = human/root task */
     strlist chain;          /* agents already involved, root first */
+    /* Task lifecycle, replicated. Delivery (poll) is a view of this state, not
+     * the permission to execute: a claim is serialized by the log, so the same
+     * task can never run twice. */
+    char *state;            /* queued | running | done | failed */
+    char *owner;            /* agent holding the lease while running */
+    long long lease_until_ms;
+    int attempts;
 } message_t;
 
 typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
@@ -282,6 +289,7 @@ static feedback_t *find_feedback(mailbox *m, long long id) {
 }
 static void message_free(message_t *msg) {
     free(msg->from); free(msg->kind); free(msg->body);
+    free(msg->state); free(msg->owner);
     sl_free(&msg->to); sl_free(&msg->recipients);
     sl_free(&msg->chain);
     free(msg);
@@ -343,6 +351,10 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         msg->ts = ts;
         msg->reply_to = reply_to;
         msg->depth = (int)j_int(j_get(cmd, "depth"), 0);
+        msg->state = xstrdup("queued");
+        msg->owner = xstrdup("");
+        msg->lease_until_ms = 0;
+        msg->attempts = 0;
         sl_from_jval(&msg->chain, j_get(cmd, "chain"));
         sl_from_jval(&msg->to, j_get(cmd, "to"));
         int is_shutdown = !strcmp(kind, "shutdown");
@@ -393,15 +405,48 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             agent_t *a = ensure_agent(m, msg->recipients.v[i]);
             agent_queue_push(a, msg->id);
         }
-    } else if (!strcmp(op, "ack")) {
-        const char *name = j_str(j_get(cmd, "agent"), "");
-        agent_t *a = find_agent(m, name);
-        if (a) {
-            const jval *ids = j_get(cmd, "ids");
-            for (int i = 0; i < j_len(ids); i++) {
-                long long id = j_int(j_at(ids, i), 0);
-                if (id > 0) agent_queue_remove(a, id);
+    } else if (!strcmp(op, "claim")) {
+        /* Deterministic: the caller supplies `now` and `lease_until`, so every
+         * replica reaches the same decision. The log serializes claims, which
+         * is what makes execution exactly-once. */
+        long long id = j_int(j_get(cmd, "id"), 0);
+        const char *agent = j_str(j_get(cmd, "agent"), "");
+        long long now = j_int(j_get(cmd, "now"), 0);
+        long long lease = j_int(j_get(cmd, "lease_until"), 0);
+        message_t *msg = find_msg(m, id);
+        if (msg && *agent && sl_has(&msg->recipients, agent)) {
+            int claimable = !msg->state || !strcmp(msg->state, "queued")
+                || (!strcmp(msg->state, "running") && msg->lease_until_ms < now);
+            if (claimable) {
+                free(msg->state); msg->state = xstrdup("running");
+                free(msg->owner); msg->owner = xstrdup(agent);
+                msg->lease_until_ms = lease;
+                msg->attempts++;
             }
+        }
+    } else if (!strcmp(op, "finish")) {
+        long long id = j_int(j_get(cmd, "id"), 0);
+        const char *agent = j_str(j_get(cmd, "agent"), "");
+        int ok = (int)j_int(j_get(cmd, "ok"), 0);
+        message_t *msg = find_msg(m, id);
+        if (msg && !strcmp(msg->state, "running") && !strcmp(msg->owner, agent)) {
+            free(msg->state); msg->state = xstrdup(ok ? "done" : "failed");
+            msg->lease_until_ms = 0;
+            /* A terminal task leaves every queue: the queue is an index of
+             * work, and scanning done work forever is how a queue rots. */
+            for (int i = 0; i < msg->recipients.n; i++) {
+                agent_t *r = find_agent(m, msg->recipients.v[i]);
+                if (r) agent_queue_remove(r, msg->id);
+            }
+        }
+    } else if (!strcmp(op, "release")) {
+        long long id = j_int(j_get(cmd, "id"), 0);
+        const char *agent = j_str(j_get(cmd, "agent"), "");
+        message_t *msg = find_msg(m, id);
+        if (msg && !strcmp(msg->state, "running") && !strcmp(msg->owner, agent)) {
+            free(msg->state); msg->state = xstrdup("queued");
+            free(msg->owner); msg->owner = xstrdup("");
+            msg->lease_until_ms = 0;
         }
     } else if (!strcmp(op, "close")) {
         const char *name = j_str(j_get(cmd, "name"), "");
@@ -474,6 +519,9 @@ static void sb_message(sb *b, const message_t *msg) {
     sb_puts(b, ",\"recipients\":"); sb_strlist(b, &msg->recipients);
     sb_puts(b, ",\"body\":"); sb_json_str(b, msg->body, strlen(msg->body));
     sb_puts(b, ",\"chain\":"); sb_strlist(b, &msg->chain);
+    sb_puts(b, ",\"state\":"); sb_json_str(b, msg->state ? msg->state : "queued", strlen(msg->state ? msg->state : "queued"));
+    sb_puts(b, ",\"owner\":"); sb_json_str(b, msg->owner ? msg->owner : "", strlen(msg->owner ? msg->owner : ""));
+    sb_printf(b, ",\"attempts\":%d,\"lease_until_ms\":%lld", msg->attempts, msg->lease_until_ms);
     sb_printf(b, ",\"ts\":%lld,\"reply_to\":%lld,\"depth\":%d}", msg->ts, msg->reply_to, msg->depth);
 }
 static void sb_agent(sb *b, const agent_t *a) {
@@ -540,6 +588,10 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         msg->ts = j_int(j_get(jm, "ts"), 0);
         msg->reply_to = j_int(j_get(jm, "reply_to"), 0);
         msg->depth = (int)j_int(j_get(jm, "depth"), 0);
+        msg->state = xstrdup(j_str(j_get(jm, "state"), "queued"));
+        msg->owner = xstrdup(j_str(j_get(jm, "owner"), ""));
+        msg->lease_until_ms = j_int(j_get(jm, "lease_until_ms"), 0);
+        msg->attempts = (int)j_int(j_get(jm, "attempts"), 0);
         sl_from_jval(&msg->chain, j_get(jm, "chain"));
         sl_from_jval(&msg->to, j_get(jm, "to"));
         sl_from_jval(&msg->recipients, j_get(jm, "recipients"));
@@ -1058,36 +1110,98 @@ static void handle_send(hctx *x, const jval *b) {
     else { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
     sb_free(&cmd);
 }
-static void handle_ack(hctx *x, const char *agent, const jval *ids) {
+/* Claim a task for this agent. The lease is carried in the command so every
+ * replica applies the same decision; the winner is whoever the log orders
+ * first, which is what makes execution exactly-once. */
+static void handle_claim(hctx *x, const char *agent, const jval *body) {
     mailbox *m = x->m;
     long long t0 = now_ms();
-    if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only ack own queue"); return; }
+    if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only claim own queue"); return; }
     if (!valid_name(agent)) { send_err(x->c, 400, "invalid agent name"); return; }
-    if (!ids || j_type(ids) != J_ARR || j_len(ids) < 1 || j_len(ids) > 512) { send_err(x->c, 400, "ids must contain 1-512 entries"); return; }
-    for (int i = 0; i < j_len(ids); i++) {
-        const jval *it = j_at(ids, i);
-        if (!it || j_type(it) != J_INT || j_int(it, 0) <= 0) {
-            send_err(x->c, 400, "ids must contain positive integers");
-            return;
-        }
-    }
+    long long id = j_int(j_get(body, "id"), 0);
+    long long lease_ms = j_int(j_get(body, "lease_ms"), 600000);
+    if (id <= 0) { send_err(x->c, 400, "id required"); return; }
+    if (lease_ms < 1000 || lease_ms > 86400000) { send_err(x->c, 400, "lease_ms must be 1s..24h"); return; }
+    long long now = wall_ms();
+    long long lease_until = now + lease_ms;
     sb cmd; sb_init(&cmd);
-    sb_puts(&cmd, "{\"op\":\"ack\",\"agent\":"); sb_json_str(&cmd, agent, strlen(agent));
-    sb_puts(&cmd, ",\"ids\":[");
-    for (int i = 0; i < j_len(ids); i++) { if (i) sb_putc(&cmd, ','); sb_printf(&cmd, "%lld", j_int(j_at(ids, i), 0)); }
-    sb_puts(&cmd, "]}");
+    sb_printf(&cmd, "{\"op\":\"claim\",\"id\":%lld,\"agent\":", id);
+    sb_json_str(&cmd, agent, strlen(agent));
+    sb_printf(&cmd, ",\"now\":%lld,\"lease_until\":%lld}", now, lease_until);
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     if (rc == 0) {
+        int claimed = 0; long long until = 0;
         pthread_mutex_lock(&m->mu);
+        message_t *msg = find_msg(m, id);
         agent_t *aa = find_agent(m, agent);
         if (aa) aa->last_seen_ms = now_ms();
+        if (msg && msg->owner && !strcmp(msg->owner, agent)) {
+            claimed = 1; until = msg->lease_until_ms;
+        }
         pthread_mutex_unlock(&m->mu);
-        send_json(x->c, 200, "{\"ok\":true}");
+        sb out; sb_init(&out);
+        sb_printf(&out, "{\"ok\":true,\"claimed\":%s,\"lease_until_ms\":%lld}", claimed ? "true" : "false", until);
+        send_json(x->c, 200, out.s); sb_free(&out);
         metric_record(m, M_ACK, now_ms() - t0, 0);
     }
     else if (rc == -1) { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
     else { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
+    sb_free(&cmd);
+}
+
+/* Finish a claimed task. Only the lease holder may finish it, so a zombie
+ * worker cannot overwrite the state of a task somebody else owns. */
+static void handle_finish(hctx *x, const char *agent, const jval *body) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only finish own task"); return; }
+    if (!valid_name(agent)) { send_err(x->c, 400, "invalid agent name"); return; }
+    long long id = j_int(j_get(body, "id"), 0);
+    const char *status = j_str(j_get(body, "status"), "done");
+    if (id <= 0) { send_err(x->c, 400, "id required"); return; }
+    int ok = !strcmp(status, "done");
+    sb cmd; sb_init(&cmd);
+    sb_printf(&cmd, "{\"op\":\"finish\",\"id\":%lld,\"agent\":", id);
+    sb_json_str(&cmd, agent, strlen(agent));
+    sb_printf(&cmd, ",\"ok\":%d}", ok);
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) {
+        const char *state = "unknown";
+        pthread_mutex_lock(&m->mu);
+        message_t *msg = find_msg(m, id);
+        agent_t *aa = find_agent(m, agent);
+        if (aa) aa->last_seen_ms = now_ms();
+        if (msg && msg->state) state = msg->state;
+        pthread_mutex_unlock(&m->mu);
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"state\":");
+        sb_json_str(&out, state, strlen(state));
+        sb_putc(&out, '}');
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_ACK, now_ms() - t0, 0);
+    }
+    else if (rc == -1) { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_ACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
+    sb_free(&cmd);
+}
+
+/* Give a claimed task back (operator stop, or a worker that cannot start). */
+static void handle_release(hctx *x, const char *agent, const jval *body) {
+    mailbox *m = x->m;
+    if (!x->is_admin && strcmp(agent, x->principal) != 0) { send_err(x->c, 403, "can only release own task"); return; }
+    long long id = j_int(j_get(body, "id"), 0);
+    if (id <= 0) { send_err(x->c, 400, "id required"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_printf(&cmd, "{\"op\":\"release\",\"id\":%lld,\"agent\":", id);
+    sb_json_str(&cmd, agent, strlen(agent));
+    sb_puts(&cmd, "}");
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
+    else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
     sb_free(&cmd);
 }
 static void handle_close(hctx *x, const char *name) {
@@ -1128,7 +1242,20 @@ static void handle_poll(hctx *x, const char *name) {
         if (m->stop) break;
         agent_t *a = find_agent(m, name);
         if (a) a->last_seen_ms = now_ms();
-        if (a && a->qn > 0 && max > 0) break;
+        if (a && a->qn > 0 && max > 0) {
+            long long wnow = wall_ms();
+            int any = 0;
+            for (int i = 0; i < a->qn && !any; i++) {
+                message_t *msg = find_msg(m, a->q[i]);
+                if (!msg) continue;
+                /* A closed agent only gets its shutdown message: closing means
+                 * stop working, then exit, so pending work must not resurrect it. */
+                if (a->closed && strcmp(msg->kind, "shutdown")) continue;
+                any = !msg->state || !strcmp(msg->state, "queued")
+                    || (!strcmp(msg->state, "running") && msg->lease_until_ms < wnow);
+            }
+            if (any) break;
+        }
         if (a && a->closed) { closed_empty = 1; break; }
         long long now = now_ms();
         if (now >= deadline) break;
@@ -1144,10 +1271,18 @@ static void handle_poll(hctx *x, const char *name) {
     sb_puts(&out, ",\"messages\":[");
     agent_t *a = find_agent(m, name);
     int cnt = 0;
+    long long now = wall_ms();
     if (a) {
         for (int i = 0; i < a->qn && cnt < max; i++) {
             message_t *msg = find_msg(m, a->q[i]);
             if (!msg) continue;
+            /* Delivery is a view of the lifecycle: a queued task, or a running
+             * task whose lease expired (its worker died). Done and failed are
+             * terminal and never come back. */
+            if (a->closed && strcmp(msg->kind, "shutdown")) continue;
+            int deliverable = !msg->state || !strcmp(msg->state, "queued")
+                || (!strcmp(msg->state, "running") && msg->lease_until_ms < now);
+            if (!deliverable) continue;
             if (cnt) sb_putc(&out, ',');
             sb_message(&out, msg);
             cnt++;
@@ -1740,11 +1875,14 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
                 if (!strcmp(method, "GET")) { handle_poll(&x, name); return; }
                 send_err_allow(c, 405, "GET", "method not allowed"); return;
             }
-            if (!strcmp(slash, "/ack")) {
+            if (!strcmp(slash, "/claim") || !strcmp(slash, "/finish") || !strcmp(slash, "/release")) {
                 if (!strcmp(method, "POST")) {
                     jval *b = json_parse(r->body ? r->body : "");
                     if (!b) { send_err(c, 400, "bad json"); return; }
-                    handle_ack(&x, name, j_get(b, "ids")); json_free(b); return;
+                    if (!strcmp(slash, "/claim")) handle_claim(&x, name, b);
+                    else if (!strcmp(slash, "/finish")) handle_finish(&x, name, b);
+                    else handle_release(&x, name, b);
+                    json_free(b); return;
                 }
                 send_err_allow(c, 405, "POST", "method not allowed"); return;
             }
@@ -1762,21 +1900,6 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
             if (!parse_pos_id(p, p + strlen(p), &id)) { send_err(c, 400, "invalid message id"); return; }
             handle_message_thread(&x, id);
             return;
-        }
-        if (slash && !strcmp(slash, "/ack")) {
-            if (!strcmp(method, "POST")) {
-                long long id = 0;
-                if (!parse_pos_id(p, slash, &id)) { send_err(c, 400, "invalid message id"); return; }
-                jval *b = json_parse(r->body ? r->body : "");
-                if (!b) { send_err(c, 400, "bad json"); return; }
-                const char *agent = j_str(j_get(b, "agent"), "");
-                sb ids; sb_init(&ids); sb_printf(&ids, "[%lld]", id);
-                jval *idsv = json_parse(ids.s);
-                handle_ack(&x, agent, idsv);
-                json_free(idsv); sb_free(&ids); json_free(b);
-                return;
-            }
-            send_err_allow(c, 405, "POST", "method not allowed"); return;
         }
     }
     send_err(c, 404, "not found");

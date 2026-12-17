@@ -29,7 +29,9 @@ long long mbp_send(mbp_client *c, const char *from, const char *to_csv, const ch
 long long mbp_send_ex(mbp_client *c, const char *from, const char *to_csv, const char *body, const char *kind, long long reply_to, int depth, const char *chain_csv);
 /* returns 0 ok, -1 error, -2 agent closed (HTTP 410) */
 int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **out_msgs, int *out_n);
-int mbp_ack(mbp_client *c, const char *agent, const long long *ids, int n);
+int mbp_claim(mbp_client *c, const char *agent, long long id, long long lease_ms);
+int mbp_finish(mbp_client *c, const char *agent, long long id, int ok);
+int mbp_release(mbp_client *c, const char *agent, long long id);
 long long mbp_feedback(mbp_client *c, const char *from, const char *category, const char *severity, const char *title, const char *body);
 void mbp_msgs_free(mbp_msg *msgs, int n);
 const char *mbp_last_error(mbp_client *c);

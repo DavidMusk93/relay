@@ -32,11 +32,14 @@ int main(void) {
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"topic:ops\"],\"kind\":\"msg\",\"body\":\"topic ops\",\"ts\":3}",
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"direct\",\"ts\":4}",
         "{\"op\":\"send\",\"from\":\"carol\",\"to\":[\"@alice\"],\"kind\":\"task\",\"body\":\"handoff\",\"ts\":9,\"depth\":1,\"chain\":[\"carol\"]}",
-        "{\"op\":\"ack\",\"agent\":\"bob\",\"ids\":[4]}",
+        /* lifecycle: carol claims the handoff (id 9); bob tries the same task and loses */
+        "{\"op\":\"claim\",\"id\":9,\"agent\":\"alice\",\"now\":1000,\"lease_until\":61000}",
+        "{\"op\":\"claim\",\"id\":9,\"agent\":\"carol\",\"now\":1000,\"lease_until\":61000}",
+        "{\"op\":\"finish\",\"id\":9,\"agent\":\"alice\",\"ok\":1}",
         "{\"op\":\"close\",\"name\":\"bob\",\"ts\":5}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"dropped after close\",\"ts\":6}",
         "{\"op\":\"feedback\",\"from\":\"alice\",\"category\":\"perf\",\"severity\":\"high\",\"title\":\"poll latency\",\"body\":\"batch state diffs\",\"ts\":7}",
-        "{\"op\":\"feedback_status\",\"id\":13,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
+        "{\"op\":\"feedback_status\",\"id\":15,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -56,6 +59,13 @@ int main(void) {
     CHECK(strstr(sa, "\"closed\":1") != NULL, "bob closed flag missing");
     CHECK(strstr(sa, "\"slots\":3") != NULL, "agent slots missing from snapshot");
     CHECK(strstr(sa, "\"depth\":1") != NULL && strstr(sa, "\"chain\":[\"carol\"]") != NULL, "handoff depth/chain missing from snapshot");
+    /* exactly-once lifecycle: one owner, one terminal state, and the log is the
+     * only authority (no ack involved) */
+    CHECK(strstr(sa, "\"id\":9,\"from\":\"carol\"") != NULL, "handoff message present");
+    CHECK(strstr(sa, "\"state\":\"done\"") != NULL, "claimed task must be terminal after finish");
+    CHECK(strstr(sa, "\"owner\":\"alice\"") != NULL, "owner must be the lease holder");
+    CHECK(strstr(sa, "\"attempts\":1") != NULL, "a lost claim must not bump attempts");
+    CHECK(strstr(sa, "\"state\":\"queued\"") != NULL, "untouched messages stay queued");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
@@ -68,6 +78,6 @@ int main(void) {
     free(sa); free(sc); free(sb); free(sb2);
     mailbox_free(a); mailbox_free(b); mailbox_free(c);
     if (fails) { fprintf(stderr, "%d checks failed\n", fails); return 1; }
-    printf("OK: mailbox model routing/identity/close + snapshot round-trip + replay determinism\n");
+    printf("OK: mailbox model routing/identity/close + claim/finish lifecycle + snapshot round-trip + replay determinism\n");
     return 0;
 }

@@ -116,7 +116,8 @@ ids=[m['id'] for m in d['messages']]
 assert ids and max(ids) < $FIRST, (ids, $FIRST)
 " || { echo "FAIL: paging before=: $OLDER"; exit 1; }
 IDS=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(str(m["id"]) for m in d["messages"]))')
-curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" -X POST -d "{\"ids\":[$IDS]}" "https://127.0.0.1:18811/team/v1/agents/bob/ack" >/dev/null
+curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" -X POST -d "{\"id\":$IDS,\"lease_ms\":60000}" "https://127.0.0.1:18811/team/v1/agents/bob/claim" >/dev/null
+curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" -X POST -d "{\"id\":$IDS,\"status\":\"done\"}" "https://127.0.0.1:18811/team/v1/agents/bob/finish" >/dev/null
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" "https://127.0.0.1:18811/team/v1/agents/bob/poll?wait=0&max=10")
 [ "$rc" = "410" ] || { echo "FAIL: closed bob poll expected 410 got $rc"; exit 1; }
 # method and validation errors over the web session
@@ -160,13 +161,13 @@ done
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
   -X POST -d '{"from":"alice","to":["@carol"],"kind":"shutdown","body":"spoof"}' "$LEADER_API/v1/messages")
 [ "$rc" = "403" ] || { echo "FAIL: non-admin shutdown kind expected 403 got $rc"; exit 1; }
-# invalid ack IDs must return 400
+# invalid claim/finish input must return 400, and a finished task must not be claimable
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
-  -X POST -d '{"ids":[0]}' "$LEADER_API/v1/agents/alice/ack")
-[ "$rc" = "400" ] || { echo "FAIL: zero ack id expected 400 got $rc"; exit 1; }
+  -X POST -d '{"id":0}' "$LEADER_API/v1/agents/alice/claim")
+[ "$rc" = "400" ] || { echo "FAIL: zero claim id expected 400 got $rc"; exit 1; }
 rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
-  -X POST -d '{"agent":"alice"}' "$LEADER_API/v1/messages/abc/ack")
-[ "$rc" = "400" ] || { echo "FAIL: non-numeric message ack id expected 400 got $rc"; exit 1; }
+  -X POST -d '{"id":1,"lease_ms":10}' "$LEADER_API/v1/agents/alice/claim")
+[ "$rc" = "400" ] || { echo "FAIL: sub-second lease expected 400 got $rc"; exit 1; }
 # malformed JSON on login returns 400; 7-digit code returns 401
 rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{bad' "$WEB/api/auth/login")
 [ "$rc" = "400" ] || { echo "FAIL: malformed JSON login expected 400 got $rc"; exit 1; }

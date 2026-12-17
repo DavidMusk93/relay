@@ -132,14 +132,45 @@ Both confirm the same line: **the collaboration layer owns the session and the
 event stream; the harness is replaceable.** Relay now does that for three
 flavours and documents the fourth step.
 
-## Duplicate delivery
+## Claim, lease, finish
 
-The mailbox hands a message out again until it is acked, and on a lossy link the
-ack itself can fail. The loop therefore keeps a small ledger
-(`<session_dir>/<agent>.done`, last 200 ids) of finished message ids: a
-redelivery is acked and skipped instead of running the same task a second time
-(failed runs may retry once). Without it, two slots of one agent can edit the
-same files for the same task and the runner refuses the second edit.
+Delivery is not execution. A poll offers a task; the agent claims it under a
+lease; the log serializes claims, so exactly one worker can own a task no matter
+how often it is redelivered. There is no ack: the queue is a view of the message
+state, and a lost round-trip can no longer run the same task twice.
+
+```text
++--------------------------------+
+| layer: log                     |
+| claim -> running (lease)       |
+| finish -> done | failed        |
++--------------------------------+
+    |
+    v
++--------------------------------+
+| layer: poll                    |
+| queued, or lease expired       |
++--------------------------------+
+    |
+    v
++--------------------------------+
+| layer: worker                  |
+| one owner, one terminal state  |
++--------------------------------+
+```
+
+| Rule                                                   | Consequence                                                          |
+| ------------------------------------------------------ | -------------------------------------------------------------------- |
+| `claim` carries `now` and `lease_until`, not the clock | every replica reaches the same decision; replay is deterministic     |
+| a loser gets `claimed:false`                           | it skips silently, so a redelivered or replayed poll is harmless     |
+| `finish` is restricted to the holder                   | a zombie worker cannot overwrite somebody else's task                |
+| a claimed task keeps its queue entry until it finishes | a killed worker's task is reclaimed when the lease expires           |
+| `release` returns work without running it              | a runner that cannot start hands the task back instead of failing it |
+| a closed agent is offered only `shutdown`              | pending work cannot resurrect an agent that left                     |
+
+The lease length is the turn's hard cap plus two minutes, bounded by one day, so
+a healthy worker never loses its own task and a dead one gives it back within a
+bounded time.
 
 ## Slots and handoff
 

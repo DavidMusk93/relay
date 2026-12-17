@@ -40,7 +40,9 @@ extern "C" {
     fn mbp_send_ex(c: *mut MbpClient, from: *const c_char, to: *const c_char, body: *const c_char, kind: *const c_char, reply_to: i64, depth: c_int, chain: *const c_char) -> i64;
     fn mbp_send(c: *mut MbpClient, from: *const c_char, to: *const c_char, body: *const c_char, kind: *const c_char, reply_to: i64) -> i64;
     fn mbp_poll(c: *mut MbpClient, agent: *const c_char, wait_ms: c_int, max: c_int, out_msgs: *mut *mut MbpMsg, out_n: *mut c_int) -> c_int;
-    fn mbp_ack(c: *mut MbpClient, agent: *const c_char, ids: *const i64, n: c_int) -> c_int;
+    fn mbp_claim(c: *mut MbpClient, agent: *const c_char, id: i64, lease_ms: i64) -> c_int;
+    fn mbp_finish(c: *mut MbpClient, agent: *const c_char, id: i64, ok: c_int) -> c_int;
+    fn mbp_release(c: *mut MbpClient, agent: *const c_char, id: i64) -> c_int;
     fn mbp_msgs_free(msgs: *mut MbpMsg, n: c_int);
     fn mbp_last_error(c: *mut MbpClient) -> *const c_char;
 }
@@ -310,15 +312,63 @@ fn retry_send(c: *mut MbpClient, from: &str, to: &str, body: &str, kind: &str, r
     }
     None
 }
-fn retry_ack(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
+/// Lease length for a claim: long enough to cover the hard cap of a turn, so a
+/// healthy worker never loses its own task, short enough that a killed worker
+/// hands the task back within a bounded time.
+fn claim_lease_ms(cfg: &Config) -> i64 {
+    let cap = cfg.turn_cap_secs.max(300);
+    ((cap + 120) * 1000).min(86_400_000) as i64
+}
+
+/// Take the execution lease. 1 = ours, 0 = someone else owns it (skip, do not
+/// run), -1 = transport/API failure (retry briefly, then skip).
+fn claim_task(c: *mut MbpClient, name: &str, id: i64, lease_ms: i64, log: &mut Logger) -> bool {
     let cname = cstr(name);
-    for attempt in 1..=10 {
-        let rc = unsafe { mbp_ack(c, cname.as_ptr(), &id as *const i64, 1) };
-        if rc == 0 { return true; }
-        log.log(&format!("ack {} failed (attempt {}): {}", id, attempt, last_err(c)));
+    for attempt in 1..=5 {
+        let rc = unsafe { mbp_claim(c, cname.as_ptr(), id, lease_ms) };
+        if rc == 1 { return true; }
+        if rc == 0 {
+            log.log(&format!("skip message #{} (lease held elsewhere or terminal)", id));
+            return false;
+        }
+        log.log(&format!("claim {} failed (attempt {}): {}", id, attempt, last_err(c)));
         thread::sleep(Duration::from_millis(400));
     }
     false
+}
+
+/// Terminal state for a task this worker owns.
+fn finish_task(c: *mut MbpClient, name: &str, id: i64, ok: bool, log: &mut Logger) -> bool {
+    let cname = cstr(name);
+    for attempt in 1..=10 {
+        let rc = unsafe { mbp_finish(c, cname.as_ptr(), id, if ok { 1 } else { 0 }) };
+        if rc == 0 { return true; }
+        log.log(&format!("finish {} failed (attempt {}): {}", id, attempt, last_err(c)));
+        thread::sleep(Duration::from_millis(400));
+    }
+    false
+}
+
+/// Give a task back instead of failing it: the work did not run, so another
+/// worker (or the next poll) must be able to pick it up.
+fn release_task(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> bool {
+    let cname = cstr(name);
+    for attempt in 1..=5 {
+        let rc = unsafe { mbp_release(c, cname.as_ptr(), id) };
+        if rc == 0 { return true; }
+        log.log(&format!("release {} failed (attempt {}): {}", id, attempt, last_err(c)));
+        thread::sleep(Duration::from_millis(400));
+    }
+    false
+}
+
+/// A message this agent will not run (a report, a mention for someone else, a
+/// control note) still has to leave the queue, so it is claimed and finished in
+/// one step.
+fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
+    if claim_task(c, &cfg.name, id, claim_lease_ms(cfg), log) {
+        finish_task(c, &cfg.name, id, true, log);
+    }
 }
 
 /// Whether the supervisor loop should stop on its own. A zero budget means
@@ -556,49 +606,6 @@ fn write_budget(cfg: &Config, slot: u32, turns: u64, last_tokens: u64) {
 /// its last turn's input size reached `max_session_tokens`. Zero disables.
 fn rotation_due(turns: u64, last_tokens: u64, max_turns: u64, max_tokens: u64) -> bool {
     (max_turns > 0 && turns >= max_turns) || (max_tokens > 0 && last_tokens >= max_tokens)
-}
-
-/// Messages this agent already finished, and how often a failure was retried.
-/// A lost ack makes the mailbox redeliver a task on a lossy link; without this
-/// ledger the same task runs twice, in two slots, on the same files.
-fn ledger_path(cfg: &Config) -> String {
-    format!("{}/{}.done", cfg.session_dir, cfg.name)
-}
-
-fn load_ledger(cfg: &Config) -> std::collections::HashMap<i64, (bool, u8)> {
-    let mut out = std::collections::HashMap::new();
-    let Ok(raw) = fs::read_to_string(ledger_path(cfg)) else { return out };
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(id), Some(state), fails) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Ok(id) = id.parse::<i64>() else { continue };
-        let attempts = fails.and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
-        out.insert(id, (state == "ok", attempts));
-    }
-    out
-}
-
-fn save_ledger(cfg: &Config, ledger: &std::collections::HashMap<i64, (bool, u8)>) {
-    let _ = fs::create_dir_all(&cfg.session_dir);
-    let mut ids: Vec<&i64> = ledger.keys().collect();
-    ids.sort_unstable();
-    let tail: Vec<String> = ids.iter().rev().take(200).rev()
-        .map(|id| {
-            let (ok, fails) = ledger[*id];
-            format!("{} {} {}", id, if ok { "ok" } else { "fail" }, fails)
-        })
-        .collect();
-    let _ = fs::write(ledger_path(cfg), tail.join("\n") + "\n");
-}
-
-/// A finished message is skipped on redelivery. A failed run may retry once
-/// (transport or a transient tool failure), then it is finished too.
-fn ledger_done(entry: Option<&(bool, u8)>) -> bool {
-    match entry {
-        Some((ok, _)) if *ok => true,
-        Some((false, fails)) => *fails >= 2,
-        _ => false,
-    }
 }
 
 /// Forget the session, its preamble seed and its budget so the next turn starts
@@ -1060,7 +1067,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     }
     let result = run_cli(cfg, c, t.id, &prompt, slot, Arc::clone(&t.cancel), log);
     if let Some(err) = result.spawn_error.as_ref() {
-        log.log(&format!("leaving message #{} unacked after runner spawn failure: {}", t.id, err));
+        log.log(&format!("releasing message #{} after runner spawn failure: {}", t.id, err));
         thread::sleep(Duration::from_secs(5));
         return false;
     }
@@ -1101,7 +1108,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));
-            retry_ack(c, &cfg.name, t.id, log);
+            finish_task(c, &cfg.name, t.id, true, log);
             true
         }
         None => {
@@ -1125,7 +1132,6 @@ fn worker_loop(
     stop: Arc<AtomicBool>,
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
     cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>>,
-    ledger: Arc<Mutex<std::collections::HashMap<i64, (bool, u8)>>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -1139,12 +1145,8 @@ fn worker_loop(
         };
         let Ok(task) = task else { break };
         let ok = process_task(&cfg, client.0, &task, slot, &mut log);
-        {
-            let mut done = ledger.lock().unwrap();
-            let entry = done.entry(task.id).or_insert((false, 0));
-            if ok { *entry = (true, entry.1); } else { *entry = (false, entry.1.saturating_add(1)); }
-            save_ledger(&cfg, &done);
-        }
+        // process_task finishes the task itself (done/failed/released); this is
+        // only the slot accounting.
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
         *last_activity.lock().unwrap() = Instant::now();
         in_flight.lock().unwrap().remove(&task.id);
@@ -1191,7 +1193,7 @@ fn main() {
     // The mailbox hands out unacked messages, so a task stays visible to later
     // polls while a worker runs it. Track what is already in flight.
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<i64>::new()));
-    let ledger = Arc::new(Mutex::new(load_ledger(&cfg)));
+
     let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let mut workers = Vec::new();
@@ -1199,10 +1201,9 @@ fn main() {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
         let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
         let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
-        let ledger_w = Arc::clone(&ledger);
         let inflight_w = Arc::clone(&in_flight);
         let cancels_w = Arc::clone(&cancels);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, ledger_w)));
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w)));
     }
 
     let mut first_started: Option<Instant> = None;
@@ -1248,7 +1249,7 @@ fn main() {
                              id, from, kind, reply_to, depth, body.len()));
             if kind == "shutdown" {
                 log.log(&format!("shutdown message #{} received; exiting", id));
-                retry_ack(c, &cfg.name, id, &mut log);
+                consume(c, &cfg, id, &mut log);
                 stop.store(true, Ordering::SeqCst);
                 break;
             }
@@ -1269,27 +1270,22 @@ fn main() {
                     }
                     None => log.log(&format!("control #{}: unrecognized body {:?}", id, body)),
                 }
-                retry_ack(c, &cfg.name, id, &mut log);
+                consume(c, &cfg, id, &mut log);
                 continue;
             }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
                 log.log(&format!("skip message #{} (kind {})", id, kind));
-                retry_ack(c, &cfg.name, id, &mut log);
+                consume(c, &cfg, id, &mut log);
                 continue;
             }
             if !should_trigger_for_mentions(&cfg.name, &body) {
                 log.log(&format!("skip message #{} (addressed to other @mentions)", id));
-                retry_ack(c, &cfg.name, id, &mut log);
+                consume(c, &cfg, id, &mut log);
                 continue;
             }
             if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {
                 // Every slot is busy: leave new tasks queued instead of overshooting.
                 log.log(&format!("skip message #{} (no free slot)", id));
-                continue;
-            }
-            if ledger_done(ledger.lock().unwrap().get(&id)) {
-                log.log(&format!("skip message #{} (already finished; ack retry)", id));
-                retry_ack(c, &cfg.name, id, &mut log);
                 continue;
             }
             {
@@ -1298,6 +1294,13 @@ fn main() {
                     log.log(&format!("skip message #{} (already in flight)", id));
                     continue;
                 }
+            }
+            // Execution permission is the lease, not the queue entry: the log
+            // serializes claims, so a redelivered or replayed message can never
+            // run twice. Losing the race is a normal, silent outcome.
+            if !claim_task(c, &cfg.name, id, claim_lease_ms(&cfg), &mut log) {
+                in_flight.lock().unwrap().remove(&id);
+                continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
             let token = Arc::new(AtomicBool::new(false));
@@ -1403,12 +1406,14 @@ mod tests {
     }
 
     #[test]
-    fn finished_messages_are_not_run_twice_on_redelivery() {
-        assert!(!ledger_done(None), "unknown message is runnable");
-        assert!(ledger_done(Some(&(true, 0))), "a completed run is never repeated");
-        assert!(!ledger_done(Some(&(false, 0))), "one failure may retry");
-        assert!(!ledger_done(Some(&(false, 1))), "a second attempt is still allowed");
-        assert!(ledger_done(Some(&(false, 2))), "two failures finish the message");
+    fn claim_lease_covers_the_hard_cap_and_stays_bounded() {
+        let mut cfg = Config::default();
+        cfg.turn_cap_secs = 3600;
+        assert_eq!(claim_lease_ms(&cfg), 3_720_000, "one hour cap + two minutes");
+        cfg.turn_cap_secs = 10;
+        assert_eq!(claim_lease_ms(&cfg), 420_000, "a short cap still gets a sane lease");
+        cfg.turn_cap_secs = 200_000;
+        assert_eq!(claim_lease_ms(&cfg), 86_400_000, "never beyond a day");
     }
 
     #[test]

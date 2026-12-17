@@ -185,21 +185,58 @@ void mbp_msgs_free(mbp_msg *msgs, int n) {
     for (int i = 0; i < n; i++) { free(msgs[i].from); free(msgs[i].kind); free(msgs[i].body); free(msgs[i].recipients); free(msgs[i].chain); }
     free(msgs);
 }
-int mbp_ack(mbp_client *c, const char *agent, const long long *ids, int n) {
+/* Claim a task under a lease. Returns 1 when this agent holds the lease, 0 when
+ * somebody else does (or the task is terminal), -1 on a transport/API error. */
+int mbp_claim(mbp_client *c, const char *agent, long long id, long long lease_ms) {
     char *enc = enc_path(agent);
-    sb b; sb_init(&b);
-    sb_puts(&b, "{\"ids\":[");
-    for (int i = 0; i < n; i++) { if (i) sb_putc(&b, ','); sb_printf(&b, "%lld", ids[i]); }
-    sb_puts(&b, "]}");
+    char body[192];
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"lease_ms\":%lld}", id, lease_ms);
     char path[768];
-    snprintf(path, sizeof(path), "/v1/agents/%s/ack", enc);
+    snprintf(path, sizeof(path), "/v1/agents/%s/claim", enc);
     free(enc);
     int status = 0; char *resp = NULL; size_t len = 0;
-    int rc = mp_http(c, "POST", path, b.s, 8000, &status, &resp, &len);
-    sb_free(&b);
+    int rc = mp_http(c, "POST", path, body, 8000, &status, &resp, &len);
+    if (rc != 0 || status != 200) {
+        set_err(c, "claim failed: status=%d resp=%s", status, resp ? resp : "(none)");
+        free(resp);
+        return -1;
+    }
+    /* The leader answers {"ok":true,"claimed":true|false,...}: parse the flag. */
+    int claimed = (resp && strstr(resp, "\"claimed\":true")) ? 1 : 0;
+    free(resp);
+    return claimed;
+}
+
+/* Finish a claimed task: done on success, failed otherwise. */
+int mbp_finish(mbp_client *c, const char *agent, long long id, int ok) {
+    char *enc = enc_path(agent);
+    char body[192];
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"status\":\"%s\"}", id, ok ? "done" : "failed");
+    char path[768];
+    snprintf(path, sizeof(path), "/v1/agents/%s/finish", enc);
+    free(enc);
+    int status = 0; char *resp = NULL; size_t len = 0;
+    int rc = mp_http(c, "POST", path, body, 8000, &status, &resp, &len);
     int out = -1;
     if (rc == 0 && status == 200) out = 0;
-    else set_err(c, "ack failed: status=%d resp=%s", status, resp ? resp : "(none)");
+    else set_err(c, "finish failed: status=%d resp=%s", status, resp ? resp : "(none)");
+    free(resp);
+    return out;
+}
+
+/* Give a claimed task back so it can be claimed again (operator stop). */
+int mbp_release(mbp_client *c, const char *agent, long long id) {
+    char *enc = enc_path(agent);
+    char body[128];
+    snprintf(body, sizeof(body), "{\"id\":%lld}", id);
+    char path[768];
+    snprintf(path, sizeof(path), "/v1/agents/%s/release", enc);
+    free(enc);
+    int status = 0; char *resp = NULL; size_t len = 0;
+    int rc = mp_http(c, "POST", path, body, 8000, &status, &resp, &len);
+    int out = -1;
+    if (rc == 0 && status == 200) out = 0;
+    else set_err(c, "release failed: status=%d resp=%s", status, resp ? resp : "(none)");
     free(resp);
     return out;
 }
