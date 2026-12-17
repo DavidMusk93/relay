@@ -66,11 +66,18 @@ def build_state():
     messages.sort(key=lambda m: m["id"])
     return {
         "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
-        "groups": [{"name": "chatroom", "members": agents}],
+        "groups": [{"name": "chatroom", "members": agents},
+                   {"name": "byte-devops", "members": ["se", "velox", "fringedb", "e2e", "flowkit", "ops"]}],
         "agents": [
             {"name": "pi-od", "harness": "pi · design-qa", "caps": ["design-qa"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
             {"name": "pi-go", "harness": "pi · frontend", "caps": ["frontend"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
             {"name": "agy-dev", "harness": "agy · backend", "caps": ["backend"], "groups": ["chatroom"], "online": True, "pending": 1, "closed": 0, "slots": 1},
+            {"name": "se", "harness": "traex · stream_engine", "caps": ["stream_engine"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
+            {"name": "velox", "harness": "traex · velox", "caps": ["velox"], "groups": ["byte-devops"], "online": True, "pending": 1, "closed": 0, "slots": 3},
+            {"name": "fringedb", "harness": "traex · fringedb", "caps": ["fringedb"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
+            {"name": "e2e", "harness": "traex · baton-e2e", "caps": ["e2e"], "groups": ["byte-devops"], "online": False, "pending": 0, "closed": 0, "slots": 5},
+            {"name": "flowkit", "harness": "traex · harness", "caps": ["harness"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 5},
+            {"name": "ops", "harness": "traex · cluster operator", "caps": ["ops"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 2},
         ],
         "messages": messages[-300:],
     }

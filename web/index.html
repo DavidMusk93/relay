@@ -470,6 +470,15 @@
   @keyframes fade { from { opacity: 0 } }
   .card { background: var(--surface); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--shadow-1); }
   .card h4 { margin: 0; font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+  /* Channel scope: only channel members get a full card; the rest stay one
+     click away rather than padding every view with unrelated agents. */
+  .scope-note { font-family: var(--mono); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); padding: 0 2px 2px; }
+  details.others { margin-top: 4px; }
+  details.others > summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 7px 2px; list-style: none; }
+  details.others > summary::-webkit-details-marker { display: none; }
+  details.others > summary::before { content: '▸ '; color: var(--faint); }
+  details.others[open] > summary::before { content: '▾ '; }
+  .card.other { padding: 8px 10px; gap: 6px; }
   .pills { display: flex; flex-wrap: wrap; gap: 4px; }
   .pill { font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); color: var(--muted); }
   .pill.cap { background: var(--accent-soft); color: var(--accent); }
@@ -943,9 +952,23 @@
     $('targetHint').textContent = t;
     $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
   }
+  /* An agent belongs to a channel when the channel lists it as a member (or the
+   * agent declares the channel itself). Everything else is not hidden, but it
+   * does not get a full card in a channel it does not work in. */
+  function channelScope() {
+    const agents = (state.agents || []);
+    if (!activeRoom.startsWith('#')) return { group: null, members: agents, others: [] };
+    const name = activeRoom.slice(1);
+    const group = (state.groups || []).find(g => g.name === name) || null;
+    if (!group) return { group: null, members: agents, others: [] };
+    const listed = new Set(group.members || []);
+    const members = agents.filter(a => listed.has(a.name) || (a.groups || []).includes(name));
+    const seen = new Set(members.map(a => a.name));
+    return { group, members, others: agents.filter(a => !seen.has(a.name)) };
+  }
   function selectRoom(room) {
     activeRoom = room; lastStructKey = ''; threadWindow = THREAD_WINDOW; store.set('room', room);
-    setMobileTab('chat'); updateHint(); renderRooms(); renderTimeline(true);
+    setMobileTab('chat'); updateHint(); renderRooms(); renderAgents(); renderTimeline(true);
   }
   function renderRooms() {
     const items = [{ id: 'all', label: 'All' }];
@@ -1712,9 +1735,8 @@
   };
 
   /* ---------- agents / feedback / metrics ---------- */
-  function renderAgents() {
-    const agents = state.agents || [];
-    $('panelAgents').innerHTML = agents.length ? agents.map(a => `
+  function agentCard(a) {
+    return `
       <div class="card">
         <div class="entry-head">
           <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
@@ -1741,7 +1763,33 @@
           <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
-      </div>`).join('') : '<div class="card muted" style="text-align:center">No agents connected.</div>';
+      </div>`;
+  }
+  function otherAgent(a) {
+    return `<div class="card other">
+        <div class="entry-head">
+          <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
+          <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
+          <div class="spacer"></div>
+          <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
+        </div>
+        <div class="row">
+          <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
+        </div>
+      </div>`;
+  }
+  function renderAgents() {
+    const { group, members, others } = channelScope();
+    const note = group
+      ? `<div class="scope-note">${esc(members.length)} in #${esc(group.name)}</div>` : '';
+    const otherBlock = others.length ? `
+      <details class="others">
+        <summary>Other agents (${esc(others.length)})${group ? ' · not in #' + esc(group.name) : ''}</summary>
+        ${others.map(otherAgent).join('')}
+      </details>` : '';
+    const body = members.length ? members.map(agentCard).join('') + otherBlock : otherBlock;
+    $('panelAgents').innerHTML = (note + body) || '<div class="card muted" style="text-align:center">No agents connected.</div>';
     $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () =>
       focusTask(Number(b.getAttribute('data-focus'))));
     $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
@@ -1891,14 +1939,16 @@
     }
     state = s;
     const c = s.cluster || {};
-    const online = (s.agents || []).filter(a => a.online && !a.closed).length;
-    $('clusterTxt').innerHTML = `<b>${online}</b> online · ${esc(c.role || '–')}`;
+    const scope = channelScope();
+    const online = scope.members.filter(a => a.online && !a.closed).length;
+    const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
+    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)} ${scopeLabel} · ${esc(c.role || '–')}`;
     $('clusterPill').classList.toggle('down', !c.role);
     $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
     if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) activeRoom = '#' + s.groups[0].name;
     const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
     if (stripKey !== lastStripKey) { lastStripKey = stripKey; renderRooms(); updateHint(); }
-    const agKey = JSON.stringify(s.agents || []);
+    const agKey = JSON.stringify([activeRoom, s.agents || []]);
     if (agKey !== lastAgentsKey) { lastAgentsKey = agKey; renderAgents(); }
     if ($('panelMetrics').classList.contains('show')) refreshServerMetrics();
     renderTimeline(false);

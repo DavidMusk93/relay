@@ -73,6 +73,31 @@ def measure(browser, name, viewport):
     }
 
 
+def scope(page, room, members, others):
+    """Channel scope: a channel shows its own agents; the rest stay one click
+    away. Returns a list of problems instead of raising, so one run reports all.
+    """
+    problems = []
+    # dispatch the click in-page: the system Chromium here is older than the
+    # Playwright build and rejects actionability checks on modern APIs.
+    page.eval_on_selector(f'button[data-room="{room}"]', "el => el.click()")
+    page.wait_for_timeout(200)
+    shown = page.eval_on_selector_all(
+        "#panelAgents .card:not(.other)", "els => els.map(e => e.querySelector('.who').textContent.trim())")
+    hidden = page.eval_on_selector_all(
+        "#panelAgents details.others .card.other",
+        "els => els.map(e => e.querySelector('.who').textContent.trim())")
+    open_by_default = page.eval_on_selector_all(
+        "#panelAgents details.others", "els => els.map(e => e.open)")
+    if len(shown) != members:
+        problems.append(f"{room}: expected {members} member cards, saw {len(shown)}: {shown}")
+    if len(hidden) != others:
+        problems.append(f"{room}: expected {others} collapsed agents, saw {len(hidden)}")
+    if any(open_by_default):
+        problems.append(f"{room}: the 'other agents' list must start collapsed")
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -81,11 +106,17 @@ def main():
     if CHROME:
         launch["executable_path"] = CHROME
     results = {}
+    scope_problems = []
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch)
         for name, viewport in (("desktop", {"width": 1440, "height": 900}),
                                ("mobile", {"width": 390, "height": 844})):
             results[name] = measure(browser, name, viewport)
+        check = browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
+        check.goto("http://127.0.0.1:18792/", wait_until="load")
+        check.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+        scope_problems += scope(check, "#byte-devops", 6, 3)
+        scope_problems += scope(check, "#chatroom", 3, 6)
         browser.close()
     server.shutdown()
 
@@ -101,7 +132,9 @@ def main():
         if r["errors"]:
             failures.append(f"{name}: console errors {r['errors'][:2]}")
 
-    print(json.dumps({"results": results, "budget": BUDGET, "failures": failures}, indent=2))
+    failures += scope_problems
+    print(json.dumps({"results": results, "budget": BUDGET, "scope": scope_problems,
+                      "failures": failures}, indent=2))
     if failures:
         print("PERF BUDGET FAILED", file=sys.stderr)
         for f in failures:

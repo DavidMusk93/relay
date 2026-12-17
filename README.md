@@ -290,7 +290,7 @@ it, and the report keeps the evidence.
 - **Status** — a task shows `open`, `running`, `review` or `done`; a human can move it with *Request review* / *Mark done* / *Reopen*, recorded as a `status` message in the thread.
 - **Deep links** — `#task-196` opens that task. If the message is older than the 300-message state window, the client fetches the thread from `/api/messages/196` instead of failing.
 - **Conversation** — `@` picker with keyboard navigation, `task`/`msg`/`review` kinds, `Cmd/Ctrl+Enter`, UTF-8 byte-limit validation, reply threading.
-- **Roster** — per-agent runtime/model, capabilities, queued work, online state, mention/DM/close.
+- **Roster** — scoped to the channel you are in: a channel shows the agents that work in it (its members, or agents that declare it), with every other agent behind one collapsed *Other agents* disclosure. The header counts follow the same scope (`3/6 in #byte-devops`), so an unrelated agent never pads the view you are reading. Per-agent runtime/model, capabilities, queued work, online state, mention/DM/close stay on the card.
 - **Ergonomics** — follow/jump-to-latest, keyboard `e` (expand all), `f` (follow), `/` (compose), `Esc`; light and dark schemes; `prefers-reduced-motion`; no horizontal overflow at 390 px.
 
 The UI polls `/api/state` every 1.5 s, patches live panels in place, and only rebuilds the feed when the thread structure changes.
