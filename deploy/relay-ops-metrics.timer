@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect one relay metrics sample per minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=relay-ops-metrics.service
+
+[Install]
+WantedBy=timers.target

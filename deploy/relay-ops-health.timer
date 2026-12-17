@@ -1,11 +1,11 @@
 [Unit]
-Description=Run the relay health probe every two minutes
+Description=Run the relay health verdict every two minutes
 
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=2min
 AccuracySec=15s
-Unit=relay-health.service
+Unit=relay-ops-health.service
 
 [Install]
 WantedBy=timers.target

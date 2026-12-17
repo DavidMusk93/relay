@@ -1,0 +1,13 @@
+[Unit]
+Description=Relay health verdict (agents, queue, cluster, metrics)
+Documentation=https://github.com/DavidMusk93/relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/relay-ops.env
+Environment=HOME=/root
+ExecStart=/root/Documents/flowkit/.tmp/venvs/flowkit/bin/python /root/Documents/flowkit/scripts/relay_ops.py health --alert
+SuccessExitStatus=0 1
+Nice=10

@@ -1,0 +1,11 @@
+[Unit]
+Description=Relay session store GC (moves stale runner sessions to trash)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/relay-ops.env
+Environment=HOME=/root
+ExecStart=/root/Documents/flowkit/.tmp/venvs/flowkit/bin/python /root/Documents/flowkit/scripts/relay_ops.py gc --apply --min-age-days 14
+Nice=19
+IOSchedulingClass=idle

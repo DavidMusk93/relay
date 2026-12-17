@@ -5,7 +5,7 @@ Description=Daily relay session store GC
 OnCalendar=*-*-* 04:17:00
 RandomizedDelaySec=20m
 Persistent=true
-Unit=relay-session-gc.service
+Unit=relay-ops-session-gc.service
 
 [Install]
 WantedBy=timers.target

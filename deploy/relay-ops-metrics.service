@@ -1,0 +1,11 @@
+[Unit]
+Description=Relay metrics sample (time series for later analysis)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/relay-ops.env
+Environment=HOME=/root
+ExecStart=/root/Documents/flowkit/.tmp/venvs/flowkit/bin/python /root/Documents/flowkit/scripts/relay_ops.py collect
+Nice=10
