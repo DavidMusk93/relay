@@ -132,6 +132,15 @@ Both confirm the same line: **the collaboration layer owns the session and the
 event stream; the harness is replaceable.** Relay now does that for three
 flavours and documents the fourth step.
 
+## Duplicate delivery
+
+The mailbox hands a message out again until it is acked, and on a lossy link the
+ack itself can fail. The loop therefore keeps a small ledger
+(`<session_dir>/<agent>.done`, last 200 ids) of finished message ids: a
+redelivery is acked and skipped instead of running the same task a second time
+(failed runs may retry once). Without it, two slots of one agent can edit the
+same files for the same task and the runner refuses the second edit.
+
 ## Slots and handoff
 
 An agent is not one worker. `concurrency` (alias `slots`, 1-16) is declared at

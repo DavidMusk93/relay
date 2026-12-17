@@ -479,6 +479,27 @@
   details.others > summary::before { content: '▸ '; color: var(--faint); }
   details.others[open] > summary::before { content: '▾ '; }
   .card.other { padding: 8px 10px; gap: 6px; }
+
+  /* Probes are evidence about the system, not work on it: one dim line each,
+     expandable, hideable. */
+  .probe-toggle { border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 11px; padding: 3px 9px; border-radius: 999px; cursor: pointer; }
+  .probe-toggle.off { text-decoration: line-through; opacity: .55; }
+  .entry.probe { margin: 2px 0; }
+  .probe-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 9px; background: var(--surface); color: var(--muted); font-size: 12px; box-shadow: var(--shadow-1); }
+  .probe-row .kind.probe { background: var(--faint-soft); color: var(--faint); }
+  .probe-row .probe-agent { font-weight: 600; color: var(--ink); }
+  .probe-row .probe-verdict { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
+  .probe-row .probe-verdict.ok { color: var(--ok); }
+  .probe-row .probe-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 44ch; }
+  .probe-row .id { font-size: 11px; }
+  /* Denser timeline: reports are read in sequence, not as cards. */
+  .entry + .entry { margin-top: 10px; }
+  .body p, .reply-body p { margin: 0 0 6px; line-height: 1.55; }
+  .body p:last-child, .reply-body p:last-child { margin-bottom: 0; }
+  .body h4, .reply-body h4 { margin: 10px 0 4px; font-size: 12px; letter-spacing: .02em; color: var(--ink); }
+  .body ul, .body ol, .reply-body ul, .reply-body ol { margin: 4px 0 6px; padding-left: 18px; }
+  .foot { gap: 4px; }
+  .foot .act { padding: 2px 6px; font-size: 11px; }
   .pills { display: flex; flex-wrap: wrap; gap: 4px; }
   .pill { font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); color: var(--muted); }
   .pill.cap { background: var(--accent-soft); color: var(--accent); }
@@ -584,6 +605,7 @@
       </div>
       <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
       <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
+      <button class="status-pill probe-toggle" id="probeToggle" type="button" title="Show or hide probe/self-check runs">Probes</button>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
@@ -769,7 +791,10 @@
       const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
       const bq = line.match(/^&gt;\s?(.*)$/);
       const hr = /^\s*(-{3,}|\*{3,})\s*$/.test(line);
+      // A line that is only bold text is how agent reports write a heading.
+      const bold = line.match(/^\*\*([^*]+)\*\*:?\s*$/);
       if (h) { flush(); closeList(); const n = h[1].length; out.push(`<h${n}>${mdInline(h[2])}</h${n}>`); }
+      else if (bold) { flush(); closeList(); out.push(`<h4>${mdInline(bold[1])}</h4>`); }
       else if (ul) { flush(); if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${mdInline(ul[1])}</li>`); }
       else if (ol) { flush(); if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${mdInline(ol[1])}</li>`); }
       else if (bq) { flush(); closeList(); out.push(`<blockquote>${mdInline(bq[1])}</blockquote>`); }
@@ -796,6 +821,10 @@
     return html;
   }
   const isTimeout = b => /^\[timed out|timed out before|timed out;/.test(String(b || '').trim());
+  const oneLine = (v, max) => {
+    const flat = String(v || '').replace(/\s+/g, ' ').trim();
+    return flat.length > max ? flat.slice(0, max) + '…' : flat;
+  };
 
   /* ---------- state ---------- */
   let authenticated = false, timer = null, busy = false, firstLoad = true;
@@ -805,6 +834,8 @@
   let kind = 'task';
   let collapsed = new Set();
   let runOpen = new Set();
+  let probeOpen = new Set();
+  let showProbes = true;
   let evOpen = new Set();
   let follow = true;
   let filter = 'all';
@@ -934,6 +965,12 @@
     if (tab === 'feedback') refreshFeedback();
     if (tab === 'metrics') refreshServerMetrics();
   }
+  $('probeToggle').onclick = () => {
+    showProbes = !showProbes; store.set('probes', showProbes);
+    $('probeToggle').classList.toggle('off', !showProbes);
+    lastStructKey = ''; renderTimeline(false);
+  };
+  $('probeToggle').classList.toggle('off', !showProbes);
   $('tabAgents').onclick = () => setTab('agents');
   $('tabFeedback').onclick = () => setTab('feedback');
   $('tabMetrics').onclick = () => setTab('metrics');
@@ -973,7 +1010,10 @@
   function renderRooms() {
     const items = [{ id: 'all', label: 'All' }];
     (state.groups || []).forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name }));
-    (state.agents || []).filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
+    // Agent chips follow the channel scope: a wall of unrelated @names is noise.
+    const scope = channelScope();
+    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(a => !a.closed);
+    chips.filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
     $('roomStrip').innerHTML = items.map(i =>
       `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`
     ).join('');
@@ -1478,12 +1518,12 @@
         <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
         <button type="button" class="run-copy">Copy</button>
       </header>
-      <div class="run-tools">
+      ${(expanded || live) ? `<div class="run-tools">
         ${['all', 'tools', 'text', 'warn'].map(f => `<button type="button" class="f ${filter === f ? 'on' : ''}" data-filter="${f}">${f === 'warn' ? 'warnings' : f}</button>`).join('')}
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, expanded ? 0 : (live ? TRACE_ROWS : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>
+      <div class="run-body">${eventsHtml(key, shown, expanded ? 0 : (live ? TRACE_ROWS : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
     </section>`;
   }
 
@@ -1491,7 +1531,7 @@
     const rt0 = performance.now();
     const fullList = buildThreads();
     rebuildTraces();
-    const list = fullList.slice(-threadWindow);
+    const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
     const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
     const sc = $('feedScroll');
     if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
@@ -1528,8 +1568,16 @@
       const status = statusOf(th);
       const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
       const hasReport = th.replies.some(x => x.kind === 'report');
-      const visible = expandedReplies.has(r.id) ? th.replies : th.replies.slice(-15);
-      const hidden = th.replies.length - visible.length;
+      const seen = new Set();
+      const unique = th.replies.filter(c => {
+        if (c.kind !== 'report') return true;
+        const k = c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      });
+      const dupCount = th.replies.length - unique.length;
+      const visible = expandedReplies.has(r.id) ? unique : unique.slice(-15);
+      const hidden = unique.length - visible.length;
       const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
@@ -1548,6 +1596,21 @@
           <div class="foot"><button type="button" class="act" data-reply="${esc(c.id)}">Reply</button><button type="button" class="act" data-copy="${esc(c.id)}">Copy</button></div>
         </div>`;
       }).join('')}</div>` : '';
+      if (r.kind === 'probe' && !probeOpen.has(r.id)) {
+        const pr = th.replies.find(x => x.kind === 'report');
+        const verdict = pr ? (isTimeout(pr.body) ? 'no answer' : 'answered') : (th.progress.size ? 'running' : 'open');
+        return `<article class="entry probe" data-task="${esc(r.id)}" data-status="${esc(status)}">
+          <div class="probe-row">
+            <span class="kind probe">probe</span>
+            <span class="probe-agent">${esc(agent || '—')}</span>
+            <span class="probe-verdict ${verdict === 'answered' ? 'ok' : ''}">${esc(verdict)}</span>
+            <span class="probe-text">${esc(oneLine(r.body, 110))}</span>
+            <div class="spacer"></div>
+            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <button type="button" class="act" data-probe-open="${esc(r.id)}">show</button>
+          </div>
+        </article>`;
+      }
       return `<article class="entry ${th.progress.size ? 'live' : ''}" data-task="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(r.from)}">
@@ -1564,7 +1627,7 @@
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}</div>
           ${liveRuns}${doneRuns}
           <div class="foot">
-            ${th.replies.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${th.replies.length} ${th.replies.length === 1 ? 'reply' : 'replies'}</button>` : ''}
+            ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
             <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
             ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
@@ -1598,6 +1661,9 @@
       lastStructKey = ''; renderTimeline(false);
     });
     tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-open'))));
+    tl.querySelectorAll('[data-probe-open]').forEach(b => b.onclick = () => {
+      probeOpen.add(Number(b.getAttribute('data-probe-open'))); lastStructKey = ''; renderTimeline(false);
+    });
     tl.querySelectorAll('[data-rerun]').forEach(b => b.onclick = () => rerunTask(Number(b.getAttribute('data-rerun')), b.getAttribute('data-agent')));
     tl.querySelectorAll('[data-show-earlier]').forEach(b => b.onclick = () => {
       expandedReplies.add(Number(b.getAttribute('data-show-earlier')));
@@ -1988,6 +2054,7 @@
   };
 
   activeRoom = store.get('room', '#chatroom');
+  showProbes = store.get('probes', true);
   filter = store.get('filter', 'all');
   follow = store.get('follow', true);
   fetch(base + '/api/auth/status', { credentials: 'same-origin' })

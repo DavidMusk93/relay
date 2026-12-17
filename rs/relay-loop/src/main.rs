@@ -558,6 +558,49 @@ fn rotation_due(turns: u64, last_tokens: u64, max_turns: u64, max_tokens: u64) -
     (max_turns > 0 && turns >= max_turns) || (max_tokens > 0 && last_tokens >= max_tokens)
 }
 
+/// Messages this agent already finished, and how often a failure was retried.
+/// A lost ack makes the mailbox redeliver a task on a lossy link; without this
+/// ledger the same task runs twice, in two slots, on the same files.
+fn ledger_path(cfg: &Config) -> String {
+    format!("{}/{}.done", cfg.session_dir, cfg.name)
+}
+
+fn load_ledger(cfg: &Config) -> std::collections::HashMap<i64, (bool, u8)> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(raw) = fs::read_to_string(ledger_path(cfg)) else { return out };
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(id), Some(state), fails) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let Ok(id) = id.parse::<i64>() else { continue };
+        let attempts = fails.and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        out.insert(id, (state == "ok", attempts));
+    }
+    out
+}
+
+fn save_ledger(cfg: &Config, ledger: &std::collections::HashMap<i64, (bool, u8)>) {
+    let _ = fs::create_dir_all(&cfg.session_dir);
+    let mut ids: Vec<&i64> = ledger.keys().collect();
+    ids.sort_unstable();
+    let tail: Vec<String> = ids.iter().rev().take(200).rev()
+        .map(|id| {
+            let (ok, fails) = ledger[*id];
+            format!("{} {} {}", id, if ok { "ok" } else { "fail" }, fails)
+        })
+        .collect();
+    let _ = fs::write(ledger_path(cfg), tail.join("\n") + "\n");
+}
+
+/// A finished message is skipped on redelivery. A failed run may retry once
+/// (transport or a transient tool failure), then it is finished too.
+fn ledger_done(entry: Option<&(bool, u8)>) -> bool {
+    match entry {
+        Some((ok, _)) if *ok => true,
+        Some((false, fails)) => *fails >= 2,
+        _ => false,
+    }
+}
+
 /// Forget the session, its preamble seed and its budget so the next turn starts
 /// clean and gets the team rules again.
 fn rotate_session(cfg: &Config, slot: u32) {
@@ -1082,6 +1125,7 @@ fn worker_loop(
     stop: Arc<AtomicBool>,
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
     cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>>,
+    ledger: Arc<Mutex<std::collections::HashMap<i64, (bool, u8)>>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -1095,6 +1139,12 @@ fn worker_loop(
         };
         let Ok(task) = task else { break };
         let ok = process_task(&cfg, client.0, &task, slot, &mut log);
+        {
+            let mut done = ledger.lock().unwrap();
+            let entry = done.entry(task.id).or_insert((false, 0));
+            if ok { *entry = (true, entry.1); } else { *entry = (false, entry.1.saturating_add(1)); }
+            save_ledger(&cfg, &done);
+        }
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
         *last_activity.lock().unwrap() = Instant::now();
         in_flight.lock().unwrap().remove(&task.id);
@@ -1141,6 +1191,7 @@ fn main() {
     // The mailbox hands out unacked messages, so a task stays visible to later
     // polls while a worker runs it. Track what is already in flight.
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<i64>::new()));
+    let ledger = Arc::new(Mutex::new(load_ledger(&cfg)));
     let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let mut workers = Vec::new();
@@ -1148,9 +1199,10 @@ fn main() {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
         let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
         let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
+        let ledger_w = Arc::clone(&ledger);
         let inflight_w = Arc::clone(&in_flight);
         let cancels_w = Arc::clone(&cancels);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w)));
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, ledger_w)));
     }
 
     let mut first_started: Option<Instant> = None;
@@ -1233,6 +1285,11 @@ fn main() {
             if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {
                 // Every slot is busy: leave new tasks queued instead of overshooting.
                 log.log(&format!("skip message #{} (no free slot)", id));
+                continue;
+            }
+            if ledger_done(ledger.lock().unwrap().get(&id)) {
+                log.log(&format!("skip message #{} (already finished; ack retry)", id));
+                retry_ack(c, &cfg.name, id, &mut log);
                 continue;
             }
             {
@@ -1343,6 +1400,15 @@ mod tests {
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
         let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+    }
+
+    #[test]
+    fn finished_messages_are_not_run_twice_on_redelivery() {
+        assert!(!ledger_done(None), "unknown message is runnable");
+        assert!(ledger_done(Some(&(true, 0))), "a completed run is never repeated");
+        assert!(!ledger_done(Some(&(false, 0))), "one failure may retry");
+        assert!(!ledger_done(Some(&(false, 1))), "a second attempt is still allowed");
+        assert!(ledger_done(Some(&(false, 2))), "two failures finish the message");
     }
 
     #[test]

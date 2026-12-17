@@ -63,6 +63,18 @@ def build_state():
                          "ts": now - 60_000 - i * 1000, "reply_to": 0, "body": f"live task {i}"})
         messages.append({"id": 7100 + i, "from": agents[i % 3], "to": ["#chatroom"], "kind": "progress",
                          "ts": now - 50_000, "reply_to": tid, "body": trace(tid, "bash npm run build")})
+    probe_id = 7500
+    messages.append({"id": probe_id, "from": "lead", "to": ["@pi-od"], "kind": "probe",
+                     "ts": now - 40_000, "reply_to": 0, "body": "self-check: report your tool versions"})
+    messages.append({"id": probe_id + 1, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 39_000, "reply_to": probe_id,
+                     "body": "mr-lint 0.1.0 ok; md-lint ok; no files changed."})
+    messages.append({"id": probe_id + 2, "from": "lead", "to": ["@pi-od"], "kind": "task",
+                     "ts": now - 38_000, "reply_to": 0, "body": "**Findings**\n\nRendering check."})
+    messages.append({"id": probe_id + 3, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 37_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
+    messages.append({"id": probe_id + 4, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 36_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
     messages.sort(key=lambda m: m["id"])
     return {
         "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},

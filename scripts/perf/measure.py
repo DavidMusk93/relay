@@ -98,6 +98,32 @@ def scope(page, room, members, others):
     return problems
 
 
+def probe_and_density(page):
+    """Probes stay compact, duplicate reports collapse, reports get headings."""
+    problems = []
+    rows = page.eval_on_selector_all(".entry.probe .probe-row", "els => els.length")
+    if rows < 1:
+        problems.append("probe entries must render as one compact row")
+    full = page.eval_on_selector_all(
+        ".entry.probe[data-task='7500'] .body, .entry.probe[data-task='7500'] .run", "els => els.length")
+    if full:
+        problems.append("a collapsed probe must not render its body or run panel")
+    headings = page.eval_on_selector_all(".reply-body h4", "els => els.map(e => e.textContent.trim())")
+    if "Findings" not in headings:
+        problems.append(f"a bold-only report line must become a heading, saw {headings}")
+    dup = page.eval_on_selector_all("[data-toggle]", "els => els.map(e => e.textContent)")
+    if not any("1 duplicate" in text for text in dup):
+        problems.append(f"identical reports must collapse with a duplicate count, saw {dup}")
+    before = page.eval_on_selector_all(".entry.probe", "els => els.length")
+    page.eval_on_selector("#probeToggle", "el => el.click()")
+    page.wait_for_timeout(250)
+    after = page.eval_on_selector_all(".entry.probe", "els => els.length")
+    if not (before >= 1 and after == 0):
+        problems.append(f"toggling probes off must remove their rows ({before} -> {after})")
+    page.eval_on_selector("#probeToggle", "el => el.click()")
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -117,6 +143,7 @@ def main():
         check.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
         scope_problems += scope(check, "#byte-devops", 6, 3)
         scope_problems += scope(check, "#chatroom", 3, 6)
+        scope_problems += probe_and_density(check)
         browser.close()
     server.shutdown()
 
@@ -133,7 +160,7 @@ def main():
             failures.append(f"{name}: console errors {r['errors'][:2]}")
 
     failures += scope_problems
-    print(json.dumps({"results": results, "budget": BUDGET, "scope": scope_problems,
+    print(json.dumps({"results": results, "budget": BUDGET, "checks": scope_problems,
                       "failures": failures}, indent=2))
     if failures:
         print("PERF BUDGET FAILED", file=sys.stderr)
