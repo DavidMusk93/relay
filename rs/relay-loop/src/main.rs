@@ -86,6 +86,7 @@ struct Config {
     wait_ms: i64,
     turn_timeout_secs: u64,
     turn_cap_secs: u64,
+    max_repeat_action: u32,
     progress_secs: u64,
     log_file: Option<String>,
 }
@@ -107,7 +108,8 @@ impl Default for Config {
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 300, turn_cap_secs: 3600, progress_secs: 15, log_file: None,
+            turn_timeout_secs: 300, turn_cap_secs: 3600, max_repeat_action: 8,
+            progress_secs: 15, log_file: None,
         }
     }
 }
@@ -136,7 +138,7 @@ fn usage() -> ! {
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
          reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns,
-         max_session_turns, max_session_tokens, idle_exit,\n\
+         max_session_turns, max_session_tokens, max_repeat_action, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
          runner_format: pi-json | claude-json | codex-json | lines
@@ -197,6 +199,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
         "turn_cap" | "turn-cap" => cfg.turn_cap_secs = v.parse().unwrap_or(cfg.turn_cap_secs),
+        "max_repeat_action" | "max-repeat-action" => cfg.max_repeat_action = v.parse().unwrap_or(cfg.max_repeat_action),
         "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
         "log_file" | "log-file" => cfg.log_file = Some(v),
         _ => {}
@@ -410,6 +413,7 @@ struct RunResult {
     spawn_error: Option<String>,
     stderr_tail: String,
     trace_tail: String,
+    livelocked: bool,
 }
 
 fn runner_binary(cfg: &Config) -> &str {
@@ -763,6 +767,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
                 spawn_error: Some(e.to_string()),
                 stderr_tail: String::new(),
                 trace_tail: String::new(),
+                livelocked: false,
             };
         }
     };
@@ -822,6 +827,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     let mut timed_out = false;
     let mut cancelled = false;
     let mut interrupt_sent: Option<Instant> = None;
+    let mut livelocked = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -842,6 +848,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
                             runner::push_trace(&mut st, "runner ignored SIGINT — killing");
                         }
                         let _ = child.kill(); let _ = child.wait(); break None;
+                    }
+                }
+                // A livelock is neither silence nor progress: the runner keeps
+                // emitting events while repeating one action. Bound it.
+                let repeats = state.lock().map(|g| g.repeat_count).unwrap_or(0);
+                if cfg.max_repeat_action > 0 && repeats >= cfg.max_repeat_action && interrupt_sent.is_none() {
+                    livelocked = true;
+                    interrupt_sent = Some(Instant::now());
+                    if let Ok(mut st) = state.lock() {
+                        runner::push_trace(&mut st, &format!("same action repeated {}× — stopping runner", repeats));
+                        st.status = format!("{} · stalled (repeated action ×{})", st.turn_label(), repeats);
+                    }
+                    if let Some(pid) = child.id().try_into().ok().map(|p: i32| p) {
+                        unsafe { kill(pid, 2) }; // SIGINT
                     }
                 }
                 let last_event = state.lock().map(|g| g.silence).unwrap_or(start);
@@ -920,10 +940,13 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
     let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out);
+    if livelocked {
+        log.log(&format!("task #{} stopped after repeating the same action", msg_id));
+    }
     if cancelled {
         log.log(&format!("task #{} stopped by operator", msg_id));
     }
-    RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, stderr_tail, trace_tail }
+    RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, stderr_tail, trace_tail, livelocked }
 }
 
 #[derive(Clone)]
@@ -1102,6 +1125,11 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         }
     }
 
+    if result.livelocked {
+        notes.push(format!(
+            "stopped: the runner repeated the same action {} times without making progress (max_repeat_action = {})",
+            cfg.max_repeat_action, cfg.max_repeat_action));
+    }
     let mut reply = format_turn_reply(&cfg.name, &result);
     if !notes.is_empty() {
         reply.push_str("\n\n---\n");
@@ -1416,7 +1444,7 @@ mod tests {
     fn format_turn_reply_surfaces_timeout_and_stderr() {
         let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
             output: output.into(), succeeded: false, timed_out, cancelled: false, spawn_error: None,
-            stderr_tail: err.into(), trace_tail: trace.into(),
+            stderr_tail: err.into(), trace_tail: trace.into(), livelocked: false,
         };
         let r_to = base("", true, "", "+1s turn 1 started\n+3s -> bash: ls");
         let body = format_turn_reply("pi-od", &r_to);
@@ -1428,7 +1456,7 @@ mod tests {
         assert!(body.contains("execution trace"));
         let r_err = base("", false, "auth failed", "");
         assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
-        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
+        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new(), livelocked: false };
         assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
     }
 
