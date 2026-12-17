@@ -1133,7 +1133,7 @@
   async function send() {
     const body = bodyEl.value;
     if (!body.trim() || busy) return;
-    if (utf8Bytes(body) > 16384) { $('err').textContent = 'Message exceeds 16384 bytes.'; return; }
+    if (utf8Bytes(body) > 262144) { $('err').textContent = 'Message exceeds 256 KiB.'; return; }
     let to;
     if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
     else {
@@ -1716,7 +1716,7 @@
             <div class="spacer"></div>
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Full report</button>` : ''}
           </div>
-          <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}</div>
+          <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
           ${liveRuns}${doneRuns}
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}

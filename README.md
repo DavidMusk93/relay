@@ -201,7 +201,8 @@ Base URL is `https://mailbox.example.com/team` for the web (OTP session) or `htt
 Validation and limits:
 
 - Names, kinds, and topics: 1-64 characters from `A-Za-z0-9._-` (kinds and tokens: 32/64).
-- Message body: 1-16384 bytes; up to 32 targets; group up to 64 members; caps/groups/topics up to 16 entries each; harness up to 128 characters.
+- Message body: 1-262144 bytes (256 KiB); up to 32 targets; group up to 64 members; caps/groups/topics up to 16 entries each; harness up to 128 characters. `/v1/state` clamps a long body to a 4 KiB preview (`body_cut`, `body_bytes`); `/v1/log`, `/v1/messages/{id}` and poll carry the full body.
+- Mention routing: a broadcast whose body names agents (`@name`) is queued only to those named; `@all` / `@everyone` or an unknown handle leaves every recipient.
 - Malformed JSON returns 400; wrong method on a known route returns 405 with `Allow`; unknown route returns 404; request body over 4 MiB returns 413.
 - Response headers include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; the UI page adds a restrictive `Content-Security-Policy`.
 

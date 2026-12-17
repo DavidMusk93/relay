@@ -368,6 +368,13 @@ fn release_task(c: *mut MbpClient, name: &str, id: i64, log: &mut Logger) -> boo
 /// A message this agent will not run (a report, a mention for someone else, a
 /// control note) still has to leave the queue, so it is claimed and finished in
 /// one step.
+/// Remember a skipped message id; returns true when it was already logged.
+fn note_skip(skipped: &Arc<Mutex<std::collections::HashSet<i64>>>, id: i64) -> bool {
+    let mut set = skipped.lock().unwrap();
+    if set.len() > 4096 { set.clear(); }
+    !set.insert(id)
+}
+
 fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
     if claim_task(c, &cfg.name, id, claim_lease_ms(cfg), log) {
         finish_task(c, &cfg.name, id, true, log);
@@ -642,7 +649,13 @@ fn mark_seeded(cfg: &Config, slot: u32) {
 
 /// Build the runner command for one turn. Every adapter keeps the same
 /// contract: prompt on argv, events on stdout, diagnostics on stderr.
-fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str) -> Command {
+/// A task prompt may be far larger than one argv entry allows (the kernel caps
+/// a single argument near 128 KiB). A runner that can read its prompt from
+/// stdin gets it there when the text is long, so a long task is never an E2BIG
+/// spawn failure.
+const STDIN_PROMPT_BYTES: usize = 32 * 1024;
+
+fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str) -> (Command, Option<String>) {
     let f = flavor(cfg);
     if !cfg.runner_args.trim().is_empty() {
         // Generic adapter: `{prompt}` is substituted (or the prompt appended).
@@ -657,7 +670,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
             cmd.arg(arg);
         }
         if !saw_prompt { cmd.arg(prompt); }
-        return cmd;
+        return (cmd, None);
     }
     match f {
         Flavor::PiJson => {
@@ -673,7 +686,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                 if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
             }
             cmd.arg("--").arg(prompt);
-            cmd
+            (cmd, None)
         }
         Flavor::ClaudeJson => {
             let mut cmd = Command::new(runner_bin(cfg));
@@ -688,7 +701,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                 cmd.arg("--allowedTools").arg(&cfg.claude_tools);
             }
             if let Some(sid) = resume_sid { cmd.arg("--resume").arg(sid); }
-            cmd
+            (cmd, None)
         }
         Flavor::CodexJson => {
             let mut cmd = Command::new(runner_bin(cfg));
@@ -712,8 +725,13 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                 let pre = full_preamble(cfg);
                 if pre.trim().is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
             } else { prompt.to_string() };
+            if text.len() > STDIN_PROMPT_BYTES {
+                // `traex exec ... -` reads the prompt from stdin.
+                cmd.arg("-");
+                return (cmd, Some(text));
+            }
             cmd.arg(text);
-            cmd
+            (cmd, None)
         }
         Flavor::Lines => {
             let mut cmd = Command::new(runner_bin(cfg));
@@ -725,7 +743,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                 if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
                 cmd.arg("-p").arg(prompt);
             }
-            cmd
+            (cmd, None)
         }
     }
 }
@@ -744,7 +762,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         rotate_session(cfg, slot);
     }
     let resume_sid = if supports_resume(f) { read_session_id(cfg, slot) } else { None };
-    let mut cmd = build_command(cfg, slot, resume_sid.as_deref(), prompt);
+    let (mut cmd, stdin_prompt) = build_command(cfg, slot, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
         .env("RELAY_SERVER", &cfg.server)
@@ -754,7 +772,8 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         .env("RELAY_GROUP", &cfg.groups)
         .env("RELAY_WORKDIR", &cfg.workdir)
         .env("RELAY_HARNESS", &cfg.harness_name)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        .stdin(if stdin_prompt.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => {
@@ -771,6 +790,16 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
             };
         }
     };
+    if let Some(text) = stdin_prompt {
+        // Feed the prompt off-thread: a 256 KiB write can outrun the pipe buffer.
+        if let Some(mut sink) = child.stdin.take() {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = sink.write_all(text.as_bytes());
+                let _ = sink.flush();
+            });
+        }
+    }
     let state = Arc::new(Mutex::new(StreamState::new()));
     let state_w = Arc::clone(&state);
     let live_err = Arc::new(Mutex::new(String::new()));
@@ -1231,6 +1260,10 @@ fn main() {
 
     let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // A message this agent will not act on stays queued; log it once, not on
+    // every poll.
+    let skipped: Arc<Mutex<std::collections::HashSet<i64>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
     let mut workers = Vec::new();
     for slot in 0..cfg.concurrency {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
@@ -1328,13 +1361,18 @@ fn main() {
                 continue;
             }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
-                log.log(&format!("skip message #{} (kind {})", id, kind));
-                consume(c, &cfg, id, &mut log);
+                if !note_skip(&skipped, id) {
+                    log.log(&format!("skip message #{} (kind {} not enabled here)", id, kind));
+                }
                 continue;
             }
             if !should_trigger_for_mentions(&cfg.name, &body) {
-                log.log(&format!("skip message #{} (addressed to other @mentions)", id));
-                consume(c, &cfg, id, &mut log);
+                // The mailbox narrows a broadcast to the agents it names, so
+                // this is a legacy or malformed message: leave it queued for
+                // whoever it names instead of consuming it for them.
+                if !note_skip(&skipped, id) {
+                    log.log(&format!("skip message #{} (addressed to another agent)", id));
+                }
                 continue;
             }
             if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {

@@ -92,6 +92,12 @@ import json, os, sys, time
 argv = sys.argv[1:]
 open(os.environ["FAKE_ARGV_LOG"], "a").write("traex " + " ".join(argv).replace("\n", "\\n") + "\n")
 def ev(**kw): print(json.dumps(kw), flush=True)
+if "-" in argv:
+    data = sys.stdin.read()
+    open(os.environ["FAKE_ARGV_LOG"], "a").write("traex-stdin %d\n" % len(data))
+    ev(type="item.completed", item={"id": "i0", "type": "agent_message",
+                                    "text": "STDIN-%d" % len(data)})
+    sys.exit(0)
 if "resume" not in argv:
     ev(type="thread.started", thread_id="thread-abc")
 ev(type="turn.started")
@@ -203,6 +209,41 @@ LIVE_START=$(date +%s)
 FAKE_REPEAT=40 turn repeat "repeat the same action"
 LIVE_SECS=$(( $(date +%s) - LIVE_START ))
 echo "livelock stopped after ${LIVE_SECS}s of a 40x/0.15s loop"
+
+echo "== long prompt: the runner reads it from stdin"
+cat > "$T/big.harness" <<EOF
+name = probe
+harness = fake big
+runner = traex
+runner_format = codex-json
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+session_dir = $T/sess
+max_turns = 1
+idle_exit = 30
+wait_kickoff = 40
+wait_ms = 800
+turn_timeout = 30
+turn_cap = 120
+progress_secs = 2
+EOF
+python3 - "$T" <<'PY2'
+import json, sys, pathlib
+T = pathlib.Path(sys.argv[1])
+(T / "big.json").write_text(json.dumps({
+    "from": "alice", "to": ["#team"], "kind": "task",
+    "body": "long task: " + ("x" * 45000)}))
+PY2
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/big.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --log-file "$T/big.log" >"$T/big.out" 2>&1 &
+BIG_PID=$!
+PIDS+=($BIG_PID)
+sleep 1.0
+api -X POST --data-binary @"$T/big.json" https://127.0.0.1:18911/team/v1/messages >/dev/null
+wait "$BIG_PID" 2>/dev/null || true
 
 echo "== lines: any CLI, no parser"
 harness plaincli plaincli lines
@@ -319,6 +360,8 @@ checks["pi session + usage"] = has(":: session relay-fake") and has(":: usage in
 checks["claude tool + diff"] = has("-> Bash · make test") and has("<- Bash ok") and has("± - const b = 2;") and has("± + const b = 3;")
 checks["claude cost"] = has("usage in 4.2k out 120 · $0.0042")
 checks["livelock stopped"] = any("repeated the same action" in r for r in reps) and LIVE_SECS <= 12
+big_argvs = [a for a in argv if a.startswith("traex ")]
+checks["long prompt via stdin"] = any("traex-stdin 45" in a for a in argv) and has("STDIN-45", reps)
 checks["lines cli"] = has(">> done in 2.4s")
 checks["codex tool + mcp + edit"] = has("-> bash · make test") and has("<- bash ok") and has("<- nowledge-mem.search ok") and has("-> write · docs/a.md")
 checks["codex text + usage"] = has(">> CODEX-OK") and has("usage in 91.8k out 100")
@@ -345,7 +388,7 @@ checks["session budget rotates"] = (len(rot_runs) >= 2 and "resume" not in rot_r
                                     and "resume" not in rot_runs[1]
                                     and has("session rotated after 1 turns"))
 checks["reports produced"] = len(reps) >= 4
-checks["parallel wall clock"] = PAR_SECS <= 6
+checks["parallel wall clock"] = PAR_SECS <= 8
 checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
 checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in reps)
 dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]

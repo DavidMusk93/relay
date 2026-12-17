@@ -28,7 +28,10 @@
 #include <arpa/inet.h>
 
 #define MAX_BODY (4u * 1024 * 1024)
-#define MAX_BODY_BYTES 16384u
+/* A task prompt is work, not a chat line: long descriptions with code and
+ * logs are normal. The HTTP frame cap (MAX_BODY, 4 MiB) stays above this, and
+ * /v1/state clamps bodies so a large prompt cannot bloat every poll. */
+#define MAX_BODY_BYTES 262144u
 #define MAX_FEEDBACK_TITLE 160u
 #define MAX_FEEDBACK_BODY 4096u
 #define MAX_FEEDBACK_NOTE 512u
@@ -402,6 +405,47 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 add_recipient(&msg->recipients, name);
             }
         }
+        /* A broadcast that names agents belongs only to those agents. Routing
+         * is decided here, in the log: a recipient that skips a message must
+         * never consume it for the ones it was addressed to. */
+        if (msg->recipients.n > 1) {
+            int all_named = 0;
+            strlist named = {0};
+            const char *p = msg->body;
+            while ((p = strchr(p, '@')) != NULL) {
+                int boundary = (p == msg->body) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+                const char *q = p + 1;
+                if (boundary) {
+                    while (isalnum((unsigned char)*q) || *q == '-' || *q == '_' || *q == '.') q++;
+                    if (q > p + 1) {
+                        char name[128];
+                        size_t n = (size_t)(q - (p + 1));
+                        if (n >= sizeof(name)) n = sizeof(name) - 1;
+                        memcpy(name, p + 1, n); name[n] = 0;
+                        if (!strcmp(name, "all") || !strcmp(name, "everyone")) { all_named = 1; break; }
+                        if (!sl_has(&named, name)) sl_push(&named, name);
+                    }
+                } else {
+                    q = p + 1;
+                }
+                p = q;
+            }
+            if (!all_named && named.n > 0) {
+                strlist kept = {0};
+                for (int i = 0; i < msg->recipients.n; i++) {
+                    if (sl_has(&named, msg->recipients.v[i])) sl_push(&kept, msg->recipients.v[i]);
+                }
+                /* A mention that names nobody in the room leaves the routing as
+                 * it was: an unknown @handle must not silence a broadcast. */
+                if (kept.n > 0) {
+                    sl_free(&msg->recipients);
+                    msg->recipients = kept;
+                } else {
+                    sl_free(&kept);
+                }
+            }
+            sl_free(&named);
+        }
         if (m->n_msgs == m->cap_msgs) {
             m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
             m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
@@ -537,6 +581,32 @@ void mb_apply_cb(void *ctx, long long index, long long term, const void *data, s
 }
 
 /* ---------------- snapshot / restore ---------------- */
+static void sb_message(sb *b, const message_t *msg);
+
+/* The message as the feed sees it: a preview when long, so one large prompt
+ * does not multiply into every 1.5 s poll. /v1/log, /v1/messages/{id} and poll
+ * deliver the full body. */
+#define STATE_BODY_PREVIEW 4096u
+static void sb_message_preview(sb *b, const message_t *msg) {
+    size_t full = strlen(msg->body);
+    if (full <= STATE_BODY_PREVIEW) { sb_message(b, msg); return; }
+    size_t cut = STATE_BODY_PREVIEW;
+    while (cut > 0 && ((unsigned char)msg->body[cut] & 0xC0) == 0x80) cut--;
+    sb_printf(b, "{\"id\":%lld,\"from\":", msg->id);
+    sb_json_str(b, msg->from, strlen(msg->from));
+    sb_puts(b, ",\"kind\":"); sb_json_str(b, msg->kind, strlen(msg->kind));
+    sb_puts(b, ",\"to\":"); sb_strlist(b, &msg->to);
+    sb_puts(b, ",\"recipients\":"); sb_strlist(b, &msg->recipients);
+    sb_puts(b, ",\"body\":"); sb_json_str(b, msg->body, cut);
+    sb_puts(b, ",\"body_bytes\":"); sb_printf(b, "%zu", full);
+    sb_puts(b, ",\"body_cut\":true");
+    sb_puts(b, ",\"chain\":"); sb_strlist(b, &msg->chain);
+    sb_puts(b, ",\"state\":"); sb_json_str(b, msg->state ? msg->state : "queued", strlen(msg->state ? msg->state : "queued"));
+    sb_puts(b, ",\"owner\":"); sb_json_str(b, msg->owner ? msg->owner : "", strlen(msg->owner ? msg->owner : ""));
+    sb_printf(b, ",\"attempts\":%d,\"lease_until_ms\":%lld", msg->attempts, msg->lease_until_ms);
+    sb_printf(b, ",\"ts\":%lld,\"reply_to\":%lld,\"depth\":%d}", msg->ts, msg->reply_to, msg->depth);
+}
+
 static void sb_message(sb *b, const message_t *msg) {
     sb_printf(b, "{\"id\":%lld,\"from\":", msg->id);
     sb_json_str(b, msg->from, strlen(msg->from));
@@ -1433,7 +1503,7 @@ static void handle_state(hctx *x) {
             if (superseded) continue;
         }
         if (emitted++) sb_putc(&out, ',');
-        sb_message(&out, msg);
+        sb_message_preview(&out, msg);
     }
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);

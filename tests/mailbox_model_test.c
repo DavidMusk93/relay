@@ -44,6 +44,12 @@ int main(void) {
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@bob\"],\"kind\":\"msg\",\"body\":\"dropped after close\",\"ts\":6}",
         "{\"op\":\"feedback\",\"from\":\"alice\",\"category\":\"perf\",\"severity\":\"high\",\"title\":\"poll latency\",\"body\":\"batch state diffs\",\"ts\":7}",
         "{\"op\":\"feedback_status\",\"id\":18,\"status\":\"accepted\",\"note\":\"scheduled for v2.3\",\"ts\":8}",
+        /* a broadcast that names an agent belongs to that agent only */
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@alice take this\",\"ts\":20}",
+        /* an unknown handle leaves the broadcast alone */
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@ghost still everyone\",\"ts\":21}",
+        /* @all keeps every recipient */
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@all everybody\",\"ts\":22}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -74,6 +80,12 @@ int main(void) {
           "a progress record is terminal from birth");
     CHECK(strstr(sa, "\"body\":\"stale\"") != NULL && strstr(sa, "\"state\":\"failed\"") != NULL,
           "the abandoned task is terminal in the log");
+    CHECK(strstr(sa, "\"body\":\"@alice take this\"") != NULL
+          && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "mention routing narrows recipients");
+    CHECK(strstr(sa, "\"body\":\"@ghost still everyone\",\"chain\":[]") != NULL
+          && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "unknown mention keeps the broadcast");
+    CHECK(strstr(sa, "\"body\":\"@all everybody\",\"chain\":[]") != NULL
+          && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "@all keeps the broadcast");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
