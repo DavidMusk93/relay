@@ -1068,6 +1068,8 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     let result = run_cli(cfg, c, t.id, &prompt, slot, Arc::clone(&t.cancel), log);
     if let Some(err) = result.spawn_error.as_ref() {
         log.log(&format!("releasing message #{} after runner spawn failure: {}", t.id, err));
+        // The work never ran, so hand it back instead of failing it.
+        release_task(c, &cfg.name, t.id, log);
         thread::sleep(Duration::from_secs(5));
         return false;
     }
