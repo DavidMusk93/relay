@@ -400,6 +400,10 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
             m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
         }
+        if (msg->recipients.n == 0) {
+            /* Nobody has work to do: a log record, not a task. */
+            free(msg->state); msg->state = xstrdup("done");
+        }
         m->msgs[m->n_msgs++] = msg;
         for (int i = 0; i < msg->recipients.n; i++) {
             agent_t *a = ensure_agent(m, msg->recipients.v[i]);
@@ -620,6 +624,51 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         a->qn = 0;
         const jval *q = j_get(ja, "q");
         for (int k = 0; k < j_len(q); k++) agent_queue_push(a, j_int(j_at(q, k), 0));
+    }
+    /* Reconcile the work index with the lifecycle after a restore.
+     *
+     * A snapshot written before claims existed expressed "this was handled" as
+     * "not in any agent queue". Reading that back must produce the same
+     * meaning, so a queued message that no queue references becomes terminal,
+     * and a queued message that its recipients lost from their queue is put
+     * back. Both directions make the queue a faithful index of the state. */
+    for (int i = 0; i < m->n_msgs; i++) {
+        message_t *msg = m->msgs[i];
+        int referenced = 0;
+        for (int ai = 0; ai < m->n_agents && !referenced; ai++) {
+            for (int k = 0; k < m->agents[ai].qn; k++) {
+                if (m->agents[ai].q[k] == msg->id) { referenced = 1; break; }
+            }
+        }
+        if (!msg->state) msg->state = xstrdup("queued");
+        int live = !strcmp(msg->state, "queued") || !strcmp(msg->state, "running");
+        if (live && !referenced && msg->recipients.n > 0) {
+            free(msg->state); msg->state = xstrdup("done");
+            msg->lease_until_ms = 0;
+            if (!msg->owner) msg->owner = xstrdup("");
+        }
+    }
+    for (int ai = 0; ai < m->n_agents; ai++) {
+        agent_t *a = &m->agents[ai];
+        int j = 0;
+        for (int k = 0; k < a->qn; k++) {
+            message_t *msg = find_msg(m, a->q[k]);
+            if (msg && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"))) {
+                a->q[j++] = a->q[k];
+            }
+        }
+        a->qn = j;
+    }
+    for (int i = 0; i < m->n_msgs; i++) {
+        message_t *msg = m->msgs[i];
+        if (strcmp(msg->state, "queued")) continue;
+        for (int k = 0; k < msg->recipients.n; k++) {
+            agent_t *a = find_agent(m, msg->recipients.v[k]);
+            if (!a) continue;
+            int present = 0;
+            for (int q = 0; q < a->qn && !present; q++) present = a->q[q] == msg->id;
+            if (!present) agent_queue_push(a, msg->id);
+        }
     }
     const jval *gr = j_get(root, "groups");
     for (int i = 0; i < j_len(gr); i++) {
