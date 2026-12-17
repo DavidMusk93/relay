@@ -357,7 +357,13 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         msg->attempts = 0;
         sl_from_jval(&msg->chain, j_get(cmd, "chain"));
         sl_from_jval(&msg->to, j_get(cmd, "to"));
+        /* Records are for readers, not workers: progress, report and status are
+         * painted in the feed and never carry work, so queueing them to every
+         * group member only makes each agent spend requests claiming and
+         * finishing them — which is also what delays a control message. */
+        int is_record = !strcmp(kind, "progress") || !strcmp(kind, "report") || !strcmp(kind, "status");
         int is_shutdown = !strcmp(kind, "shutdown");
+        (void)is_record;
         for (int i = 0; i < msg->to.n; i++) {
             const char *t = msg->to.v[i];
             if (t[0] == '#') {
@@ -405,9 +411,11 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             free(msg->state); msg->state = xstrdup("done");
         }
         m->msgs[m->n_msgs++] = msg;
-        for (int i = 0; i < msg->recipients.n; i++) {
-            agent_t *a = ensure_agent(m, msg->recipients.v[i]);
-            agent_queue_push(a, msg->id);
+        if (!is_record) {
+            for (int i = 0; i < msg->recipients.n; i++) {
+                agent_t *a = ensure_agent(m, msg->recipients.v[i]);
+                agent_queue_push(a, msg->id);
+            }
         }
     } else if (!strcmp(op, "claim")) {
         /* Deterministic: the caller supplies `now` and `lease_until`, so every

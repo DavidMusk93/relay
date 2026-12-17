@@ -1269,19 +1269,29 @@ fn main() {
                     Some(tid) => {
                         // The operator may name the thread root instead of the
                         // running message; both mean "stop that work".
-                        let hit = {
+                        // Stop means "stop this work": the named task and every
+                        // running task inside its thread.
+                        let hits = {
                             let cancels = cancels.lock().unwrap();
                             let threads = threads_map.lock().unwrap();
-                            cancels.get(&tid).cloned()
-                                .or_else(|| threads.iter().find(|(_, root)| **root == tid)
-                                    .and_then(|(task, _)| cancels.get(task).cloned()))
-                        };
-                        match hit {
-                            Some(tok) => {
-                                tok.store(true, Ordering::SeqCst);
-                                log.log(&format!("control #{}: stop requested for task #{}", id, tid));
+                            let mut out: Vec<(i64, Arc<AtomicBool>)> = Vec::new();
+                            if let Some(tok) = cancels.get(&tid) { out.push((tid, Arc::clone(tok))); }
+                            for (task, root) in threads.iter() {
+                                if *root == tid && *task != tid {
+                                    if let Some(tok) = cancels.get(task) {
+                                        out.push((*task, Arc::clone(tok)));
+                                    }
+                                }
                             }
-                            None => log.log(&format!("control #{}: task #{} is not running", id, tid)),
+                            out
+                        };
+                        if hits.is_empty() {
+                            log.log(&format!("control #{}: task #{} is not running", id, tid));
+                        } else {
+                            for (task, tok) in &hits {
+                                tok.store(true, Ordering::SeqCst);
+                                log.log(&format!("control #{}: stop requested for task #{}", id, task));
+                            }
                         }
                     }
                     None => log.log(&format!("control #{}: unrecognized body {:?}", id, body)),
