@@ -588,7 +588,10 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         msg->ts = j_int(j_get(jm, "ts"), 0);
         msg->reply_to = j_int(j_get(jm, "reply_to"), 0);
         msg->depth = (int)j_int(j_get(jm, "depth"), 0);
-        msg->state = xstrdup(j_str(j_get(jm, "state"), "queued"));
+        /* Snapshots written before the lifecycle fields exist describe an
+         * acked log, not pending work: default them to terminal so a restored
+         * cluster does not replay history as fresh tasks. */
+        msg->state = xstrdup(j_str(j_get(jm, "state"), "done"));
         msg->owner = xstrdup(j_str(j_get(jm, "owner"), ""));
         msg->lease_until_ms = j_int(j_get(jm, "lease_until_ms"), 0);
         msg->attempts = (int)j_int(j_get(jm, "attempts"), 0);
