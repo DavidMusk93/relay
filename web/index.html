@@ -1440,9 +1440,19 @@
          <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
       : `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
          <button type="button" class="ghost sm" data-set-status="done">Mark done</button>`;
-    $('focusActions').innerHTML = older + rerun + actions;
+    // A task nobody should run any more (worker died, lease held): clear it.
+    const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
+    const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
+    const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
+    $('focusActions').innerHTML = older + rerun + actions + abandon;
     $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () =>
       postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
+    const ab = $('focusActions').querySelector('[data-abandon]');
+    if (ab) ab.onclick = async () => {
+      if (!confirm(`Abandon task #${focusRoot}? It leaves every queue and never runs.`)) return;
+      try { await api('/messages/' + ab.getAttribute('data-abandon') + '/abandon', { method: 'POST', body: '{}' }); toast(`Abandoned #${focusRoot}`); load(); }
+      catch (e) { toast(e.message); }
+    };
     const le = $('focusActions').querySelector('[data-load-earlier]');
     if (le) le.onclick = () => loadEarlier(focusRoot);
     const rr = $('focusActions').querySelector('[data-rerun-focus]');
