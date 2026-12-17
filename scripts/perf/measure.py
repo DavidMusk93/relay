@@ -124,6 +124,53 @@ def probe_and_density(page):
     return problems
 
 
+def anchor_and_rows(page):
+    """Expanding a run must not move the line the reader is on, and the trace
+    rows must read as one list rather than a stack of boxes."""
+    problems = []
+    page.evaluate("""() => {
+        const sc = document.getElementById('feedScroll');
+        sc.style.scrollBehavior = 'auto';
+        const cand = [...document.querySelectorAll('.entry[data-task]')].filter(e => e.querySelector('.run-toggle'));
+        const target = cand[Math.min(3, cand.length - 1)];
+        sc.scrollTop = target.offsetTop - 80;
+        window.__anchorTask = target.getAttribute('data-task');
+    }""")
+    page.wait_for_timeout(300)
+    before = page.evaluate("""() => {
+        const e = document.querySelector('.entry[data-task="' + window.__anchorTask + '"]');
+        return Math.round(e.getBoundingClientRect().top);
+    }""")
+    page.evaluate("""() => {
+        const e = document.querySelector('.entry[data-task="' + window.__anchorTask + '"]');
+        e.querySelector('.run-toggle').click();
+    }""")
+    page.wait_for_timeout(300)
+    after = page.evaluate("""() => {
+        const e = document.querySelector('.entry[data-task="' + window.__anchorTask + '"]');
+        return Math.round(e.getBoundingClientRect().top);
+    }""")
+    if abs(after - before) > 2:
+        problems.append(f"expanding a run moved the anchor by {after - before}px (must stay under 2px)")
+    card = page.evaluate("""() => {
+        const out = document.querySelector('.run .ev-out, .run .ev-outline pre');
+        if (!out) return null;
+        const cs = getComputedStyle(out);
+        return {bg: cs.backgroundColor, radius: cs.borderTopLeftRadius};
+    }""")
+    if card and card["bg"] not in ("rgba(0, 0, 0, 0)", "transparent"):
+        problems.append(f"trace output rows must not paint a card background ({card['bg']})")
+    rows = page.evaluate("""() => {
+        const rows = [...document.querySelectorAll('.run .ev')].map(e => Math.round(e.getBoundingClientRect().height));
+        return rows.slice(0, 12);
+    }""")
+    if rows and max(rows) > 26:
+        problems.append(f"trace rows must stay compact, saw heights {rows}")
+    if page.eval_on_selector_all(".reply .foot", "els => els.length"):
+        problems.append("reply actions must live in the header, not in a third stacked row")
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -144,6 +191,7 @@ def main():
         scope_problems += scope(check, "#byte-devops", 6, 3)
         scope_problems += scope(check, "#chatroom", 3, 6)
         scope_problems += probe_and_density(check)
+        scope_problems += anchor_and_rows(check)
         browser.close()
     server.shutdown()
 
