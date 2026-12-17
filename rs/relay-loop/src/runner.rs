@@ -38,6 +38,7 @@ impl Flavor {
             "pi" | "pi-json" | "pi_json" => Some(Flavor::PiJson),
             "claude" | "claude-json" | "claude_json" | "claude-code" => Some(Flavor::ClaudeJson),
             "codex" | "codex-json" | "codex_json" | "codex-cli" => Some(Flavor::CodexJson),
+            "traex" | "traex-json" | "traecli" => Some(Flavor::CodexJson),
             "lines" | "text" | "plain" => Some(Flavor::Lines),
             _ => None,
         }
@@ -994,7 +995,8 @@ mod tests {
     fn flavor_names_round_trip() {
         for (s, f) in [("pi", Flavor::PiJson), ("pi-json", Flavor::PiJson), ("claude", Flavor::ClaudeJson),
                        ("claude-json", Flavor::ClaudeJson), ("codex", Flavor::CodexJson),
-                       ("codex-json", Flavor::CodexJson), ("lines", Flavor::Lines), ("text", Flavor::Lines)] {
+                       ("codex-json", Flavor::CodexJson), ("traex-json", Flavor::CodexJson),
+                       ("lines", Flavor::Lines), ("text", Flavor::Lines)] {
             assert_eq!(Flavor::parse_name(s), Some(f), "{}", s);
         }
         assert_eq!(Flavor::parse_name("nope"), None);

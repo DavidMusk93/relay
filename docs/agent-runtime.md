@@ -81,17 +81,18 @@ online window).
 
 ## Flavours
 
-| `runner_format` | Reads                                                                           | Session continuity                                                                                                                   | Notes                                                           |
-| --------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `pi-json`       | `pi --mode json` JSONL                                                          | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                         |
-| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`    | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                             |
-| `codex-json`    | `codex exec --json` (thread/turn/item JSONL; forks such as `traex exec --json`) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage |
-| `lines`         | any CLI, one line per output line                                               | none                                                                                                                                 | `agy` and direct scripts                                        |
-| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                           | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                      |
+| `runner_format` | Reads                                                                                                    | Session continuity                                                                                                                   | Notes                                                           |
+| --------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `pi-json`       | `pi --mode json` JSONL                                                                                   | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                         |
+| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`                             | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                             |
+| `codex-json`    | `codex exec --json` (thread/turn/item JSONL; TraeCode `traex exec --json` is a Codex fork that emits it) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage |
+| `lines`         | any CLI, one line per output line                                                                        | none                                                                                                                                 | `agy` and direct scripts                                        |
+| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                                                    | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                      |
 
 Default flavour: `pi-json` when `runner = pi`, `claude-json` when
 `runner = claude*`, `codex-json` when `runner = codex*` or `traex`, `lines`
-otherwise. A stored session id is tagged with the flavour that produced it, so
+otherwise. `runner_format` also accepts `traex-json` as an alias of
+`codex-json`, because the format is Codex's, not the vendor's. A stored session id is tagged with the flavour that produced it, so
 switching a harness to another CLI starts a clean session instead of replaying
 an id the new runner does not know.
 `runner = claude`, otherwise `lines`. `runner` may be a bare name or a path.
