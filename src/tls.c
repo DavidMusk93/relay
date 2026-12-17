@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -67,7 +68,14 @@ tls_conn *tls_accept(tls_ctx *ctx, int fd, char *cn_out, size_t cn_len, int time
     if (cn_out) snprintf(cn_out, cn_len, "%s", c->cn);
     return c;
 }
-tls_conn *tls_connect(tls_ctx *ctx, const char *host, int port, const char *expected_cn, int timeout_ms) {
+static int is_ip_literal(const char *host) {
+    unsigned char buf[16];
+    return inet_pton(AF_INET, host, buf) == 1 || inet_pton(AF_INET6, host, buf) == 1;
+}
+
+/* One connect path; `verify_host` adds name verification on top of chain + CN. */
+static tls_conn *connect_common(tls_ctx *ctx, const char *host, int port, const char *expected_cn,
+                                int timeout_ms, int verify_host) {
     int fd = sock_connect(host, port, timeout_ms);
     if (fd < 0) return NULL;
     sock_set_timeout(fd, timeout_ms);
@@ -75,6 +83,18 @@ tls_conn *tls_connect(tls_ctx *ctx, const char *host, int port, const char *expe
     if (!ssl) { close(fd); return NULL; }
     SSL_set_fd(ssl, fd);
     if (host[0]) SSL_set_tlsext_host_name(ssl, host);
+    if (verify_host && host[0]) {
+        /* A name that resolves to the wrong host is a different failure than a
+         * certificate that does not cover the name; both must stop the connect. */
+        X509_VERIFY_PARAM *p = SSL_get0_param(ssl);
+        X509_VERIFY_PARAM_set_hostflags(p, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        int ok = is_ip_literal(host) ? X509_VERIFY_PARAM_set1_ip_asc(p, host)
+                                     : X509_VERIFY_PARAM_set1_host(p, host, 0);
+        if (ok != 1) {
+            fprintf(stderr, "[tls] cannot set expected host '%s'\n", host);
+            SSL_free(ssl); close(fd); return NULL;
+        }
+    }
     if (SSL_connect(ssl) != 1) { tls_err_print("connect"); SSL_free(ssl); close(fd); return NULL; }
     if (SSL_get_verify_result(ssl) != X509_V_OK) { tls_err_print("verify"); SSL_free(ssl); close(fd); return NULL; }
     tls_conn *c = xcalloc(1, sizeof(*c));
@@ -86,6 +106,14 @@ tls_conn *tls_connect(tls_ctx *ctx, const char *host, int port, const char *expe
         return NULL;
     }
     return c;
+}
+
+tls_conn *tls_connect(tls_ctx *ctx, const char *host, int port, const char *expected_cn, int timeout_ms) {
+    return connect_common(ctx, host, port, expected_cn, timeout_ms, 0);
+}
+
+tls_conn *tls_connect_host(tls_ctx *ctx, const char *host, int port, const char *expected_cn, int timeout_ms) {
+    return connect_common(ctx, host, port, expected_cn, timeout_ms, 1);
 }
 ssize_t tls_read(tls_conn *c, void *buf, size_t len) {
     int n = SSL_read(c->ssl, buf, (int)len);

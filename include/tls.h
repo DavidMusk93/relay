@@ -16,6 +16,9 @@ void tls_ctx_free(tls_ctx *ctx);
 tls_conn *tls_accept(tls_ctx *ctx, int fd, char *cn_out, size_t cn_len, int timeout_ms);
 /* Connects to host:port with mTLS; verifies chain + expected_cn (NULL = any). */
 tls_conn *tls_connect(tls_ctx *ctx, const char *host, int port, const char *expected_cn, int timeout_ms);
+/* Same, plus the certificate must cover `host` (DNS SAN, or IP SAN for a
+ * literal address). Use this for every client that talks to a named service. */
+tls_conn *tls_connect_host(tls_ctx *ctx, const char *host, int port, const char *expected_cn, int timeout_ms);
 ssize_t tls_read(tls_conn *c, void *buf, size_t len);
 int tls_write_all(tls_conn *c, const void *buf, size_t len);
 void tls_close(tls_conn *c);

@@ -25,7 +25,7 @@ int httpc_request(const httpc_opts *opts, const char *method, const char *url,
     tls_ctx *ctx = tls_ctx_client(opts->ca_file, opts->cert_file, opts->key_file);
     if (!ctx) { free(hostport); return -1; }
     int timeout = opts->timeout_ms > 0 ? opts->timeout_ms : 10000;
-    tls_conn *c = tls_connect(ctx, host, port, opts->server_cn, timeout);
+    tls_conn *c = tls_connect_host(ctx, host, port, opts->server_cn, timeout);
     if (!c) { tls_ctx_free(ctx); free(hostport); return -1; }
     sb req; sb_init(&req);
     sb_printf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: relay/2.0\r\nConnection: close\r\n", method, path, host);
