@@ -69,6 +69,22 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
 
   /* ---------- state ---------- */
   let authenticated = false, timer = null, busy = false, firstLoad = true;
+  /* The served bundle and this page can diverge after a deploy: reload once a
+     newer build is reported and it is safe to do so (no draft, no open sheet). */
+  let uiBoot = '', uiStale = false;
+  function checkUiBuild(s: any) {
+    const ui = String(s.ui || '');
+    if (!ui) return;
+    if (!uiBoot) { uiBoot = ui; return; }
+    if (ui !== uiBoot && !uiStale) {
+      uiStale = true;
+      toast('New Relay build deployed — reloading…');
+    }
+    if (uiStale && !bodyEl.value.trim() && !document.querySelector('.sheet-bg.show')) {
+      uiStale = false;
+      location.reload();
+    }
+  }
   let state = { cluster: {}, agents: [], groups: [], messages: [] };
   let activeRoom = '#chatroom';
   let replyTo = null;
@@ -946,7 +962,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
         seen.add(k); return true;
       });
       const dupCount = th.replies.length - unique.length;
-      const visible = expandedReplies.has(r.id) ? unique : unique.slice(-15);
+      /* A long incident thread (many replies) folds to its newest reply: the
+         feed stays scannable and the root stays visible. */
+      const manyReplies = unique.length > 4 && !expandedReplies.has(r.id);
+      const visible = expandedReplies.has(r.id) ? unique : (manyReplies ? unique.slice(-1) : unique.slice(-15));
       const hidden = unique.length - visible.length;
       const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
@@ -997,7 +1016,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
             ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
             <div class="spacer"></div>
-            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Full report</button>` : ''}
+            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Expand</button>` : ''}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
           ${liveRuns}${doneRuns}
@@ -1387,6 +1406,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
   $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
   $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
+  $('moreProbes').onclick = () => { $('moreSheet').classList.remove('show'); $('probeToggle').click(); };
+  $('moreAlerts').onclick = () => { $('moreSheet').classList.remove('show'); $('alertsToggle').click(); };
 
   /* ---------- command palette: find anything, jump there ---------- */
   function paletteRows(q) {
@@ -1541,9 +1562,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     const scope = channelScope();
     const online = scope.members.filter((a: any) => a.online && !a.closed).length;
     const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
-    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)} ${scopeLabel} · ${esc(c.role || '–')}`;
+    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
   }
   function renderState(s) {
+    checkUiBuild(s);
     if (pinned.size) {
       const known = new Set((s.messages || []).map(m => m.id));
       const extra = [...pinned.values()].filter(m => !known.has(m.id));

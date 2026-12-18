@@ -459,6 +459,38 @@ def send_while_polling(browser):
     return problems
 
 
+def ui_refresh(browser):
+    """A tab opened before a deploy must pick up the new bundle: when /api/state
+    reports a different UI build id the page reloads itself."""
+    import json as _json, time as _t
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    calls = {"n": 0}
+    def handle(route):
+        resp = route.fetch()
+        body = resp.json()
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            body["ui"] = "fixture-2"
+        headers = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-length", "content-encoding")}
+        headers["content-type"] = "application/json"
+        route.fulfill(status=resp.status, headers=headers, body=_json.dumps(body))
+    page.route("**/api/state", handle)
+    navs = []
+    page.on("framenavigated", lambda f: navs.append(f.url))
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    for _ in range(40):
+        if len(navs) >= 2:
+            break
+        page.wait_for_timeout(250)
+    if len(navs) < 2:
+        problems.append(f"a changed ui build id must reload the page, navigations={len(navs)}")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -487,6 +519,7 @@ def main():
         scope_problems += mention_scope(browser)
         scope_problems += live_regressions(browser)
         scope_problems += send_while_polling(browser)
+        scope_problems += ui_refresh(browser)
         browser.close()
     server.shutdown()
 

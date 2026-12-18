@@ -114,7 +114,7 @@ def build_state():
                              "---\ndispatched @pi-go (depth 1, message #9002)"})
     messages.sort(key=lambda m: m["id"])
     return {
-        "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
+        "ui": "fixture-1", "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
         "groups": [{"name": "chatroom", "members": agents},
                    {"name": "byte-devops", "members": ["se", "velox", "fd", "e2e", "flowkit"]}],
         "agents": [

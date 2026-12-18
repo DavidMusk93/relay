@@ -1458,6 +1458,15 @@ static void handle_poll(hctx *x, const char *name) {
 }
 static long long msg_root(mailbox *m, long long id);
 
+static void ui_build(mailbox *m, char *out, size_t n) {
+    const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/relay/web";
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/app.js", root);
+    struct stat st;
+    if (stat(path, &st) == 0) snprintf(out, n, "%lld-%lld", (long long)st.st_mtime, (long long)st.st_size);
+    else snprintf(out, n, "0");
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -1473,8 +1482,9 @@ static void handle_state(hctx *x) {
     sb out; sb_init(&out);
     long long uptime_s = (now_ms() - m->started_ms) / 1000;
     if (uptime_s < 0) uptime_s = 0;
-    sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
-              RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
+    char uib[64]; ui_build(m, uib, sizeof(uib));
+    sb_printf(&out, "{\"version\":\"%s\",\"ui\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
+              RELAY_VERSION, uib, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     pthread_mutex_lock(&m->mu);
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
