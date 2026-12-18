@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod runner;
+mod worktree;
 use runner::{Flavor, StreamState, format_progress, human_tokens, trace_tail, one_line};
+use worktree::TaskWorktree;
 
 #[repr(C)]
 struct MbpClient { _private: [u8; 0] }
@@ -70,6 +72,9 @@ struct Config {
     topics: String,
     reply_to: String,
     workdir: String,
+    worktree_repo: String,
+    worktree_base: String,
+    worktree_root: String,
     session_dir: String,
     preamble: String,
     nmem_hint: String,
@@ -101,7 +106,8 @@ impl Default for Config {
             add_dirs: String::new(),
             preamble_mode: "first".into(), model: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
-            workdir: String::new(), session_dir: String::new(), preamble: String::new(),
+            workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
+            session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
@@ -136,7 +142,7 @@ fn usage() -> ! {
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
-         reply_to, workdir, session_dir, preamble_file, nmem_hint, max_turns,
+         reply_to, workdir, worktree_repo, worktree_base, worktree_root, session_dir, preamble_file, nmem_hint, max_turns,
          max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -174,6 +180,9 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "topics" => cfg.topics = v,
         "reply_to" | "reply-to" => cfg.reply_to = v,
         "workdir" => cfg.workdir = v,
+        "worktree_repo" | "worktree-repo" => cfg.worktree_repo = v,
+        "worktree_base" | "worktree-base" => cfg.worktree_base = v,
+        "worktree_root" | "worktree-root" => cfg.worktree_root = v,
         "session_dir" | "session-dir" => cfg.session_dir = v,
         "preamble_file" | "preamble-file" | "system_file" | "system-file" => {
             if let Ok(s) = fs::read_to_string(&v) { cfg.preamble = format!("{}\n{}", cfg.preamble, s); }
@@ -262,7 +271,9 @@ fn parse_args() -> Config {
             "--runner-args" => "runner-args", "--claude-permission-mode" => "claude-permission-mode",
             "--claude-tools" => "claude-tools", "--preamble-mode" => "preamble-mode", "--model" => "model", "--caps" => "caps",
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
-            "--workdir" => "workdir", "--session-dir" => "session-dir",
+            "--workdir" => "workdir", "--worktree-repo" => "worktree-repo",
+            "--worktree-base" => "worktree-base", "--worktree-root" => "worktree-root",
+            "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
             "--key" => "key", "--server-cn" => "server-cn", "--max-turns" => "max-turns",
@@ -284,6 +295,9 @@ fn parse_args() -> Config {
         cfg.reply_to = format!("#{}", if g.is_empty() { "general".to_string() } else { g });
     }
     if cfg.workdir.is_empty() { cfg.workdir = format!(".tmp/agents/{}", cfg.name); }
+    if !cfg.worktree_repo.is_empty() && cfg.worktree_root.is_empty() {
+        cfg.worktree_root = format!("{}/tasks", cfg.workdir);
+    }
     if cfg.session_dir.is_empty() { cfg.session_dir = format!(".tmp/sessions/{}", cfg.name); }
     cfg
 }
@@ -784,7 +798,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
 extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
 
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32,
-           cancel: Arc<AtomicBool>, log: &mut Logger) -> RunResult {
+           wt: Option<&TaskWorktree>, cancel: Arc<AtomicBool>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
     let (budget_turns, budget_tokens) = read_budget(cfg, slot);
     let rotated = supports_resume(f)
@@ -807,6 +821,9 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         .env("RELAY_HARNESS", &cfg.harness_name)
         .stdin(if stdin_prompt.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(wt) = wt {
+        cmd.env("RELAY_TASK_WORKTREE", &wt.path);
+    }
     let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => {
@@ -869,6 +886,10 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if let Ok(mut st) = state.lock() {
         runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s · cap {}s",
             cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
+        if let Some(wt) = wt {
+            let short = &wt.base_oid[..wt.base_oid.len().min(12)];
+            runner::push_trace(&mut st, &format!("worktree {} (base {})", wt.path, short));
+        }
         if rotated {
             runner::push_trace(&mut st, &format!("session rotated after {} turns (last input {} tokens)",
                                                  budget_turns, human_tokens(budget_tokens)));
@@ -1107,7 +1128,7 @@ fn chain_csv(chain: &[String]) -> String {
     chain.join(",")
 }
 
-fn prompt_for(cfg: &Config, t: &Task) -> String {
+fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
     let handoff = if t.depth > 0 {
         format!("\nThis task was handed off by {} (depth {}{}). Treat the work above as context you inherited.",
@@ -1116,26 +1137,60 @@ fn prompt_for(cfg: &Config, t: &Task) -> String {
     } else {
         String::new()
     };
+    let workspace = match wt {
+        Some(w) => format!("Task worktree: {} (isolated git worktree of {} at {})",
+            w.path, w.repo, &w.base_oid[..w.base_oid.len().min(12)]),
+        None => format!("Shared workdir: {}", cfg.workdir),
+    };
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. Shared workdir: {}. Agent '{}' (harness '{}'), group '{}'.",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, cfg.workdir, cfg.name, cfg.harness_name, cfg.groups
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups
     )
 }
 
-/// Run one task end to end: prompt, trace, dispatches, report, ack.
+/// Run one task end to end: worktree, prompt, trace, dispatches, cleanup, report, finish.
 fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut Logger) -> bool {
-    let prompt = prompt_for(cfg, t);
+    let mut task_cfg = cfg.clone();
+    let task_wt = if !cfg.worktree_repo.trim().is_empty() {
+        let root = if cfg.worktree_root.trim().is_empty() {
+            format!("{}/tasks", cfg.workdir)
+        } else {
+            cfg.worktree_root.clone()
+        };
+        match worktree::prepare(&cfg.worktree_repo, &cfg.worktree_base, &root, t.id) {
+            Ok(wt) => {
+                let short = &wt.base_oid[..wt.base_oid.len().min(12)];
+                log.log(&format!("task #{} slot {}: worktree ready at {} (base {})",
+                    t.id, slot, wt.path, short));
+                task_cfg.workdir = wt.path.clone();
+                Some(wt)
+            }
+            Err(e) => {
+                log.log(&format!("releasing message #{} after worktree prepare failure: {}", t.id, e));
+                release_task(c, &cfg.name, t.id, log);
+                thread::sleep(Duration::from_secs(5));
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+
+    let prompt = prompt_for(&task_cfg, t, task_wt.as_ref());
     let t0 = Instant::now();
-    if cfg.progress_secs > 0 {
-        let note = format!("Started working on #{} ({}{})…", t.id, cfg.harness_name,
-            if cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
-        post_progress(c, &cfg.name, &cfg.reply_to, &note, t.id);
+    if task_cfg.progress_secs > 0 {
+        let note = format!("Started working on #{} ({}{})…", t.id, task_cfg.harness_name,
+            if task_cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
+        post_progress(c, &task_cfg.name, &task_cfg.reply_to, &note, t.id);
     }
-    let result = run_cli(cfg, c, t.id, &prompt, slot, Arc::clone(&t.cancel), log);
+    let result = run_cli(&task_cfg, c, t.id, &prompt, slot, task_wt.as_ref(), Arc::clone(&t.cancel), log);
     if let Some(err) = result.spawn_error.as_ref() {
+        if let Some(wt) = task_wt.as_ref() {
+            let _ = worktree::finalize(wt);
+        }
         log.log(&format!("releasing message #{} after runner spawn failure: {}", t.id, err));
         // The work never ran, so hand it back instead of failing it.
-        release_task(c, &cfg.name, t.id, log);
+        release_task(c, &task_cfg.name, t.id, log);
         thread::sleep(Duration::from_secs(5));
         return false;
     }
@@ -1143,6 +1198,20 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot));
 
     let mut notes: Vec<String> = Vec::new();
+    if let Some(wt) = task_wt.as_ref() {
+        match worktree::finalize(wt) {
+            Ok(disp) => {
+                let note = disp.note();
+                log.log(&format!("task #{} slot {}: {}", t.id, slot, note));
+                notes.push(note);
+            }
+            Err(e) => {
+                let note = format!("worktree cleanup error ({}): {}", wt.path, e);
+                log.log(&format!("task #{} slot {}: {}", t.id, slot, note));
+                notes.push(note);
+            }
+        }
+    }
     if cfg.allow_dispatch && !result.output.trim().is_empty() {
         let mut next_chain = t.chain.clone();
         if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
@@ -1631,5 +1700,28 @@ mod tests {
     fn runner_in_path_checks_existing_binary() {
         assert!(runner_in_path("sh"));
         assert!(!runner_in_path("definitely-nonexistent-runner-xyz"));
+    }
+
+    #[test]
+    fn worktree_config_and_prompt_use_task_worktree() {
+        let mut cfg = Config::default();
+        apply_kv(&mut cfg, "worktree_repo", "/repo/base");
+        apply_kv(&mut cfg, "worktree_base", "origin/main");
+        apply_kv(&mut cfg, "worktree_root", "/tmp/tasks");
+        assert_eq!(cfg.worktree_repo, "/repo/base");
+        assert_eq!(cfg.worktree_base, "origin/main");
+        assert_eq!(cfg.worktree_root, "/tmp/tasks");
+        let wt = TaskWorktree {
+            repo: "/repo/base".into(),
+            path: "/tmp/tasks/task-99".into(),
+            base_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        let t = Task {
+            id: 99, from: "lead".into(), kind: "task".into(), body: "fix bug".into(),
+            reply_to: 0, depth: 0, chain: vec![], cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let p = prompt_for(&cfg, &t, Some(&wt));
+        assert!(p.contains("Task worktree: /tmp/tasks/task-99"), "{}", p);
+        assert!(p.contains("0123456789ab"), "{}", p);
     }
 }

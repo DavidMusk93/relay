@@ -119,7 +119,27 @@ ev(type="item.completed", item={"id": "i3", "type": "file_change",
 ev(type="item.completed", item={"id": "i4", "type": "agent_message", "text": "CODEX-OK"})
 ev(type="turn.completed", usage={"input_tokens": 91794, "cached_input_tokens": 47872, "output_tokens": 100})
 PY
-chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli" "$T/bin/traex"
+# --- fake worktree-aware CLI: records cwd, optionally commits in its own worktree ---
+cat > "$T/bin/wtcli" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "wtcli cwd=$PWD" >> "$FAKE_ARGV_LOG"
+sleep 1.5
+if echo "$*" | grep -q "COMMIT_ME"; then
+  git checkout -b fix-isolated-task >/dev/null 2>&1
+  echo "from-task" > isolated.txt
+  git add isolated.txt
+  git commit -m "isolated task commit" >/dev/null 2>&1
+  echo "committed in $PWD"
+else
+  if [ -f isolated.txt ]; then
+    echo "LEAKED_FILE_FROM_OTHER_SLOT"
+    exit 1
+  fi
+  echo "clean read in $PWD"
+fi
+SH
+chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli" "$T/bin/traex" "$T/bin/wtcli"
 
 "$B/relay-ctl" ca --dir "$T/ca" >/dev/null
 "$B/relay-ctl" issue-node --dir "$T/ca" --name node-1 >/dev/null
@@ -278,6 +298,48 @@ wait "$PAR_PID" 2>/dev/null || true
 PAR_SECS=$(( $(date +%s) - PAR_START ))
 echo "parallel wall clock: ${PAR_SECS}s (serial would be ~7s)"
 
+echo "== worktree: concurrent slots get isolated git worktrees; clean removed, committed retained"
+WT_REPO="$T/wt-repo"
+WT_ROOT="$T/wt-tasks"
+mkdir -p "$WT_REPO"
+git -C "$WT_REPO" init -q
+git -C "$WT_REPO" config user.email "test@example.com"
+git -C "$WT_REPO" config user.name "Test User"
+echo "base" > "$WT_REPO/README.md"
+git -C "$WT_REPO" add README.md
+git -C "$WT_REPO" commit -q -m "initial"
+cat > "$T/worktree.harness" <<EOF
+name = probe
+harness = fake wt
+runner = wtcli
+runner_format = lines
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+worktree_repo = $WT_REPO
+worktree_root = $WT_ROOT
+session_dir = $T/sess
+max_turns = 2
+idle_exit = 30
+wait_kickoff = 40
+wait_ms = 500
+turn_timeout = 30
+turn_cap = 120
+progress_secs = 2
+concurrency = 2
+EOF
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/worktree.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --concurrency 2 --log-file "$T/wt.log" >"$T/wt.out" 2>&1 &
+WT_PID=$!
+PIDS+=($WT_PID)
+sleep 1.0
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"wt task A COMMIT_ME"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"wt task B CLEAN"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+wait "$WT_PID" 2>/dev/null || true
+git -C "$WT_REPO" worktree list > "$T/wt-list.txt"
+
 echo "== dispatch: agent hands work to a teammate, cycle is blocked"
 # teammate first, so it is registered before the handoff is sent
 env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe "$LOOP" --harness "$T/pi-json.harness" \
@@ -381,6 +443,16 @@ checks["session budget rotates"] = (len(rot_runs) >= 2 and "resume" not in rot_r
                                     and has("session rotated after 1 turns"))
 checks["reports produced"] = len(reps) >= 4
 checks["parallel wall clock"] = PAR_SECS <= 8
+wt_cwds = [a.split("cwd=", 1)[1] for a in argv if a.startswith("wtcli cwd=")]
+wt_list = (T / "wt-list.txt").read_text()
+checks["worktree isolated cwds"] = (len(wt_cwds) == 2 and wt_cwds[0] != wt_cwds[1]
+                                    and all("/wt-tasks/task-" in c for c in wt_cwds))
+checks["worktree clean removed, committed retained"] = (
+    any("worktree removed (clean)" in r for r in reps)
+    and any("worktree retained (commits, branch fix-isolated-task)" in r for r in reps)
+    and len([l for l in wt_list.splitlines() if l.strip()]) == 2
+    and not (T / "wt-repo" / "isolated.txt").exists()
+)
 checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
 checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in reps)
 dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]
