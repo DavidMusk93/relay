@@ -75,6 +75,19 @@
   <div class="offline-bar" id="offlineBar"><span class="dot busy"></span><span id="offlineTxt">Reconnecting…</span></div>
 
   <div class="body-shell">
+    <aside class="queue-rail" id="queueRail" aria-label="Mission queue">
+      <div class="qr-head">
+        <span class="qr-title">Mission Queue</span>
+        <span class="qr-kbd" title="Keyboard: j/k navigate, r reply, Esc back">j/k</span>
+      </div>
+      <div class="qr-tabs" id="qrTabs" role="tablist">
+        <button type="button" data-qtab="all" class="on">All</button>
+        <button type="button" data-qtab="active">Active</button>
+        <button type="button" data-qtab="needs">Needs you</button>
+      </div>
+      <div class="qr-list" id="qrList"></div>
+    </aside>
+
     <main class="chat-col">
       <div class="live-band" id="liveBand" hidden aria-live="polite"></div>
       <div class="feed-scroll" id="feedScroll">

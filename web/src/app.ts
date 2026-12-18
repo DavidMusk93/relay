@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout } from './lib/report.js';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -124,7 +124,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
    * the first paint was measured before fonts and the composer settled. */
   let anchoring = false;
   let filter = 'all';
-  let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
+  let lastStructKey = '', lastStripKey = '', lastAgentsKey = '', lastQueueKey = '';
+  let queueTab = 'all';
+  let queueIds: number[] = [];
   let serverMetrics = null;
   const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
   const traces = new Map();   // "rootId:agent" -> { lines, status, secs, ... }
@@ -414,6 +416,35 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     const body = bodyEl.value;
     if (!body.trim()) return;
     if (utf8Bytes(body) > 262144) { $('err').textContent = 'Message exceeds 256 KiB.'; return; }
+    // Slash commands in the composer for keyboard-first control.
+    const trimmed = body.trim();
+    if (trimmed.startsWith('/')) {
+      const sp = trimmed.indexOf(' ');
+      const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
+      const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
+      const tid = focusRoot || (replyTo ? replyTo.id : 0);
+      const th = tid ? collectThreads().find(t => t.root.id === tid) : null;
+      const agent = th ? ([...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || '') : '';
+      if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
+        if (!tid) { toast(`Focus or reply to a task before using /${cmd}`); return; }
+        bodyEl.value = ''; hideMention(); syncInput();
+        if (cmd === 'stop') {
+          const pm = th && agent ? th.progress.get(agent) : null;
+          const sid = (pm && pm.reply_to) ? pm.reply_to : tid;
+          if (agent) await stopTask(agent, sid); else toast('No active agent on this task');
+        } else if (cmd === 'steer') {
+          if (!rest) { toast('Usage: /steer <new instruction>'); return; }
+          await steerTask(agent, tid, rest);
+        } else if (cmd === 'compact') {
+          await compactSession(agent, tid);
+        } else if (cmd === 'rerun') {
+          await rerunTask(tid, agent);
+        } else {
+          await postStatus(tid, cmd, agent);
+        }
+        return;
+      }
+    }
     let to;
     if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
     else {
@@ -631,6 +662,25 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
       toast(`Compact requested for #${taskId} (@${agent})`);
     } catch (e) { toast(e.message); }
   }
+  async function steerTask(agent, rootId, instruction) {
+    const th = collectThreads().find(t => t.root.id === rootId);
+    const liveAgent = agent || (th ? [...th.progress.keys()][0] : '');
+    const pm = (th && liveAgent) ? th.progress.get(liveAgent) : null;
+    const stopId = (pm && pm.reply_to) ? pm.reply_to : rootId;
+    try {
+      if (liveAgent && pm) {
+        await api('/messages', { method: 'POST', body: JSON.stringify({
+          from: 'lead', to: ['@' + liveAgent], kind: 'control', body: `stop ${stopId}`, reply_to: stopId }) });
+      }
+      const target = liveAgent ? ['@' + liveAgent] : [defaultTarget()];
+      const text = liveAgent && !instruction.includes('@' + liveAgent) ? `@${liveAgent} ${instruction}` : instruction;
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead', to: target, kind: 'task', body: text, reply_to: rootId }) });
+      toast(`Steered #${rootId}${liveAgent ? ' (@' + liveAgent + ')' : ''}`);
+      follow = true; lastStructKey = '';
+      await load();
+    } catch (e) { toast(e.message); }
+  }
   function updateFocusBar() {
     if (!focusRoot) return;
     const th = buildThreads().find(t => t.root.id === focusRoot);
@@ -641,6 +691,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     const older = threadMore.get(focusRoot)
       ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
     const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1">Rerun</button>` : '';
+    const isLive = th && th.progress.size > 0;
+    const steer = isLive ? `<button type="button" class="ghost sm" data-steer-focus="1" title="Stop current run and continue with a new instruction in the same bound session">Steer</button>` : '';
     const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compact this thread's bound session context">Compact</button>` : '';
     const actions = status === 'done'
       ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
@@ -651,9 +703,15 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
     const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
     const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
-    $('focusActions').innerHTML = older + compact + rerun + actions + abandon;
+    $('focusActions').innerHTML = older + steer + compact + rerun + actions + abandon;
     $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () =>
       postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
+    const stBtn = $('focusActions').querySelector('[data-steer-focus]');
+    if (stBtn) stBtn.onclick = () => {
+      bodyEl.value = '/steer ';
+      bodyEl.focus();
+      syncInput();
+    };
     const cp = $('focusActions').querySelector('[data-compact-focus]');
     if (cp) cp.onclick = () => compactSession(agent, focusRoot);
     const ab = $('focusActions').querySelector('[data-abandon]');
@@ -764,6 +822,22 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     }).join('');
   }
 
+  function semSummaryHtml(events, live) {
+    const s = summarizeActivity(events);
+    if (!s.files.length && !s.checks.length && (!live || !s.currentAction)) return '';
+    const stCls = s.stage === 'Testing' ? 'st-testing' : s.stage === 'Stalled' ? 'st-stalled' : s.stage === 'Reporting' ? 'st-reporting' : '';
+    const chks = s.checks.map(c =>
+      `<span class="sem-chk ${c.ok === true ? 'ok' : c.ok === false ? 'fail' : ''}">${c.ok === true ? '✓' : c.ok === false ? '✗' : '…'} ${esc(c.cmd)}${c.dur ? ' · ' + esc(c.dur) : ''}</span>`
+    ).join('');
+    const files = s.files.map(f =>
+      `<button type="button" class="sem-file" data-copy-path="${esc(f.path)}" title="Click to copy path">${esc(f.path)}${(f.adds || f.dels) ? ` (+${f.adds}/−${f.dels})` : ''}</button>`
+    ).join('');
+    return `<div class="sem-summary">
+      <div class="sem-top"><span class="sem-stage ${stCls}">${esc(s.stage)}</span>${s.currentAction ? `<span class="sem-act">${esc(s.currentAction)}</span>` : ''}</div>
+      ${(chks || files) ? `<div class="sem-chips">${chks}${files}</div>` : ''}
+    </div>`;
+  }
+
   function runPanel(key, agent, live, status, secs, events, expanded, stopId = '') {
     let shown = events;
     if (filter !== 'all') {
@@ -793,7 +867,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
         </header>
       </section>`;
     }
-    return `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
+    return semSummaryHtml(events, live) + `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
       <header class="run-head">
         <span class="tick"></span>
         <span class="agent">${esc(agent)}</span>
@@ -979,9 +1053,88 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     const sc = $('feedScroll'); if (sc) sc.scrollTop = 0;
   }
 
+  function renderQueueRail(unreadNow) {
+    const listEl = $('qrList');
+    if (!listEl) return;
+    const all = collectThreads()
+      .filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)))
+      .filter(th => showProbes || th.root.kind !== 'probe');
+    const active = [];
+    const needs = [];
+    const recent = [];
+    for (const th of all) {
+      const r = th.root;
+      const st = statusOf(th);
+      const isLive = th.progress.size > 0;
+      const hasBad = th.replies.some((x: any) => x.kind === 'report' && (isTimeout(x.body) || (reportFields(x.body).notes || []).some((n: string) => /^lint:.*\b(fail|error)\b/i.test(n))));
+      const isNeeds = !isLive && (unreadNow.has(r.id) || st === 'review' || hasBad);
+      if (isLive) active.push(th);
+      else if (isNeeds) needs.push(th);
+      else recent.push(th);
+    }
+    active.sort((a, b) => b.root.id - a.root.id);
+    needs.sort((a, b) => b.root.id - a.root.id);
+    recent.sort((a, b) => b.root.id - a.root.id);
+    const ordered = queueTab === 'active' ? active : queueTab === 'needs' ? needs : [...active, ...needs, ...recent.slice(0, 30)];
+    queueIds = ordered.map(th => th.root.id);
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => `${th.root.id}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}`).join(',');
+    if (qKey === lastQueueKey) return;
+    lastQueueKey = qKey;
+
+    const item = (th, bucket) => {
+      const r = th.root;
+      const agent = [...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
+      const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
+      let sub = statusOf(th);
+      if (bucket === 'live') {
+        const tr = traces.get(r.id + ':' + agent);
+        const s = tr ? summarizeActivity(parseEvents(tr.lines)) : null;
+        sub = `${s ? s.stage : 'Running'}${tr && tr.secs ? ' · ' + tr.secs + 's' : ''}`;
+      }
+      const cls = `qr-item ${focusRoot === r.id ? 'sel' : ''} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''}`;
+      return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}">
+        <div class="qr-row">
+          <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
+          <span class="mono" style="font-weight:600">${agent ? '@' + esc(agent) : '#' + esc(r.id)}</span>
+          <span class="id">#${esc(r.id)}</span>
+          <div class="spacer"></div>
+          <span class="id">${esc(relTime(last.ts))}</span>
+        </div>
+        <div class="qr-text">${esc(plainTitle(r.body, 72))}</div>
+        <div class="qr-sub">${esc(sub)}</div>
+      </button>`;
+    };
+
+    let html = '';
+    if (queueTab === 'all') {
+      if (active.length) html += `<div class="qr-sec"><span>Active</span><span>${active.length}</span></div>` + active.map(t => item(t, 'live')).join('');
+      if (needs.length) html += `<div class="qr-sec"><span>Needs you</span><span>${needs.length}</span></div>` + needs.map(t => item(t, 'needs')).join('');
+      if (recent.length) html += `<div class="qr-sec"><span>Recent</span><span>${recent.length}</span></div>` + recent.slice(0, 30).map(t => item(t, 'recent')).join('');
+    } else if (queueTab === 'active') {
+      html = active.length ? active.map(t => item(t, 'live')).join('') : '<div class="qr-empty">No active slots right now.</div>';
+    } else {
+      html = needs.length ? needs.map(t => item(t, 'needs')).join('') : '<div class="qr-empty">All caught up.</div>';
+    }
+    listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
+    listEl.querySelectorAll('[data-qr-open]').forEach(b => b.onclick = () => {
+      const id = Number(b.getAttribute('data-qr-open'));
+      if (view === 'board') setView('feed');
+      focusTask(id);
+    });
+  }
+  if ($('qrTabs')) {
+    $('qrTabs').querySelectorAll('[data-qtab]').forEach(b => b.onclick = () => {
+      queueTab = b.getAttribute('data-qtab') || 'all';
+      $('qrTabs').querySelectorAll('[data-qtab]').forEach(x => x.classList.toggle('on', x === b));
+      lastQueueKey = '';
+      renderQueueRail(refreshUnread(collectThreads()));
+    });
+  }
+
   function renderTimeline(force) {
     const rt0 = performance.now();
     const unreadNow = refreshUnread(collectThreads());
+    renderQueueRail(unreadNow);
     if (view === 'board') { renderBoard(unreadNow, force); return; }
     const fullList = buildThreads();
     rebuildTraces();
@@ -1652,6 +1805,17 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
       lastStructKey = ''; renderTimeline(false);
     }
     if (e.key === 'f') { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); }
+    if (e.key === 'j' || e.key === 'k') {
+      if (!queueIds.length) return;
+      e.preventDefault();
+      const idx = focusRoot ? queueIds.indexOf(focusRoot) : -1;
+      const next = e.key === 'j'
+        ? (idx < 0 ? 0 : Math.min(queueIds.length - 1, idx + 1))
+        : (idx <= 0 ? 0 : idx - 1);
+      if (view === 'board') setView('feed');
+      focusTask(queueIds[next]);
+    }
+    if (e.key === 'r') { e.preventDefault(); bodyEl.focus(); }
     if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
     if (e.key === 'Escape') {
       if ($('palette').classList.contains('show')) { closePalette(); return; }

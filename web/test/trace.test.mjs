@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars } from '../dist/lib/trace.js';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from '../dist/lib/trace.js';
 
 test('parseProgress reads the header and returns the trace lines', () => {
   const p = parseProgress('#42 · 132s · turn 4 · bash make test\n+0s runner started');
@@ -62,4 +62,27 @@ test('signalBars draws 24 buckets', () => {
   const html = signalBars(['+0s a', '+5s b', '+10s c']);
   assert.equal((html.match(/<i /g) || []).length, 24);
   assert.match(html, /class="on"/);
+});
+
+test('summarizeActivity extracts stage, changed files, and test/lint checks', () => {
+  const evs = parseEvents([
+    '+1s -> edit · rs/relay-loop/src/main.rs',
+    '+1s ± - old',
+    '+1s ± + new1',
+    '+1s ± + new2',
+    '+2s -> bash · cargo test --offline',
+    '+3s <- bash ok 420ms',
+    '+4s -> bash · code-lint check src/a.rs',
+    '+5s <- bash failed 80ms',
+  ]);
+  const s = summarizeActivity(evs);
+  assert.equal(s.stage, 'Testing');
+  assert.equal(s.files.length, 1);
+  assert.equal(s.files[0].path, 'rs/relay-loop/src/main.rs');
+  assert.equal(s.files[0].adds, 2);
+  assert.equal(s.files[0].dels, 1);
+  assert.equal(s.checks.length, 2);
+  assert.equal(s.checks[0].ok, true);
+  assert.equal(s.checks[0].dur, '420ms');
+  assert.equal(s.checks[1].ok, false);
 });

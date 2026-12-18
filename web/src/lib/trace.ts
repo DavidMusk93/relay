@@ -87,3 +87,68 @@ export const PHASES = [
   }
 
 export type TraceEvent = { kind: string; t: number | null; name?: string; detail?: string; out?: string[]; diff?: string[]; result?: string | null; lines?: string[]; text?: string };
+
+export type ActivityCheck = { cmd: string; ok: boolean | null; dur: string };
+export type ActivityFile = { path: string; adds: number; dels: number };
+export type ActivitySummary = {
+  stage: 'Exploring' | 'Editing' | 'Testing' | 'Reporting' | 'Stalled' | 'Working';
+  currentAction: string;
+  files: ActivityFile[];
+  checks: ActivityCheck[];
+};
+
+const TEST_CMD_RE = /\b(test|pytest|unittest|cargo\s+test|make\s+test|make\s+verify|make\s+perf|make\s+docs|code-lint|md-lint|mr-lint|nmem-lint|vitest|jest|node\s+--test)\b/i;
+
+export function summarizeActivity(events: TraceEvent[]): ActivitySummary {
+  const fileMap = new Map<string, ActivityFile>();
+  const checks: ActivityCheck[] = [];
+  let stage: ActivitySummary['stage'] = 'Working';
+  let currentAction = '';
+
+  for (const e of events || []) {
+    if (e.kind === 'warn' && /no output|stalled/i.test(e.text || '')) {
+      stage = 'Stalled';
+      currentAction = e.text || 'stalled';
+      continue;
+    }
+    if (e.kind === 'text' && e.lines && e.lines.length) {
+      stage = 'Reporting';
+      currentAction = 'writing response';
+      continue;
+    }
+    if (e.kind !== 'tool') continue;
+    const name = String(e.name || '').toLowerCase();
+    const detail = String(e.detail || '').trim();
+    currentAction = detail ? `${e.name || 'tool'} · ${detail.slice(0, 72)}` : (e.name || 'tool');
+
+    if (name === 'write' || name === 'edit' || name === 'file_change' || (e.diff && e.diff.length)) {
+      stage = 'Editing';
+      const path = detail.split(/\s+/)[0] || '';
+      if (path && !path.startsWith('-')) {
+        const prev = fileMap.get(path) || { path, adds: 0, dels: 0 };
+        for (const l of e.diff || []) {
+          if (l.startsWith('+')) prev.adds++;
+          else if (l.startsWith('-')) prev.dels++;
+        }
+        fileMap.set(path, prev);
+      }
+    } else if ((name === 'bash' || name === 'command_execution') && TEST_CMD_RE.test(detail)) {
+      stage = 'Testing';
+      const res = e.result || '';
+      const ok = res ? !/failed|err|exit\s+[1-9]/i.test(res) : null;
+      const dur = (res.match(/(\d+(?:\.\d+)?(?:ms|s))/) || [])[1] || '';
+      checks.push({ cmd: detail.slice(0, 56), ok, dur });
+    } else if (name === 'read' || name === 'grep' || name === 'glob' || name === 'search' || name.includes('mcp')) {
+      stage = 'Exploring';
+    } else {
+      stage = 'Working';
+    }
+  }
+
+  return {
+    stage,
+    currentAction,
+    files: [...fileMap.values()].slice(0, 8),
+    checks: checks.slice(-6),
+  };
+}
