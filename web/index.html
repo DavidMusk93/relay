@@ -522,6 +522,24 @@
   /* Probes are evidence about the system, not work on it: one dim line each,
      expandable, hideable. */
   .probe-toggle { border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 11px; padding: 3px 9px; border-radius: 999px; cursor: pointer; }
+  .unread-pill { border: 0; background: var(--signal); color: #fff; cursor: pointer; font-weight: 600; }
+  .unread-pill[hidden] { display: none; }
+  .unread-pill:hover { filter: brightness(1.05); }
+  .entry.unread { box-shadow: inset 2px 0 0 var(--signal); border-radius: 4px; }
+  .kind.new { color: var(--signal); background: var(--signal-soft); }
+  /* Command palette: search anything, jump there. */
+  .palette-bg { display: none; position: fixed; inset: 0; z-index: 120; background: rgba(10, 12, 14, .38); padding: 11vh 16px 16px; }
+  .palette-bg.show { display: block; animation: fade .12s var(--ease); }
+  .palette { max-width: 640px; margin: 0 auto; background: var(--surface); border-radius: 16px; box-shadow: var(--shadow-3); overflow: hidden; }
+  .palette input { width: 100%; box-sizing: border-box; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 16px; padding: 15px 18px; }
+  .palette-list { max-height: min(52vh, 420px); overflow-y: auto; border-top: 1px solid var(--line-2); }
+  .palette-row { display: flex; align-items: center; gap: 10px; padding: 9px 16px; cursor: pointer; }
+  .palette-row.sel, .palette-row:hover { background: var(--surface-2); }
+  .palette-row .pkind { font-family: var(--mono); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); flex: 0 0 56px; }
+  .palette-row .plabel { font-size: 13.5px; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .palette-row .psub { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--muted); flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .palette-empty { padding: 18px 16px; color: var(--muted); font-size: 13px; }
+  .palette-foot { display: flex; gap: 14px; padding: 8px 16px; border-top: 1px solid var(--line-2); font-size: 11px; color: var(--faint); font-family: var(--mono); }
   .probe-toggle.off { text-decoration: line-through; opacity: .55; }
   .entry.probe { margin: 2px 0; }
   .probe-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 9px; background: var(--surface); color: var(--muted); font-size: 12px; box-shadow: var(--shadow-1); }
@@ -645,7 +663,9 @@
       <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
       <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
       <button class="status-pill probe-toggle" id="probeToggle" type="button" title="Show or hide probe/self-check runs">Probes</button>
+      <button class="status-pill unread-pill" id="unreadPill" type="button" hidden title="Unread agent reports — open the newest">0 new</button>
       <div class="spacer"></div>
+      <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
       <button class="ghost sm only-sm" id="moreBtn" type="button" aria-label="More" aria-haspopup="dialog">⋯</button>
@@ -758,6 +778,14 @@
     <button type="button" class="m-tab" data-mtab="feedback"><svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg><span>Feedback</span></button>
     <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
   </nav>
+</div>
+
+<div class="palette-bg" id="palette" role="dialog" aria-modal="true" aria-label="Search and commands">
+  <div class="palette">
+    <input id="paletteInput" type="text" placeholder="Search tasks, agents, channels — or run a command" autocomplete="off" spellcheck="false" aria-label="Search">
+    <div class="palette-list" id="paletteList" role="listbox"></div>
+    <div class="palette-foot"><span>↑↓ move</span><span>↵ open</span><span>esc close</span></div>
+  </div>
 </div>
 
 <div class="sheet-bg" id="groupSheet" role="dialog" aria-modal="true">
@@ -959,6 +987,12 @@
   let showProbes = true;
   let evOpen = new Set();
   let reportTraceOpen = new Set();
+  // Read state per task, persisted: a task is "new" when an agent reply arrived
+  // after the id you last saw for it.
+  let readMark = null; // loaded from storage after `store` is defined below
+  let unreadByTask = new Map();
+  let paletteItems = [];
+  let paletteSel = 0;
   let follow = true;
   /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
    * with the reader mid-feed must not yank the view. */
@@ -1001,6 +1035,7 @@
     get(k, d) { try { const v = localStorage.getItem('relay.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
   };
+  readMark = store.get('read', null);
 
   async function api(path, opts = {}) {
     const t0 = performance.now();
@@ -1341,7 +1376,9 @@
   }
 
   /* ---------- thread model ---------- */
-  function buildThreads() {
+  /* Every thread, unfiltered: unread counting and the search palette need the
+   * whole board, not just the room or the focused task. */
+  function collectThreads() {
     const msgs = state.messages || [];
     const byId = new Map(msgs.map(m => [m.id, m]));
     const rootOf = m => { let c = m, g = 0; while (c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
@@ -1355,10 +1392,14 @@
       else if (m.kind === 'status') { th.status = m.body.trim(); }
       else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
     });
-    return [...threads.values()]
-      .filter(th => th.root.kind !== 'progress' && (!focusRoot || th.root.id === focusRoot) &&
+    return [...threads.values()].filter(th => th.root.kind !== 'progress')
+      .sort((a, b) => a.root.id - b.root.id).slice(-300);
+  }
+  function buildThreads() {
+    return collectThreads()
+      .filter(th => (!focusRoot || th.root.id === focusRoot) &&
         (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))))
-      .sort((a, b) => a.root.id - b.root.id).slice(-80);
+      .slice(-80);
   }
   function matches(m, room) {
     if (room === 'all') return true;
@@ -1521,6 +1562,7 @@
     if (focusRoot) {
       location.hash = `task-${focusRoot}`;
       $('focusTitle').textContent = `Task #${focusRoot}`;
+      markTaskRead(focusRoot);
       lastStructKey = '';
       renderTimeline(false);
     }
@@ -1716,8 +1758,56 @@
     anchoring = false;
   }
 
+  function latestReplyId(th) {
+    let max = 0;
+    th.replies.forEach(r => { if (r.id > max) max = r.id; });
+    return max;
+  }
+  /* "New" means an agent wrote something in a thread after you last opened it.
+   * A fresh browser starts from "everything read" so first visit is calm. */
+  function refreshUnread(threads) {
+    if (!readMark) {
+      readMark = {};
+      threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
+      store.set('read', readMark);
+    }
+    const unread = new Map();
+    for (const th of threads) {
+      const last = latestReplyId(th);
+      if (!last || last <= (readMark[th.root.id] || 0)) continue;
+      const newest = th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+      if (newest.from && newest.from !== 'lead') unread.set(th.root.id, last);
+    }
+    unreadByTask = unread;
+    const pill = $('unreadPill');
+    if (pill) { pill.hidden = unread.size === 0; pill.textContent = `${unread.size} new`; }
+    if (document.title !== (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal') {
+      document.title = (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal';
+    }
+    return unread;
+  }
+  function markTaskRead(id) {
+    const th = collectThreads().find(t => t.root.id === Number(id));
+    if (!th) return;
+    if (!readMark) readMark = {};
+    const last = latestReplyId(th);
+    if ((readMark[id] || 0) >= last) return;
+    readMark[id] = last;
+    store.set('read', readMark);
+    refreshUnread(collectThreads());
+  }
+  function markAllRead() {
+    const threads = collectThreads();
+    readMark = {};
+    threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
+    store.set('read', readMark);
+    refreshUnread(threads);
+    lastStructKey = ''; renderTimeline(false);
+  }
+
   function renderTimeline(force) {
     const rt0 = performance.now();
+    const unreadNow = refreshUnread(collectThreads());
     const fullList = buildThreads();
     rebuildTraces();
     const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
@@ -1804,7 +1894,8 @@
           </div>
         </article>`;
       }
-      return `<article class="entry ${th.progress.size ? 'live' : ''}" data-task="${esc(r.id)}"
+      const isUnread = unreadNow.has(r.id);
+      return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(r.from)}">
         <div class="entry-main">
@@ -1812,6 +1903,7 @@
             <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
             ${statusChip(status)}
+            ${isUnread ? `<span class="kind new">new</span>` : ''}
             ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
             <div class="spacer"></div>
@@ -2206,8 +2298,105 @@
   $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
   $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
 
+  /* ---------- command palette: find anything, jump there ---------- */
+  function paletteRows(q) {
+    const query = q.trim().toLowerCase();
+    const rows = [];
+    const threads = collectThreads();
+    for (let i = threads.length - 1; i >= 0 && rows.length < 24; i--) {
+      const th = threads[i];
+      const texts = [th.root.body, ...th.replies.map(r => r.body)].map(t => String(t || ''));
+      const idMatch = query && ('#' + th.root.id) === query;
+      const bodyMatch = query && texts.some(t => t.toLowerCase().includes(query));
+      if (query && !idMatch && !bodyMatch) continue;
+      const last = th.replies[th.replies.length - 1];
+      const agent = [...th.progress.keys()][0] || (last ? last.from : '') || th.root.from || '';
+      let snip = oneLine(th.root.body, 90);
+      if (bodyMatch) {
+        const hit = texts.find(t => t.toLowerCase().includes(query));
+        const at = hit.toLowerCase().indexOf(query);
+        snip = oneLine(hit.slice(Math.max(0, at - 24), at + 100), 110);
+      }
+      const status = statusOf(th);
+      rows.push({ kind: 'task', label: `#${th.root.id} · ${snip}`, sub: `${agent ? '@' + agent + ' · ' : ''}${status}`,
+        run: () => { selectRoom('all'); focusTask(th.root.id); } });
+    }
+    (state.groups || []).forEach(g => {
+      const label = '#' + g.name;
+      if (query && !label.toLowerCase().includes(query) && !(g.members || []).join(' ').toLowerCase().includes(query)) return;
+      rows.push({ kind: 'channel', label, sub: `${(g.members || []).length} agents`,
+        run: () => { closeFocus(); selectRoom(label); } });
+    });
+    (state.agents || []).filter(a => !a.closed).forEach(a => {
+      const label = '@' + a.name;
+      if (query && !label.toLowerCase().includes(query) && !String(a.harness || '').toLowerCase().includes(query)) return;
+      rows.push({ kind: 'agent', label, sub: `${a.online ? 'online' : 'offline'} · ${a.harness || 'agent'}`,
+        run: () => { closeFocus(); selectRoom(label); } });
+    });
+    const cmds = [
+      { label: showProbes ? 'Hide probes' : 'Show probes', run: () => $('probeToggle').click() },
+      { label: follow ? 'Pause following' : 'Follow live signal', run: () => { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); } },
+      { label: 'Mark all read', run: () => { markAllRead(); toast('All tasks marked read'); } },
+      { label: 'New channel', run: () => $('openGroupBtn').click() },
+    ];
+    cmds.forEach(c => {
+      if (query && !c.label.toLowerCase().includes(query)) return;
+      rows.push({ kind: 'cmd', label: c.label, sub: '', run: c.run });
+    });
+    return rows;
+  }
+  function renderPalette(q) {
+    paletteItems = paletteRows(q);
+    if (paletteSel >= paletteItems.length) paletteSel = 0;
+    const list = $('paletteList');
+    if (!paletteItems.length) { list.innerHTML = '<div class="palette-empty">Nothing matches.</div>'; return; }
+    list.innerHTML = paletteItems.map((it, i) =>
+      `<div class="palette-row ${i === paletteSel ? 'sel' : ''}" data-pi="${i}" role="option">
+         <span class="pkind">${esc(it.kind)}</span>
+         <span class="plabel">${esc(it.label)}</span>
+         <span class="psub">${esc(it.sub || '')}</span>
+       </div>`).join('');
+    list.querySelectorAll('.palette-row').forEach(row => {
+      row.onclick = () => { paletteSel = Number(row.getAttribute('data-pi')); runPalette(); };
+    });
+    const sel = list.querySelector('.palette-row.sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  }
+  function openPalette() {
+    $('palette').classList.add('show');
+    const input = $('paletteInput');
+    input.value = ''; paletteSel = 0;
+    renderPalette('');
+    setTimeout(() => input.focus(), 0);
+  }
+  function closePalette() { $('palette').classList.remove('show'); }
+  function runPalette() {
+    const item = paletteItems[paletteSel];
+    if (!item) return;
+    closePalette();
+    item.run();
+  }
+  $('paletteBtn').onclick = openPalette;
+  $('palette').addEventListener('click', e => { if (e.target === $('palette')) closePalette(); });
+  $('paletteInput').addEventListener('input', e => { paletteSel = 0; renderPalette(e.target.value); });
+  $('paletteInput').addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); paletteSel = Math.min(paletteItems.length - 1, paletteSel + 1); renderPalette(e.target.value); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); paletteSel = Math.max(0, paletteSel - 1); renderPalette(e.target.value); }
+    else if (e.key === 'Enter') { e.preventDefault(); runPalette(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
+  });
+  $('unreadPill').onclick = () => {
+    if (!unreadByTask.size) return;
+    const target = Math.max(...[...unreadByTask.keys()]);
+    selectRoom('all');
+    focusTask(target);
+  };
+
   /* ---------- keyboard ---------- */
   document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault(); openPalette(); return;
+    }
     if (e.target.matches('input, textarea, select')) return;
     if (e.key === 'e') {
       const keys = [...document.querySelectorAll('[data-run]')].map(x => x.getAttribute('data-run'));
@@ -2218,6 +2407,7 @@
     if (e.key === 'f') { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); }
     if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
     if (e.key === 'Escape') {
+      if ($('palette').classList.contains('show')) { closePalette(); return; }
       if (focusId) { closeFocus(); return; }
       hideMention(); $('groupSheet').classList.remove('show'); $('moreSheet').classList.remove('show');
     }
@@ -2278,6 +2468,9 @@
     state: () => state,
     threads: () => { try { return buildThreads().map(t => t.root.id); } catch (e) { return String(e); } },
     render: () => { const t0 = performance.now(); renderTimeline(true); return performance.now() - t0; },
+    unread: () => ({ count: unreadByTask.size, ids: [...unreadByTask.keys()], title: document.title }),
+    markAllRead,
+    openPalette, closePalette, paletteRows,
   };
 
   activeRoom = store.get('room', '#chatroom');

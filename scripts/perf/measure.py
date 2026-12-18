@@ -256,6 +256,69 @@ def report_structure(page):
     return problems
 
 
+def navigation_features(browser):
+    """The workspace answers two questions fast: what is new for me, and where
+    is that thing I remember. Unread is per task and global across rooms; the
+    palette searches every task and jumps to it."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(400)
+    base = page.evaluate("() => window.__relay.unread()")
+    if base["count"] != 0 or base["title"] != "Relay — signal":
+        problems.append(f"a fresh browser must start with no unread, saw {base}")
+    if page.eval_on_selector("#unreadPill", "e => e.hidden ? 'hidden' : getComputedStyle(e).display") != "hidden":
+        problems.append("unread pill must be hidden (and not painted) when nothing is new")
+    # A new agent report arrives on a visible thread.
+    page.evaluate("""() => {
+        const s = window.__relay.state();
+        s.messages.push({id: 9900001, from: 'pi-od', to: ['#chatroom'], kind: 'report',
+                         ts: Date.now(), reply_to: 4039, body: 'fresh finding'});
+        window.__relay.render();
+    }""")
+    page.wait_for_timeout(150)
+    got = page.evaluate("() => window.__relay.unread()")
+    if got["count"] != 1 or got["title"] != "(1) Relay — signal":
+        problems.append(f"a new agent report must mark the task unread and the title, saw {got}")
+    marked = page.eval_on_selector_all(".entry.unread", "els => els.map(e => e.getAttribute('data-task'))")
+    if "4039" not in marked:
+        problems.append(f"the unread thread must carry the unread mark, saw {marked}")
+    pill = page.eval_on_selector("#unreadPill", "e => ({hidden: e.hidden, text: e.textContent})")
+    if pill["hidden"] or pill["text"].strip() != "1 new":
+        problems.append(f"the unread pill must count new work, saw {pill}")
+    page.eval_on_selector("#unreadPill", "e => e.click()")
+    page.wait_for_timeout(250)
+    after = page.evaluate("() => window.__relay.unread()")
+    if after["count"] != 0 or after["title"] != "Relay — signal":
+        problems.append(f"opening the unread task must clear it, saw {after}")
+    if not page.eval_on_selector("#unreadPill", "e => e.hidden"):
+        problems.append("the unread pill must hide after the task is read")
+    # Search palette: Control+K, type, Enter jumps to the task.
+    page.keyboard.press("Control+K")
+    page.wait_for_timeout(150)
+    if not page.eval_on_selector("#palette", "e => e.classList.contains('show')"):
+        problems.append("Control+K must open the command palette")
+    page.keyboard.type("mTLS integration")
+    page.wait_for_timeout(150)
+    rows = page.eval_on_selector_all(".palette-row .plabel", "els => els.map(e => e.textContent)")
+    if not any("#4039" in r for r in rows):
+        problems.append(f"the palette must find a task by its report text, saw {rows[:3]}")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(300)
+    focused = page.eval_on_selector_all("#focusBar", "els => els.map(e => ({hidden: e.hidden}))")
+    title = page.eval_on_selector("#focusTitle", "e => e.textContent")
+    if focused and focused[0]["hidden"]:
+        problems.append("running a palette task result must open that task")
+    if "4039" not in title:
+        problems.append(f"the focused task title must name #4039, saw {title!r}")
+    if page.eval_on_selector("#palette", "e => e.classList.contains('show')"):
+        problems.append("the palette must close after running an item")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -279,6 +342,7 @@ def main():
         scope_problems += anchor_and_rows(check)
         scope_problems += trace_and_navigation(browser)
         scope_problems += report_structure(check)
+        scope_problems += navigation_features(browser)
         browser.close()
     server.shutdown()
 
