@@ -253,6 +253,17 @@ def report_structure(page):
         "details.report-trace", "els => els.map(d => !!d.closest('.clamp') || !!d.closest('.reply-body'))")
     if any(nested):
         problems.append("the trace block must sit outside the clamped narrative")
+    links = page.eval_on_selector_all(".md-link", "els => els.map(a => a.getAttribute('href'))")
+    if not any("code.byted.org" in (h or "") for h in links):
+        problems.append(f"a URL and an MR reference must become links, saw {links}")
+    if len(links) < 2:
+        problems.append(f"both the URL and the group/repo!iid reference must link, saw {links}")
+    paths = page.eval_on_selector_all("code.path", "els => els.map(e => e.getAttribute('data-copy-path'))")
+    if "scripts/relay_ops.py" not in paths:
+        problems.append(f"an inline path must be a copyable chip, saw {paths}")
+    diff = page.eval_on_selector_all("figure.code.diff .diff-add, figure.code.diff .diff-del", "els => els.length")
+    if diff < 2:
+        problems.append(f"a diff fence must colour added and removed lines, saw {diff}")
     return problems
 
 

@@ -52,7 +52,11 @@ def build_state():
                     "status": "stopped",
                     "chip": "stopped by operator — partial output",
                     "narrative": ("## Result 39\n\n- checked 42 cases\n- **all passed**\n\n"
+                                  "MR tide/velox!255 and https://code.byted.org/tide/velox/-/pipelines/1; "
+                                  "changed `scripts/relay_ops.py`.\n\n"
                                   "```bash\nmake test\n```\n\n"
+                                  "```diff\n--- a/scripts/relay_ops.py\n+++ b/scripts/relay_ops.py\n"
+                                  "@@ -1,2 +1,2 @@\n-x = 1\n+x = 2\n```\n\n"
                                   "| case | result | notes |\n| --- | --- | --- |\n"
                                   "| mailbox model | pass | 4 seeds |\n"
                                   "| mTLS integration | fail | transport |"),
