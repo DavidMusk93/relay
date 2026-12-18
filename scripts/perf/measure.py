@@ -427,6 +427,38 @@ def live_regressions(browser):
     return problems
 
 
+def send_while_polling(browser):
+    """A slow /api/state poll must not disable the composer: sending is
+    independent of the poll lock."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    import time as _t
+    def slow_state(route):
+        _t.sleep(1.2)
+        route.continue_()
+    page.route("**/api/state", slow_state)
+    posted = []
+    page.on("request", lambda r: posted.append(r.url) if r.method == "POST" and r.url.endswith("/api/messages") else None)
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.evaluate("() => { const el = document.getElementById('c-body'); el.value = ''; el.focus(); }")
+    page.keyboard.type("poll lock test")
+    page.wait_for_timeout(2050)
+    disabled = page.eval_on_selector("#c-send", "e => e.disabled")
+    if disabled:
+        problems.append("the send button must stay enabled while a state poll is in flight")
+    page.eval_on_selector("#c-send", "e => e.click()")
+    page.wait_for_timeout(800)
+    if not posted:
+        problems.append("clicking send during a poll must post the message")
+    left = page.eval_on_selector("#c-body", "e => e.value")
+    if left.strip():
+        problems.append(f"the composer must clear after a successful send, saw {left!r}")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -454,6 +486,7 @@ def main():
         scope_problems += board_view(browser)
         scope_problems += mention_scope(browser)
         scope_problems += live_regressions(browser)
+        scope_problems += send_while_polling(browser)
         browser.close()
     server.shutdown()
 

@@ -297,7 +297,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   function syncInput() {
     bodyEl.style.height = 'auto';
     bodyEl.style.height = Math.min(bodyEl.scrollHeight, 160) + 'px';
-    $('c-send').disabled = !bodyEl.value.trim() || busy || !authenticated;
+    $('c-send').disabled = !bodyEl.value.trim() || !authenticated;
     updateMention();
   }
   bodyEl.addEventListener('input', syncInput);
@@ -375,7 +375,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   }
   async function send() {
     const body = bodyEl.value;
-    if (!body.trim() || busy) return;
+    if (!body.trim()) return;
     if (utf8Bytes(body) > 262144) { $('err').textContent = 'Message exceeds 256 KiB.'; return; }
     let to;
     if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
