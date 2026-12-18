@@ -435,34 +435,70 @@ fn runner_in_path(bin: &str) -> bool {
     false
 }
 
-fn format_turn_reply(name: &str, result: &RunResult) -> String {
-    let trace = result.trace_tail.trim();
-    let with_trace = |head: String| -> String {
-        if trace.is_empty() { head }
-        else { format!("{}\n\n--- execution trace (last lines) ---\n{}", head, trace) }
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One report, structured: the web layer renders fields, it never parses
+/// markers out of a body. `status` and `chip` say why a run ended the way it
+/// did, `narrative` is the agent's own text, `trace` is the tail of its
+/// execution trace and `notes` are the loop's dispatch/limits notes.
+fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
+    let output = result.output.trim();
+    let (status, chip, narrative): (&str, String, String) = if result.cancelled {
+        if output.is_empty() {
+            ("stopped", "stopped by operator".into(), String::new())
+        } else {
+            ("stopped", "stopped by operator — partial output".into(),
+             truncate_reply(output, 12000))
+        }
+    } else if result.timed_out {
+        if !output.is_empty() {
+            ("timeout", "timed out — partial output".into(), truncate_reply(output, 12000))
+        } else if !result.stderr_tail.trim().is_empty() {
+            ("timeout", format!("agent {} timed out; last log: {}", name, result.stderr_tail.trim()), String::new())
+        } else {
+            ("timeout", format!("agent {} timed out before producing output", name), String::new())
+        }
+    } else if !output.is_empty() {
+        ("ok", String::new(), truncate_reply(output, 12000))
+    } else if !result.stderr_tail.trim().is_empty() {
+        ("error", format!("agent {} failed: {}", name, result.stderr_tail.trim()), String::new())
+    } else {
+        ("error", format!("agent {} produced no output", name), String::new())
     };
-    if result.cancelled {
-        let head = if result.output.trim().is_empty() { "(stopped by operator)".to_string() }
-                   else { format!("[stopped by operator — partial output]\n{}", truncate_reply(result.output.trim(), 12000)) };
-        return truncate_reply(&with_trace(head), 16000);
+    let trace: Vec<String> = result.trace_tail.lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.is_empty())
+        .map(|l| if l.chars().count() > 400 { l.chars().take(400).collect::<String>() } else { l.to_string() })
+        .collect();
+    let mut out = String::from("{\"v\":1,\"status\":");
+    out.push_str(&json_string(status));
+    if !chip.is_empty() { out.push_str(",\"chip\":"); out.push_str(&json_string(&chip)); }
+    out.push_str(",\"narrative\":"); out.push_str(&json_string(&narrative));
+    out.push_str(",\"trace\":[");
+    for (i, line) in trace.iter().enumerate() { if i > 0 { out.push(','); } out.push_str(&json_string(line)); }
+    out.push_str("],\"notes\":[");
+    for (i, note) in notes.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&json_string(truncate_reply(note.trim(), 300).as_str()));
     }
-    if !result.output.trim().is_empty() {
-        let body = truncate_reply(result.output.trim(), 12000);
-        if result.timed_out {
-            return truncate_reply(&with_trace(format!("[timed out — partial output]\n{}", body)), 16000);
-        }
-        return body;
-    }
-    if result.timed_out {
-        if !result.stderr_tail.trim().is_empty() {
-            return truncate_reply(&with_trace(format!("(agent {} timed out; last log: {})", name, result.stderr_tail.trim())), 6000);
-        }
-        return truncate_reply(&with_trace(format!("(agent {} timed out before producing output)", name)), 6000);
-    }
-    if !result.stderr_tail.trim().is_empty() {
-        return truncate_reply(&with_trace(format!("(agent {} failed: {})", name, result.stderr_tail.trim())), 6000);
-    }
-    truncate_reply(&with_trace(format!("(agent {} produced no output; succeeded={})", name, result.succeeded)), 6000)
+    out.push_str("]}");
+    out
 }
 
 fn post_progress(c: *mut MbpClient, from: &str, to: &str, body: &str, reply_to: i64) {
@@ -1132,11 +1168,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         }
     }
 
-    let mut reply = format_turn_reply(&cfg.name, &result);
-    if !notes.is_empty() {
-        reply.push_str("\n\n---\n");
-        reply.push_str(&notes.join("\n"));
-    }
+    let reply = report_json(&cfg.name, &result, &notes);
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));
@@ -1452,23 +1484,31 @@ mod tests {
     }
 
     #[test]
-    fn format_turn_reply_surfaces_timeout_and_stderr() {
+    fn report_json_carries_status_narrative_trace_and_notes() {
         let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
             output: output.into(), succeeded: false, timed_out, cancelled: false, spawn_error: None,
             stderr_tail: err.into(), trace_tail: trace.into(),
         };
-        let r_to = base("", true, "", "+1s turn 1 started\n+3s -> bash: ls");
-        let body = format_turn_reply("pi-od", &r_to);
-        assert!(body.contains("timed out"));
-        assert!(body.contains("-> bash: ls"), "timeout reply keeps the execution trace: {}", body);
-        let r_partial = base("half an answer", true, "", "+1s turn 1 started");
-        let body = format_turn_reply("pi-od", &r_partial);
-        assert!(body.contains("partial output") && body.contains("half an answer"));
-        assert!(body.contains("execution trace"));
-        let r_err = base("", false, "auth failed", "");
-        assert!(format_turn_reply("pi-od", &r_err).contains("auth failed"));
-        let r_ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false, spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
-        assert_eq!(format_turn_reply("pi-od", &r_ok), "done");
+        let timed = report_json("pi-od", &base("", true, "", "+1s turn 1 started\n+3s -> bash: ls"), &[]);
+        assert!(timed.contains("\"status\":\"timeout\""), "{}", timed);
+        assert!(timed.contains("\"chip\":\"agent pi-od timed out before producing output\""), "{}", timed);
+        assert!(timed.contains("\"+3s -> bash: ls\""), "timeout keeps the trace: {}", timed);
+        let partial = report_json("pi-od", &base("half an answer", true, "", "+1s turn 1 started"), &[]);
+        assert!(partial.contains("\"chip\":\"timed out — partial output\""), "{}", partial);
+        assert!(partial.contains("half an answer"), "{}", partial);
+        let err = report_json("pi-od", &base("", false, "auth failed", ""), &[]);
+        assert!(err.contains("\"status\":\"error\"") && err.contains("auth failed"), "{}", err);
+        let ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false,
+                             spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
+        let mut notes = vec!["dispatched @velox (depth 1, message #7)".to_string()];
+        let body = report_json("pi-od", &ok, &notes);
+        assert!(body.contains("\"status\":\"ok\""), "{}", body);
+        assert!(body.contains("\"narrative\":\"done\""), "{}", body);
+        assert!(!body.contains("\"chip\""), "an ok run needs no chip: {}", body);
+        assert!(body.contains("dispatched @velox"), "{}", body);
+        notes.clear();
+        let stopped = report_json("pi-od", &RunResult { cancelled: true, ..base("", false, "", "") }, &notes);
+        assert!(stopped.contains("\"status\":\"stopped\"") && stopped.contains("stopped by operator"), "{}", stopped);
     }
 
     #[test]

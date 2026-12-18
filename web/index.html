@@ -917,58 +917,61 @@
     });
     return html;
   }
-  const isTimeout = b => /^\[timed out|timed out before|timed out;/.test(String(b || '').trim());
+  const isTimeout = b => { const r = parseReport(b); return !!r && r.status === 'timeout'; };
 
-  /* A report body is three things glued together by the loop: an optional
-   * status line ("[stopped by operator — partial output]", "(agent … timed
-   * out)"), the narrative, an execution-trace appendix, and dispatch notes. */
-  function reportParts(raw) {
-    let s = String(raw ?? '');
-    const out = { status: '', body: '', trace: '', notes: '' };
-    const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*\n/);
-    const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
-    if (bracketed) { out.status = bracketed[1]; s = s.slice(bracketed[0].length); }
-    else if (parens) { out.status = parens[1]; s = s.slice(parens[0].length); }
-    // Notes are appended after the trace appendix, so peel them off first.
-    const notesMark = '\n\n---\n';
-    const ni = s.lastIndexOf(notesMark);
-    if (ni >= 0) { out.notes = s.slice(ni + notesMark.length).trim(); s = s.slice(0, ni); }
-    const traceMark = '\n\n--- execution trace (last lines) ---\n';
-    const ti = s.indexOf(traceMark);
-    if (ti >= 0) { out.trace = s.slice(ti + traceMark.length).trim(); s = s.slice(0, ti); }
-    out.body = s.trim();
-    return out;
+  /* A report is a structured message: {"v":1,"status","chip","narrative","trace":[],"notes":[]}.
+   * The web layer renders fields; it never parses markers out of a body. A plain
+   * text report (written before the structured protocol) renders as markdown. */
+  function parseReport(raw) {
+    const s = String(raw ?? '').trim();
+    if (!s.startsWith('{')) return null;
+    try {
+      const v = JSON.parse(s);
+      if (v && typeof v === 'object' && typeof v.narrative === 'string') return v;
+    } catch (e) {}
+    return null;
   }
-  /* The trace appendix is the same typed event stream the recorder renders,
-   * collapsed by default. Its open state is per message. */
-  function traceDetailsHtml(trace, id) {
-    const events = parseEvents(trace.split('\n'));
+  function reportChip(text) {
+    return text ? `<div class="report-status">${esc(text)}</div>` : '';
+  }
+  function reportNotes(notes) {
+    const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
+    if (!lines.length) return '';
+    return `<div class="report-notes">${fmtBody(lines.map(n => '- ' + n).join('\n'))}</div>`;
+  }
+  function reportTrace(trace, id) {
+    const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
+    const events = parseEvents(lines);
+    if (!events.length) return '';
     const open = reportTraceOpen.has(Number(id));
     return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
       `<summary>execution trace · ${events.length} ${events.length === 1 ? 'event' : 'events'}</summary>` +
       `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
   }
   function fmtReport(raw, id) {
-    const p = reportParts(raw);
-    let html = '';
-    if (p.status) html += `<div class="report-status">${esc(p.status)}</div>`;
-    if (p.body) html += `<div class="report-narrative">${fmtBody(p.body)}</div>`;
-    if (p.trace) html += traceDetailsHtml(p.trace, id);
-    if (p.notes) html += `<div class="report-notes">${fmtBody(p.notes)}</div>`;
+    const r = parseReport(raw);
+    if (!r) return fmtBody(String(raw ?? ''));
+    let html = reportChip(r.chip);
+    if (r.narrative) html += `<div class="report-narrative">${fmtBody(r.narrative)}</div>`;
+    html += reportTrace(r.trace, id);
+    html += reportNotes(r.notes);
     return html;
   }
-  /* A reply: narrative is what the "Full report" clamp applies to, so the
+  /* A reply: the "Full report" clamp applies to the narrative only, so the
    * trace summary and the notes stay reachable without unclamping. */
   function replyHtml(c) {
     const raw = String(c.body ?? '');
     if (c.kind !== 'report') return `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
-    const p = reportParts(raw);
-    const longC = raw.length > 3600;
-    let html = '';
-    if (p.status) html += `<div class="report-status">${esc(p.status)}</div>`;
-    if (p.body) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(p.body)}</div>`;
-    if (p.trace) html += traceDetailsHtml(p.trace, c.id);
-    if (p.notes) html += `<div class="report-notes">${fmtBody(p.notes)}</div>`;
+    const r = parseReport(raw);
+    if (!r) {
+      const longPlain = raw.length > 3600;
+      return `<div class="reply-body ${longPlain ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+    }
+    const longC = String(r.narrative || '').length > 3600;
+    let html = reportChip(r.chip);
+    if (r.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(r.narrative)}</div>`;
+    html += reportTrace(r.trace, c.id);
+    html += reportNotes(r.notes);
     return html;
   }
   const oneLine = (v, max) => {
@@ -1490,8 +1493,10 @@
     const trace = tr ? tr.lines.slice(-15).join('\n') : '';
     const parts = [`[rerun of #${rootId}]`, '', 'Original task:', clip(root.body, 4000)];
     if (last) {
-      const stopped = /stopped by operator/.test(last.body);
-      parts.push('', `Previous attempt (#${last.id}${stopped ? ', stopped by operator' : ''}):`, clip(last.body, 2500));
+      const rep = parseReport(last.body);
+      const stopped = !!rep && rep.status === 'stopped';
+      const prev = rep ? (rep.narrative || rep.chip || '') : String(last.body || '');
+      parts.push('', `Previous attempt (#${last.id}${stopped ? ', stopped by operator' : ''}):`, clip(prev, 2500));
     }
     if (trace) parts.push('', 'Last execution trace:', '```', clip(trace, 1800), '```');
     parts.push('', 'Continue from the evidence above: do not repeat work that already succeeded.');
@@ -1887,7 +1892,8 @@
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
         const bad = c.kind === 'report' && isTimeout(c.body);
-        const longC = String(c.body || '').length > 3600;
+        const repC = c.kind === 'report' ? parseReport(c.body) : null;
+        const longC = String(repC ? (repC.narrative || '') : (c.body || '')).length > 3600;
         return `<div class="reply">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>

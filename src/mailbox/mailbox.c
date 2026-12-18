@@ -589,8 +589,12 @@ static void sb_message(sb *b, const message_t *msg);
 #define STATE_BODY_PREVIEW 4096u
 static void sb_message_preview(sb *b, const message_t *msg) {
     size_t full = strlen(msg->body);
-    if (full <= STATE_BODY_PREVIEW) { sb_message(b, msg); return; }
-    size_t cut = STATE_BODY_PREVIEW;
+    /* A task prompt can be huge and only needs a preview in the feed; a report
+     * is a structured document the feed renders whole (bounded by the loop), so
+     * a bigger preview keeps it parseable. */
+    size_t limit = !strcmp(msg->kind, "report") ? 32768u : STATE_BODY_PREVIEW;
+    if (full <= limit) { sb_message(b, msg); return; }
+    size_t cut = limit;
     while (cut > 0 && ((unsigned char)msg->body[cut] & 0xC0) == 0x80) cut--;
     sb_printf(b, "{\"id\":%lld,\"from\":", msg->id);
     sb_json_str(b, msg->from, strlen(msg->from));

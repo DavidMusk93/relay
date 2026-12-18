@@ -44,18 +44,25 @@ def build_state():
                              "ts": now - 3_500_000 + t * 1000, "reply_to": tid, "body": trace(tid, "bash make test")})
             body = (f"## Result {t}\n\n- checked {t + 3} cases\n- **all passed**\n\n```bash\nmake test\n```")
             if t == 39:
-                # A truncated report carries a status line, the narrative and the
-                # execution-trace appendix the loop appends.
-                body = ("[stopped by operator — partial output]\n" + body
-                        + "\n\n| case | result | notes |\n| --- | --- | --- |\n"
-                        + "| mailbox model | pass | 4 seeds |\n| mTLS integration | fail | transport |\n"
-                        + "\n\n--- execution trace (last lines) ---\n"
-                        + "\n".join(["+120s -> bash · make test",
-                                      "+121s <- bash ok 1.2s · 64/64 seeds passed",
-                                      "+122s | seed 64 ok",
-                                      "+123s -> edit · web/index.html",
-                                      "+124s <- edit ok · 2 files changed"])
-                        + "\n\n---\ndispatched @pi-go (depth 1, message #9001)")
+                # A structured report: the loop writes fields, the feed renders
+                # them. Status chip, markdown narrative (with a table), typed
+                # trace, dispatch notes.
+                body = json.dumps({
+                    "v": 1,
+                    "status": "stopped",
+                    "chip": "stopped by operator — partial output",
+                    "narrative": ("## Result 39\n\n- checked 42 cases\n- **all passed**\n\n"
+                                  "```bash\nmake test\n```\n\n"
+                                  "| case | result | notes |\n| --- | --- | --- |\n"
+                                  "| mailbox model | pass | 4 seeds |\n"
+                                  "| mTLS integration | fail | transport |"),
+                    "trace": ["+120s -> bash · make test",
+                              "+121s <- bash ok 1.2s · 64/64 seeds passed",
+                              "+122s | seed 64 ok",
+                              "+123s -> edit · web/index.html",
+                              "+124s <- edit ok · 2 files changed"],
+                    "notes": ["dispatched @pi-go (depth 1, message #9001)"],
+                })
             messages.append({"id": 5000 + t * 3 + 1, "from": agent, "to": ["#chatroom"], "kind": "report",
                              "ts": now - 3_400_000 + t * 1000, "reply_to": tid, "body": body})
     root = 5000_000
