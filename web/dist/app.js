@@ -22,10 +22,13 @@ function reportNotes(notes) {
         return '';
     return `<div class="report-notes">${fmtBody(lines.map(n => '- ' + n).join('\n'))}</div>`;
 }
+function hasExecutionTrace(events) {
+    return Array.isArray(events) && events.some(e => e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out' || e.kind === 'warn');
+}
 function reportTrace(trace, id) {
     const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
     const events = parseEvents(lines);
-    if (!events.length)
+    if (!hasExecutionTrace(events))
         return '';
     const open = reportTraceOpen.has(Number(id));
     return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
@@ -939,6 +942,21 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '')
     const base = phaseOf(status);
     const phase = !live && base === 'working' ? 'done' : (base === 'working' && lastTool ? lastTool.name : base);
     const stamps = events.filter(e => e.t !== null).map(e => '+' + e.t + 's');
+    // Live runs with no trace events yet stay a compact 1-line status bar
+    // instead of an empty dark recorder box.
+    if (live && !events.length) {
+        return `<section class="run live compact" data-run="${esc(key)}">
+        <header class="run-head">
+          <span class="tick"></span>
+          <span class="agent">${esc(agent)}</span>
+          <span class="phase">${esc(phase)}</span>
+          <button type="button" class="run-open" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
+          <div class="spacer"></div>
+          <span class="chips">${secs ? `<span class="chip">${secs}s</span>` : ''}</span>
+          <button type="button" class="run-stop stop-btn" data-stop-id="${esc(stopId || String(key).split(':')[0])}" title="Interrupt this runner">Stop</button>
+        </header>
+      </section>`;
+    }
     return `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
       <header class="run-head">
         <span class="tick"></span>
@@ -1190,7 +1208,12 @@ function renderTimeline(force) {
             const runId = pm && pm.reply_to ? pm.reply_to : pm && pm.id;
             return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key), runId);
         }).join('');
-        const finished = [...new Map(th.replies.filter((x) => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length).map((x) => [x.from, x])).values()];
+        const finished = [...new Map(th.replies.filter((x) => {
+                if (x.kind !== 'report')
+                    return false;
+                const tr = traces.get(r.id + ':' + x.from);
+                return tr && tr.lines.length && hasExecutionTrace(parseEvents(tr.lines));
+            }).map((x) => [x.from, x])).values()];
         const doneRuns = finished.map(x => {
             const key = r.id + ':' + x.from;
             const tr = traces.get(key);
@@ -1345,9 +1368,34 @@ function bindTimeline() {
     tl.querySelectorAll('.copy-code').forEach(b => b.onclick = async () => {
         try {
             await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || '');
+            const prev = b.textContent;
+            b.textContent = 'Copied ✓';
+            setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
             toast('Code copied');
         }
         catch (e) { }
+    });
+    tl.querySelectorAll('[data-code-expand]').forEach(b => b.onclick = () => {
+        const fig = b.closest('figure.code');
+        if (!fig)
+            return;
+        const total = b.getAttribute('data-code-expand') || '';
+        withAnchor(() => {
+            const folded = fig.classList.toggle('code-fold');
+            b.textContent = folded ? `Expand ${total} lines` : 'Collapse';
+        });
+    });
+    tl.querySelectorAll('[data-jump-sec]').forEach(b => b.onclick = () => {
+        const id = b.getAttribute('data-jump-sec');
+        const target = id ? document.getElementById(id) : null;
+        if (!target)
+            return;
+        const clamped = target.closest('.body.clamp, .reply-body.clamp');
+        if (clamped)
+            clamped.classList.remove('clamp');
+        target.scrollIntoView({ block: 'start' });
+        target.classList.add('sec-flash');
+        setTimeout(() => target.classList.remove('sec-flash'), 900);
     });
     tl.querySelectorAll('[data-run]').forEach(sec => {
         const key = sec.getAttribute('data-run');

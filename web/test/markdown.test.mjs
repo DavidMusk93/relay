@@ -16,11 +16,11 @@ test('a bold-only line is a heading', () => {
   assert.match(mdBlock('**Findings**\n\n- x'), /<h4>Findings<\/h4>/);
 });
 
-test('pipe tables render as tables with inline markdown in cells', () => {
+test('pipe tables render as tables with inline markdown and alignment in cells', () => {
   const html = mdBlock('| case | result |\n| --- | :---: |\n| **model** | `pass` |\n| mTLS | fail |');
-  assert.match(html, /<div class="md-table"><table><thead><tr><th>case<\/th><th>result<\/th><\/tr><\/thead>/);
-  assert.match(html, /<td><strong>model<\/strong><\/td><td><code>pass<\/code><\/td>/);
-  assert.match(html, /<td>mTLS<\/td><td>fail<\/td>/);
+  assert.match(html, /<div class="md-table"><table><thead><tr><th>case<\/th><th style="text-align:center">result<\/th><\/tr><\/thead>/);
+  assert.match(html, /<td><strong>model<\/strong><\/td><td style="text-align:center"><code>pass<\/code><\/td>/);
+  assert.match(html, /<td>mTLS<\/td><td style="text-align:center">fail<\/td>/);
 });
 
 test('fenced code keeps the text and is copyable through codeStore', () => {
@@ -65,4 +65,34 @@ test('mentions and channels become mention spans, hostile html is escaped', () =
   assert.match(html, /<span class="mention" data-m="#byte-devops">#byte-devops<\/span>/);
   assert.doesNotMatch(html, /<script>/);
   assert.match(html, /&lt;script&gt;/);
+});
+
+test('markdown links, italic, strikethrough, checklists, callouts, and multi-line quotes', () => {
+  const html = mdBlock(
+    'See [Relay docs](https://example.com/docs) with *italic* and ~~old~~.\n\n' +
+    '- [x] done item\n- [ ] pending item\n\n' +
+    '> [!WARNING]\n> Watch out for drift\n\n' +
+    '> line one\n> line two'
+  );
+  assert.match(html, /<a class="md-link" href="https:\/\/example\.com\/docs"[^>]*>Relay docs<\/a>/);
+  assert.match(html, /<em>italic<\/em>/);
+  assert.match(html, /<del>old<\/del>/);
+  assert.match(html, /<li class="task-item done">.*done item<\/span><\/li>/);
+  assert.match(html, /<li class="task-item todo">.*pending item<\/span><\/li>/);
+  assert.match(html, /class="md-callout callout-warning"/);
+  assert.match(html, /<blockquote>line one<br>line two<\/blockquote>/);
+});
+
+test('structured report generates TOC for >=3 headings, diagram badge, and dispatch card', () => {
+  const md = [
+    '## Summary', 'ok',
+    '## Architecture', '```text\n+---+\n| A |\n+---+\n```',
+    '## Next', '```relay-dispatch\nto: @velox\nkind: task\nbody: run bench\n```'
+  ].join('\n\n');
+  const html = fmtBody(md);
+  assert.match(html, /<nav class="md-toc"/);
+  assert.match(html, /data-jump-sec="sec-/);
+  assert.match(html, /class="code diagram"/);
+  assert.match(html, /class="dispatch-card"/);
+  assert.match(html, /data-m="@velox"/);
 });
