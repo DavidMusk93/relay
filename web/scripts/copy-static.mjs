@@ -1,12 +1,21 @@
 // Build step: tsc emits the modules; the page shell and its stylesheet are
-// copied next to them so `dist/` is the whole web root.
-import { copyFileSync, mkdirSync } from 'node:fs';
+// copied next to them so `dist/` is the whole web root, with deterministic
+// content-hash query strings so browsers never serve stale CSS/JS after deploy.
+import { createHash } from 'node:crypto';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-mkdirSync(join(root, 'dist'), { recursive: true });
-for (const file of ['index.html', 'style.css']) {
-  copyFileSync(join(root, file), join(root, 'dist', file));
-}
-console.log('web: copied index.html and style.css into dist/');
+const dist = join(root, 'dist');
+mkdirSync(dist, { recursive: true });
+copyFileSync(join(root, 'style.css'), join(dist, 'style.css'));
+
+const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8);
+const cssV = hashOf(join(dist, 'style.css'));
+const appV = hashOf(join(dist, 'app.js'));
+const html = readFileSync(join(root, 'index.html'), 'utf8')
+  .replace('href="style.css"', `href="style.css?v=${cssV}"`)
+  .replace('src="app.js"', `src="app.js?v=${appV}"`);
+writeFileSync(join(dist, 'index.html'), html);
+console.log(`web: built dist/ (style.css?v=${cssV}, app.js?v=${appV})`);

@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore } from './lib/markdown.js';
-import { parseReport, isTimeout } from './lib/report.js';
+import { parseReport, reportParts, isTimeout } from './lib/report.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -41,9 +41,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
       `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
   }
   function reportFields(raw) {
-    const r = parseReport(raw);
-    if (r) return { chip: r.chip || '', narrative: r.narrative || '', trace: Array.isArray(r.trace) ? r.trace : [], notes: Array.isArray(r.notes) ? r.notes : [] };
-    return { chip: '', narrative: String(raw ?? '').trim(), trace: [], notes: [] };
+    return reportParts(raw);
   }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
@@ -427,7 +425,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
       else if (m.kind === 'status') { th.status = m.body.trim(); }
       else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
     });
-    return [...threads.values()].filter(th => th.root.kind !== 'progress')
+    return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
       .sort((a, b) => a.root.id - b.root.id).slice(-300);
   }
   function buildThreads() {

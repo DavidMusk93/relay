@@ -10,7 +10,40 @@ export function parseReport(raw) {
     catch (e) { }
     return null;
 }
+export function reportParts(raw) {
+    const r = parseReport(raw);
+    if (r) {
+        return {
+            chip: r.chip || '',
+            narrative: r.narrative || '',
+            trace: Array.isArray(r.trace) ? r.trace : [],
+            notes: Array.isArray(r.notes) ? r.notes : [],
+        };
+    }
+    let s = String(raw ?? '');
+    const out = { chip: '', narrative: '', trace: [], notes: [] };
+    const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
+    const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
+    if (bracketed) {
+        out.chip = bracketed[1];
+        s = s.slice(bracketed[0].length);
+    }
+    else if (parens) {
+        out.chip = parens[1];
+        s = s.slice(parens[0].length);
+    }
+    const traceMark = '\n\n--- execution trace (last lines) ---\n';
+    const ti = s.indexOf(traceMark);
+    if (ti >= 0) {
+        out.trace = s.slice(ti + traceMark.length).trim().split('\n').map(l => l.trimEnd()).filter(l => l.trim());
+        s = s.slice(0, ti);
+    }
+    out.narrative = s.trim();
+    return out;
+}
 export const isTimeout = (b) => {
     const r = parseReport(b);
-    return r ? r.status === 'timeout' : false;
+    if (r)
+        return r.status === 'timeout';
+    return /^timed out/.test(reportParts(b).chip);
 };
