@@ -949,7 +949,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     // events or text is never killed for being long. `turn_cap` is the hard
     // wall-clock ceiling that bounds a genuinely stuck runner.
     let silence_limit = Duration::from_secs(cfg.turn_timeout_secs.max(30));
-    let hard_cap = Duration::from_secs(cfg.turn_cap_secs.max(cfg.turn_timeout_secs + 60));
+    let hard_cap = Duration::from_secs(cfg.turn_cap_secs.max(1));
     if let Ok(mut st) = state.lock() {
         runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s · cap {}s",
             cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
@@ -1374,8 +1374,9 @@ fn main() {
         log.log(&format!("preflight failed: runner '{}' not found in PATH; refusing to register", bin));
         std::process::exit(1);
     }
-    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={}",
-                     cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency));
+    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={} turn_timeout={}s turn_cap={}s",
+                     cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency,
+                     cfg.turn_timeout_secs, cfg.turn_cap_secs));
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let c = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if c.is_null() { eprintln!("mbp_new failed"); std::process::exit(1); }

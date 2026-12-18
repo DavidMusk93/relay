@@ -18,9 +18,9 @@ AGENTS="${AGENTS:?set AGENTS to a space separated list, e.g. 'agy-dev pi-go pi-o
 LOOP_BIN="${LOOP_BIN:-$WORKDIR/rs/relay-loop/target/release/relay-loop}"
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
 UNIT_NAME="${UNIT_NAME:-relay-loop@.service}"
-TURN_TIMEOUT="${TURN_TIMEOUT:-600}"
-TURN_CAP="${TURN_CAP:-3600}"
-PROGRESS_SECS="${PROGRESS_SECS:-10}"
+TURN_TIMEOUT="${TURN_TIMEOUT:-}"
+TURN_CAP="${TURN_CAP:-}"
+PROGRESS_SECS="${PROGRESS_SECS:-}"
 
 [ -x "$LOOP_BIN" ] || { echo "loop binary not executable: $LOOP_BIN" >&2; exit 1; }
 [ -d "$WORKDIR/examples/harness" ] || { echo "no harness dir under $WORKDIR" >&2; exit 1; }
@@ -37,6 +37,10 @@ mkdir -p "$UNIT_DIR"
 if [ -f "$unit" ]; then cp -p "$unit" "$unit.bak.$(date +%Y%m%d-%H%M%S)"; fi
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
+EXTRA_BUDGET_FLAGS=""
+[ -n "$TURN_TIMEOUT" ] && EXTRA_BUDGET_FLAGS="$EXTRA_BUDGET_FLAGS --turn-timeout $TURN_TIMEOUT"
+[ -n "$TURN_CAP" ] && EXTRA_BUDGET_FLAGS="$EXTRA_BUDGET_FLAGS --turn-cap $TURN_CAP"
+[ -n "$PROGRESS_SECS" ] && EXTRA_BUDGET_FLAGS="$EXTRA_BUDGET_FLAGS --progress-secs $PROGRESS_SECS"
 cat > "$tmp" <<UNIT
 [Unit]
 Description=Relay agent loop %i
@@ -49,8 +53,7 @@ WorkingDirectory=$WORKDIR
 Environment=PATH=$RUNNER_PATH
 ExecStart=$LOOP_BIN --harness $WORKDIR/examples/harness/%i.harness \\
   --server $SERVER --ca $PKIDIR/ca.crt --cert $PKIDIR/%i.crt --key $PKIDIR/%i.key \\
-  --max-turns 0 --idle-exit 0 --wait-kickoff 0 \\
-  --turn-timeout $TURN_TIMEOUT --turn-cap $TURN_CAP --progress-secs $PROGRESS_SECS \\
+  --max-turns 0 --idle-exit 0 --wait-kickoff 0$EXTRA_BUDGET_FLAGS \\
   --log-file $WORKDIR/.tmp/logs/%i.log
 Restart=always
 RestartSec=3

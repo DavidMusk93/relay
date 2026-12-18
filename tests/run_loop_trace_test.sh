@@ -393,12 +393,44 @@ wait "$STOP_PID" 2>/dev/null || true
 STOP_MS=$(( $(python3 -c "import time; print(int(time.time()*1000))") - STOP_T0 ))
 echo "stop latency: ${STOP_MS}ms"
 
+echo "== turn_cap: hard cap stops a long runner and leaves a trace"
+cat > "$T/capped.harness" <<EOF
+name = probe
+harness = fake capped
+runner = pi
+runner_format = pi-json
+groups = team
+topics = team
+reply_to = #team
+workdir = $T/wd
+session_dir = $T/sess
+max_turns = 1
+idle_exit = 30
+wait_kickoff = 40
+wait_ms = 500
+turn_timeout = 30
+turn_cap = 3
+progress_secs = 2
+EOF
+CAP_T0=$(python3 -c "import time; print(int(time.time()*1000))")
+env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/capped.harness" \
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
+  --name probe --log-file "$T/cap.log" >"$T/cap.out" 2>&1 &
+CAP_PID=$!
+PIDS+=($CAP_PID)
+sleep 1.0
+api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"task that exceeds turn_cap"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+wait "$CAP_PID" 2>/dev/null || true
+CAP_MS=$(( $(python3 -c "import time; print(int(time.time()*1000))") - CAP_T0 ))
+echo "turn_cap wall clock: ${CAP_MS}ms (cap=3000ms, sleep=30000ms)"
+
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
-python3 - "$T" "$PAR_SECS" "$STOP_MS" <<'PY'
+python3 - "$T" "$PAR_SECS" "$STOP_MS" "$CAP_MS" <<'PY'
 import json, sys, pathlib
 T = pathlib.Path(sys.argv[1])
 PAR_SECS = int(sys.argv[2])
 STOP_MS = int(sys.argv[3])
+CAP_MS = int(sys.argv[4])
 msgs = json.load(open(T / "log.json"))["messages"]
 prog = [m["body"] for m in msgs if m["kind"] == "progress"]
 reps = [m["body"] for m in msgs if m["kind"] == "report"]
@@ -458,6 +490,10 @@ checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in r
 dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]
 checks["dispatch carries depth+chain"] = bool(dispatched) and dispatched[-1].get("depth", 0) == 1 and "probe" in (dispatched[-1].get("chain") or [])
 checks["operator stop"] = any("stopped by operator" in r for r in reps) and STOP_MS < 2000
+checks["turn_cap stops runner with trace"] = (
+    CAP_MS < 10000
+    and any('"status":"timeout"' in r and "hard cap 3s reached" in r for r in reps)
+)
 
 for k, v in checks.items():
     print(("PASS " if v else "FAIL ") + k)
