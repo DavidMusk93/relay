@@ -1214,9 +1214,17 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
             w.path, w.repo, &w.base_oid[..w.base_oid.len().min(12)]),
         None => format!("Shared workdir: {}", cfg.workdir),
     };
+    let orchestrate = if cfg.allow_dispatch && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
+        format!(
+            "\nSelf-orchestration: you may delegate up to {} parallel sub-task(s) (depth {}/{}) to teammates by emitting fenced ```relay-dispatch blocks with `to: @agent`, `kind: task`, and `body: ...`.",
+            cfg.max_dispatch_per_turn, t.depth, cfg.max_dispatch_depth
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, orchestrate
     )
 }
 
@@ -1796,6 +1804,10 @@ mod tests {
         let p = prompt_for(&cfg, &t, Some(&wt));
         assert!(p.contains("Task worktree: /tmp/tasks/task-99"), "{}", p);
         assert!(p.contains("0123456789ab"), "{}", p);
+        assert!(p.contains("```relay-dispatch"), "allow_dispatch prompt should include self-orchestration hint: {}", p);
+        cfg.allow_dispatch = false;
+        let p_no = prompt_for(&cfg, &t, None);
+        assert!(!p_no.contains("```relay-dispatch"), "disabled dispatch must omit hint: {}", p_no);
     }
 
     #[test]

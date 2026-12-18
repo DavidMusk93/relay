@@ -358,6 +358,8 @@ def board_view(browser):
         problems.append("clicking a board card must focus that task")
     if page.eval_on_selector("#focusTitle", "e => e.textContent").strip() == "Task #0":
         problems.append("the focused task must be named")
+    if not page.eval_on_selector("#replyBar", "e => e.classList.contains('show')"):
+        problems.append("focusing a task must bind the composer reply target to that thread")
     context.close()
     return problems
 
@@ -385,6 +387,14 @@ def mention_scope(browser):
         page.eval_on_selector("#c-body", "el => { el.value = ''; el.blur(); }")
         page.eval_on_selector("#c-body", "el => el.dispatchEvent(new Event('input'))")
         page.wait_for_timeout(100)
+    page.eval_on_selector('button[data-room="#byte-devops"]', "el => el.click()")
+    page.wait_for_timeout(150)
+    page.eval_on_selector("#c-body", "el => { el.value = ''; el.focus(); }")
+    page.keyboard.type("@vel")
+    page.wait_for_timeout(150)
+    filtered = [n.lstrip("@") for n in page.eval_on_selector_all(".m-opt .nm", "els => els.map(e => e.textContent.trim())")]
+    if filtered != ["velox"]:
+        problems.append(f"typing @vel must filter @ picker to ['velox'], saw {filtered}")
     context.close()
     return problems
 

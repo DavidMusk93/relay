@@ -65,7 +65,7 @@ function replyHtml(c) {
 /* ---------- state ---------- */
 let authenticated = false, timer = null, busy = false, firstLoad = true;
 let state = { cluster: {}, agents: [], groups: [], messages: [] };
-let activeRoom = '#chatroom';
+let activeRoom = '';
 let replyTo = null;
 let kind = 'task';
 let collapsed = new Set();
@@ -142,6 +142,7 @@ const store = {
 readMark = store.get('read', null);
 alertsOn = store.get('alerts', false);
 view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
+activeRoom = store.get('room', '') || '';
 async function api(path, opts = {}) {
     const t0 = performance.now();
     const r = await fetch(base + '/api' + path, {
@@ -427,7 +428,8 @@ let mentionIdx = 0, mentionQuery = null;
 const candidates = () => {
     const scope = channelScope();
     const pool = scope.group ? scope.members : (state.agents || []);
-    return pool.filter((a) => !a.closed && a.name);
+    const q = (mentionQuery || '').toLowerCase();
+    return pool.filter((a) => !a.closed && a.name && (!q || a.name.toLowerCase().includes(q)));
 };
 const menuOpen = () => $('mentionMenu').classList.contains('show');
 function showMention() {
@@ -437,12 +439,17 @@ function showMention() {
         return;
     }
     mentionIdx = Math.min(mentionIdx, items.length - 1);
-    $('mentionMenu').innerHTML = items.map((a, i) => `
+    $('mentionMenu').innerHTML = items.map((a, i) => {
+        const busy = (runningByAgent.get(a.name) || []).length;
+        const slots = a.slots || 1;
+        const slotInfo = slots > 1 ? ` · ${busy}/${slots} slots` : (busy ? ' · busy' : '');
+        return `
       <button type="button" class="m-opt ${i === mentionIdx ? 'sel' : ''}" data-idx="${i}">
         <span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>
-        <span class="meta"><span class="nm">@${esc(a.name)}</span><span class="sub">${esc(a.harness || 'agent')}</span></span>
-        <span class="dot ${a.pending ? 'busy' : (a.online ? 'on' : '')}"></span>
-      </button>`).join('');
+        <span class="meta"><span class="nm">@${esc(a.name)}</span><span class="sub">${esc((a.harness || 'agent') + slotInfo)}</span></span>
+        <span class="dot ${busy || a.pending ? 'busy' : (a.online ? 'on' : '')}"></span>
+      </button>`;
+    }).join('');
     $('mentionMenu').querySelectorAll('[data-idx]').forEach(b => {
         b.onmousedown = e => { e.preventDefault(); pickMention(Number(b.getAttribute('data-idx'))); };
     });
@@ -481,14 +488,14 @@ function updateMention() {
     }
     showMention();
 }
-function setReply(m) {
+function setReply(m, autoMention = true) {
     replyTo = m || null;
     if (m) {
         $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
         $('replyBar').classList.add('show');
-        if (m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from))
+        if (autoMention && m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from))
             insertMention(m.from);
-        else
+        else if (autoMention)
             bodyEl.focus();
     }
     else
@@ -520,9 +527,16 @@ async function send() {
     $('c-send').disabled = true;
     $('err').textContent = '';
     try {
-        await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : 0 }) });
+        await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : (focusRoot || 0) }) });
         bodyEl.value = '';
-        setReply(null);
+        if (focusRoot) {
+            const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
+            if (rootMsg)
+                setReply(rootMsg, false);
+        }
+        else {
+            setReply(null);
+        }
         hideMention();
         syncInput();
         follow = true;
@@ -755,6 +769,9 @@ function focusTask(id) {
         location.hash = `task-${focusRoot}`;
         $('focusTitle').textContent = `Task #${focusRoot}`;
         markTaskRead(focusRoot);
+        const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
+        if (rootMsg)
+            setReply(rootMsg, false);
         lastStructKey = '';
         renderTimeline(false);
     }
@@ -806,8 +823,11 @@ function updateFocusBar() {
 function closeFocus() {
     if (!focusRoot)
         return;
+    const prev = focusRoot;
     focusRoot = 0;
     focusId = 0;
+    if (replyTo && replyTo.id === prev)
+        setReply(null);
     document.body.classList.remove('focused');
     $('focusBar').hidden = true;
     $('focusActions').innerHTML = '';
@@ -822,14 +842,24 @@ function computeRunning(list) {
     list.forEach(th => th.progress.forEach((pm, agent) => {
         const tr = traces.get(th.root.id + ':' + agent);
         const arr = map.get(agent) || [];
-        arr.push({ taskId: th.root.id, status: tr ? tr.status : '' });
+        const stopId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
+        arr.push({ taskId: th.root.id, stopId, status: tr ? tr.status : '' });
         map.set(agent, arr);
     }));
     runningByAgent = map;
     const total = [...map.values()].reduce((n, a) => n + a.length, 0);
+    const scope = channelScope();
+    const totalSlots = scope.members.filter((a) => a.online && !a.closed).reduce((n, a) => n + (a.slots || 1), 0);
     $('runPill').style.display = total ? '' : 'none';
-    $('runPillTxt').textContent = `${total} running`;
+    $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
     renderLiveBand();
+}
+function chainBadge(m) {
+    if (!m || !m.depth)
+        return '';
+    const ch = Array.isArray(m.chain) ? m.chain.filter(Boolean) : [];
+    const label = ch.length ? `${ch.join(' → ')} → ${m.from || '?'}` : `handoff d${m.depth}`;
+    return `<span class="kind chain" title="Self-orchestration handoff depth ${esc(m.depth)}">${esc(label)}</span>`;
 }
 function renderLiveBand() {
     const band = $('liveBand');
@@ -1079,7 +1109,7 @@ function renderBoard(unreadNow, force) {
         return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
         <div class="bc-top"><span class="id">#${esc(r.id)}</span>${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
         <div class="bc-title">${esc(plainTitle(r.body, 130))}</div>
-        <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${statusChip(status)}</div>
+        <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${statusChip(status)}</div>
       </button>`;
     };
     $('timeline').innerHTML = `<div class="board">${BOARD_COLUMNS.map(([k, label]) => `
@@ -1196,7 +1226,7 @@ function renderTimeline(force) {
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
-            ${c.depth ? `<span class="kind">handoff d${esc(c.depth)}</span>` : ''}
+            ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
             <div class="spacer"></div>
             ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}">Full report</button>` : ''}
@@ -1233,7 +1263,7 @@ function renderTimeline(force) {
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
             ${statusChip(status)}
             ${isUnread ? `<span class="kind new">new</span>` : ''}
-            ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
+            ${chainBadge(r)}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
             <div class="spacer"></div>
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Expand</button>` : ''}
@@ -1509,24 +1539,27 @@ $('jumpBtn').onclick = () => {
 };
 /* ---------- agents / feedback / metrics ---------- */
 function agentCard(a) {
+    const jobs = runningByAgent.get(a.name) || [];
+    const slots = Math.max(1, a.slots || 1);
+    const busy = Math.min(jobs.length, slots);
+    const pips = Array.from({ length: slots }, (_, i) => `<span class="slot-pip ${i < busy ? 'on' : ''}" title="slot ${i + 1}: ${i < busy ? 'busy' : 'free'}"></span>`).join('');
     return `
       <div class="card">
         <div class="entry-head">
           <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
-          <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
+          <span class="dot ${a.closed ? 'closed' : (busy || a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
           <div class="spacer"></div>
+          <span class="slot-bar" aria-label="${busy} of ${slots} slots busy">${pips}<span class="id">${busy}/${slots}</span></span>
           <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
         </div>
         <div class="muted mono" style="font-size:11px">${esc(a.harness || 'agent')}</div>
-        ${(() => {
-        const jobs = runningByAgent.get(a.name) || [];
-        if (!jobs.length)
-            return `<div class="agent-status">${a.online ? 'idle' : 'no heartbeat'}</div>`;
-        return jobs.slice(0, a.slots || 1).map(j => `<div class="agent-status busy">#${esc(j.taskId)} · ${esc(phaseOf(j.status))} ·
-               <button type="button" data-focus="${esc(j.taskId)}">open</button></div>`).join('');
-    })()}
+        ${!jobs.length
+        ? `<div class="agent-status">${a.online ? 'idle' : 'no heartbeat'}</div>`
+        : jobs.slice(0, slots).map(j => `<div class="agent-status busy">#${esc(j.taskId)} · ${esc(phaseOf(j.status))} ·
+               <button type="button" data-focus="${esc(j.taskId)}">open</button> ·
+               <button type="button" class="stop-inline" data-slot-stop="${esc(j.stopId)}" data-slot-agent="${esc(a.name)}">stop</button></div>`).join('')}
         <div class="pills">
-          ${(a.slots || 1) > 1 ? `<span class="pill">${esc(a.slots)} slots</span>` : ''}
+          ${slots > 1 ? `<span class="pill ${busy ? 'warn' : ''}">${busy}/${slots} slots</span>` : ''}
           ${(a.caps || []).map(c => `<span class="pill cap">${esc(c)}</span>`).join('')}
           ${(a.groups || []).map(g => `<span class="pill">#${esc(g)}</span>`).join('')}
           ${a.pending ? `<span class="pill warn">queued ${esc(a.pending)}</span>` : ''}
@@ -1564,6 +1597,7 @@ function renderAgents() {
     const body = members.length ? members.map(agentCard).join('') + otherBlock : otherBlock;
     $('panelAgents').innerHTML = (note + body) || '<div class="card muted" style="text-align:center">No agents connected.</div>';
     $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-focus'))));
+    $('panelAgents').querySelectorAll('[data-slot-stop]').forEach(b => b.onclick = () => stopTask(b.getAttribute('data-slot-agent'), Number(b.getAttribute('data-slot-stop'))));
     $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
     $('panelAgents').querySelectorAll('[data-dm]').forEach(b => b.onclick = () => selectRoom(b.getAttribute('data-dm')));
     $('panelAgents').querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
@@ -1966,8 +2000,18 @@ function renderState(s) {
     updateClusterText();
     $('clusterPill').classList.toggle('down', !c.role);
     $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
-    if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom))
-        activeRoom = '#' + s.groups[0].name;
+    if (firstLoad && s.groups && s.groups.length && (!activeRoom || (activeRoom.startsWith('#') && !s.groups.some(g => '#' + g.name === activeRoom)))) {
+        const onlineSet = new Set((s.agents || []).filter((a) => a.online && !a.closed).map((a) => a.name));
+        const msgs = s.messages || [];
+        const best = [...s.groups].sort((a, b) => {
+            const hasA = msgs.some((m) => (m.to || []).includes('#' + a.name)) ? 1 : 0;
+            const hasB = msgs.some((m) => (m.to || []).includes('#' + b.name)) ? 1 : 0;
+            const onA = (a.members || []).filter((n) => onlineSet.has(n)).length;
+            const onB = (b.members || []).filter((n) => onlineSet.has(n)).length;
+            return (hasB - hasA) || (onB - onA);
+        })[0];
+        activeRoom = '#' + best.name;
+    }
     const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
     if (stripKey !== lastStripKey) {
         lastStripKey = stripKey;
