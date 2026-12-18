@@ -1,7 +1,7 @@
-import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
-import { fmtBody, mdBlock, codeStore } from './lib/markdown.js';
-import { parseReport, reportParts, isTimeout } from './lib/report.js';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
+import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
+import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=5d2a7014';
+import { parseReport, reportParts, isTimeout } from './lib/report.js?v=35e21ce6';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js?v=25fbace2';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);

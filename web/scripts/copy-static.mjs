@@ -1,6 +1,7 @@
 // Build step: tsc emits the modules; the page shell and its stylesheet are
 // copied next to them so `dist/` is the whole web root, with deterministic
-// content-hash query strings so browsers never serve stale CSS/JS after deploy.
+// content-hash query strings on HTML and module imports so neither browsers nor
+// CDN edges can mix stale and fresh ES modules after a deploy.
 import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -12,6 +13,17 @@ mkdirSync(dist, { recursive: true });
 copyFileSync(join(root, 'style.css'), join(dist, 'style.css'));
 
 const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8);
+
+// Version every ./lib/*.js import inside dist/app.js so CDN/browser caches
+// cannot serve a mismatched module export after a deploy.
+let appJs = readFileSync(join(dist, 'app.js'), 'utf8');
+for (const mod of ['text.js', 'markdown.js', 'report.js', 'trace.js']) {
+  const v = hashOf(join(dist, 'lib', mod));
+  appJs = appJs.replaceAll(`'./lib/${mod}'`, `'./lib/${mod}?v=${v}'`);
+  appJs = appJs.replaceAll(`"./lib/${mod}"`, `"./lib/${mod}?v=${v}"`);
+}
+writeFileSync(join(dist, 'app.js'), appJs);
+
 const cssV = hashOf(join(dist, 'style.css'));
 const appV = hashOf(join(dist, 'app.js'));
 const html = readFileSync(join(root, 'index.html'), 'utf8')

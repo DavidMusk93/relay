@@ -1851,9 +1851,9 @@ static void serve_static(mailbox *m, hconn *c, const char *rel) {
     fclose(f);
     const char *headers = NULL;
     if (!strcmp(type, "text/html; charset=utf-8"))
-        headers = "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nCache-Control: no-cache\r\n";
+        headers = "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\n";
     else
-        headers = "Cache-Control: no-cache\r\n";
+        headers = "Cache-Control: no-store\r\n";
     send_full(c, 200, type, headers, b.s, b.len);
     sb_free(&b);
 }
