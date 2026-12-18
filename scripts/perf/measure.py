@@ -240,6 +240,19 @@ def report_structure(page):
     notes = page.eval_on_selector_all(".report-notes", "els => els.length")
     if not notes:
         problems.append("dispatch notes after the report must render as their own block")
+    typed = page.eval_on_selector_all(".report-trace-body .ev", "els => els.length")
+    if typed < 2:
+        problems.append(f"the trace appendix must render typed event rows, saw {typed}")
+    tools = page.eval_on_selector_all(".report-trace-body .ev-tool", "els => els.length")
+    if tools < 1:
+        problems.append("trace rows must use the typed tool row, not raw text")
+    tables = page.eval_on_selector_all(".md-table table", "els => els.map(t => t.rows.length)")
+    if not tables or max(tables) < 3:
+        problems.append(f"a markdown pipe table must render as a table, saw {tables}")
+    nested = page.eval_on_selector_all(
+        "details.report-trace", "els => els.map(d => !!d.closest('.clamp') || !!d.closest('.reply-body'))")
+    if any(nested):
+        problems.append("the trace block must sit outside the clamped narrative")
     return problems
 
 

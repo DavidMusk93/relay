@@ -47,11 +47,14 @@ def build_state():
                 # A truncated report carries a status line, the narrative and the
                 # execution-trace appendix the loop appends.
                 body = ("[stopped by operator — partial output]\n" + body
+                        + "\n\n| case | result | notes |\n| --- | --- | --- |\n"
+                        + "| mailbox model | pass | 4 seeds |\n| mTLS integration | fail | transport |\n"
                         + "\n\n--- execution trace (last lines) ---\n"
                         + "\n".join(["+120s -> bash · make test",
                                       "+121s <- bash ok 1.2s · 64/64 seeds passed",
                                       "+122s | seed 64 ok",
-                                      "+123s same action repeated 8× — stopping runner"])
+                                      "+123s -> edit · web/index.html",
+                                      "+124s <- edit ok · 2 files changed"])
                         + "\n\n---\ndispatched @pi-go (depth 1, message #9001)")
             messages.append({"id": 5000 + t * 3 + 1, "from": agent, "to": ["#chatroom"], "kind": "report",
                              "ts": now - 3_400_000 + t * 1000, "reply_to": tid, "body": body})
