@@ -1456,6 +1456,8 @@ static void handle_poll(hctx *x, const char *name) {
     send_json(x->c, 200, out.s); sb_free(&out);
     metric_record(m, M_POLL, now_ms() - t0, 0);
 }
+static long long msg_root(mailbox *m, long long id);
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -1491,25 +1493,54 @@ static void handle_state(hctx *x) {
     sb_puts(&out, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
     sb_puts(&out, "],\"messages\":[");
-    int start = m->n_msgs > 300 ? m->n_msgs - 300 : 0;
-    /* The UI only needs the newest progress body per (task, agent): older
-       heartbeats are superseded tails. Dropping them keeps /api/state small
-       while the thread endpoint can still page the full history. */
-    int emitted = 0;
-    for (int i = start; i < m->n_msgs; i++) {
+    /* The window counts real messages, not progress heartbeats: one long task
+       emits hundreds of superseded progress tails, and counting them pushed the
+       tasks themselves out of the feed. Keep the newest progress body per
+       (task, agent), window the remaining messages at 300, then make sure every
+       reply in the window carries its root so a report cannot appear as an
+       orphan task. */
+    int n = m->n_msgs;
+    int more = n > 0 ? n : 1;
+    int *live = xmalloc(sizeof(int) * (size_t)more);
+    int nlive = 0;
+    for (int i = 0; i < n; i++) {
         message_t *msg = m->msgs[i];
         if (!strcmp(msg->kind, "progress")) {
             int superseded = 0;
-            for (int j = i + 1; j < m->n_msgs; j++) {
+            for (int j = i + 1; j < n; j++) {
                 message_t *later = m->msgs[j];
                 if (!strcmp(later->kind, "progress") && later->reply_to == msg->reply_to &&
                     !strcmp(later->from, msg->from)) { superseded = 1; break; }
             }
             if (superseded) continue;
         }
-        if (emitted++) sb_putc(&out, ',');
-        sb_message_preview(&out, msg);
+        live[nlive++] = i;
     }
+    int first = nlive > 300 ? nlive - 300 : 0;
+    char *in_window = xcalloc((size_t)more, 1);
+    char *emit_root = xcalloc((size_t)more, 1);
+    for (int k = first; k < nlive; k++) in_window[live[k]] = 1;
+    for (int k = first; k < nlive; k++) {
+        long long root = msg_root(m, m->msgs[live[k]]->id);
+        if (root == m->msgs[live[k]]->id) continue;
+        for (int i = 0; i < n; i++) {
+            if (m->msgs[i]->id == root) {
+                if (!in_window[i]) emit_root[i] = 1;
+                break;
+            }
+        }
+    }
+    int emitted = 0;
+    for (int i = 0; i < n; i++) {
+        if (!emit_root[i]) continue;
+        if (emitted++) sb_putc(&out, ',');
+        sb_message_preview(&out, m->msgs[i]);
+    }
+    for (int k = first; k < nlive; k++) {
+        if (emitted++) sb_putc(&out, ',');
+        sb_message_preview(&out, m->msgs[live[k]]);
+    }
+    free(live); free(in_window); free(emit_root);
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);

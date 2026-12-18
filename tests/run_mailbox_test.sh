@@ -67,6 +67,40 @@ rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$WEB/api/state")
 [ "$rc" = "401" ] || { echo "FAIL: /api/state without session expected 401 got $rc"; exit 1; }
 STATE=$(curl -s -m 3 -b "$JAR" "$WEB/api/state")
 case "$STATE" in *'"role":"leader"'*'"alice"'*'"chatroom"'*) ;; *) echo "FAIL: state missing data: ${STATE:0:200}"; exit 1;; esac
+# state window counts real messages, not progress heartbeats: 320 progress
+# bodies must not push the task root out of /api/state
+python3 - "$WEB" "$JAR" <<'PY'
+import sys, json, http.client
+from urllib.parse import urlsplit
+u = urlsplit(sys.argv[1]); base = u.path.rstrip('/')
+token = ''
+for line in open(sys.argv[2]):
+    parts = line.rstrip('\n').split('\t')
+    if len(parts) >= 7 and parts[5] == 'relay_sess':
+        token = parts[6]
+assert token, 'no session cookie in jar'
+conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+def call(method, path, body=None):
+    hdr = {'Cookie': 'relay_sess=' + token}
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode(); hdr['content-type'] = 'application/json'
+    conn.request(method, base + path, payload, hdr)
+    r = conn.getresponse(); data = r.read().decode()
+    return r.status, json.loads(data or '{}')
+st, task = call('POST', '/api/messages', {'from': 'lead', 'to': ['#chatroom'], 'kind': 'task', 'body': 'state window regression task'})
+assert st == 200, (st, task)
+tid = task['id']
+for i in range(320):
+    st, _ = call('POST', '/api/messages', {'from': 'alice', 'to': ['#chatroom'], 'kind': 'progress', 'reply_to': tid, 'body': f'#{tid} · {i}s · writing'})
+    assert st == 200, st
+st, state = call('GET', '/api/state')
+ids = [m['id'] for m in state['messages']]
+assert tid in ids, 'the task root must stay in the state window under 320 progress beats'
+prog = [m for m in state['messages'] if m['kind'] == 'progress' and m.get('reply_to') == tid]
+assert len(prog) == 1, f'only the newest progress body per task/agent, saw {len(prog)}'
+print('state window ok: task', tid, 'messages in state', len(ids))
+PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }
 # close bob: system messages + web receives shutdown; bob sees shutdown then 410
