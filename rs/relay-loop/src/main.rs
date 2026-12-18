@@ -76,6 +76,7 @@ struct Config {
     worktree_repo: String,
     worktree_base: String,
     worktree_root: String,
+    sync_repos: String,
     session_dir: String,
     preamble: String,
     nmem_hint: String,
@@ -108,7 +109,7 @@ impl Default for Config {
             preamble_mode: "first".into(), model: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
-            session_dir: String::new(), preamble: String::new(),
+            sync_repos: String::new(), session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
@@ -143,7 +144,7 @@ fn usage() -> ! {
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
-         reply_to, workdir, worktree_repo, worktree_base, worktree_root, session_dir, preamble_file, nmem_hint, max_turns,
+         reply_to, workdir, worktree_repo, worktree_base, worktree_root, sync_repos, session_dir, preamble_file, nmem_hint, max_turns,
          max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -184,6 +185,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "worktree_repo" | "worktree-repo" => cfg.worktree_repo = v,
         "worktree_base" | "worktree-base" => cfg.worktree_base = v,
         "worktree_root" | "worktree-root" => cfg.worktree_root = v,
+        "sync_repos" | "sync-repos" => cfg.sync_repos = v,
         "session_dir" | "session-dir" => cfg.session_dir = v,
         "preamble_file" | "preamble-file" | "system_file" | "system-file" => {
             if let Ok(s) = fs::read_to_string(&v) { cfg.preamble = format!("{}\n{}", cfg.preamble, s); }
@@ -274,6 +276,7 @@ fn parse_args() -> Config {
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
             "--workdir" => "workdir", "--worktree-repo" => "worktree-repo",
             "--worktree-base" => "worktree-base", "--worktree-root" => "worktree-root",
+            "--sync-repos" => "sync-repos",
             "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
@@ -607,25 +610,57 @@ fn runner_bin(cfg: &Config) -> String {
     cfg.runner.clone()
 }
 
-/// Slot 0 keeps the historical session names so existing agents keep their
-/// context; clones get their own session per slot.
-fn slot_suffix(slot: u32) -> String {
-    if slot == 0 { String::new() } else { format!(".s{}", slot) }
+/// Resolve a message (id, reply_to) to its thread root id, persisting the
+/// mapping under `<session_dir>/<name>.threads` so multi-hop replies across
+/// daemon restarts still land on the same bound session and worktree.
+fn resolve_thread_root(cfg: &Config, msg_id: i64, reply_to: i64) -> i64 {
+    let map_path = format!("{}/{}.threads", cfg.session_dir, cfg.name);
+    let mut map = std::collections::HashMap::<i64, i64>::new();
+    if let Ok(raw) = fs::read_to_string(&map_path) {
+        for line in raw.lines() {
+            let mut it = line.split_whitespace().filter_map(|s| s.parse::<i64>().ok());
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                map.insert(k, v);
+            }
+        }
+    }
+    let root = if reply_to <= 0 {
+        msg_id
+    } else {
+        let mut cur = reply_to;
+        for _ in 0..32 {
+            match map.get(&cur).copied() {
+                Some(parent) if parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        cur
+    };
+    if map.get(&msg_id).copied() != Some(root) {
+        let _ = fs::create_dir_all(&cfg.session_dir);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&map_path) {
+            let _ = writeln!(f, "{} {}", msg_id, root);
+        }
+    }
+    root
 }
 
-fn session_id_path(cfg: &Config, slot: u32) -> String {
-    format!("{}/{}{}.session", cfg.session_dir, cfg.name, slot_suffix(slot))
+fn thread_session_key(thread_root: i64) -> String {
+    format!("t{}", thread_root)
+}
+
+fn session_id_path(cfg: &Config, key: &str) -> String {
+    format!("{}/{}.{}.session", cfg.session_dir, cfg.name, key)
 }
 
 fn supports_resume(f: Flavor) -> bool { matches!(f, Flavor::ClaudeJson | Flavor::CodexJson) }
+fn auto_compacts(f: Flavor) -> bool { matches!(f, Flavor::CodexJson) }
 
-fn read_session_id(cfg: &Config, slot: u32) -> Option<String> {
+fn read_session_id(cfg: &Config, key: &str) -> Option<String> {
     let f = flavor(cfg);
-    let raw = fs::read_to_string(session_id_path(cfg, slot)).ok()?;
+    let raw = fs::read_to_string(session_id_path(cfg, key)).ok()?;
     let raw = raw.trim();
     if raw.is_empty() { return None; }
-    // A session id only means something to the runner that produced it, so the
-    // file carries the flavour. Untagged ids are legacy claude sessions.
     match raw.split_once(' ') {
         Some((tag, sid)) if tag == f.name() => Some(sid.trim().to_string()),
         Some(_) => None,
@@ -634,65 +669,91 @@ fn read_session_id(cfg: &Config, slot: u32) -> Option<String> {
     }
 }
 
-fn write_session_id(cfg: &Config, slot: u32, id: &str) {
+fn write_session_id(cfg: &Config, key: &str, id: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(session_id_path(cfg, slot), format!("{} {}\n", flavor(cfg).name(), one_line(id, 200)));
+    let _ = fs::write(session_id_path(cfg, key), format!("{} {}\n", flavor(cfg).name(), one_line(id, 200)));
 }
 
-fn clear_session_id(cfg: &Config, slot: u32) {
-    let _ = fs::remove_file(session_id_path(cfg, slot));
+fn clear_session_id(cfg: &Config, key: &str) {
+    let _ = fs::remove_file(session_id_path(cfg, key));
 }
 
-/// `turns_last tokens_last` for this slot's session: how many turns it has
-/// served and how large its last turn's input was (the cost driver of a
-/// resumed session). Absent file = a fresh session.
-fn budget_path(cfg: &Config, slot: u32) -> String {
-    format!("{}/{}{}.budget", cfg.session_dir, cfg.name, slot_suffix(slot))
+/// `turns_last tokens_last` for this thread's bound session.
+fn budget_path(cfg: &Config, key: &str) -> String {
+    format!("{}/{}.{}.budget", cfg.session_dir, cfg.name, key)
 }
 
-fn read_budget(cfg: &Config, slot: u32) -> (u64, u64) {
-    let Ok(raw) = fs::read_to_string(budget_path(cfg, slot)) else { return (0, 0) };
+fn read_budget(cfg: &Config, key: &str) -> (u64, u64) {
+    let Ok(raw) = fs::read_to_string(budget_path(cfg, key)) else { return (0, 0) };
     let mut it = raw.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
     (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
-fn write_budget(cfg: &Config, slot: u32, turns: u64, last_tokens: u64) {
+fn write_budget(cfg: &Config, key: &str, turns: u64, last_tokens: u64) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(budget_path(cfg, slot), format!("{} {}\n", turns, last_tokens));
+    let _ = fs::write(budget_path(cfg, key), format!("{} {}\n", turns, last_tokens));
 }
 
-/// A session is rotated when it has served `max_session_turns` turns or when
-/// its last turn's input size reached `max_session_tokens`. Zero disables.
 fn rotation_due(turns: u64, last_tokens: u64, max_turns: u64, max_tokens: u64) -> bool {
     (max_turns > 0 && turns >= max_turns) || (max_tokens > 0 && last_tokens >= max_tokens)
 }
 
-/// Forget the session, its preamble seed and its budget so the next turn starts
-/// clean and gets the team rules again.
-fn rotate_session(cfg: &Config, slot: u32) {
-    clear_session_id(cfg, slot);
-    let _ = fs::remove_file(seed_path(cfg, slot));
-    let _ = fs::remove_file(budget_path(cfg, slot));
+fn rotate_session(cfg: &Config, key: &str) {
+    clear_session_id(cfg, key);
+    let _ = fs::remove_file(seed_path(cfg, key));
+    let _ = fs::remove_file(budget_path(cfg, key));
+}
+
+/// Run Pi's native `/compact` command on a thread's bound session so long-horizon
+/// tasks preserve context without wiping the session.
+fn compact_pi_session(cfg: &Config, key: &str, workdir: &str, log: &mut Logger) -> bool {
+    if flavor(cfg) != Flavor::PiJson { return false; }
+    let sid = format!("relay-{}-{}", cfg.name, key);
+    let mut cmd = Command::new(runner_bin(cfg));
+    cmd.arg("--mode").arg("json").arg("-p");
+    if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+    cmd.arg("--session-id").arg(&sid)
+        .arg("--session-dir").arg(&cfg.session_dir)
+        .arg("--approve")
+        .arg("--").arg("/compact")
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.status() {
+        Ok(s) if s.success() => {
+            log.log(&format!("compacted pi session {}", sid));
+            true
+        }
+        Ok(s) => {
+            log.log(&format!("pi /compact failed for {} (status {:?})", sid, s.code()));
+            false
+        }
+        Err(e) => {
+            log.log(&format!("pi /compact spawn failed for {}: {}", sid, e));
+            false
+        }
+    }
 }
 
 /// Marker proving the team preamble has already entered this session's context.
-fn seed_path(cfg: &Config, slot: u32) -> String {
-    format!("{}/{}{}.seeded", cfg.session_dir, cfg.name, slot_suffix(slot))
+fn seed_path(cfg: &Config, key: &str) -> String {
+    format!("{}/{}.{}.seeded", cfg.session_dir, cfg.name, key)
 }
 
-fn preamble_due(cfg: &Config, slot: u32) -> bool {
+fn preamble_due(cfg: &Config, key: &str) -> bool {
     let pre = full_preamble(cfg);
     if pre.trim().is_empty() { return false; }
     match cfg.preamble_mode.as_str() {
         "never" => false,
         "every" => true,
-        _ => !Path::new(&seed_path(cfg, slot)).exists(),
+        _ => !Path::new(&seed_path(cfg, key)).exists(),
     }
 }
 
-fn mark_seeded(cfg: &Config, slot: u32) {
+fn mark_seeded(cfg: &Config, key: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(seed_path(cfg, slot), "1\n");
+    let _ = fs::write(seed_path(cfg, key), "1\n");
 }
 
 /// Build the runner command for one turn. Every adapter keeps the same
@@ -703,7 +764,7 @@ fn mark_seeded(cfg: &Config, slot: u32) {
 /// spawn failure.
 const STDIN_PROMPT_BYTES: usize = 32 * 1024;
 
-fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str) -> (Command, Option<String>) {
+fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prompt: &str) -> (Command, Option<String>) {
     let f = flavor(cfg);
     if !cfg.runner_args.trim().is_empty() {
         // Generic adapter: `{prompt}` is substituted (or the prompt appended).
@@ -725,11 +786,11 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
             let mut cmd = Command::new(runner_bin(cfg));
             cmd.arg("--mode").arg("json").arg("-p");
             if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
-            let sid = if slot == 0 { format!("relay-{}", cfg.name) } else { format!("relay-{}-s{}", cfg.name, slot) };
+            let sid = format!("relay-{}-{}", cfg.name, session_key);
             cmd.arg("--session-id").arg(sid);
             cmd.arg("--session-dir").arg(&cfg.session_dir);
             cmd.arg("--approve");
-            if preamble_due(cfg, slot) {
+            if preamble_due(cfg, session_key) {
                 let pre = full_preamble(cfg);
                 if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
             }
@@ -769,7 +830,7 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
                     if !dir.trim().is_empty() { cmd.arg("--add-dir").arg(dir.trim()); }
                 }
             }
-            let text = if preamble_due(cfg, slot) {
+            let text = if preamble_due(cfg, session_key) {
                 let pre = full_preamble(cfg);
                 if pre.trim().is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
             } else { prompt.to_string() };
@@ -854,19 +915,28 @@ impl CancelHandle {
     }
 }
 
-fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32,
+fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_key: &str,
            wt: Option<&TaskWorktree>, cancel: Arc<CancelHandle>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
-    let (budget_turns, budget_tokens) = read_budget(cfg, slot);
-    let rotated = supports_resume(f)
-        && rotation_due(budget_turns, budget_tokens, cfg.max_session_turns, cfg.max_session_tokens);
-    if rotated {
-        log.log(&format!("slot {}: rotating session after {} turns (last input {} tokens)",
-                         slot, budget_turns, budget_tokens));
-        rotate_session(cfg, slot);
+    let (budget_turns, budget_tokens) = read_budget(cfg, session_key);
+    let mut compacted = false;
+    let mut rotated = false;
+    if rotation_due(budget_turns, budget_tokens, cfg.max_session_turns, cfg.max_session_tokens) {
+        if f == Flavor::PiJson {
+            // Pi supports /compact natively: compress context in-place instead
+            // of discarding the thread's bound session.
+            compacted = compact_pi_session(cfg, session_key, &cfg.workdir, log);
+        } else if supports_resume(f) && !auto_compacts(f) {
+            // Codex/traex auto-compact context natively; only non-compacting
+            // resumable runners rotate on budget.
+            log.log(&format!("session {}: rotating after {} turns (last input {} tokens)",
+                             session_key, budget_turns, budget_tokens));
+            rotate_session(cfg, session_key);
+            rotated = true;
+        }
     }
-    let resume_sid = if supports_resume(f) { read_session_id(cfg, slot) } else { None };
-    let (mut cmd, stdin_prompt) = build_command(cfg, slot, resume_sid.as_deref(), prompt);
+    let resume_sid = if supports_resume(f) { read_session_id(cfg, session_key) } else { None };
+    let (mut cmd, stdin_prompt) = build_command(cfg, session_key, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
         .env("RELAY_SERVER", &cfg.server)
@@ -876,6 +946,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         .env("RELAY_GROUP", &cfg.groups)
         .env("RELAY_WORKDIR", &cfg.workdir)
         .env("RELAY_HARNESS", &cfg.harness_name)
+        .env("RELAY_SESSION_KEY", session_key)
         .stdin(if stdin_prompt.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(wt) = wt {
@@ -955,16 +1026,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
             cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
         if let Some(wt) = wt {
             let short = &wt.base_oid[..wt.base_oid.len().min(12)];
-            runner::push_trace(&mut st, &format!("worktree {} (base {})", wt.path, short));
+            runner::push_trace(&mut st, &format!("worktree {} ({}base {})",
+                wt.path, if wt.reused { "reused, " } else { "" }, short));
+        }
+        if compacted {
+            runner::push_trace(&mut st, &format!("compacted session {} via /compact", session_key));
         }
         if rotated {
             runner::push_trace(&mut st, &format!("session rotated after {} turns (last input {} tokens)",
                                                  budget_turns, human_tokens(budget_tokens)));
         }
         if let Some(sid) = resume_sid.as_deref() {
-            runner::push_trace(&mut st, &format!("resuming session {}", one_line(sid, 40)));
+            runner::push_trace(&mut st, &format!("resuming session {} ({})", session_key, one_line(sid, 40)));
         } else if supports_resume(f) {
-            runner::push_trace(&mut st, "new session");
+            runner::push_trace(&mut st, &format!("new session {}", session_key));
         }
     }
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
@@ -1060,17 +1135,17 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         }
     }
     if supports_resume(f) {
-        if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, slot, sid); }
+        if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, session_key, sid); }
     }
-    if preamble_due(cfg, slot) { mark_seeded(cfg, slot); }
-    if supports_resume(f) {
-        let (turns, _last) = read_budget(cfg, slot);
+    if preamble_due(cfg, session_key) { mark_seeded(cfg, session_key); }
+    if supports_resume(f) || f == Flavor::PiJson {
+        let (turns, _last) = read_budget(cfg, session_key);
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
-        write_budget(cfg, slot, if rotated { 1 } else { turns + 1 }, last_tokens);
+        write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
     if !succeeded && resume_sid.is_some() {
         // A dead session id must not poison every later turn.
-        clear_session_id(cfg, slot);
+        clear_session_id(cfg, session_key);
         log.log("resumed session failed; dropped the stored session id");
     }
     let stderr_tail: String = String::from_utf8_lossy(&err)
@@ -1228,8 +1303,19 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     )
 }
 
-/// Run one task end to end: worktree, prompt, trace, dispatches, cleanup, report, finish.
+/// Run one task end to end: sync, worktree, thread-bound session, prompt, trace, dispatches, cleanup, report, finish.
 fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut Logger) -> bool {
+    let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
+    let session_key = thread_session_key(thread_root);
+
+    // Keep shared harness repos (e.g. flowkit) fast-forwarded when clean.
+    for repo in cfg.sync_repos.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|s| !s.trim().is_empty()) {
+        match worktree::sync_repo_ff(repo.trim()) {
+            Ok(msg) => log.log(&format!("task #{} slot {}: {}", t.id, slot, msg)),
+            Err(e) => log.log(&format!("task #{} slot {}: sync {} warning: {}", t.id, slot, repo.trim(), e)),
+        }
+    }
+
     let mut task_cfg = cfg.clone();
     let task_wt = if !cfg.worktree_repo.trim().is_empty() {
         let root = if cfg.worktree_root.trim().is_empty() {
@@ -1237,11 +1323,11 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         } else {
             cfg.worktree_root.clone()
         };
-        match worktree::prepare(&cfg.worktree_repo, &cfg.worktree_base, &root, t.id) {
+        match worktree::prepare(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root) {
             Ok(wt) => {
                 let short = &wt.base_oid[..wt.base_oid.len().min(12)];
-                log.log(&format!("task #{} slot {}: worktree ready at {} (base {})",
-                    t.id, slot, wt.path, short));
+                log.log(&format!("task #{} slot {} (session {}): worktree {} at {} (base {})",
+                    t.id, slot, session_key, if wt.reused { "reused" } else { "ready" }, wt.path, short));
                 task_cfg.workdir = wt.path.clone();
                 Some(wt)
             }
@@ -1263,7 +1349,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
             if task_cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
         post_progress(c, &task_cfg.name, &task_cfg.reply_to, &note, t.id);
     }
-    let result = run_cli(&task_cfg, c, t.id, &prompt, slot, task_wt.as_ref(), Arc::clone(&t.cancel), log);
+    let result = run_cli(&task_cfg, c, t.id, &prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
     if let Some(err) = result.spawn_error.as_ref() {
         if let Some(wt) = task_wt.as_ref() {
             let _ = worktree::finalize(wt);
@@ -1274,10 +1360,16 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         thread::sleep(Duration::from_secs(5));
         return false;
     }
-    log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={}",
-        t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot));
+    log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={}",
+        t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key));
 
     let mut notes: Vec<String> = Vec::new();
+    let f = flavor(&task_cfg);
+    if let Some(sid) = if supports_resume(f) { read_session_id(&task_cfg, &session_key) } else { None } {
+        notes.push(format!("session: {} ({})", session_key, &sid[..sid.len().min(12)]));
+    } else if f == Flavor::PiJson {
+        notes.push(format!("session: {} (pi)", session_key));
+    }
     if let Some(wt) = task_wt.as_ref() {
         match worktree::finalize(wt) {
             Ok(disp) => {
@@ -1478,6 +1570,30 @@ fn main() {
                 break;
             }
             if kind == "control" {
+                let lower = body.trim().to_ascii_lowercase();
+                let target = body.split_whitespace()
+                    .find_map(|w| w.trim_start_matches('#').parse::<i64>().ok());
+                if lower.starts_with("compact") {
+                    if let Some(tid) = target {
+                        let root = resolve_thread_root(&cfg, tid, tid);
+                        let key = thread_session_key(root);
+                        if flavor(&cfg) == Flavor::PiJson {
+                            let cfg_c = cfg.clone();
+                            let log_file = cfg.log_file.clone();
+                            thread::spawn(move || {
+                                let mut clog = Logger::new(&log_file);
+                                compact_pi_session(&cfg_c, &key, &cfg_c.workdir, &mut clog);
+                            });
+                            log.log(&format!("control #{}: compact requested for session {}", id, thread_session_key(root)));
+                        } else {
+                            log.log(&format!("control #{}: runner {} auto-compacts natively (session {})", id, cfg.runner, key));
+                        }
+                    } else {
+                        log.log(&format!("control #{}: compact missing task id in {:?}", id, body));
+                    }
+                    consume(c, &cfg, id, &mut log);
+                    continue;
+                }
                 // "stop <task-id>" interrupts the runner for that task.
                 let target = body.split_whitespace()
                     .find_map(|w| w.trim_start_matches('#').parse::<i64>().ok());
@@ -1796,6 +1912,8 @@ mod tests {
             repo: "/repo/base".into(),
             path: "/tmp/tasks/task-99".into(),
             base_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            target_ref: "origin/main".into(),
+            reused: false,
         };
         let t = Task {
             id: 99, from: "lead".into(), kind: "task".into(), body: "fix bug".into(),
@@ -1808,6 +1926,22 @@ mod tests {
         cfg.allow_dispatch = false;
         let p_no = prompt_for(&cfg, &t, None);
         assert!(!p_no.contains("```relay-dispatch"), "disabled dispatch must omit hint: {}", p_no);
+    }
+
+    #[test]
+    fn thread_root_resolution_binds_multi_hop_replies_to_same_session() {
+        let mut cfg = Config::default();
+        cfg.name = format!("troot-{}", std::process::id());
+        cfg.session_dir = std::env::temp_dir()
+            .join(format!("relay-troot-{}", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+        assert_eq!(resolve_thread_root(&cfg, 100, 0), 100);
+        assert_eq!(resolve_thread_root(&cfg, 105, 100), 100);
+        assert_eq!(resolve_thread_root(&cfg, 112, 105), 100);
+        assert_eq!(resolve_thread_root(&cfg, 200, 0), 200);
+        let _ = fs::remove_dir_all(&cfg.session_dir);
     }
 
     #[test]

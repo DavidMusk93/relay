@@ -433,6 +433,16 @@
      as a structured, collapsible block instead of letting raw trace lines fall
      through markdown as paragraphs. */
   .report-status { display: inline-block; font-family: var(--mono); font-size: 11px; letter-spacing: .03em; color: var(--warn); background: var(--warn-soft); padding: 1px 8px; border-radius: 999px; margin-bottom: 6px; }
+  .meta-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .meta-pill {
+    display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 11px;
+    padding: 2px 8px; border-radius: 6px; background: var(--surface-2); color: var(--muted);
+    box-shadow: inset 0 0 0 1px var(--line); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .meta-pill.session-pill { color: var(--signal); background: var(--signal-soft); box-shadow: none; }
+  .meta-pill.wt-pill { color: var(--accent); background: var(--accent-soft); box-shadow: none; cursor: pointer; }
+  .meta-pill.wt-pill:hover { filter: brightness(.95); }
+  .meta-pill.wt-clean { color: var(--muted); }
   details.report-trace { margin: 8px 0 4px; border-radius: 10px; background: var(--rec); color: var(--rec-ink); padding: 2px 10px; }
   details.report-trace > summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--rec-dim); padding: 7px 0; list-style: none; }
   details.report-trace > summary::before { content: '▸ '; }

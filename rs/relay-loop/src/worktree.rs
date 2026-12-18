@@ -1,19 +1,27 @@
-// Per-task git worktree lifecycle for relay-loop.
+// Per-task git worktree lifecycle and repository sync for relay-loop.
 //
-// When `worktree_repo` is configured, every claimed task runs in its own
-// detached git worktree so concurrent slots never touch the same checkout.
-// On finish, a clean worktree with no new commits is removed; a worktree with
-// commits or uncommitted changes is retained and reported.
+// When `worktree_repo` is configured, every thread runs in its own git
+// worktree (`task-<thread_root>`):
+//   - Before creating/reusing a worktree, best-effort `git fetch` aligns the
+//     base ref with origin so tasks never start from stale commits.
+//   - Follow-up turns in the same thread reuse the retained worktree and
+//     rebase clean commits onto the latest base ref.
+//   - On finish, a clean worktree with no new commits is removed; a worktree
+//     with commits is aligned (rebased) onto the latest base ref when clean
+//     and retained with its disposition reported.
+//   - `sync_repo_ff` keeps shared harness repos (like flowkit) fast-forwarded
+//     when clean without ever touching uncommitted edits.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct TaskWorktree {
     pub repo: String,
     pub path: String,
     pub base_oid: String,
+    pub target_ref: String,
+    pub reused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +32,7 @@ pub enum WorktreeDisposition {
         has_commits: bool,
         is_dirty: bool,
         branch: Option<String>,
+        aligned: Option<String>,
     },
 }
 
@@ -31,17 +40,17 @@ impl WorktreeDisposition {
     pub fn note(&self) -> String {
         match self {
             WorktreeDisposition::Removed => "worktree removed (clean)".to_string(),
-            WorktreeDisposition::Retained { path, has_commits, is_dirty, branch } => {
-                let reason = match (*has_commits, *is_dirty) {
-                    (true, true) => "commits+dirty",
-                    (true, false) => "commits",
-                    (false, true) => "dirty",
-                    (false, false) => "retained",
-                };
-                match branch {
-                    Some(b) => format!("worktree retained ({}, branch {}): {}", reason, b, path),
-                    None => format!("worktree retained ({}): {}", reason, path),
+            WorktreeDisposition::Retained { path, has_commits, is_dirty, branch, aligned } => {
+                let mut parts: Vec<String> = Vec::new();
+                match (*has_commits, *is_dirty) {
+                    (true, true) => parts.push("commits+dirty".into()),
+                    (true, false) => parts.push("commits".into()),
+                    (false, true) => parts.push("dirty".into()),
+                    (false, false) => parts.push("retained".into()),
                 }
+                if let Some(b) = branch { parts.push(format!("branch {}", b)); }
+                if let Some(a) = aligned { parts.push(a.clone()); }
+                format!("worktree retained ({}): {}", parts.join(", "), path)
             }
         }
     }
@@ -61,46 +70,119 @@ fn git_output(dir: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn pick_worktree_path(abs_root: &Path, task_id: i64) -> PathBuf {
-    let base = abs_root.join(format!("task-{}", task_id));
-    if !base.exists() {
-        return base;
-    }
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    abs_root.join(format!("task-{}-{}", task_id, ms))
+fn has_origin(repo: &str) -> bool {
+    git_output(repo, &["remote", "get-url", "origin"]).is_ok()
 }
 
-/// Materialize an isolated detached git worktree for a claimed task.
-pub fn prepare(repo: &str, base_ref: &str, root: &str, task_id: i64) -> Result<TaskWorktree, String> {
+fn try_fetch_origin(repo: &str) {
+    if has_origin(repo) {
+        let _ = git_output(repo, &["fetch", "--prune", "origin"]);
+    }
+}
+
+fn is_clean(dir: &str) -> bool {
+    git_output(dir, &["status", "--porcelain"])
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn resolve_target_ref(repo: &str, base_ref: &str) -> (String, Result<String, String>) {
+    let explicit = base_ref.trim();
+    if !explicit.is_empty() {
+        if let Ok(oid) = git_output(repo, &["rev-parse", "--verify", explicit]) {
+            let oid = oid.trim().to_string();
+            if !oid.is_empty() {
+                return (explicit.to_string(), Ok(oid));
+            }
+        }
+    }
+    if let Ok(up) = git_output(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
+        let up = up.trim().to_string();
+        if !up.is_empty() {
+            if let Ok(oid) = git_output(repo, &["rev-parse", "--verify", &up]) {
+                let oid = oid.trim().to_string();
+                if !oid.is_empty() {
+                    return (up, Ok(oid));
+                }
+            }
+        }
+    }
+    let oid = git_output(repo, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string());
+    ("HEAD".to_string(), oid)
+}
+
+/// Safely sync a shared repository (e.g. flowkit) with its origin upstream:
+/// fetches origin, and fast-forwards ONLY when the working tree and index are
+/// completely clean (never stashing or touching uncommitted edits).
+pub fn sync_repo_ff(repo: &str) -> Result<String, String> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err("repo path is empty".to_string());
+    }
+    try_fetch_origin(repo);
+    if !is_clean(repo) {
+        return Ok(format!("sync {}: fetched (dirty tree, skipped ff-merge)", repo));
+    }
+    if git_output(repo, &["rev-parse", "--verify", "@{u}"]).is_err() {
+        return Ok(format!("sync {}: fetched (no upstream branch)", repo));
+    }
+    git_output(repo, &["merge", "--ff-only", "@{u}"])?;
+    let head = git_output(repo, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
+    Ok(format!("sync {}: ff-merged to {}", repo, head))
+}
+
+/// Materialize or reuse an isolated git worktree for a thread (`task-<thread_root>`).
+/// Fetches origin first so new worktrees start aligned with the latest base ref,
+/// and rebases clean reused worktrees onto the latest base ref.
+pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Result<TaskWorktree, String> {
     let repo = repo.trim();
     if repo.is_empty() {
         return Err("worktree_repo is empty".to_string());
     }
-    let base = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
-    let base_oid = git_output(repo, &["rev-parse", "--verify", base])?.trim().to_string();
+    try_fetch_origin(repo);
+    let (target_ref, base_res) = resolve_target_ref(repo, base_ref);
+    let base_oid = base_res?;
     if base_oid.is_empty() {
-        return Err(format!("could not resolve base ref '{}' in {}", base, repo));
+        return Err(format!("could not resolve base ref '{}' in {}", target_ref, repo));
     }
     fs::create_dir_all(root).map_err(|e| format!("create worktree root {}: {}", root, e))?;
     let abs_root = fs::canonicalize(root)
         .map_err(|e| format!("canonicalize worktree root {}: {}", root, e))?;
-    // Prune stale metadata left by a crashed previous run before creating a new worktree.
-    let _ = git_output(repo, &["worktree", "prune"]);
-    let wt_path = pick_worktree_path(&abs_root, task_id);
+
+    let wt_path: PathBuf = abs_root.join(format!("task-{}", thread_root));
     let wt_str = wt_path.to_string_lossy().to_string();
+
+    // Reuse an existing worktree for follow-up turns in the same thread.
+    if wt_path.is_dir() && git_output(&wt_str, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+        if is_clean(&wt_str) {
+            if git_output(&wt_str, &["rebase", &base_oid]).is_err() {
+                let _ = git_output(&wt_str, &["rebase", "--abort"]);
+            }
+        }
+        return Ok(TaskWorktree {
+            repo: repo.to_string(),
+            path: wt_str,
+            base_oid,
+            target_ref,
+            reused: true,
+        });
+    }
+
+    let _ = git_output(repo, &["worktree", "prune"]);
     git_output(repo, &["worktree", "add", "--detach", &wt_str, &base_oid])?;
     Ok(TaskWorktree {
         repo: repo.to_string(),
         path: wt_str,
         base_oid,
+        target_ref,
+        reused: false,
     })
 }
 
-/// Inspect a task worktree after the runner exits: remove it if clean with no
-/// new commits, otherwise retain it so commits or uncommitted edits are never lost.
+/// Inspect a thread worktree after the runner exits:
+/// - clean with no new commits -> remove & prune
+/// - committed & clean -> fetch + rebase onto latest base ref so changes stay aligned
+/// - dirty or committed -> retain so no work is ever lost
 pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
     if !Path::new(&wt.path).exists() {
         let _ = git_output(&wt.repo, &["worktree", "prune"]);
@@ -108,8 +190,7 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
     }
     let head_oid = git_output(&wt.path, &["rev-parse", "HEAD"])?.trim().to_string();
     let has_commits = head_oid != wt.base_oid;
-    let status = git_output(&wt.path, &["status", "--porcelain"])?;
-    let is_dirty = !status.trim().is_empty();
+    let is_dirty = !is_clean(&wt.path);
     let branch = git_output(&wt.path, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
@@ -123,11 +204,29 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
         return Ok(WorktreeDisposition::Removed);
     }
 
+    let mut aligned: Option<String> = None;
+    if has_commits && !is_dirty {
+        try_fetch_origin(&wt.repo);
+        let (_, latest_res) = resolve_target_ref(&wt.repo, &wt.target_ref);
+        if let Ok(latest_oid) = latest_res {
+            if !latest_oid.is_empty() && latest_oid != wt.base_oid {
+                match git_output(&wt.path, &["rebase", &latest_oid]) {
+                    Ok(_) => aligned = Some(format!("aligned {}", &latest_oid[..latest_oid.len().min(8)])),
+                    Err(_) => {
+                        let _ = git_output(&wt.path, &["rebase", "--abort"]);
+                        aligned = Some("rebase conflict".to_string());
+                    }
+                }
+            }
+        }
+    }
+
     Ok(WorktreeDisposition::Retained {
         path: wt.path.clone(),
         has_commits,
         is_dirty,
         branch,
+        aligned,
     })
 }
 
@@ -170,6 +269,7 @@ mod tests {
         init_repo(&repo);
 
         let wt = prepare(repo.to_str().unwrap(), "", root.to_str().unwrap(), 42).unwrap();
+        assert!(!wt.reused);
         assert!(Path::new(&wt.path).is_dir());
         let list_before = git_output(repo.to_str().unwrap(), &["worktree", "list"]).unwrap();
         assert!(list_before.contains(&wt.path), "expected worktree in list: {}", list_before);
@@ -201,6 +301,7 @@ mod tests {
                 has_commits: false,
                 is_dirty: true,
                 branch: None,
+                aligned: None,
             }
         );
         assert!(Path::new(&wt.path).join("wip.txt").is_file());
@@ -230,6 +331,7 @@ mod tests {
                 has_commits: true,
                 is_dirty: false,
                 branch: Some("fix-wal-reopen".to_string()),
+                aligned: None,
             }
         );
         assert!(Path::new(&wt.path).is_dir());
@@ -257,6 +359,78 @@ mod tests {
         let d1 = finalize(&wt1).unwrap();
         assert_eq!(d2, WorktreeDisposition::Removed);
         assert!(matches!(d1, WorktreeDisposition::Retained { is_dirty: true, .. }));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finalize_aligns_committed_worktree_and_reuses_for_thread_followup() {
+        let base = temp_dir("align");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let wt1 = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 500).unwrap();
+        fs::write(Path::new(&wt1.path).join("feat.txt"), "v1\n").unwrap();
+        git_output(&wt1.path, &["add", "feat.txt"]).unwrap();
+        git_output(&wt1.path, &["commit", "-m", "add feat"]).unwrap();
+
+        // Meanwhile main advances with another file.
+        fs::write(repo.join("main_update.txt"), "from-main\n").unwrap();
+        git_output(repo.to_str().unwrap(), &["add", "main_update.txt"]).unwrap();
+        git_output(repo.to_str().unwrap(), &["commit", "-m", "main update"]).unwrap();
+
+        let disp = finalize(&wt1).unwrap();
+        match disp {
+            WorktreeDisposition::Retained { aligned: Some(ref a), .. } => {
+                assert!(a.starts_with("aligned "), "expected aligned note: {}", a);
+            }
+            other => panic!("expected aligned retained worktree, got {:?}", other),
+        }
+        assert!(Path::new(&wt1.path).join("main_update.txt").is_file());
+        assert!(Path::new(&wt1.path).join("feat.txt").is_file());
+
+        // Turn 2 in the same thread reuses the exact worktree.
+        let wt2 = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 500).unwrap();
+        assert!(wt2.reused);
+        assert_eq!(wt2.path, wt1.path);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_repo_ff_fast_forwards_clean_and_skips_dirty() {
+        let base = temp_dir("sync");
+        let origin = base.join("origin.git");
+        let clone_a = base.join("clone_a");
+        let clone_b = base.join("clone_b");
+        fs::create_dir_all(&origin).unwrap();
+        git_output(origin.to_str().unwrap(), &["init", "--bare"]).unwrap();
+        git_output(base.to_str().unwrap(), &["clone", origin.to_str().unwrap(), clone_a.to_str().unwrap()]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["config", "user.email", "t@e.com"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["config", "user.name", "T"]).unwrap();
+        fs::write(clone_a.join("a.txt"), "1\n").unwrap();
+        git_output(clone_a.to_str().unwrap(), &["add", "a.txt"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["commit", "-m", "c1"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["push", "-u", "origin", "HEAD"]).unwrap();
+
+        git_output(base.to_str().unwrap(), &["clone", origin.to_str().unwrap(), clone_b.to_str().unwrap()]).unwrap();
+
+        // Advance origin from clone_a.
+        fs::write(clone_a.join("b.txt"), "2\n").unwrap();
+        git_output(clone_a.to_str().unwrap(), &["add", "b.txt"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["commit", "-m", "c2"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["push"]).unwrap();
+
+        // Clean clone_b fast-forwards cleanly.
+        let msg = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
+        assert!(msg.contains("ff-merged"), "{}", msg);
+        assert!(clone_b.join("b.txt").is_file());
+
+        // Dirty clone_b skips ff-merge and preserves uncommitted file.
+        fs::write(clone_b.join("local.txt"), "wip\n").unwrap();
+        let msg2 = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
+        assert!(msg2.contains("dirty"), "{}", msg2);
+        assert_eq!(fs::read_to_string(clone_b.join("local.txt")).unwrap(), "wip\n");
         let _ = fs::remove_dir_all(&base);
     }
 

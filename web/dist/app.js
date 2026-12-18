@@ -20,7 +20,32 @@ function reportNotes(notes) {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
     if (!lines.length)
         return '';
-    return `<div class="report-notes">${fmtBody(lines.map(n => '- ' + n).join('\n'))}</div>`;
+    const pills = [];
+    const rest = [];
+    for (const raw of lines) {
+        const s = String(raw).trim();
+        const sm = s.match(/^session:\s*(.+)$/i);
+        if (sm) {
+            pills.push(`<span class="meta-pill session-pill" title="Thread-bound persistent session">session · ${esc(sm[1])}</span>`);
+            continue;
+        }
+        const wr = s.match(/^worktree retained \(([^)]+)\):\s*(.+)$/i);
+        if (wr) {
+            pills.push(`<button type="button" class="meta-pill wt-pill" data-copy-path="${esc(wr[2].trim())}" title="Click to copy worktree path">worktree · ${esc(wr[1])} · ${esc(wr[2].trim())}</button>`);
+            continue;
+        }
+        if (/^worktree removed \(clean\)/i.test(s)) {
+            pills.push(`<span class="meta-pill wt-clean">worktree · clean (reclaimed)</span>`);
+            continue;
+        }
+        rest.push(s);
+    }
+    let html = '';
+    if (pills.length)
+        html += `<div class="meta-pills">${pills.join('')}</div>`;
+    if (rest.length)
+        html += `<div class="report-notes">${fmtBody(rest.map(n => '- ' + n).join('\n'))}</div>`;
+    return html;
 }
 function hasExecutionTrace(events) {
     return Array.isArray(events) && events.some(e => e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out' || e.kind === 'warn');
@@ -327,8 +352,10 @@ const defaultTarget = () => activeRoom !== 'all' ? activeRoom
     : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
 function updateHint() {
     const t = defaultTarget();
-    $('targetHint').textContent = t;
-    $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
+    $('targetHint').textContent = focusRoot ? `thread #${focusRoot} · session bound` : t;
+    $('c-body').placeholder = focusRoot
+        ? `Continue #${focusRoot} in bound session…  @ to address an agent`
+        : `Broadcast to ${t}…  @ to address one agent`;
 }
 /* An agent belongs to a channel when the channel lists it as a member (or the
  * agent declares the channel itself). Everything else is not hidden, but it
@@ -772,10 +799,26 @@ function focusTask(id) {
         const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
         if (rootMsg)
             setReply(rootMsg, false);
+        updateHint();
         lastStructKey = '';
         renderTimeline(false);
     }
     updateFocusBar();
+}
+async function compactSession(agent, taskId) {
+    if (!agent) {
+        toast('No agent bound to this thread yet');
+        return;
+    }
+    try {
+        await api('/messages', { method: 'POST', body: JSON.stringify({
+                from: 'lead', to: ['@' + agent], kind: 'control', body: `compact ${taskId}`, reply_to: taskId
+            }) });
+        toast(`Compact requested for #${taskId} (@${agent})`);
+    }
+    catch (e) {
+        toast(e.message);
+    }
 }
 function updateFocusBar() {
     if (!focusRoot)
@@ -788,6 +831,7 @@ function updateFocusBar() {
     const older = threadMore.get(focusRoot)
         ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
     const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1">Rerun</button>` : '';
+    const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compact this thread's bound session context">Compact</button>` : '';
     const actions = status === 'done'
         ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
          <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
@@ -797,8 +841,11 @@ function updateFocusBar() {
     const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
     const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
     const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
-    $('focusActions').innerHTML = older + rerun + actions + abandon;
+    $('focusActions').innerHTML = older + compact + rerun + actions + abandon;
     $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () => postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
+    const cp = $('focusActions').querySelector('[data-compact-focus]');
+    if (cp)
+        cp.onclick = () => compactSession(agent, focusRoot);
     const ab = $('focusActions').querySelector('[data-abandon]');
     if (ab)
         ab.onclick = async () => {
@@ -828,6 +875,7 @@ function closeFocus() {
     focusId = 0;
     if (replyTo && replyTo.id === prev)
         setReply(null);
+    updateHint();
     document.body.classList.remove('focused');
     $('focusBar').hidden = true;
     $('focusActions').innerHTML = '';

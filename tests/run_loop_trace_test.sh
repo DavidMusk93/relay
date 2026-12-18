@@ -190,7 +190,7 @@ $*
 EOF
 }
 
-turn() { # $1 harness, $2 task body, $3 extra env
+turn() { # $1 harness, $2 task body, $3 extra env, $4 reply_to (optional)
   env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" ${3:-} "$LOOP" --harness "$T/$1.harness" \
     --server https://127.0.0.1:18911/team \
     --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
@@ -198,30 +198,36 @@ turn() { # $1 harness, $2 task body, $3 extra env
   local pid=$!
   PIDS+=($pid)
   sleep 1.0
-  api -X POST -d "{\"from\":\"alice\",\"to\":[\"#team\"],\"kind\":\"task\",\"body\":\"$2\"}" \
-    https://127.0.0.1:18911/team/v1/messages >/dev/null
+  local rto="${4:-0}"
+  api -X POST -d "{\"from\":\"alice\",\"to\":[\"#team\"],\"kind\":\"task\",\"body\":\"$2\",\"reply_to\":$rto}" \
+    https://127.0.0.1:18911/team/v1/messages > "$T/last_turn.json"
+  LAST_TURN_ID=$(python3 -c "import json; print(json.load(open('$T/last_turn.json')).get('id', 0))")
   wait "$pid" 2>/dev/null || true
 }
 
-echo "== pi-json: trace + preamble once per session"
+echo "== pi-json: trace + preamble once per bound thread session"
 harness pi-json pi pi-json
 turn pi-json "first task"
-turn pi-json "second task"
+PI_ROOT=$LAST_TURN_ID
+turn pi-json "second task" "" "$PI_ROOT"
 
-echo "== claude-json: trace + cost + session resume"
+echo "== claude-json: trace + cost + thread-bound session resume"
 harness claude-json claude claude-json
 turn claude-json "claude task one"
-turn claude-json "claude task two"
+CL_ROOT=$LAST_TURN_ID
+turn claude-json "claude task two" "" "$CL_ROOT"
 
-echo "== codex-json: trace, mcp rows and session resume"
+echo "== codex-json: trace, mcp rows and thread-bound session resume"
 harness codex-json traex codex-json
 turn codex-json "codex task one"
-turn codex-json "codex task two"
+CX_ROOT=$LAST_TURN_ID
+turn codex-json "codex task two" "" "$CX_ROOT"
 
-echo "== session budget: rotate after the configured turns"
-harness rot traex codex-json "max_session_turns = 1"
+echo "== session budget: pi runs /compact instead of wiping the session"
+harness rot pi pi-json "max_session_turns = 1"
 turn rot "rotate one"
-turn rot "rotate two"
+ROT_ROOT=$LAST_TURN_ID
+turn rot "rotate two" "" "$ROT_ROOT"
 
 echo "== long prompt: the runner reads it from stdin"
 cat > "$T/big.harness" <<EOF
@@ -469,10 +475,8 @@ checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not i
 cx_runs = [a for a in argv if a.startswith("traex ")]
 checks["codex resumes session"] = (len(cx_runs) >= 2 and "resume" not in cx_runs[0]
                                    and "resume thread-abc" in cx_runs[1] and "--json" in cx_runs[0])
-rot_runs = [a for a in argv if "fake rot" in a]
-checks["session budget rotates"] = (len(rot_runs) >= 2 and "resume" not in rot_runs[0]
-                                    and "resume" not in rot_runs[1]
-                                    and has("session rotated after 1 turns"))
+checks["session budget compacts pi"] = (any("/compact" in a for a in argv)
+                                        and has("compacted session"))
 checks["reports produced"] = len(reps) >= 4
 checks["parallel wall clock"] = PAR_SECS <= 8
 wt_cwds = [a.split("cwd=", 1)[1] for a in argv if a.startswith("wtcli cwd=")]
