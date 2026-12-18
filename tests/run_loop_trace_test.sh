@@ -203,13 +203,6 @@ harness rot traex codex-json "max_session_turns = 1"
 turn rot "rotate one"
 turn rot "rotate two"
 
-echo "== livelock: the same action repeated is stopped, not waited out"
-harness repeat pi pi-json "max_repeat_action = 4"
-LIVE_START=$(date +%s)
-FAKE_REPEAT=40 turn repeat "repeat the same action"
-LIVE_SECS=$(( $(date +%s) - LIVE_START ))
-echo "livelock stopped after ${LIVE_SECS}s of a 40x/0.15s loop"
-
 echo "== long prompt: the runner reads it from stdin"
 cat > "$T/big.harness" <<EOF
 name = probe
@@ -339,12 +332,11 @@ STOP_SECS=$(( $(date +%s) - STOP_START ))
 echo "stop latency: ${STOP_SECS}s"
 
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
-python3 - "$T" "$PAR_SECS" "$STOP_SECS" "$LIVE_SECS" <<'PY'
+python3 - "$T" "$PAR_SECS" "$STOP_SECS" <<'PY'
 import json, sys, pathlib
 T = pathlib.Path(sys.argv[1])
 PAR_SECS = int(sys.argv[2])
 STOP_SECS = int(sys.argv[3])
-LIVE_SECS = int(sys.argv[4])
 msgs = json.load(open(T / "log.json"))["messages"]
 prog = [m["body"] for m in msgs if m["kind"] == "progress"]
 reps = [m["body"] for m in msgs if m["kind"] == "report"]
@@ -359,8 +351,8 @@ checks["pi text tail"] = has(">> Trace is")
 checks["pi session + usage"] = has(":: session relay-fake") and has(":: usage in 18.0k out 412")
 checks["claude tool + diff"] = has("-> Bash · make test") and has("<- Bash ok") and has("± - const b = 2;") and has("± + const b = 3;")
 checks["claude cost"] = has("usage in 4.2k out 120 · $0.0042")
-checks["livelock stopped"] = any("repeated the same action" in r for r in reps) and LIVE_SECS <= 12
 big_argvs = [a for a in argv if a.startswith("traex ")]
+checks["long prompt via stdin"] = any("traex-stdin 45" in a for a in argv) and has("STDIN-45", reps)
 checks["long prompt via stdin"] = any("traex-stdin 45" in a for a in argv) and has("STDIN-45", reps)
 checks["lines cli"] = has(">> done in 2.4s")
 checks["codex tool + mcp + edit"] = has("-> bash · make test") and has("<- bash ok") and has("<- nowledge-mem.search ok") and has("-> write · docs/a.md")

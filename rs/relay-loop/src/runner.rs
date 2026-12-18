@@ -350,11 +350,6 @@ pub struct StreamState {
     pub usage_out: u64,
     pub cost_usd: f64,
     usage_reported: bool,
-    /// Consecutive tool calls with the same signature. A runner that repeats one
-    /// action is not silent (so the silence budget never fires) and not
-    /// finished; this is the livelock detector.
-    pub repeat_count: u32,
-    last_action: String,
 }
 
 impl Default for StreamState { fn default() -> Self { Self::new() } }
@@ -366,29 +361,10 @@ impl StreamState {
             started: now, silence: now, turns: 0, text: String::new(), status: String::new(),
             trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
             session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, usage_reported: false,
-            repeat_count: 0, last_action: String::new(),
         }
     }
     pub fn touch(&mut self) { self.silence = Instant::now(); }
     pub fn turn_label(&self) -> String { format!("turn {}", self.turns.max(1)) }
-}
-
-/// Remember a tool invocation and count how often it repeats verbatim.
-pub fn note_action(st: &mut StreamState, tool: &str, detail: &str) {
-    // The signature is the whole action: clipping it to a display width made
-    // distinct commands with a shared prefix (an ssh wrapper, a script path)
-    // look identical, so a run that kept asking different questions was killed
-    // as a repeat.
-    let signature = format!("{}·{}", tool, one_line(detail, 4000));
-    if signature == st.last_action {
-        st.repeat_count = st.repeat_count.saturating_add(1);
-    } else {
-        st.last_action = signature;
-        st.repeat_count = 1;
-    }
-    if st.repeat_count >= 4 {
-        st.status = format!("{} · repeating the same action ×{}", st.turn_label(), st.repeat_count);
-    }
 }
 
 pub fn push_trace(st: &mut StreamState, text: &str) {
@@ -431,7 +407,6 @@ fn pi_line(line: &str, st: &mut StreamState) {
             } else {
                 format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 90))
             };
-            note_action(st, &tool, &detail);
             push_raw_trace(st, "->", &format!("{} · {}", tool, detail).trim_end_matches(" · ").to_string());
             if matches!(tool.as_str(), "edit" | "write" | "multi_edit") {
                 emit_edit_diff(line, st);
@@ -548,7 +523,6 @@ fn claude_line(line: &str, st: &mut StreamState) {
                 } else {
                     format!("{} · {} {}", st.turn_label(), name, one_line(&detail, 90))
                 };
-                note_action(st, &name, &detail);
                 push_raw_trace(st, "->", &format!("{} · {}", name, detail).trim_end_matches(" · ").to_string());
                 if matches!(name.as_str(), "Edit" | "Write" | "MultiEdit") {
                     if let (Some(old), Some(new)) = (json_str_field(&line[idx..], "old_string"), json_str_field(&line[idx..], "new_string")) {
@@ -689,7 +663,6 @@ fn codex_line(line: &str, st: &mut StreamState) {
                         st.last_tool = "bash".into();
                         st.tool_started = Some(Instant::now());
                         st.status = format!("{} · bash {}", st.turn_label(), one_line(&command, 90));
-                        note_action(st, "bash", &command);
                         push_raw_trace(st, "->", &format!("bash · {}", one_line(&command, 200)));
                     }
                 }
@@ -723,7 +696,6 @@ fn codex_line(line: &str, st: &mut StreamState) {
                         } else {
                             format!("{} · {} {}", st.turn_label(), tool, one_line(&detail, 80))
                         };
-                        note_action(st, &tool, &detail);
                         push_raw_trace(st, "->", &format!("{} · {}", tool, detail).trim_end_matches(" · ").to_string());
                     }
                 }
@@ -977,35 +949,6 @@ mod tests {
         assert!(body.contains("tool399"));
         assert!(!body.contains("tool0:"), "old trace lines are dropped");
         assert_eq!(st.trace.len(), 200);
-    }
-
-    #[test]
-    fn distinct_actions_that_share_a_long_prefix_are_not_repeats() {
-        let mut st = StreamState::new();
-        let prefix = "timeout 100 ssh -o BatchMode=yes -o ConnectTimeout=12 host 'd=$(readlink /proc/1/cwd); N=$d/logs/x; echo \"-- scan --\"; grep -c pattern $N; ";
-        for window in 0..8 {
-            // Each command is different only after the shared prefix.
-            note_action(&mut st, "bash", &format!("{prefix}cut -f{} out", window));
-            assert_eq!(st.repeat_count, 1, "window {} must not count as a repeat", window);
-        }
-    }
-
-    #[test]
-    fn repeated_identical_actions_are_counted_as_a_livelock() {
-        let mut st = StreamState::new();
-        assert_eq!(st.repeat_count, 0);
-        for expected in 1..=3 {
-            note_action(&mut st, "bash", "git stash push -q -- scripts/relay_ops.py");
-            assert_eq!(st.repeat_count, expected, "same action keeps counting");
-        }
-        note_action(&mut st, "bash", "git diff");
-        assert_eq!(st.repeat_count, 1, "a different action resets the counter");
-        note_action(&mut st, "bash", "git diff");
-        assert_eq!(st.repeat_count, 2);
-        note_action(&mut st, "bash", "git diff");
-        note_action(&mut st, "bash", "git diff");
-        assert_eq!(st.repeat_count, 4);
-        assert!(st.status.contains("repeating the same action"), "status must surface the loop: {}", st.status);
     }
 
     #[test]
