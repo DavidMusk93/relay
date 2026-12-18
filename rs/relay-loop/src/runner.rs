@@ -375,7 +375,11 @@ impl StreamState {
 
 /// Remember a tool invocation and count how often it repeats verbatim.
 pub fn note_action(st: &mut StreamState, tool: &str, detail: &str) {
-    let signature = format!("{}·{}", tool, one_line(detail, 120));
+    // The signature is the whole action: clipping it to a display width made
+    // distinct commands with a shared prefix (an ssh wrapper, a script path)
+    // look identical, so a run that kept asking different questions was killed
+    // as a repeat.
+    let signature = format!("{}·{}", tool, one_line(detail, 4000));
     if signature == st.last_action {
         st.repeat_count = st.repeat_count.saturating_add(1);
     } else {
@@ -973,6 +977,17 @@ mod tests {
         assert!(body.contains("tool399"));
         assert!(!body.contains("tool0:"), "old trace lines are dropped");
         assert_eq!(st.trace.len(), 200);
+    }
+
+    #[test]
+    fn distinct_actions_that_share_a_long_prefix_are_not_repeats() {
+        let mut st = StreamState::new();
+        let prefix = "timeout 100 ssh -o BatchMode=yes -o ConnectTimeout=12 host 'd=$(readlink /proc/1/cwd); N=$d/logs/x; echo \"-- scan --\"; grep -c pattern $N; ";
+        for window in 0..8 {
+            // Each command is different only after the shared prefix.
+            note_action(&mut st, "bash", &format!("{prefix}cut -f{} out", window));
+            assert_eq!(st.repeat_count, 1, "window {} must not count as a repeat", window);
+        }
     }
 
     #[test]

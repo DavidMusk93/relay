@@ -444,6 +444,11 @@ fn format_turn_reply(name: &str, result: &RunResult) -> String {
         if trace.is_empty() { head }
         else { format!("{}\n\n--- execution trace (last lines) ---\n{}", head, trace) }
     };
+    if result.livelocked {
+        let head = if result.output.trim().is_empty() { "(stopped: the runner repeated the same action)".to_string() }
+                   else { format!("[stopped: repeated action — partial output]\n{}", truncate_reply(result.output.trim(), 12000)) };
+        return truncate_reply(&with_trace(head), 16000);
+    }
     if result.cancelled {
         let head = if result.output.trim().is_empty() { "(stopped by operator)".to_string() }
                    else { format!("[stopped by operator — partial output]\n{}", truncate_reply(result.output.trim(), 12000)) };
@@ -968,11 +973,12 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
-    let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out);
+    // A livelock stop is ours, not the operator's: keep them apart so the log
+    // and the report say who stopped the run.
+    let cancelled = cancelled || (!livelocked && interrupt_sent.is_some() && !succeeded && !timed_out);
     if livelocked {
         log.log(&format!("task #{} stopped after repeating the same action", msg_id));
-    }
-    if cancelled {
+    } else if cancelled {
         log.log(&format!("task #{} stopped by operator", msg_id));
     }
     RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, stderr_tail, trace_tail, livelocked }
