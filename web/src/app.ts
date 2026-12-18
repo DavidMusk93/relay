@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore } from './lib/markdown.js';
-import { parseReport, isTimeout } from './lib/report.js';
+import { parseReport, legacyReportParts, isTimeout } from './lib/report.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -37,13 +37,19 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
       `<summary>execution trace · ${events.length} ${events.length === 1 ? 'event' : 'events'}</summary>` +
       `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
   }
-  function fmtReport(raw, id) {
+  /* One shape for both report formats: the structured JSON fields, or the
+   * legacy text report split on its markers. */
+  function reportFields(raw) {
     const r = parseReport(raw);
-    if (!r) return fmtBody(String(raw ?? ''));
-    let html = reportChip(r.chip);
-    if (r.narrative) html += `<div class="report-narrative">${fmtBody(r.narrative)}</div>`;
-    html += reportTrace(r.trace, id);
-    html += reportNotes(r.notes);
+    if (r) return { chip: r.chip || '', narrative: r.narrative || '', trace: Array.isArray(r.trace) ? r.trace : [], notes: Array.isArray(r.notes) ? r.notes : [] };
+    return legacyReportParts(raw);
+  }
+  function fmtReport(raw, id) {
+    const f = reportFields(raw);
+    let html = reportChip(f.chip);
+    if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
+    html += reportTrace(f.trace, id);
+    html += reportNotes(f.notes);
     return html;
   }
   /* A reply: the "Full report" clamp applies to the narrative only, so the
@@ -51,16 +57,12 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   function replyHtml(c) {
     const raw = String(c.body ?? '');
     if (c.kind !== 'report') return `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
-    const r = parseReport(raw);
-    if (!r) {
-      const longPlain = raw.length > 3600;
-      return `<div class="reply-body ${longPlain ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
-    }
-    const longC = String(r.narrative || '').length > 3600;
-    let html = reportChip(r.chip);
-    if (r.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(r.narrative)}</div>`;
-    html += reportTrace(r.trace, c.id);
-    html += reportNotes(r.notes);
+    const f = reportFields(raw);
+    const longC = f.narrative.length > 3600;
+    let html = reportChip(f.chip);
+    if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
+    html += reportTrace(f.trace, c.id);
+    html += reportNotes(f.notes);
     return html;
   }
 
@@ -261,7 +263,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
    * agent declares the channel itself). Everything else is not hidden, but it
    * does not get a full card in a channel it does not work in. */
   function channelScope() {
-    const agents = (state.agents || []);
+    // A closed agent is retired: it is not a channel member, not an "other
+    // agent", and not counted in the header.
+    const agents = (state.agents || []).filter((a: any) => !a.closed);
     if (!activeRoom.startsWith('#')) return { group: null, members: agents, others: [] };
     const name = activeRoom.slice(1);
     const group = (state.groups || []).find(g => g.name === name) || null;
@@ -273,7 +277,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   }
   function selectRoom(room) {
     activeRoom = room; lastStructKey = ''; threadWindow = THREAD_WINDOW; store.set('room', room);
-    setMobileTab('chat'); updateHint(); renderRooms(); renderAgents(); renderTimeline(true);
+    setMobileTab('chat'); updateClusterText(); updateHint(); renderRooms(); renderAgents(); renderTimeline(true);
   }
   function renderRooms() {
     const items: { id: string; label: string; dot?: string }[] = [{ id: 'all', label: 'All' }];
@@ -948,8 +952,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
         const bad = c.kind === 'report' && isTimeout(c.body);
-        const repC = c.kind === 'report' ? parseReport(c.body) : null;
-        const longC = String(repC ? (repC.narrative || '') : (c.body || '')).length > 3600;
+        const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 3600;
         return `<div class="reply">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
@@ -1531,6 +1534,15 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
   });
 
   /* ---------- loop ---------- */
+  /* The header count follows the channel scope and the current room, so it is
+   * refreshed both when state arrives and when the room changes. */
+  function updateClusterText() {
+    const c: any = state.cluster || {};
+    const scope = channelScope();
+    const online = scope.members.filter((a: any) => a.online && !a.closed).length;
+    const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
+    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)} ${scopeLabel} · ${esc(c.role || '–')}`;
+  }
   function renderState(s) {
     if (pinned.size) {
       const known = new Set((s.messages || []).map(m => m.id));
@@ -1539,10 +1551,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/tr
     }
     state = s;
     const c: any = s.cluster || {};
-    const scope = channelScope();
-    const online = scope.members.filter(a => a.online && !a.closed).length;
-    const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
-    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)} ${scopeLabel} · ${esc(c.role || '–')}`;
+    updateClusterText();
     $('clusterPill').classList.toggle('down', !c.role);
     $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
     if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) activeRoom = '#' + s.groups[0].name;

@@ -389,6 +389,44 @@ def mention_scope(browser):
     return problems
 
 
+def live_regressions(browser):
+    """Regressions found on the live page: a retired agent must not inflate a
+    channel, and a legacy plain-text report must still render structured."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(300)
+    page.eval_on_selector('button[data-room="#byte-devops"]', "el => el.click()")
+    page.wait_for_timeout(250)
+    note = page.eval_on_selector(".scope-note", "e => e.textContent.trim()")
+    if note != "5 in #byte-devops":
+        problems.append(f"closed agents must not count as channel members, saw {note!r}")
+    if page.eval_on_selector_all("#panelAgents .card", "els => els.map(e => e.textContent).filter(t => /closed/.test(t)).length"):
+        problems.append("a closed agent must not appear in the roster")
+    members = page.eval_on_selector_all("#panelAgents .card:not(.other) .who", "els => els.map(e => e.textContent.trim())")
+    if any("fringedb" in m for m in members):
+        problems.append(f"closed agent listed as member: {members}")
+    header = page.eval_on_selector("#clusterTxt", "e => e.textContent")
+    # fixture: e2e is offline, the closed fringedb is not a member -> 4 of 5
+    if "4/5" not in header:
+        problems.append(f"header must count only open members, saw {header!r}")
+    page.eval_on_selector('button[data-room="#chatroom"]', "el => el.click()")
+    page.wait_for_timeout(300)
+    chips = page.eval_on_selector_all(".report-status", "els => els.map(e => e.textContent.trim())")
+    if not any(c.startswith("timed out") for c in chips):
+        problems.append(f"a legacy report status line must become a chip, saw {chips}")
+    legacy_notes = page.eval_on_selector_all(".report-notes", "els => els.map(e => e.textContent)")
+    if not any("dispatched @pi-go" in n for n in legacy_notes):
+        problems.append(f"a legacy report's notes must render as notes, saw {legacy_notes[:2]}")
+    leaked = page.eval_on_selector_all(".reply-body p", "els => els.map(e => e.textContent).filter(t => /^\\+\\d+s /.test(t))")
+    if leaked:
+        problems.append(f"legacy trace lines must not fall through markdown: {leaked[:2]}")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -415,6 +453,7 @@ def main():
         scope_problems += navigation_features(browser)
         scope_problems += board_view(browser)
         scope_problems += mention_scope(browser)
+        scope_problems += live_regressions(browser)
         browser.close()
     server.shutdown()
 

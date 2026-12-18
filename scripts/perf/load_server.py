@@ -102,6 +102,16 @@ def build_state():
                      "ts": now - 37_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
     messages.append({"id": probe_id + 4, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
                      "ts": now - 36_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
+    # A legacy plain-text report (written before the structured protocol) and a
+    # retired agent: both still appear in stored state and must render cleanly.
+    messages.append({"id": 6000, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 20_000, "reply_to": 0, "body": "legacy report task"})
+    messages.append({"id": 6001, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 19_000, "reply_to": 6000,
+                     "body": "[timed out — partial output]\nLegacy narrative line.\n\n"
+                             "--- execution trace (last lines) ---\n"
+                             "+10s -> bash · make test\n+11s <- bash ok 1.0s · ok\n\n"
+                             "---\ndispatched @pi-go (depth 1, message #9002)"})
     messages.sort(key=lambda m: m["id"])
     return {
         "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
@@ -116,6 +126,7 @@ def build_state():
             {"name": "fd", "harness": "traex · fd", "caps": ["fd"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
             {"name": "e2e", "harness": "traex · baton-e2e", "caps": ["e2e"], "groups": ["byte-devops"], "online": False, "pending": 0, "closed": 0, "slots": 5},
             {"name": "flowkit", "harness": "traex · harness", "caps": ["harness"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 1},
+            {"name": "fringedb", "harness": "traex · old", "caps": ["fd"], "groups": ["byte-devops"], "online": False, "pending": 0, "closed": 1, "slots": 3},
         ],
         "messages": messages[-300:],
     }

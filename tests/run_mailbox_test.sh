@@ -16,7 +16,7 @@ for n in 1 2 3; do
     --ca "$T/ca/ca.crt" --raft-cert "$T/ca/node-$n.crt" --raft-key "$T/ca/node-$n.key" \
     --api-cert "$T/ca/node-$n-api.crt" --api-key "$T/ca/node-$n-api.key" \
     --totp-secret-file "$T/totp.secret" --session-file "$T/sessions.$n" \
-    --store file --data-dir "$T/data$n" --snapshot-entries 4 --base-path /team --web-root "$ROOT/web" \
+    --store file --data-dir "$T/data$n" --snapshot-entries 4 --base-path /team --web-root "$ROOT/web/dist" \
     --raft-bind "127.0.0.1:$((19800 + n))" --web-bind "127.0.0.1:$((18800 + n))" --api-bind "127.0.0.1:$((18810 + n))" \
     >"$T/n$n.log" 2>&1 &
   PIDS+=($!)
@@ -38,6 +38,15 @@ case "$H" in *'"version":"2.2.0"'*) ;; *) echo "FAIL: healthz missing version: $
 HDR=$(curl -s -m 3 -D - -o /dev/null "http://127.0.0.1:$((18800 + LEADER))/team/")
 case "$HDR" in *"X-Content-Type-Options: nosniff"*) ;; *) echo "FAIL: missing nosniff header"; exit 1;; esac
 case "$HDR" in *"Content-Security-Policy:"*) ;; *) echo "FAIL: missing CSP header"; exit 1;; esac
+case "$HDR" in *"script-src 'self' https://static.cloudflareinsights.com"*) ;; *) echo "FAIL: CSP script-src must allow self and the cloudflare beacon"; exit 1;; esac
+if printf '%s\n' "$HDR" | tr ';' '\n' | grep -i '^[[:space:]]*script-src' | grep -q "'unsafe-inline'"; then echo "FAIL: CSP script-src must not allow inline"; exit 1; fi
+# the built web tree is served as separate asset files
+for asset in style.css app.js lib/text.js lib/report.js; do
+  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((18800 + LEADER))/team/$asset")
+  [ "$code" = "200" ] || { echo "FAIL: static asset $asset expected 200 got $code"; exit 1; }
+done
+code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((18800 + LEADER))/team/../relayd.c")
+[ "$code" = "404" ] || { echo "FAIL: traversal must be 404 got $code"; exit 1; }
 "$B/test_mailbox" "$LEADER" "https://127.0.0.1:18811/team" "https://127.0.0.1:18812/team" "https://127.0.0.1:18813/team" "$T/ca"
 
 # ---- web OTP flow via cloudflared-like plain listener on follower node ----
