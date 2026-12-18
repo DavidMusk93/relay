@@ -216,6 +216,33 @@ def trace_and_navigation(browser):
     return problems
 
 
+def report_structure(page):
+    """A report renders as status chip + narrative + collapsible trace + notes,
+    never as raw trace lines inside paragraphs."""
+    problems = []
+    page.eval_on_selector('button[data-room="#chatroom"]', "el => el.click()")
+    page.wait_for_timeout(200)
+    details = page.eval_on_selector_all(
+        "details.report-trace", "els => els.map(d => ({open: d.open, text: d.querySelector('summary').textContent.trim()}))")
+    if not details:
+        problems.append("a report with a trace appendix must render a structured trace block")
+    elif any(d["open"] for d in details):
+        problems.append("the trace appendix must start collapsed")
+    elif not details[0]["text"].startswith("execution trace ·"):
+        problems.append(f"trace summary must name the block, saw {details[0]['text']!r}")
+    chips = page.eval_on_selector_all(".report-status", "els => els.map(e => e.textContent.trim())")
+    if not any(c.startswith("stopped by operator") for c in chips):
+        problems.append(f"a report status line must render as a chip, saw {chips}")
+    leaked = page.eval_on_selector_all(
+        ".reply-body p, .body p", "els => els.map(e => e.textContent).filter(t => /^\\+\\d+s /.test(t))")
+    if leaked:
+        problems.append(f"raw trace lines must not fall through markdown: {leaked[:2]}")
+    notes = page.eval_on_selector_all(".report-notes", "els => els.length")
+    if not notes:
+        problems.append("dispatch notes after the report must render as their own block")
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -238,6 +265,7 @@ def main():
         scope_problems += probe_and_density(check)
         scope_problems += anchor_and_rows(check)
         scope_problems += trace_and_navigation(browser)
+        scope_problems += report_structure(check)
         browser.close()
     server.shutdown()
 

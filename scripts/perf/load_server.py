@@ -38,13 +38,23 @@ def build_state():
         messages.append({"id": tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
                          "ts": now - 3_600_000 + t * 1000, "reply_to": 0,
                          "body": f"task {t}: review the mailbox change and report evidence"})
-        if t < 12:
+        if t < 12 or t == 39:
             agent = agents[t % 3]
             messages.append({"id": 5000 + t * 3, "from": agent, "to": ["#chatroom"], "kind": "progress",
                              "ts": now - 3_500_000 + t * 1000, "reply_to": tid, "body": trace(tid, "bash make test")})
+            body = (f"## Result {t}\n\n- checked {t + 3} cases\n- **all passed**\n\n```bash\nmake test\n```")
+            if t == 39:
+                # A truncated report carries a status line, the narrative and the
+                # execution-trace appendix the loop appends.
+                body = ("[stopped by operator — partial output]\n" + body
+                        + "\n\n--- execution trace (last lines) ---\n"
+                        + "\n".join(["+120s -> bash · make test",
+                                      "+121s <- bash ok 1.2s · 64/64 seeds passed",
+                                      "+122s | seed 64 ok",
+                                      "+123s same action repeated 8× — stopping runner"])
+                        + "\n\n---\ndispatched @pi-go (depth 1, message #9001)")
             messages.append({"id": 5000 + t * 3 + 1, "from": agent, "to": ["#chatroom"], "kind": "report",
-                             "ts": now - 3_400_000 + t * 1000, "reply_to": tid,
-                             "body": f"## Result {t}\n\n- checked {t + 3} cases\n- **all passed**\n\n```bash\nmake test\n```"})
+                             "ts": now - 3_400_000 + t * 1000, "reply_to": tid, "body": body})
     root = 5000_000
     messages.append({"id": root, "from": "lead", "to": ["#chatroom"], "kind": "task",
                      "ts": now - 600_000, "reply_to": 0,
