@@ -118,7 +118,7 @@ impl Default for Config {
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 300, turn_cap_secs: 3600,
+            turn_timeout_secs: 1800, turn_cap_secs: 10800,
             progress_secs: 15, log_file: None,
         }
     }
@@ -1155,7 +1155,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     }
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    let trace_tail = state.lock().map(|g| trace_tail(&g, 14)).unwrap_or_default();
+    let trace_tail = state.lock().map(|g| trace_tail(&g, 40)).unwrap_or_default();
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }

@@ -340,6 +340,7 @@ pub struct StreamState {
     pub silence: Instant,
     pub turns: u32,
     pub text: String,
+    pending_text: String,
     pub status: String,
     pub trace: Vec<String>,
     pub tool_started: Option<Instant>,
@@ -358,7 +359,7 @@ impl StreamState {
     pub fn new() -> Self {
         let now = Instant::now();
         StreamState {
-            started: now, silence: now, turns: 0, text: String::new(), status: String::new(),
+            started: now, silence: now, turns: 0, text: String::new(), pending_text: String::new(), status: String::new(),
             trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
             session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, usage_reported: false,
         }
@@ -374,9 +375,41 @@ pub fn push_trace(st: &mut StreamState, text: &str) {
 }
 
 fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
-    let line = format!("+{}s {} {}", st.started.elapsed().as_secs(), tag, body);
+    let line = if tag.is_empty() {
+        format!("+{}s {}", st.started.elapsed().as_secs(), body)
+    } else {
+        format!("+{}s {} {}", st.started.elapsed().as_secs(), tag, body)
+    };
     st.trace.push(one_line(&line, 240));
     if st.trace.len() > 200 { st.trace.drain(..st.trace.len() - 200); }
+}
+
+fn push_text_lines(st: &mut StreamState, text: &str) {
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.is_empty() { continue; }
+        let formatted = one_line(l, 200);
+        let dup = st.trace.last().map(|t| t.ends_with(&format!(">> {}", formatted))).unwrap_or(false);
+        if !dup { push_raw_trace(st, ">>", &formatted); }
+    }
+}
+
+fn push_text_delta(st: &mut StreamState, delta: &str) {
+    st.text.push_str(delta);
+    st.pending_text.push_str(delta);
+    while let Some(nl) = st.pending_text.find('\n') {
+        let line: String = st.pending_text.drain(..=nl).collect();
+        push_text_lines(st, &line);
+    }
+}
+
+fn flush_pending_text(st: &mut StreamState) {
+    if st.pending_text.trim().is_empty() {
+        st.pending_text.clear();
+        return;
+    }
+    let rem = std::mem::take(&mut st.pending_text);
+    push_text_lines(st, &rem);
 }
 
 /* ------------------------------------------------------------------ */
@@ -394,6 +427,7 @@ fn pi_line(line: &str, st: &mut StreamState) {
             push_raw_trace(st, "::", &format!("turn {} started", st.turns));
         }
         "tool_execution_start" => {
+            flush_pending_text(st);
             let tool = json_str_field(line, "toolName")
                 .or_else(|| json_str_field(line, "name"))
                 .unwrap_or_else(|| "tool".into());
@@ -448,14 +482,14 @@ fn pi_line(line: &str, st: &mut StreamState) {
             }
             if line.contains("\"text_delta\"") {
                 if let Some(delta) = json_str_field(line, "delta") {
-                    st.text.push_str(&delta);
+                    push_text_delta(st, &delta);
                     st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
                 }
             } else if line.contains("\"thinking_delta\"") {
                 st.status = format!("{} · reasoning…", st.turn_label());
             }
         }
-        "result" | "agent_settled" => report_usage(st),
+        "result" | "agent_settled" => { flush_pending_text(st); report_usage(st); }
         _ => {}
     }
 }
@@ -509,6 +543,7 @@ fn claude_line(line: &str, st: &mut StreamState) {
             }
         }
         "assistant" => {
+            flush_pending_text(st);
             // Tool calls live in message.content[].type == "tool_use".
             let mut from = 0;
             while let Some(idx) = find_string_value(line, "type", "tool_use", from) {
@@ -552,12 +587,13 @@ fn claude_line(line: &str, st: &mut StreamState) {
         "stream_event" => {
             if line.contains("\"text_delta\"") {
                 if let Some(delta) = json_str_field(line, "text") {
-                    st.text.push_str(&delta);
+                    push_text_delta(st, &delta);
                     st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
                 }
             }
         }
         "result" => {
+            flush_pending_text(st);
             let usage = read_usage(line, "usage");
             if usage.0 > 0 || usage.1 > 0 { st.usage_in = usage.0; st.usage_out = usage.1; }
             if let Some(c) = json_float_field(line, "total_cost_usd") { st.cost_usd = c; }
@@ -704,11 +740,14 @@ fn codex_line(line: &str, st: &mut StreamState) {
                     st.status = format!("{} · edited files", st.turn_label());
                 }
                 "agent_message" => {
-                    if let Some(text) = json_str_field(line, "text") {
-                        if !text.trim().is_empty() {
-                            st.text.push_str(&text);
-                            st.text.push('\n');
-                            st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
+                    if done {
+                        if let Some(text) = json_str_field(line, "text") {
+                            if !text.trim().is_empty() {
+                                st.text.push_str(&text);
+                                st.text.push('\n');
+                                push_text_lines(st, &text);
+                                st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
+                            }
                         }
                     }
                 }
@@ -822,7 +861,10 @@ pub fn format_progress(msg_id: i64, st: &StreamState) -> String {
     let head = one_line(&head, 300);
 
     let mut newest: Vec<String> = Vec::new();
-    for l in st.text.lines().rev().take(4) { newest.push(format!(">> {}", one_line(l, 190))); }
+    let pending = st.pending_text.trim();
+    if !pending.is_empty() {
+        newest.push(format!("+{}s >> {}", elapsed, one_line(pending, 190)));
+    }
     for l in st.trace.iter().rev() { newest.push(l.clone()); }
 
     let mut kept: Vec<String> = Vec::new();
@@ -1014,5 +1056,30 @@ mod tests {
         let end = r#"{"type":"tool_execution_end","result":{"content":[{"type":"text","text":"total 4\nfile.txt"}]},"durationMs":1234}"#;
         assert_eq!(json_text_after(end, "result").as_deref(), Some("total 4\nfile.txt"));
         assert_eq!(json_number_field(end, "durationMs"), Some(1234));
+    }
+
+    #[test]
+    fn codex_interleaved_text_and_tools_preserve_chronological_order() {
+        let mut st = StreamState::new();
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls /tmp","status":"in_progress"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls /tmp","aggregated_output":"a.txt\n","exit_code":0,"status":"completed"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Step 1 done, checking tests."}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.started","item":{"id":"i2","type":"command_execution","command":"make test","status":"in_progress"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"make test","aggregated_output":"ok\n","exit_code":0,"status":"completed"}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"All green."}}"#, &mut st);
+        let body = format_progress(42, &st);
+        let p_t1 = body.find("-> bash · ls /tmp").unwrap();
+        let p_r1 = body.find("<- bash ok").unwrap();
+        let p_m1 = body.find(">> Step 1 done").unwrap();
+        let p_t2 = body.find("-> bash · make test").unwrap();
+        let p_m2 = body.find(">> All green.").unwrap();
+        assert!(p_t1 < p_r1 && p_r1 < p_m1 && p_m1 < p_t2 && p_t2 < p_m2,
+                "events must stay strictly chronological:\n{}", body);
     }
 }

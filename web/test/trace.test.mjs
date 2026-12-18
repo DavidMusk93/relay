@@ -86,3 +86,24 @@ test('summarizeActivity extracts stage, changed files, and test/lint checks', ()
   assert.equal(s.checks[0].dur, '420ms');
   assert.equal(s.checks[1].ok, false);
 });
+
+test('parseEvents matches parallel tool calls to their own results in order', () => {
+  const evs = parseEvents([
+    '+10s -> nowledge-mem.memory_search · query A',
+    '+10s -> nowledge-mem.memory_search · query B',
+    '+12s <- nowledge-mem.memory_search ok 2.0s · res A',
+    '+12s | out A',
+    '+15s <- nowledge-mem.memory_search ok 5.0s · res B',
+    '+15s | out B',
+    '+16s >> Next step commentary',
+    '+17s -> bash · ls',
+    '+18s <- bash ok 10ms · file.txt',
+  ]);
+  assert.deepEqual(evs.map(e => e.kind), ['tool', 'tool', 'text', 'tool']);
+  assert.equal(evs[0].detail, 'query A');
+  assert.deepEqual(evs[0].out, ['out A']);
+  assert.equal(evs[1].detail, 'query B');
+  assert.deepEqual(evs[1].out, ['out B']);
+  assert.deepEqual(evs[2].lines, ['Next step commentary']);
+  assert.equal(evs[3].name, 'bash');
+});

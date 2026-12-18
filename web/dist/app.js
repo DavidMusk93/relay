@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
 import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=5d2a7014';
 import { parseReport, reportParts, isTimeout } from './lib/report.js?v=35e21ce6';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=504dd63d';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9a270595';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -909,7 +909,9 @@ function updateFocusBar() {
         ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
     const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1">Rerun</button>` : '';
     const isLive = th && th.progress.size > 0;
+    const timedOut = th && th.replies.some(x => x.kind === 'report' && isTimeout(x.body));
     const steer = isLive ? `<button type="button" class="ghost sm" data-steer-focus="1" title="Stop current run and continue with a new instruction in the same bound session">Steer</button>` : '';
+    const cont = (!isLive && agent) ? `<button type="button" class="ghost sm ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="Continue this thread in its bound session">Continue</button>` : '';
     const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compact this thread's bound session context">Compact</button>` : '';
     const actions = status === 'done'
         ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
@@ -920,13 +922,21 @@ function updateFocusBar() {
     const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
     const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
     const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
-    $('focusActions').innerHTML = older + steer + compact + rerun + actions + abandon;
+    $('focusActions').innerHTML = older + steer + cont + compact + rerun + actions + abandon;
     $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () => postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
     const stBtn = $('focusActions').querySelector('[data-steer-focus]');
     if (stBtn)
         stBtn.onclick = () => {
             bodyEl.value = '/steer ';
             bodyEl.focus();
+            syncInput();
+        };
+    const contBtn = $('focusActions').querySelector('[data-continue-focus]');
+    if (contBtn)
+        contBtn.onclick = () => {
+            bodyEl.value = `@${agent} 继续完成剩余工作`;
+            bodyEl.focus();
+            bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
             syncInput();
         };
     const cp = $('focusActions').querySelector('[data-compact-focus]');
@@ -1034,21 +1044,29 @@ function eventsHtml(key, events, cap = 0) {
             const hasMore = e.out.length || e.diff.length;
             const failed = /failed/.test(e.result || '');
             const dur = e.result ? (e.result.match(/(\d+(?:\.\d+)?(?:ms|s))/) || [])[1] : '';
+            const resPreview = e.result && e.result.includes(' · ') ? e.result.split(' · ').slice(1).join(' · ').trim() : '';
+            const previewLine = e.out.length ? e.out[0] : resPreview;
+            const extraCount = e.out.length > 1 ? e.out.length - 1 : 0;
+            const statusBadge = e.result
+                ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}`
+                : `<span class="status running">running…</span>`;
             return `<div class="ev ev-tool ${isOpen ? 'open' : ''}" data-ev="${esc(openKey)}"${hasMore ? '' : ' data-static="1"'}>
           <div class="ev-row">
             <span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span>
             <span class="caret" style="opacity:${hasMore ? 1 : 0}">▸</span>
-            <span><span class="name">${esc(e.name || 'tool')}</span> <span class="detail">${esc(e.detail || '')}</span></span>
-            ${e.result ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}` : ''}
-            ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
-            ${e.out.length ? `<span class="ev-first">${esc(e.out[0])}${e.out.length > 1 ? ` +${e.out.length - 1}` : ''}</span>` : ''}
+            <span class="ev-call"><span class="name">${esc(e.name || 'tool')}</span>${e.detail ? ` <span class="detail">${esc(e.detail)}</span>` : ''}</span>
+            <span class="ev-meta-r">
+              ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
+              ${statusBadge}
+            </span>
           </div>
+          ${(!isOpen && previewLine) ? `<div class="ev-preview"><span class="ev-arrow">↳</span><span class="ev-prev-txt">${esc(previewLine)}</span>${extraCount ? `<span class="ev-more">+${extraCount}</span>` : ''}</div>` : ''}
           ${e.out.length ? `<div class="ev-out ${isOpen ? 'show' : ''}">${e.out.map(l => esc(l)).join('\n')}</div>` : ''}
           ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
         </div>`;
         }
         if (e.kind === 'text')
-            return `<div class="ev-text">${mdBlock(e.lines.join('\n'))}</div>`;
+            return `<div class="ev ev-text-step"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><div class="ev-text">${mdBlock(e.lines.join('\n'))}</div></div>`;
         if (e.kind === 'meta')
             return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
         if (e.kind === 'warn')
@@ -1507,6 +1525,7 @@ function renderTimeline(force) {
         </article>`;
         }
         const isUnread = unreadNow.has(r.id);
+        const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
         return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(r.from)}">
@@ -1526,6 +1545,7 @@ function renderTimeline(force) {
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
             <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
+            ${(timedOut && agent) ? `<button type="button" class="act cont-hi" data-continue="${esc(r.id)}" data-agent="${esc(agent)}">Continue</button>` : ''}
             ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
@@ -1567,6 +1587,15 @@ function bindTimeline() {
         withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     });
     tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-open'))));
+    tl.querySelectorAll('[data-continue]').forEach(b => b.onclick = () => {
+        const id = Number(b.getAttribute('data-continue'));
+        const ag = b.getAttribute('data-agent') || '';
+        focusTask(id);
+        bodyEl.value = ag ? `@${ag} 继续完成剩余工作` : '继续完成剩余工作';
+        bodyEl.focus();
+        bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
+        syncInput();
+    });
     tl.querySelectorAll('[data-probe-open]').forEach(b => b.onclick = () => {
         probeOpen.add(Number(b.getAttribute('data-probe-open')));
         withAnchor(() => { lastStructKey = ''; renderTimeline(true); });

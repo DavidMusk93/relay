@@ -22,7 +22,7 @@
 export const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
   export function parseEvents(lines) {
     const events = [];
-    let cur = null;
+    const pendingTools = [];
     let lastTool = null;
     for (const raw of lines) {
       const m = raw.match(/^\+(\d+)s\s+(.*)$/);
@@ -32,25 +32,32 @@ export const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
       for (const k of TAGS) if (rest.startsWith(k + ' ')) { tag = k; body = rest.slice(k.length + 1); break; }
       if (tag === '->') {
         const [name, ...d] = body.split(' · ');
-        cur = { kind: 'tool', t, name, detail: d.join(' · '), out: [], diff: [], result: null };
-        lastTool = cur;
-        events.push(cur);
+        const tool = { kind: 'tool', t, endT: null, name, detail: d.join(' · '), out: [], diff: [], result: null };
+        pendingTools.push(tool);
+        lastTool = tool;
+        events.push(tool);
       } else if (tag === '<-') {
-        if (!cur || cur.kind !== 'tool') { cur = { kind: 'tool', t, name: '', detail: '', out: [], diff: [], result: null }; events.push(cur); }
-        cur.result = body;
-        cur.kind = 'tool';
-        // Output lines come after the result line in the trace grammar, so the
-        // tool stays the owner of what follows it until something else happens.
-        lastTool = cur;
-        cur = null;
+        // Match the earliest pending tool with the same name (supports parallel tool calls);
+        // fall back to the earliest pending tool if names differ.
+        const rName = (body.split(/\s+/)[0] || '').trim();
+        let idx = pendingTools.findIndex(x => x.name && x.name === rName);
+        if (idx < 0 && pendingTools.length) idx = 0;
+        let target;
+        if (idx >= 0) {
+          target = pendingTools.splice(idx, 1)[0];
+        } else {
+          target = { kind: 'tool', t, endT: t, name: rName, detail: '', out: [], diff: [], result: null };
+          events.push(target);
+        }
+        target.result = body;
+        target.endT = t;
+        lastTool = target;
       } else if (tag === '±') {
-        if (cur && cur.kind === 'tool') cur.diff.push(body);
-        else if (lastTool) lastTool.diff.push(body);
-        else { cur = { kind: 'diff', t, lines: [body] }; events.push(cur); }
+        if (lastTool) lastTool.diff.push(body);
+        else { events.push({ kind: 'diff', t, lines: [body] }); }
       } else if (tag === '|') {
-        if (cur && cur.kind === 'tool') cur.out.push(body);
-        else if (lastTool) lastTool.out.push(body);
-        else { cur = { kind: 'out', t, lines: [body] }; events.push(cur); }
+        if (lastTool) lastTool.out.push(body);
+        else { events.push({ kind: 'out', t, lines: [body] }); }
       } else if (tag === '>>') {
         if (events.length && events[events.length - 1].kind === 'text') events[events.length - 1].lines.push(body);
         else events.push({ kind: 'text', t, lines: [body] });
@@ -60,6 +67,7 @@ export const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
         lastTool = null;
       } else if (tag === '!!') {
         events.push({ kind: 'warn', t, text: body });
+        lastTool = null;
       } else if (body.trim()) {
         events.push({ kind: 'raw', t, text: body });
       }
@@ -86,7 +94,7 @@ export const PHASES = [
     return buckets.map((n, i) => `<i class="${n ? 'on' : ''}${i >= 20 ? ' hot' : ''}" style="height:${3 + Math.round((n / max) * 9)}px"></i>`).join('');
   }
 
-export type TraceEvent = { kind: string; t: number | null; name?: string; detail?: string; out?: string[]; diff?: string[]; result?: string | null; lines?: string[]; text?: string };
+export type TraceEvent = { kind: string; t: number | null; endT?: number | null; name?: string; detail?: string; out?: string[]; diff?: string[]; result?: string | null; lines?: string[]; text?: string };
 
 export type ActivityCheck = { cmd: string; ok: boolean | null; dur: string };
 export type ActivityFile = { path: string; adds: number; dels: number };
