@@ -1521,7 +1521,7 @@ static void handle_state(hctx *x) {
        (always at least 20), so the feed stays rich and the poll stays cheap. */
     int first = nlive;
     size_t used = 0;
-    const size_t budget = 200 * 1024;
+    const size_t budget = 96 * 1024;
     while (first > 0 && (nlive - first) < 300) {
         size_t sz = strlen(m->msgs[live[first - 1]]->body) + 300;
         if ((nlive - first) >= 20 && used + sz > budget) break;
