@@ -57,6 +57,14 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if (rest.length) html += `<div class="report-notes">${fmtBody(rest.map(n => '- ' + n).join('\n'))}</div>`;
     return html;
   }
+  function parsedEvents(tr) {
+    if (!tr || !tr.lines || !tr.lines.length) return [];
+    const k = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '');
+    if (tr._evKey === k && tr._evs) return tr._evs;
+    tr._evKey = k;
+    tr._evs = parseEvents(tr.lines);
+    return tr._evs;
+  }
   function hasExecutionTrace(events) {
     return Array.isArray(events) && events.some(e => e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out' || e.kind === 'warn');
   }
@@ -820,12 +828,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             <span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span>
             <span class="caret" style="opacity:${hasMore ? 1 : 0}">▸</span>
             <span class="ev-call"><span class="name">${esc(e.name || 'tool')}</span>${e.detail ? ` <span class="detail">${esc(e.detail)}</span>` : ''}</span>
-            <span class="ev-meta-r">
-              ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
-              ${statusBadge}
-            </span>
+            ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}−/${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
+            ${statusBadge}
           </div>
-          ${(!isOpen && previewLine) ? `<div class="ev-preview"><span class="ev-arrow">↳</span><span class="ev-prev-txt">${esc(previewLine)}</span>${extraCount ? `<span class="ev-more">+${extraCount}</span>` : ''}</div>` : ''}
+          ${(!isOpen && previewLine) ? `<div class="ev-preview">${esc(previewLine)}${extraCount ? ` <em>+${extraCount}</em>` : ''}</div>` : ''}
           ${e.out.length ? `<div class="ev-out ${isOpen ? 'show' : ''}">${e.out.map(l => esc(l)).join('\n')}</div>` : ''}
           ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
         </div>`;
@@ -1105,7 +1111,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       let sub = statusOf(th);
       if (bucket === 'live') {
         const tr = traces.get(r.id + ':' + agent);
-        const s = tr ? summarizeActivity(parseEvents(tr.lines)) : null;
+        const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
         sub = `${s ? s.stage : 'Running'}${tr && tr.secs ? ' · ' + tr.secs + 's' : ''}`;
       }
       const cls = `qr-item ${focusRoot === r.id ? 'sel' : ''} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''}`;
@@ -1180,17 +1186,17 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const key = r.id + ':' + agent;
         const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
         const runId = pm && pm.reply_to ? pm.reply_to : pm && pm.id;
-        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key), runId);
+        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parsedEvents(tr), runOpen.has(key), runId);
       }).join('');
       const finished = [...new Map(th.replies.filter((x: any) => {
         if (x.kind !== 'report') return false;
         const tr = traces.get(r.id + ':' + x.from);
-        return tr && tr.lines.length && hasExecutionTrace(parseEvents(tr.lines));
+        return tr && tr.lines.length && hasExecutionTrace(parsedEvents(tr));
       }).map((x: any) => [x.from, x])).values()] as any[];
       const doneRuns = finished.map(x => {
         const key = r.id + ':' + x.from;
         const tr = traces.get(key);
-        const node = { key, agent: x.from, live: false, status: 'finished', secs: tr.secs, events: parseEvents(tr.lines), expanded: runOpen.has(key) };
+        const node = { key, agent: x.from, live: false, status: 'finished', secs: tr.secs, events: parsedEvents(tr), expanded: runOpen.has(key) };
         return runPanel(key, x.from, false, `finished${tr.secs ? ' · ' + tr.secs + 's' : ''}`, tr.secs, node.events, node.expanded);
       }).join('');
       const long = String(r.body || '').length > 2800;
@@ -1397,7 +1403,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       sec.querySelectorAll('[data-expand]').forEach(b => b.onclick = () => {
         const tr = traces.get(key);
         if (!tr) return;
-        const n = parseEvents(tr.lines).length;
+        const n = parsedEvents(tr).length;
         let any = false;
         for (let i = 0; i < n; i++) { if (evOpen.has(key + '#' + i)) any = true; }
         for (let i = 0; i < n; i++) { any ? evOpen.delete(key + '#' + i) : evOpen.add(key + '#' + i); }
@@ -1447,7 +1453,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const body = sec.querySelector('.run-body');
         if (!body) return;
         const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
-        const evs = parseEvents(tr.lines);
+        const evs = parsedEvents(tr);
         const sig = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '') + '|' + (tr.secs || '') + '|' + filter;
         if (tr.renderKey === sig) return;
         tr.renderKey = sig;

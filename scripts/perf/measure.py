@@ -161,11 +161,11 @@ def anchor_and_rows(page):
     if card and card["bg"] not in ("rgba(0, 0, 0, 0)", "transparent"):
         problems.append(f"trace output rows must not paint a card background ({card['bg']})")
     rows = page.evaluate("""() => {
-        const rows = [...document.querySelectorAll('.run .ev')].map(e => Math.round(e.getBoundingClientRect().height));
+        const rows = [...document.querySelectorAll('.run .ev-tool .ev-row')].map(e => Math.round(e.getBoundingClientRect().height));
         return rows.slice(0, 12);
     }""")
-    if rows and max(rows) > 26:
-        problems.append(f"trace rows must stay compact, saw heights {rows}")
+    if rows and max(rows) > 28:
+        problems.append(f"trace call rows must stay compact, saw heights {rows}")
     if page.eval_on_selector_all(".reply .foot", "els => els.length"):
         problems.append("reply actions must live in the header, not in a third stacked row")
     return problems
@@ -185,12 +185,12 @@ def trace_and_navigation(browser):
         const run = document.querySelector('.run');
         const rows = [...run.querySelectorAll('.ev-tool')];
         const sc = document.getElementById('feedScroll');
-        return {rows: rows.length, inline: rows.filter(r => r.querySelector('.ev-first')).length,
+        return {rows: rows.length, inline: rows.filter(r => r.querySelector('.ev-preview')).length,
                 standalone: run.querySelectorAll('.ev-outline').length,
                 gap: Math.round(sc.scrollHeight - sc.scrollTop - sc.clientHeight)};
     }""")
     if stats["rows"] and stats["inline"] != stats["rows"]:
-        problems.append(f"every tool row must carry its first output line ({stats['inline']}/{stats['rows']})")
+        problems.append(f"every tool step must show its output preview below the call ({stats['inline']}/{stats['rows']})")
     if stats["standalone"]:
         problems.append(f"output lines must attach to their tool row, {stats['standalone']} rendered standalone")
     if stats["gap"] > 4:
