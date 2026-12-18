@@ -1516,7 +1516,18 @@ static void handle_state(hctx *x) {
         }
         live[nlive++] = i;
     }
-    int first = nlive > 300 ? nlive - 300 : 0;
+    /* A window of full reports can run to hundreds of KB that every 1.5 s poll
+       would resend. Take the newest messages up to 300 and a payload budget
+       (always at least 20), so the feed stays rich and the poll stays cheap. */
+    int first = nlive;
+    size_t used = 0;
+    const size_t budget = 200 * 1024;
+    while (first > 0 && (nlive - first) < 300) {
+        size_t sz = strlen(m->msgs[live[first - 1]]->body) + 300;
+        if ((nlive - first) >= 20 && used + sz > budget) break;
+        used += sz;
+        first--;
+    }
     char *in_window = xcalloc((size_t)more, 1);
     char *emit_root = xcalloc((size_t)more, 1);
     for (int k = first; k < nlive; k++) in_window[live[k]] = 1;
