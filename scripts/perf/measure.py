@@ -391,7 +391,7 @@ def mention_scope(browser):
 
 def live_regressions(browser):
     """Regressions found on the live page: a retired agent must not inflate a
-    channel, and a legacy plain-text report must still render structured."""
+    channel."""
     problems = []
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
@@ -412,17 +412,6 @@ def live_regressions(browser):
     # fixture: e2e is offline, the closed fringedb is not a member -> 4 of 5
     if "4/5" not in header:
         problems.append(f"header must count only open members, saw {header!r}")
-    page.eval_on_selector('button[data-room="#chatroom"]', "el => el.click()")
-    page.wait_for_timeout(300)
-    chips = page.eval_on_selector_all(".report-status", "els => els.map(e => e.textContent.trim())")
-    if not any(c.startswith("timed out") for c in chips):
-        problems.append(f"a legacy report status line must become a chip, saw {chips}")
-    legacy_notes = page.eval_on_selector_all(".report-notes", "els => els.map(e => e.textContent)")
-    if not any("dispatched @pi-go" in n for n in legacy_notes):
-        problems.append(f"a legacy report's notes must render as notes, saw {legacy_notes[:2]}")
-    leaked = page.eval_on_selector_all(".reply-body p", "els => els.map(e => e.textContent).filter(t => /^\\+\\d+s /.test(t))")
-    if leaked:
-        problems.append(f"legacy trace lines must not fall through markdown: {leaked[:2]}")
     context.close()
     return problems
 
@@ -459,38 +448,6 @@ def send_while_polling(browser):
     return problems
 
 
-def ui_refresh(browser):
-    """A tab opened before a deploy must pick up the new bundle: when /api/state
-    reports a different UI build id the page reloads itself."""
-    import json as _json, time as _t
-    problems = []
-    context = browser.new_context(viewport={"width": 1440, "height": 900})
-    page = context.new_page()
-    calls = {"n": 0}
-    def handle(route):
-        resp = route.fetch()
-        body = resp.json()
-        calls["n"] += 1
-        if calls["n"] >= 2:
-            body["ui"] = "fixture-2"
-        headers = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-length", "content-encoding")}
-        headers["content-type"] = "application/json"
-        route.fulfill(status=resp.status, headers=headers, body=_json.dumps(body))
-    page.route("**/api/state", handle)
-    navs = []
-    page.on("framenavigated", lambda f: navs.append(f.url))
-    page.goto("http://127.0.0.1:18792/", wait_until="load")
-    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
-    for _ in range(40):
-        if len(navs) >= 2:
-            break
-        page.wait_for_timeout(250)
-    if len(navs) < 2:
-        problems.append(f"a changed ui build id must reload the page, navigations={len(navs)}")
-    context.close()
-    return problems
-
-
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -519,7 +476,6 @@ def main():
         scope_problems += mention_scope(browser)
         scope_problems += live_regressions(browser)
         scope_problems += send_while_polling(browser)
-        scope_problems += ui_refresh(browser)
         browser.close()
     server.shutdown()
 

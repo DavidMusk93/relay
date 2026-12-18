@@ -930,7 +930,8 @@ typedef struct {
 
 static const char *http_reason(int s) {
     switch (s) {
-    case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request";
+    case 200: return "OK"; case 204: return "No Content"; case 301: return "Moved Permanently";
+    case 400: return "Bad Request";
     case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found";
     case 405: return "Method Not Allowed"; case 410: return "Gone"; case 413: return "Payload Too Large";
     case 429: return "Too Many Requests"; case 500: return "Internal Server Error";
@@ -942,7 +943,9 @@ static void send_full(hconn *c, int status, const char *ctype, const char *extra
     sb_printf(&h, "HTTP/1.1 %d %s\r\n", status, http_reason(status));
     sb_printf(&h, "Content-Type: %s\r\n", ctype);
     sb_printf(&h, "Content-Length: %zu\r\n", blen);
-    sb_puts(&h, "Connection: close\r\nCache-Control: no-store\r\n");
+    sb_puts(&h, "Connection: close\r\n");
+    if (!extra_hdrs || !strstr(extra_hdrs, "Cache-Control:"))
+        sb_puts(&h, "Cache-Control: no-store\r\n");
     sb_puts(&h, "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n");
     if (extra_hdrs) sb_puts(&h, extra_hdrs);
     sb_puts(&h, "\r\n");
@@ -1458,15 +1461,6 @@ static void handle_poll(hctx *x, const char *name) {
 }
 static long long msg_root(mailbox *m, long long id);
 
-static void ui_build(mailbox *m, char *out, size_t n) {
-    const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/relay/web";
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/app.js", root);
-    struct stat st;
-    if (stat(path, &st) == 0) snprintf(out, n, "%lld-%lld", (long long)st.st_mtime, (long long)st.st_size);
-    else snprintf(out, n, "0");
-}
-
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -1482,9 +1476,8 @@ static void handle_state(hctx *x) {
     sb out; sb_init(&out);
     long long uptime_s = (now_ms() - m->started_ms) / 1000;
     if (uptime_s < 0) uptime_s = 0;
-    char uib[64]; ui_build(m, uib, sizeof(uib));
-    sb_printf(&out, "{\"version\":\"%s\",\"ui\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
-              RELAY_VERSION, uib, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
+    sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
+              RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     pthread_mutex_lock(&m->mu);
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
@@ -1503,65 +1496,77 @@ static void handle_state(hctx *x) {
     sb_puts(&out, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
     sb_puts(&out, "],\"messages\":[");
-    /* The window counts real messages, not progress heartbeats: one long task
-       emits hundreds of superseded progress tails, and counting them pushed the
-       tasks themselves out of the feed. Keep the newest progress body per
-       (task, agent), window the remaining messages at 300, then make sure every
-       reply in the window carries its root so a report cannot appear as an
-       orphan task. */
+    /* Scan newest-first up to 300 real messages and the 96 KiB body budget.
+       Tracking already-seen (reply_to, from) progress streams while scanning
+       backwards supersedes older heartbeats in O(window) instead of O(n^2)
+       and stops as soon as the window is full. */
     int n = m->n_msgs;
-    int more = n > 0 ? n : 1;
-    int *live = xmalloc(sizeof(int) * (size_t)more);
-    int nlive = 0;
-    for (int i = 0; i < n; i++) {
-        message_t *msg = m->msgs[i];
-        if (!strcmp(msg->kind, "progress")) {
-            int superseded = 0;
-            for (int j = i + 1; j < n; j++) {
-                message_t *later = m->msgs[j];
-                if (!strcmp(later->kind, "progress") && later->reply_to == msg->reply_to &&
-                    !strcmp(later->from, msg->from)) { superseded = 1; break; }
-            }
-            if (superseded) continue;
-        }
-        live[nlive++] = i;
-    }
-    /* A window of full reports can run to hundreds of KB that every 1.5 s poll
-       would resend. Take the newest messages up to 300 and a payload budget
-       (always at least 20), so the feed stays rich and the poll stays cheap. */
-    int first = nlive;
+    int win[300];
+    int nwin = 0;
+    long long seen_reply[300];
+    const char *seen_from[300];
+    int nseen = 0;
     size_t used = 0;
     const size_t budget = 96 * 1024;
-    while (first > 0 && (nlive - first) < 300) {
-        size_t sz = strlen(m->msgs[live[first - 1]]->body) + 300;
-        if ((nlive - first) >= 20 && used + sz > budget) break;
-        used += sz;
-        first--;
-    }
-    char *in_window = xcalloc((size_t)more, 1);
-    char *emit_root = xcalloc((size_t)more, 1);
-    for (int k = first; k < nlive; k++) in_window[live[k]] = 1;
-    for (int k = first; k < nlive; k++) {
-        long long root = msg_root(m, m->msgs[live[k]]->id);
-        if (root == m->msgs[live[k]]->id) continue;
-        for (int i = 0; i < n; i++) {
-            if (m->msgs[i]->id == root) {
-                if (!in_window[i]) emit_root[i] = 1;
-                break;
+    for (int i = n - 1; i >= 0 && nwin < 300; i--) {
+        message_t *msg = m->msgs[i];
+        if (!strcmp(msg->kind, "progress")) {
+            int dup = 0;
+            for (int j = 0; j < nseen; j++) {
+                if (seen_reply[j] == msg->reply_to && !strcmp(seen_from[j], msg->from)) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (nseen < 300) {
+                seen_reply[nseen] = msg->reply_to;
+                seen_from[nseen] = msg->from;
+                nseen++;
             }
         }
+        size_t sz = strlen(msg->body) + 300;
+        if (nwin >= 20 && used + sz > budget) break;
+        used += sz;
+        win[nwin++] = i;
+    }
+    for (int a = 0, b = nwin - 1; a < b; a++, b--) {
+        int tmp = win[a]; win[a] = win[b]; win[b] = tmp;
+    }
+    int roots[300];
+    int nroots = 0;
+    for (int k = 0; k < nwin; k++) {
+        message_t *msg = m->msgs[win[k]];
+        if (msg->reply_to <= 0) continue;
+        long long root_id = msg_root(m, msg->id);
+        if (root_id == msg->id) continue;
+        int lo = 0, hi = n - 1, ridx = -1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (m->msgs[mid]->id == root_id) { ridx = mid; break; }
+            if (m->msgs[mid]->id < root_id) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        if (ridx < 0) continue;
+        int already = 0;
+        for (int j = 0; j < nwin && !already; j++) if (win[j] == ridx) already = 1;
+        for (int j = 0; j < nroots && !already; j++) if (roots[j] == ridx) already = 1;
+        if (!already && nroots < 300) roots[nroots++] = ridx;
+    }
+    for (int a = 1; a < nroots; a++) {
+        int v = roots[a], b = a - 1;
+        while (b >= 0 && roots[b] > v) { roots[b + 1] = roots[b]; b--; }
+        roots[b + 1] = v;
     }
     int emitted = 0;
-    for (int i = 0; i < n; i++) {
-        if (!emit_root[i]) continue;
+    for (int k = 0; k < nroots; k++) {
         if (emitted++) sb_putc(&out, ',');
-        sb_message_preview(&out, m->msgs[i]);
+        sb_message_preview(&out, m->msgs[roots[k]]);
     }
-    for (int k = first; k < nlive; k++) {
+    for (int k = 0; k < nwin; k++) {
         if (emitted++) sb_putc(&out, ',');
-        sb_message_preview(&out, m->msgs[live[k]]);
+        sb_message_preview(&out, m->msgs[win[k]]);
     }
-    free(live); free(in_window); free(emit_root);
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);
@@ -1824,8 +1829,8 @@ static const char *static_type(const char *path) {
 }
 
 /* The web root is a small static tree: index.html, style.css, app.js and
- * lib/*.js. Only those asset shapes are served; anything with a dot segment,
- * a backslash or an unknown extension is a 404. */
+ * lib JS modules. Only those asset shapes are served; anything with a dot
+ * segment, a backslash or an unknown extension is a 404. */
 static void serve_static(mailbox *m, hconn *c, const char *rel) {
     const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/relay/web";
     if (!rel || !*rel || !strcmp(rel, "/") || !strcmp(rel, "/ui") || !strcmp(rel, "/index.html")) rel = "/index.html";
@@ -1976,6 +1981,21 @@ typedef struct { mailbox *m; int fd; int is_api; } conn_arg;
 static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *peer_cn) {
     const char *rest_raw = NULL;
     if (!path_strip_base(r->path, m->base_path, &rest_raw)) { send_err(c, 404, "not found"); return; }
+    /* When mounted under a non-empty base_path (e.g. /team), canonicalize the
+     * bare mount path to /team/ so relative assets (style.css, app.js, lib/)
+     * resolve inside the mount instead of the site root. */
+    if (!is_api && m->base_path[0] && !*rest_raw) {
+        if (!strcmp(r->method, "GET")) {
+            sb loc; sb_init(&loc);
+            sb_printf(&loc, "Location: %s/", m->base_path);
+            if (r->query[0]) sb_printf(&loc, "?%s", r->query);
+            sb_puts(&loc, "\r\n");
+            send_full(c, 301, "text/plain; charset=utf-8", loc.s, "", 0);
+            sb_free(&loc);
+            return;
+        }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
     if (!*rest_raw) rest_raw = "/";
     if (!strcmp(rest_raw, "/healthz")) {
         if (!strcmp(r->method, "GET")) { handle_health(m, c); return; }

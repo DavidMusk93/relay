@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, codeStore } from './lib/markdown.js';
-import { parseReport, legacyReportParts, isTimeout } from './lib/report.js';
+import { parseReport, isTimeout } from './lib/report.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -32,13 +32,11 @@ function reportTrace(trace, id) {
         `<summary>execution trace · ${events.length} ${events.length === 1 ? 'event' : 'events'}</summary>` +
         `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
 }
-/* One shape for both report formats: the structured JSON fields, or the
- * legacy text report split on its markers. */
 function reportFields(raw) {
     const r = parseReport(raw);
     if (r)
         return { chip: r.chip || '', narrative: r.narrative || '', trace: Array.isArray(r.trace) ? r.trace : [], notes: Array.isArray(r.notes) ? r.notes : [] };
-    return legacyReportParts(raw);
+    return { chip: '', narrative: String(raw ?? '').trim(), trace: [], notes: [] };
 }
 function fmtReport(raw, id) {
     const f = reportFields(raw);
@@ -66,26 +64,6 @@ function replyHtml(c) {
 }
 /* ---------- state ---------- */
 let authenticated = false, timer = null, busy = false, firstLoad = true;
-/* The served bundle and this page can diverge after a deploy: reload once a
-   newer build is reported and it is safe to do so (no draft, no open sheet). */
-let uiBoot = '', uiStale = false;
-function checkUiBuild(s) {
-    const ui = String(s.ui || '');
-    if (!ui)
-        return;
-    if (!uiBoot) {
-        uiBoot = ui;
-        return;
-    }
-    if (ui !== uiBoot && !uiStale) {
-        uiStale = true;
-        toast('New Relay build deployed — reloading…');
-    }
-    if (uiStale && !bodyEl.value.trim() && !document.querySelector('.sheet-bg.show')) {
-        uiStale = false;
-        location.reload();
-    }
-}
 let state = { cluster: {}, agents: [], groups: [], messages: [] };
 let activeRoom = '#chatroom';
 let replyTo = null;
@@ -129,7 +107,7 @@ if ('PerformanceObserver' in window) {
     try {
         new PerformanceObserver(list => {
             list.getEntries().forEach(e => perf.push(perf.longTasks, Math.round(e.duration), 20));
-        }).observe({ entryTypes: ['longtask'] });
+        }).observe({ type: 'longtask', buffered: true });
     }
     catch (e) { }
 }
@@ -1977,7 +1955,6 @@ function updateClusterText() {
     $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
 }
 function renderState(s) {
-    checkUiBuild(s);
     if (pinned.size) {
         const known = new Set((s.messages || []).map(m => m.id));
         const extra = [...pinned.values()].filter(m => !known.has(m.id));

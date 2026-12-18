@@ -35,7 +35,12 @@ echo "leader node=$LEADER"
 # healthz/version and security headers
 H=$(curl -s -m 3 "http://127.0.0.1:$((18800 + LEADER))/team/healthz")
 case "$H" in *'"version":"2.2.0"'*) ;; *) echo "FAIL: healthz missing version: $H"; exit 1;; esac
+HDR_BARE=$(curl -s -m 3 -D - -o /dev/null "http://127.0.0.1:$((18800 + LEADER))/team")
+echo "$HDR_BARE" | grep -qi '^HTTP/1.1 301 ' || { echo "bare /team must 301 redirect to /team/: $HDR_BARE"; exit 1; }
+echo "$HDR_BARE" | grep -qi '^Location: /team/' || { echo "bare /team missing Location /team/: $HDR_BARE"; exit 1; }
 HDR=$(curl -s -m 3 -D - -o /dev/null "http://127.0.0.1:$((18800 + LEADER))/team/")
+CC_COUNT=$(echo "$HDR" | grep -ci '^Cache-Control:' || true)
+[ "$CC_COUNT" = "1" ] || { echo "expected single Cache-Control header, got $CC_COUNT: $HDR"; exit 1; }
 case "$HDR" in *"X-Content-Type-Options: nosniff"*) ;; *) echo "FAIL: missing nosniff header"; exit 1;; esac
 case "$HDR" in *"Content-Security-Policy:"*) ;; *) echo "FAIL: missing CSP header"; exit 1;; esac
 case "$HDR" in *"script-src 'self' https://static.cloudflareinsights.com"*) ;; *) echo "FAIL: CSP script-src must allow self and the cloudflare beacon"; exit 1;; esac
