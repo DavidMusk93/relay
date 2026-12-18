@@ -230,6 +230,72 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
     })
 }
 
+/// Run mechanical lint gates (`code-lint`, `md-lint`) on files committed in a
+/// task worktree relative to `wt.base_oid`. Returns concise `lint: ...` notes
+/// for `report_json.notes`. Skips tools not present in PATH or when no matching
+/// files changed.
+pub fn run_post_lint(wt: &TaskWorktree) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Ok(diff) = git_output(&wt.path, &["diff", "--name-only", &format!("{}..HEAD", wt.base_oid)]) else {
+        return notes;
+    };
+    let mut md_files: Vec<String> = Vec::new();
+    let mut code_files: Vec<String> = Vec::new();
+    for line in diff.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        if !Path::new(&wt.path).join(line).is_file() {
+            continue;
+        }
+        if line.ends_with(".md") {
+            md_files.push(line.to_string());
+        } else if matches!(
+            Path::new(line).extension().and_then(|e| e.to_str()),
+            Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "rs" | "py" | "ts" | "js" | "go" | "sh")
+        ) {
+            code_files.push(line.to_string());
+        }
+    }
+    if !md_files.is_empty() {
+        if let Some(note) = run_linter(&wt.path, "md-lint", &md_files) {
+            notes.push(note);
+        }
+    }
+    if !code_files.is_empty() {
+        if let Some(note) = run_linter(&wt.path, "code-lint", &code_files) {
+            notes.push(note);
+        }
+    }
+    notes
+}
+
+fn run_linter(dir: &str, bin: &str, files: &[String]) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir).arg("check");
+    for f in files {
+        cmd.arg(f);
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("lint: {} error ({})", bin, e)),
+    };
+    if out.status.success() {
+        Some(format!("lint: {} ok ({} file{})", bin, files.len(), if files.len() == 1 { "" } else { "s" }))
+    } else {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let first = combined
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("failed");
+        let brief: String = first.chars().take(120).collect();
+        Some(format!("lint: {} fail ({})", bin, brief))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +497,29 @@ mod tests {
         let msg2 = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
         assert!(msg2.contains("dirty"), "{}", msg2);
         assert_eq!(fs::read_to_string(clone_b.join("local.txt")).unwrap(), "wip\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_lint_reports_clean_or_skips_when_no_files_changed() {
+        let base = temp_dir("postlint");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let wt = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 901).unwrap();
+        // No commits yet -> no lint notes.
+        assert!(run_post_lint(&wt).is_empty());
+
+        // Commit a markdown file; if md-lint is installed on host it runs and produces a lint: note.
+        fs::write(Path::new(&wt.path).join("doc.md"), "# Title\n\nBody.\n").unwrap();
+        git_output(&wt.path, &["add", "doc.md"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "add doc"]).unwrap();
+        let notes = run_post_lint(&wt);
+        if Command::new("md-lint").arg("--version").output().is_ok() {
+            assert!(notes.iter().any(|n| n.starts_with("lint: md-lint ")), "{:?}", notes);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

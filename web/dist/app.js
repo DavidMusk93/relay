@@ -38,6 +38,12 @@ function reportNotes(notes) {
             pills.push(`<span class="meta-pill wt-clean">worktree · clean (reclaimed)</span>`);
             continue;
         }
+        const lm = s.match(/^lint:\s*(.+)$/i);
+        if (lm) {
+            const fail = /\b(fail|error)\b/i.test(lm[1]);
+            pills.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Automated post-commit lint gate">lint · ${esc(lm[1])}</span>`);
+            continue;
+        }
         rest.push(s);
     }
     let html = '';

@@ -77,6 +77,8 @@ struct Config {
     worktree_base: String,
     worktree_root: String,
     sync_repos: String,
+    tools_hint: String,
+    post_lint: bool,
     session_dir: String,
     preamble: String,
     nmem_hint: String,
@@ -109,7 +111,8 @@ impl Default for Config {
             preamble_mode: "first".into(), model: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
-            sync_repos: String::new(), session_dir: String::new(), preamble: String::new(),
+            sync_repos: String::new(), tools_hint: String::new(), post_lint: false,
+            session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
@@ -144,7 +147,7 @@ fn usage() -> ! {
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
-         reply_to, workdir, worktree_repo, worktree_base, worktree_root, sync_repos, session_dir, preamble_file, nmem_hint, max_turns,
+         reply_to, workdir, worktree_repo, worktree_base, worktree_root, sync_repos, tools_hint, post_lint, session_dir, preamble_file, nmem_hint, max_turns,
          max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -186,6 +189,8 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "worktree_base" | "worktree-base" => cfg.worktree_base = v,
         "worktree_root" | "worktree-root" => cfg.worktree_root = v,
         "sync_repos" | "sync-repos" => cfg.sync_repos = v,
+        "tools_hint" | "tools-hint" => cfg.tools_hint = v,
+        "post_lint" | "post-lint" => cfg.post_lint = !matches!(v.trim(), "0" | "false" | "no" | ""),
         "session_dir" | "session-dir" => cfg.session_dir = v,
         "preamble_file" | "preamble-file" | "system_file" | "system-file" => {
             if let Ok(s) = fs::read_to_string(&v) { cfg.preamble = format!("{}\n{}", cfg.preamble, s); }
@@ -276,7 +281,7 @@ fn parse_args() -> Config {
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
             "--workdir" => "workdir", "--worktree-repo" => "worktree-repo",
             "--worktree-base" => "worktree-base", "--worktree-root" => "worktree-root",
-            "--sync-repos" => "sync-repos",
+            "--sync-repos" => "sync-repos", "--tools-hint" => "tools-hint", "--post-lint" => "post-lint",
             "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
@@ -1289,17 +1294,27 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
             w.path, w.repo, &w.base_oid[..w.base_oid.len().min(12)]),
         None => format!("Shared workdir: {}", cfg.workdir),
     };
+    let tools = if cfg.tools_hint.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nHarness tools for your role (prefer these over hand-rolled commands): {}.", cfg.tools_hint.trim())
+    };
     let orchestrate = if cfg.allow_dispatch && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
+        let infra_rule = if cfg.name != "flowkit" {
+            " If a harness tool (*-lint / *_ops) is missing, broken, or awkward, you may work around it to finish this task, but emit a ```relay-dispatch block to @flowkit with the repro and expected contract so the foundation improves."
+        } else {
+            ""
+        };
         format!(
-            "\nSelf-orchestration: you may delegate up to {} parallel sub-task(s) (depth {}/{}) to teammates by emitting fenced ```relay-dispatch blocks with `to: @agent`, `kind: task`, and `body: ...`.",
-            cfg.max_dispatch_per_turn, t.depth, cfg.max_dispatch_depth
+            "\nSelf-orchestration: you may delegate up to {} parallel sub-task(s) (depth {}/{}) to teammates by emitting fenced ```relay-dispatch blocks with `to: @agent`, `kind: task`, and `body: ...`.{}",
+            cfg.max_dispatch_per_turn, t.depth, cfg.max_dispatch_depth, infra_rule
         )
     } else {
         String::new()
     };
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, orchestrate
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, orchestrate
     )
 }
 
@@ -1373,6 +1388,12 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     if let Some(wt) = task_wt.as_ref() {
         match worktree::finalize(wt) {
             Ok(disp) => {
+                if cfg.post_lint && matches!(disp, worktree::WorktreeDisposition::Retained { has_commits: true, .. }) {
+                    for lnote in worktree::run_post_lint(wt) {
+                        log.log(&format!("task #{} slot {}: {}", t.id, slot, lnote));
+                        notes.push(lnote);
+                    }
+                }
                 let note = disp.note();
                 log.log(&format!("task #{} slot {}: {}", t.id, slot, note));
                 notes.push(note);
@@ -1905,9 +1926,12 @@ mod tests {
         apply_kv(&mut cfg, "worktree_repo", "/repo/base");
         apply_kv(&mut cfg, "worktree_base", "origin/main");
         apply_kv(&mut cfg, "worktree_root", "/tmp/tasks");
+        apply_kv(&mut cfg, "tools_hint", "code-lint, mr-lint, nmem-lint");
+        apply_kv(&mut cfg, "post_lint", "true");
         assert_eq!(cfg.worktree_repo, "/repo/base");
         assert_eq!(cfg.worktree_base, "origin/main");
         assert_eq!(cfg.worktree_root, "/tmp/tasks");
+        assert!(cfg.post_lint);
         let wt = TaskWorktree {
             repo: "/repo/base".into(),
             path: "/tmp/tasks/task-99".into(),
@@ -1923,6 +1947,8 @@ mod tests {
         assert!(p.contains("Task worktree: /tmp/tasks/task-99"), "{}", p);
         assert!(p.contains("0123456789ab"), "{}", p);
         assert!(p.contains("```relay-dispatch"), "allow_dispatch prompt should include self-orchestration hint: {}", p);
+        assert!(p.contains("Harness tools for your role"), "{}", p);
+        assert!(p.contains("@flowkit"), "{}", p);
         cfg.allow_dispatch = false;
         let p_no = prompt_for(&cfg, &t, None);
         assert!(!p_no.contains("```relay-dispatch"), "disabled dispatch must omit hint: {}", p_no);
