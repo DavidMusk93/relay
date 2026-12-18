@@ -664,6 +664,7 @@
       <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
       <button class="status-pill probe-toggle" id="probeToggle" type="button" title="Show or hide probe/self-check runs">Probes</button>
       <button class="status-pill unread-pill" id="unreadPill" type="button" hidden title="Unread agent reports — open the newest">0 new</button>
+      <button class="status-pill probe-toggle" id="alertsToggle" type="button" title="Desktop notification when an agent reports while this tab is in the background">Alerts</button>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
@@ -993,6 +994,8 @@
   let unreadByTask = new Map();
   let paletteItems = [];
   let paletteSel = 0;
+  let alertsOn = false;
+  let lastUnreadCount = 0;
   let follow = true;
   /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
    * with the reader mid-feed must not yank the view. */
@@ -1036,6 +1039,7 @@
     set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
   };
   readMark = store.get('read', null);
+  alertsOn = store.get('alerts', false);
 
   async function api(path, opts = {}) {
     const t0 = performance.now();
@@ -1778,6 +1782,7 @@
       const newest = th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
       if (newest.from && newest.from !== 'lead') unread.set(th.root.id, last);
     }
+    notifyNewUnread(unread);
     unreadByTask = unread;
     const pill = $('unreadPill');
     if (pill) { pill.hidden = unread.size === 0; pill.textContent = `${unread.size} new`; }
@@ -1786,6 +1791,26 @@
     }
     return unread;
   }
+  /* One desktop notification per new agent report, only when the operator asked
+   * for alerts and the tab is not in front of them. */
+  function notifyNewUnread(unread) {
+    const grew = unread.size > lastUnreadCount;
+    lastUnreadCount = unread.size;
+    if (!grew || !alertsOn || !document.hidden) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    let newestId = 0;
+    for (const id of unread.keys()) if (id > newestId) newestId = id;
+    const th = collectThreads().find(t => t.root.id === newestId);
+    if (!th) return;
+    const last = th.replies[th.replies.length - 1];
+    const title = `@${last ? last.from : 'agent'} · #${newestId}`;
+    const body = oneLine(last ? last.body : th.root.body, 160);
+    try {
+      const n = new Notification(title, { body, tag: 'relay-' + newestId });
+      n.onclick = () => { window.focus(); selectRoom('all'); focusTask(newestId); n.close(); };
+    } catch (e) {}
+  }
+
   function markTaskRead(id) {
     const th = collectThreads().find(t => t.root.id === Number(id));
     if (!th) return;
@@ -2385,6 +2410,28 @@
     else if (e.key === 'Enter') { e.preventDefault(); runPalette(); }
     else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
   });
+  function paintAlerts() {
+    const btn = $('alertsToggle');
+    if (!btn) return;
+    const granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    btn.classList.toggle('off', !(alertsOn && granted));
+    btn.title = alertsOn && granted ? 'Desktop alerts on' : 'Desktop alerts off';
+  }
+  $('alertsToggle').onclick = async () => {
+    if (typeof Notification === 'undefined') { toast('This browser has no notifications'); return; }
+    if (!alertsOn || Notification.permission !== 'granted') {
+      let perm = Notification.permission;
+      if (perm !== 'granted') { try { perm = await Notification.requestPermission(); } catch (e) { perm = 'denied'; } }
+      alertsOn = perm === 'granted';
+      if (!alertsOn) toast('Notifications are blocked in the browser');
+    } else {
+      alertsOn = false;
+    }
+    store.set('alerts', alertsOn);
+    paintAlerts();
+    toast(alertsOn ? 'Desktop alerts on' : 'Desktop alerts off');
+  };
+  paintAlerts();
   $('unreadPill').onclick = () => {
     if (!unreadByTask.size) return;
     const target = Math.max(...[...unreadByTask.keys()]);
