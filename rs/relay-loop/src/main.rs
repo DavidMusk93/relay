@@ -7,9 +7,10 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_int};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -795,10 +796,66 @@ fn build_command(cfg: &Config, slot: u32, resume_sid: Option<&str>, prompt: &str
     }
 }
 
-extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+const STOP_GRACE_MS: u64 = 600;
+const POLL_TICK_MS: u64 = 50;
+
+/// Shared cancellation handle between the supervisor thread and the worker's
+/// `run_cli` loop. Storing the child's process-group id lets the supervisor
+/// deliver `SIGTERM` to the entire process group the instant a `control` stop
+/// arrives, without waiting for the worker's poll tick.
+struct CancelHandle {
+    requested: AtomicBool,
+    pgid: AtomicI32,
+}
+
+impl CancelHandle {
+    fn new() -> Self {
+        CancelHandle {
+            requested: AtomicBool::new(false),
+            pgid: AtomicI32::new(0),
+        }
+    }
+
+    fn set_pgid(&self, pgid: i32) {
+        self.pgid.store(pgid, Ordering::SeqCst);
+        if self.requested.load(Ordering::SeqCst) && pgid > 0 {
+            unsafe { kill(-pgid, SIGTERM) };
+        }
+    }
+
+    fn clear_pgid(&self) {
+        self.pgid.store(0, Ordering::SeqCst);
+    }
+
+    fn request_stop(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        let pgid = self.pgid.load(Ordering::SeqCst);
+        if pgid > 0 {
+            unsafe { kill(-pgid, SIGTERM) };
+        }
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    fn kill_group(&self, sig: i32) {
+        let pgid = self.pgid.load(Ordering::SeqCst);
+        if pgid > 0 {
+            unsafe { kill(-pgid, sig) };
+        }
+    }
+}
 
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32,
-           wt: Option<&TaskWorktree>, cancel: Arc<AtomicBool>, log: &mut Logger) -> RunResult {
+           wt: Option<&TaskWorktree>, cancel: Arc<CancelHandle>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
     let (budget_turns, budget_tokens) = read_budget(cfg, slot);
     let rotated = supports_resume(f)
@@ -824,6 +881,14 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if let Some(wt) = wt {
         cmd.env("RELAY_TASK_WORKTREE", &wt.path);
     }
+    // Put the runner in its own process group so stop/cap signals reach both
+    // the runner and any subprocesses holding stdout/stderr open.
+    unsafe {
+        cmd.pre_exec(|| {
+            setpgid(0, 0);
+            Ok(())
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => {
@@ -839,6 +904,8 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
             };
         }
     };
+    let child_pgid = child.id() as i32;
+    cancel.set_pgid(child_pgid);
     if let Some(text) = stdin_prompt {
         // Feed the prompt off-thread: a 256 KiB write can outrun the pipe buffer.
         if let Some(mut sink) = child.stdin.take() {
@@ -913,21 +980,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.is_requested() {
                     if interrupt_sent.is_none() {
                         interrupt_sent = Some(Instant::now());
                         if let Ok(mut st) = state.lock() {
-                            runner::push_trace(&mut st, "stop requested — sending SIGINT");
+                            runner::push_trace(&mut st, "stop requested — sending SIGTERM to process group");
                             st.status = format!("{} · stopping", st.turn_label());
                         }
-                        if let Some(pid) = child.id().try_into().ok().map(|p: i32| p) {
-                            unsafe { kill(pid, 2) }; // SIGINT
-                        }
-                    } else if interrupt_sent.map(|t| t.elapsed() > Duration::from_secs(4)).unwrap_or(false) {
+                        cancel.kill_group(SIGTERM);
+                    } else if interrupt_sent.map(|t| t.elapsed() >= Duration::from_millis(STOP_GRACE_MS)).unwrap_or(false) {
                         cancelled = true;
                         if let Ok(mut st) = state.lock() {
-                            runner::push_trace(&mut st, "runner ignored SIGINT — killing");
+                            runner::push_trace(&mut st, "runner ignored SIGTERM — killing process group");
                         }
+                        cancel.kill_group(SIGKILL);
                         let _ = child.kill(); let _ = child.wait(); break None;
                     }
                 }
@@ -938,6 +1004,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
                         if let Ok(mut st) = state.lock() {
                             runner::push_trace(&mut st, &format!("hard cap {}s reached — stopping runner", hard_cap.as_secs()));
                         }
+                        cancel.kill_group(SIGKILL);
                         let _ = child.kill(); let _ = child.wait(); break None;
                     }
                     TurnState::Stalled => {
@@ -970,20 +1037,27 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
                         post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id);
                     }
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(POLL_TICK_MS));
             }
-            Err(_) => { let _ = child.kill(); break None; }
+            Err(_) => { cancel.kill_group(SIGKILL); let _ = child.kill(); break None; }
         }
     };
+    cancel.clear_pgid();
     out_thread.join().ok();
     let err = err_thread.join().unwrap_or_default();
     let (output, session_seen) = state.lock()
         .map(|g| (g.text.trim().to_string(), g.session_id.clone()))
         .unwrap_or_default();
+    let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
+    let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out) || (cancel.is_requested() && !succeeded && !timed_out);
     // Persist the final trace so short runs (and reloads) still show what happened.
-    if let Ok(st) = state.lock() {
-        let body = format_progress(msg_id, &st);
-        if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
+    // On operator stop, skip this extra HTTP round-trip: the report posted right
+    // after already carries the trace tail.
+    if !cancelled {
+        if let Ok(st) = state.lock() {
+            let body = format_progress(msg_id, &st);
+            if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
+        }
     }
     if supports_resume(f) {
         if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, slot, sid); }
@@ -994,7 +1068,6 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, slot, if rotated { 1 } else { turns + 1 }, last_tokens);
     }
-    let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     if !succeeded && resume_sid.is_some() {
         // A dead session id must not poison every later turn.
         clear_session_id(cfg, slot);
@@ -1006,7 +1079,6 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, slot: u32
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
     }
-    let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out);
     if cancelled {
         log.log(&format!("task #{} stopped by operator", msg_id));
     }
@@ -1022,7 +1094,7 @@ struct Task {
     reply_to: i64,
     depth: i32,
     chain: Vec<String>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<CancelHandle>,
 }
 
 /// A structured handoff an agent can ask the loop to deliver:
@@ -1264,7 +1336,7 @@ fn worker_loop(
     last_activity: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
-    cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>>,
+    cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
     threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
@@ -1332,7 +1404,7 @@ fn main() {
     // name either the task or its thread root.
     let threads_map = Arc::new(Mutex::new(std::collections::HashMap::<i64, i64>::new()));
 
-    let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<AtomicBool>>>> =
+    let cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     // A message this agent will not act on stays queued; log it once, not on
     // every poll.
@@ -1372,11 +1444,11 @@ fn main() {
         let want = (free + inflight_n + 1).clamp(1, 100) as c_int;
         let mut msgs: *mut MbpMsg = std::ptr::null_mut();
         let mut n: c_int = 0;
-        // With every slot busy, poll with max=0: it refreshes presence without
-        // claiming a task, so a saturated agent never reads as offline.
-        // Always poll with a window >= 1: control messages must reach a fully
-        // saturated agent, and in-flight tasks are skipped below.
-        let rc = unsafe { mbp_poll(c, cname.as_ptr(), if free == 0 { 0 } else { cfg.wait_ms as c_int }, want, &mut msgs, &mut n) };
+        // Always long-poll (bounded to <=15s so presence stays fresh inside the
+        // 45s online window): claimed tasks are leased and skipped by the server,
+        // so a saturated agent wakes immediately when a control or shutdown arrives.
+        let poll_wait = cfg.wait_ms.clamp(0, 15000) as c_int;
+        let rc = unsafe { mbp_poll(c, cname.as_ptr(), poll_wait, want, &mut msgs, &mut n) };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
         if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
         if n <= 0 || msgs.is_null() { continue; }
@@ -1409,7 +1481,7 @@ fn main() {
                         let hits = {
                             let cancels = cancels.lock().unwrap();
                             let threads = threads_map.lock().unwrap();
-                            let mut out: Vec<(i64, Arc<AtomicBool>)> = Vec::new();
+                            let mut out: Vec<(i64, Arc<CancelHandle>)> = Vec::new();
                             if let Some(tok) = cancels.get(&tid) { out.push((tid, Arc::clone(tok))); }
                             for (task, root) in threads.iter() {
                                 if *root == tid && *task != tid {
@@ -1424,7 +1496,7 @@ fn main() {
                             log.log(&format!("control #{}: task #{} is not running", id, tid));
                         } else {
                             for (task, tok) in &hits {
-                                tok.store(true, Ordering::SeqCst);
+                                tok.request_stop();
                                 log.log(&format!("control #{}: stop requested for task #{}", id, task));
                             }
                         }
@@ -1469,7 +1541,7 @@ fn main() {
                 continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
-            let token = Arc::new(AtomicBool::new(false));
+            let token = Arc::new(CancelHandle::new());
             cancels.lock().unwrap().insert(id, Arc::clone(&token));
             threads_map.lock().unwrap().insert(id, reply_to);
             if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain, cancel: token }) {
@@ -1718,10 +1790,44 @@ mod tests {
         };
         let t = Task {
             id: 99, from: "lead".into(), kind: "task".into(), body: "fix bug".into(),
-            reply_to: 0, depth: 0, chain: vec![], cancel: Arc::new(AtomicBool::new(false)),
+            reply_to: 0, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
         };
         let p = prompt_for(&cfg, &t, Some(&wt));
         assert!(p.contains("Task worktree: /tmp/tasks/task-99"), "{}", p);
         assert!(p.contains("0123456789ab"), "{}", p);
+    }
+
+    #[test]
+    fn cancel_handle_kills_process_group_including_grandchildren_fast() {
+        let cancel = Arc::new(CancelHandle::new());
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("trap '' INT; sleep 30 & wait")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        cancel.set_pgid(child.id() as i32);
+        thread::sleep(Duration::from_millis(50));
+
+        let t0 = Instant::now();
+        cancel.request_stop();
+        // Wait for process exit and verify stdout pipe closes (grandchild dead too).
+        let _ = child.wait();
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+        let elapsed = t0.elapsed();
+        cancel.clear_pgid();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "process group stop took too long: {:?}",
+            elapsed
+        );
     }
 }
