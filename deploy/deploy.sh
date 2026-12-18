@@ -71,7 +71,11 @@ install_local() {
   install -m 0755 "$BIN_DIR/relayd" /opt/relay/bin/relayd.new && mv -f /opt/relay/bin/relayd.new /opt/relay/bin/relayd
   install -m 0755 "$BIN_DIR/relay-ctl" /opt/relay/bin/relay-ctl.new && mv -f /opt/relay/bin/relay-ctl.new /opt/relay/bin/relay-ctl
   install -m 0755 "$HERE/run-relayd.sh" /opt/relay/bin/run-relayd.sh.new && mv -f /opt/relay/bin/run-relayd.sh.new /opt/relay/bin/run-relayd.sh
-  install -m 0644 "$ROOT/web/index.html" /opt/relay/web/index.html
+  # The web root is the built tree: index.html, style.css, app.js, lib/*.js.
+  install -d -m 0755 /opt/relay/web.new
+  cp -a "$ROOT/web/dist/." /opt/relay/web.new/
+  rm -rf /opt/relay/web.old && { [ -d /opt/relay/web ] && mv /opt/relay/web /opt/relay/web.old || true; }
+  mv /opt/relay/web.new /opt/relay/web && chmod -R a+rX /opt/relay/web
   install -m 0644 "$HERE/relayd.service" /etc/systemd/system/relayd.service
   install -d -m 0700 "$PKI"
   chmod 600 "$PKI"/ca.crt "$PKI"/node-$id.crt "$PKI"/node-$id.key "$PKI"/node-$id-api.crt "$PKI"/node-$id-api.key
@@ -91,7 +95,9 @@ install_remote() {
   scp -q -o BatchMode=yes "$BIN_DIR/relayd" "$host:/opt/relay/bin/relayd.new"
   scp -q -o BatchMode=yes "$BIN_DIR/relay-ctl" "$host:/opt/relay/bin/relay-ctl.new"
   scp -q -o BatchMode=yes "$HERE/run-relayd.sh" "$host:/opt/relay/bin/run-relayd.sh.new"
-  scp -q -o BatchMode=yes "$ROOT/web/index.html" "$host:/opt/relay/web/index.html"
+  ssh -o BatchMode=yes "$host" "rm -rf /opt/relay/web.new && install -d -m 0755 /opt/relay/web.new"
+  scp -q -r -o BatchMode=yes "$ROOT/web/dist/." "$host:/opt/relay/web.new/"
+  ssh -o BatchMode=yes "$host" "rm -rf /opt/relay/web.old; { [ -d /opt/relay/web ] && mv /opt/relay/web /opt/relay/web.old || true; }; mv /opt/relay/web.new /opt/relay/web; chmod -R a+rX /opt/relay/web"
   scp -q -o BatchMode=yes "$HERE/relayd.service" "$host:/etc/systemd/system/relayd.service"
   scp -q -o BatchMode=yes "$PKI/ca.crt" "$host:/etc/relay/pki/ca.crt"
   for f in node-$id.crt node-$id.key node-$id-api.crt node-$id-api.key; do

@@ -133,6 +133,13 @@ release: toolchain
 	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/relayd $(B)/zig/relay-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
 	cat $(B)/zig/MANIFEST.txt
 
+# ---- web: TypeScript sources in web/src, the built tree is web/dist ----
+web-build:
+	cd web && npm ci --no-audit --no-fund && npm run build
+
+web-test:
+	cd web && node --test test/*.test.mjs
+
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:
 	python3 scripts/perf/measure.py
@@ -153,4 +160,4 @@ ci: test verify-filc release docs-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent perf-check toolchain verify-filc release docs-check docs-format ci clean
+.PHONY: all dst test test-agent web-build web-test perf-check toolchain verify-filc release docs-check docs-format ci clean

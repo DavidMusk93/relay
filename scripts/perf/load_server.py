@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic load fixture for the Relay workspace.
 
-Serves the real `web/index.html` with a state that represents a busy team:
+Serves the built `web/dist` tree with a state that represents a busy team:
 300 messages (the state window), 40 tasks, 12 finished traces, 5 concurrent
 live runs and one 200-reply thread. Used by `scripts/perf/measure.py`; never
 imported by production code.
@@ -12,7 +12,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-INDEX = ROOT / "web" / "index.html"
+DIST = ROOT / "web" / "dist"
+INDEX = DIST / "index.html"
+STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8"}
 
 
 def trace(task_id, tool):
@@ -103,17 +106,16 @@ def build_state():
     return {
         "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
         "groups": [{"name": "chatroom", "members": agents},
-                   {"name": "byte-devops", "members": ["se", "velox", "fringedb", "e2e", "flowkit", "ops"]}],
+                   {"name": "byte-devops", "members": ["se", "velox", "fd", "e2e", "flowkit"]}],
         "agents": [
             {"name": "pi-od", "harness": "pi · design-qa", "caps": ["design-qa"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
             {"name": "pi-go", "harness": "pi · frontend", "caps": ["frontend"], "groups": ["chatroom"], "online": True, "pending": 2, "closed": 0, "slots": 2},
             {"name": "agy-dev", "harness": "agy · backend", "caps": ["backend"], "groups": ["chatroom"], "online": True, "pending": 1, "closed": 0, "slots": 1},
             {"name": "se", "harness": "traex · stream_engine", "caps": ["stream_engine"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
             {"name": "velox", "harness": "traex · velox", "caps": ["velox"], "groups": ["byte-devops"], "online": True, "pending": 1, "closed": 0, "slots": 3},
-            {"name": "fringedb", "harness": "traex · fringedb", "caps": ["fringedb"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
+            {"name": "fd", "harness": "traex · fd", "caps": ["fd"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 3},
             {"name": "e2e", "harness": "traex · baton-e2e", "caps": ["e2e"], "groups": ["byte-devops"], "online": False, "pending": 0, "closed": 0, "slots": 5},
-            {"name": "flowkit", "harness": "traex · harness", "caps": ["harness"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 5},
-            {"name": "ops", "harness": "traex · cluster operator", "caps": ["ops"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 2},
+            {"name": "flowkit", "harness": "traex · harness", "caps": ["harness"], "groups": ["byte-devops"], "online": True, "pending": 0, "closed": 0, "slots": 1},
         ],
         "messages": messages[-300:],
     }
@@ -136,13 +138,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = self.path.split("?")[0]
         if url == "/":
-            body = INDEX.read_bytes()
-            self.send_response(200)
-            self.send_header("content-type", "text/html; charset=utf-8")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
+            url = "/index.html"
+        if url != "/api" and not url.startswith("/api/") and not url.startswith("/v1/"):
+            rel = url.lstrip("/")
+            path = (DIST / rel).resolve()
+            if DIST.resolve() in path.parents and path.is_file():
+                ctype = STATIC_TYPES.get(path.suffix)
+                if ctype:
+                    body = path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("content-type", ctype)
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
         if url == "/api/auth/status":
             return self._json({"authenticated": True, "otp_configured": True})
         if url == "/api/state":

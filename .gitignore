@@ -4,3 +4,5 @@ target/
 *.o
 *.a
 rs/relay-loop/target/
+__pycache__/
+*.pyc

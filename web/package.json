@@ -1,0 +1,13 @@
+{
+  "name": "relay-web",
+  "private": true,
+  "type": "module",
+  "description": "Relay web workspace: static shell + typed libraries, built with tsc",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-static.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

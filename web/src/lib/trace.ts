@@ -1,0 +1,89 @@
+  /* ---------- trace parsing ---------- */
+  export function parseProgress(body) {
+    const rows = String(body || '').split('\n');
+    const head = rows[0] || '';
+    const now = head.match(/^#(\d+)\s*·\s*(\d+)s\s*(?:·\s*(.*))?$/);
+    const old = head.match(/^#(\d+)\s*\((\d+)s\)\s*[—-]\s*(.*)$/);
+    const m = now || old;
+    return { secs: m ? Number(m[2]) : 0, status: m ? (m[3] || '').trim() : head, lines: rows.slice(1) };
+  }
+  export function merge(prev, next) {
+    if (!prev.length) return next.slice(-800);
+    if (!next.length) return prev;
+    for (let k = Math.min(prev.length, next.length); k > 0; k--) {
+      let ok = true;
+      for (let i = 0; i < k; i++) if (prev[prev.length - k + i] !== next[i]) { ok = false; break; }
+      if (ok) return prev.concat(next.slice(k)).slice(-800);
+    }
+    const seen = new Set(prev.slice(-200));
+    const add = next.filter(l => !seen.has(l));
+    return add.length ? prev.concat(add).slice(-800) : prev;
+  }
+export const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
+  export function parseEvents(lines) {
+    const events = [];
+    let cur = null;
+    let lastTool = null;
+    for (const raw of lines) {
+      const m = raw.match(/^\+(\d+)s\s+(.*)$/);
+      const t = m ? Number(m[1]) : null;
+      const rest = m ? m[2] : raw;
+      let tag = '', body = rest;
+      for (const k of TAGS) if (rest.startsWith(k + ' ')) { tag = k; body = rest.slice(k.length + 1); break; }
+      if (tag === '->') {
+        const [name, ...d] = body.split(' · ');
+        cur = { kind: 'tool', t, name, detail: d.join(' · '), out: [], diff: [], result: null };
+        lastTool = cur;
+        events.push(cur);
+      } else if (tag === '<-') {
+        if (!cur || cur.kind !== 'tool') { cur = { kind: 'tool', t, name: '', detail: '', out: [], diff: [], result: null }; events.push(cur); }
+        cur.result = body;
+        cur.kind = 'tool';
+        // Output lines come after the result line in the trace grammar, so the
+        // tool stays the owner of what follows it until something else happens.
+        lastTool = cur;
+        cur = null;
+      } else if (tag === '±') {
+        if (cur && cur.kind === 'tool') cur.diff.push(body);
+        else if (lastTool) lastTool.diff.push(body);
+        else { cur = { kind: 'diff', t, lines: [body] }; events.push(cur); }
+      } else if (tag === '|') {
+        if (cur && cur.kind === 'tool') cur.out.push(body);
+        else if (lastTool) lastTool.out.push(body);
+        else { cur = { kind: 'out', t, lines: [body] }; events.push(cur); }
+      } else if (tag === '>>') {
+        if (events.length && events[events.length - 1].kind === 'text') events[events.length - 1].lines.push(body);
+        else events.push({ kind: 'text', t, lines: [body] });
+        lastTool = null;
+      } else if (tag === '::') {
+        events.push({ kind: 'meta', t, text: body });
+        lastTool = null;
+      } else if (tag === '!!') {
+        events.push({ kind: 'warn', t, text: body });
+      } else if (body.trim()) {
+        events.push({ kind: 'raw', t, text: body });
+      }
+    }
+    return events;
+  }
+export const PHASES = [
+    [/finished/, 'done'], [/writing/, 'writing'], [/reason/i, 'reasoning'], [/running (\S+)/, 'tool'],
+    [/waiting on runner/, 'stalled'], [/thinking/, 'thinking'],
+  ];
+  export function phaseOf(status) {
+    for (const [re, label] of PHASES) {
+      const m = String(status || '').match(re);
+      if (m) return label === 'tool' ? `tool ${m[1]}` : label;
+    }
+    return 'working';
+  }
+  export function signalBars(lines) {
+    const secs = lines.map(l => { const m = l.match(/^\+(\d+)s/); return m ? Number(m[1]) : 0; });
+    const span = Math.max(1, secs.length ? secs[secs.length - 1] : 1);
+    const buckets = new Array(24).fill(0);
+    secs.forEach(s => { buckets[Math.min(23, Math.floor((s / span) * 24))] += 1; });
+    const max = Math.max(1, ...buckets);
+    return buckets.map((n, i) => `<i class="${n ? 'on' : ''}${i >= 20 ? ' hot' : ''}" style="height:${3 + Math.round((n / max) * 9)}px"></i>`).join('');
+  }
+
+export type TraceEvent = { kind: string; t: number | null; name?: string; detail?: string; out?: string[]; diff?: string[]; result?: string | null; lines?: string[]; text?: string };

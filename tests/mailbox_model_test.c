@@ -50,6 +50,8 @@ int main(void) {
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@ghost still everyone\",\"ts\":21}",
         /* @all keeps every recipient */
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@all everybody\",\"ts\":22}",
+        /* naming a known agent that is not in this channel reaches nobody */
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@carol please look\",\"ts\":23}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -86,6 +88,8 @@ int main(void) {
           && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "unknown mention keeps the broadcast");
     CHECK(strstr(sa, "\"body\":\"@all everybody\",\"chain\":[]") != NULL
           && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "@all keeps the broadcast");
+    CHECK(strstr(sa, "\"body\":\"@carol please look\",\"chain\":[]") != NULL
+          && strstr(sa, "\"recipients\":[]") != NULL, "a named agent outside the channel is nobody, not everybody");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");

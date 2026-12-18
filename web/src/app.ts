@@ -1,0 +1,1607 @@
+import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
+import { fmtBody, mdBlock, mdInline, codeStore } from './lib/markdown.js';
+import { parseReport, isTimeout } from './lib/report.js';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars } from './lib/trace.js';
+
+  const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
+  // DOM lookups are checked by the browser tests; the shell stays loosely typed.
+  const $ = (id: string): any => document.getElementById(id);
+
+
+
+  let toastTimer = null;
+  const toast = msg => {
+    const el = $('toast'); el.textContent = msg; el.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
+  };
+
+
+
+
+
+
+  function reportChip(text) {
+    return text ? `<div class="report-status">${esc(text)}</div>` : '';
+  }
+  function reportNotes(notes) {
+    const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
+    if (!lines.length) return '';
+    return `<div class="report-notes">${fmtBody(lines.map(n => '- ' + n).join('\n'))}</div>`;
+  }
+  function reportTrace(trace, id) {
+    const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
+    const events = parseEvents(lines);
+    if (!events.length) return '';
+    const open = reportTraceOpen.has(Number(id));
+    return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
+      `<summary>execution trace · ${events.length} ${events.length === 1 ? 'event' : 'events'}</summary>` +
+      `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
+  }
+  function fmtReport(raw, id) {
+    const r = parseReport(raw);
+    if (!r) return fmtBody(String(raw ?? ''));
+    let html = reportChip(r.chip);
+    if (r.narrative) html += `<div class="report-narrative">${fmtBody(r.narrative)}</div>`;
+    html += reportTrace(r.trace, id);
+    html += reportNotes(r.notes);
+    return html;
+  }
+  /* A reply: the "Full report" clamp applies to the narrative only, so the
+   * trace summary and the notes stay reachable without unclamping. */
+  function replyHtml(c) {
+    const raw = String(c.body ?? '');
+    if (c.kind !== 'report') return `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+    const r = parseReport(raw);
+    if (!r) {
+      const longPlain = raw.length > 3600;
+      return `<div class="reply-body ${longPlain ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+    }
+    const longC = String(r.narrative || '').length > 3600;
+    let html = reportChip(r.chip);
+    if (r.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(r.narrative)}</div>`;
+    html += reportTrace(r.trace, c.id);
+    html += reportNotes(r.notes);
+    return html;
+  }
+
+
+  /* ---------- state ---------- */
+  let authenticated = false, timer = null, busy = false, firstLoad = true;
+  let state = { cluster: {}, agents: [], groups: [], messages: [] };
+  let activeRoom = '#chatroom';
+  let replyTo = null;
+  let kind = 'task';
+  let collapsed = new Set();
+  let runOpen = new Set();
+  let probeOpen = new Set();
+  let showProbes = true;
+  let evOpen = new Set();
+  let reportTraceOpen = new Set();
+  // Read state per task, persisted: a task is "new" when an agent reply arrived
+  // after the id you last saw for it.
+  let readMark = null; // loaded from storage after `store` is defined below
+  let view = 'feed';
+  let unreadByTask = new Map();
+  let paletteItems = [];
+  let paletteSel = 0;
+  let alertsOn = false;
+  let lastUnreadCount = 0;
+  let follow = true;
+  /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
+   * with the reader mid-feed must not yank the view. */
+  let stickBottom = false;
+  /* While following, the feed should track the bottom of the content even when
+   * the first paint was measured before fonts and the composer settled. */
+  let anchoring = false;
+  let filter = 'all';
+  let lastStructKey = '', lastStripKey = '', lastAgentsKey = '';
+  let serverMetrics = null;
+  const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
+  const traces = new Map();   // "rootId:agent" -> { lines, status, secs, ... }
+  const perf = {
+    renderMs: [], frames: [], longTasks: [],
+    stateBytes: 0, nodes: 0, lastScrollP50: 0, lastScrollP95: 0,
+    push(list, v, cap) { list.push(v); if (list.length > (cap || 60)) list.shift(); },
+    p(list, q) { if (!list.length) return 0; const a = [...list].sort((x, y) => x - y); return Math.round(a[Math.min(a.length - 1, Math.floor(a.length * q))] * 10) / 10; },
+  };
+  if ('PerformanceObserver' in window) {
+    try {
+      new PerformanceObserver(list => {
+        list.getEntries().forEach(e => perf.push(perf.longTasks, Math.round(e.duration), 20));
+      }).observe({ entryTypes: ['longtask'] });
+    } catch (e) {}
+  }
+  let frameSampling = false, frameStopTimer = null;
+  function sampleFrames() {
+    if (frameSampling) return;
+    frameSampling = true;
+    let last = performance.now();
+    const tick = () => {
+      const now = performance.now();
+      perf.push(perf.frames, Math.round((now - last) * 10) / 10, 180);
+      last = now;
+      if (frameSampling) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('relay.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
+  };
+  readMark = store.get('read', null);
+  alertsOn = store.get('alerts', false);
+  view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
+
+  async function api(path: string, opts: any = {}) {
+    const t0 = performance.now();
+    const r = await fetch(base + '/api' + path, {
+      credentials: 'same-origin', ...opts,
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }
+    });
+    const rtt = Math.round(performance.now() - t0);
+    if (path === '/state') { metrics.rtts.push(rtt); if (metrics.rtts.length > 60) metrics.rtts.shift(); }
+    if (r.status === 401) { showLogin('Session expired. Sign in again.'); throw new Error('unauthorized'); }
+    if (!r.ok) {
+      let d = ''; try { const j = await r.json(); d = j && j.error ? j.error : ''; } catch (e) {}
+      throw new Error(d || ('HTTP ' + r.status));
+    }
+    return r.json();
+  }
+  function showLogin(msg) {
+    authenticated = false; $('app').classList.add('hide'); $('login').classList.add('show');
+    if (timer) { clearInterval(timer); timer = null; }
+    $('loginMsg').textContent = msg || '';
+    const f = document.querySelector<HTMLInputElement>('.otp-row input'); if (f) f.focus();
+  }
+  let pollDelay = 1500;
+  function showApp() {
+    authenticated = true; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
+    $('login').classList.remove('show'); $('app').classList.remove('hide');
+    if (!timer) { pollDelay = 1500; scheduleNext(); }
+  }
+  function scheduleNext() {
+    timer = setTimeout(async () => {
+      timer = null;
+      if (!authenticated) return;
+      await load();
+      const failing = metrics.pollsErr > 0 && metrics.pollsOk === 0;
+      $('offlineBar').classList.toggle('show', failing);
+      if (failing) $('offlineTxt').textContent = `Reconnecting… (${metrics.pollsErr} failed polls)`;
+      pollDelay = failing ? Math.min(pollDelay * 2, 10000) : 1500;
+      if (authenticated) scheduleNext();
+    }, pollDelay);
+  }
+
+  /* ---------- login ---------- */
+  const boxes = [...document.querySelectorAll<HTMLInputElement>('.otp-row input')];
+  const otp = () => boxes.map(b => b.value).join('');
+  let submitting = false;
+  boxes.forEach((b, i) => {
+    b.addEventListener('input', () => {
+      b.value = b.value.replace(/\D/g, '').slice(-1);
+      if (b.value && i < 5) boxes[i + 1].focus();
+      if (otp().length === 6) submitLogin();
+    });
+    b.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Backspace' && !b.value && i > 0) boxes[i - 1].focus();
+      if (e.key === 'Enter') submitLogin();
+    });
+    b.addEventListener('paste', (e: ClipboardEvent) => {
+      const t = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, 6);
+      if (!t) return; e.preventDefault();
+      boxes.forEach((x, k) => { x.value = t[k] || ''; });
+      if (t.length === 6) submitLogin(); else boxes[Math.min(t.length, 5)].focus();
+    });
+  });
+  async function submitLogin() {
+    const code = otp(); if (code.length !== 6 || submitting) return;
+    submitting = true; $('loginBtn').disabled = true; $('loginMsg').textContent = '';
+    try {
+      const r = await fetch(base + '/api/auth/login', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code })
+      });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Invalid code'); }
+      boxes.forEach(b => { b.value = ''; });
+      showApp(); load();
+    } catch (e) {
+      const c = $('loginCard'); c.classList.remove('shake'); void c.offsetWidth; c.classList.add('shake');
+      boxes.forEach(b => { b.value = ''; }); boxes[0].focus();
+      $('loginMsg').textContent = e.message;
+    } finally { submitting = false; $('loginBtn').disabled = false; }
+  }
+  $('loginBtn').onclick = submitLogin;
+  $('logout').onclick = async () => { try { await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {} showLogin(''); };
+
+  /* ---------- panels ---------- */
+  function setTab(tab) {
+    ['agents', 'feedback', 'metrics'].forEach(t => {
+      const cap = t[0].toUpperCase() + t.slice(1);
+      $('tab' + cap).classList.toggle('on', t === tab);
+      $('panel' + cap).classList.toggle('show', t === tab);
+    });
+    if (tab === 'feedback') refreshFeedback();
+    if (tab === 'metrics') refreshServerMetrics();
+  }
+  if (typeof ResizeObserver === 'function') {
+    const followBottom = new ResizeObserver(() => {
+      if (!follow || anchoring) return;
+      const sc = $('feedScroll');
+      if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 400) sc.scrollTop = sc.scrollHeight;
+    });
+    followBottom.observe($('timeline'));
+  }
+  $('probeToggle').onclick = () => {
+    showProbes = !showProbes; store.set('probes', showProbes);
+    $('probeToggle').classList.toggle('off', !showProbes);
+    withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+  };
+  $('probeToggle').classList.toggle('off', !showProbes);
+  $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => setView(b.getAttribute('data-view')));
+  paintView();
+  $('tabAgents').onclick = () => setTab('agents');
+  $('tabFeedback').onclick = () => setTab('feedback');
+  $('tabMetrics').onclick = () => setTab('metrics');
+  function setMobileTab(tab) {
+    document.body.setAttribute('data-mtab', tab);
+    document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === tab));
+    if (tab !== 'chat') setTab(tab);
+  }
+  document.querySelectorAll<HTMLElement>('.m-tab').forEach(b => { b.onclick = () => setMobileTab(b.getAttribute('data-mtab')); });
+
+  /* ---------- rooms ---------- */
+  const defaultTarget = () => activeRoom !== 'all' ? activeRoom
+    : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
+  function updateHint() {
+    const t = defaultTarget();
+    $('targetHint').textContent = t;
+    $('c-body').placeholder = `Broadcast to ${t}…  @ to address one agent`;
+  }
+  /* An agent belongs to a channel when the channel lists it as a member (or the
+   * agent declares the channel itself). Everything else is not hidden, but it
+   * does not get a full card in a channel it does not work in. */
+  function channelScope() {
+    const agents = (state.agents || []);
+    if (!activeRoom.startsWith('#')) return { group: null, members: agents, others: [] };
+    const name = activeRoom.slice(1);
+    const group = (state.groups || []).find(g => g.name === name) || null;
+    if (!group) return { group: null, members: agents, others: [] };
+    const listed = new Set(group.members || []);
+    const members = agents.filter(a => listed.has(a.name) || (a.groups || []).includes(name));
+    const seen = new Set(members.map(a => a.name));
+    return { group, members, others: agents.filter(a => !seen.has(a.name)) };
+  }
+  function selectRoom(room) {
+    activeRoom = room; lastStructKey = ''; threadWindow = THREAD_WINDOW; store.set('room', room);
+    setMobileTab('chat'); updateHint(); renderRooms(); renderAgents(); renderTimeline(true);
+  }
+  function renderRooms() {
+    const items: { id: string; label: string; dot?: string }[] = [{ id: 'all', label: 'All' }];
+    (state.groups || []).forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name }));
+    // Agent chips follow the channel scope: a wall of unrelated @names is noise.
+    const scope = channelScope();
+    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(a => !a.closed);
+    chips.filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
+    $('roomStrip').innerHTML = items.map(i =>
+      `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`
+    ).join('');
+    $('roomStrip').querySelectorAll('[data-room]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-room')); });
+  }
+
+  /* ---------- composer ---------- */
+  const bodyEl = $('c-body');
+  function syncInput() {
+    bodyEl.style.height = 'auto';
+    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 160) + 'px';
+    $('c-send').disabled = !bodyEl.value.trim() || busy || !authenticated;
+    updateMention();
+  }
+  bodyEl.addEventListener('input', syncInput);
+  bodyEl.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); send(); return; }
+    if (menuOpen()) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveMention(1); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); moveMention(-1); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(mentionIdx); return; }
+      if (e.key === 'Escape') { hideMention(); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  $('atBtn').onclick = () => {
+    if (bodyEl.value && !bodyEl.value.endsWith(' ')) bodyEl.value += ' ';
+    bodyEl.value += '@'; bodyEl.focus(); syncInput(); showMention();
+  };
+  $('kindSeg').querySelectorAll('[data-kind]').forEach(b => {
+    b.onclick = () => { kind = b.getAttribute('data-kind'); $('kindSeg').querySelectorAll('[data-kind]').forEach(x => x.classList.toggle('on', x === b)); };
+  });
+
+  let mentionIdx = 0, mentionQuery = null;
+  /* In a channel you can only address its members: the channel decides who is
+   * reachable, and the mailbox narrows recipients to whoever is named. */
+  const candidates = () => {
+    const scope = channelScope();
+    const pool = scope.group ? scope.members : (state.agents || []);
+    return pool.filter((a: any) => !a.closed && a.name);
+  };
+  const menuOpen = () => $('mentionMenu').classList.contains('show');
+  function showMention() {
+    const items = candidates(); if (!items.length) { hideMention(); return; }
+    mentionIdx = Math.min(mentionIdx, items.length - 1);
+    $('mentionMenu').innerHTML = items.map((a, i) => `
+      <button type="button" class="m-opt ${i === mentionIdx ? 'sel' : ''}" data-idx="${i}">
+        <span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>
+        <span class="meta"><span class="nm">@${esc(a.name)}</span><span class="sub">${esc(a.harness || 'agent')}</span></span>
+        <span class="dot ${a.pending ? 'busy' : (a.online ? 'on' : '')}"></span>
+      </button>`).join('');
+    $('mentionMenu').querySelectorAll('[data-idx]').forEach(b => {
+      b.onmousedown = e => { e.preventDefault(); pickMention(Number(b.getAttribute('data-idx'))); };
+    });
+    $('mentionMenu').classList.add('show');
+  }
+  function hideMention() { mentionQuery = null; $('mentionMenu').classList.remove('show'); }
+  function moveMention(d) { const n = candidates().length; if (!n) return; mentionIdx = (mentionIdx + d + n) % n; showMention(); }
+  function pickMention(i) {
+    const a = candidates()[i]; if (!a) return;
+    const v = bodyEl.value; const at = v.lastIndexOf('@');
+    bodyEl.value = (at >= 0 ? v.slice(0, at) : v + ' ') + '@' + a.name + ' ';
+    hideMention(); bodyEl.focus(); syncInput();
+  }
+  function updateMention() {
+    const v = bodyEl.value; const at = v.lastIndexOf('@');
+    if (at < 0 || /\s/.test(v.slice(at + 1))) { if (menuOpen()) hideMention(); return; }
+    const q = v.slice(at + 1).toLowerCase();
+    if (q !== mentionQuery) { mentionQuery = q; mentionIdx = 0; }
+    if (!candidates().some(a => a.name.toLowerCase().includes(q))) { hideMention(); return; }
+    showMention();
+  }
+  function setReply(m) {
+    replyTo = m || null;
+    if (m) {
+      $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
+      $('replyBar').classList.add('show');
+      if (m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from)) insertMention(m.from);
+      else bodyEl.focus();
+    } else $('replyBar').classList.remove('show');
+  }
+  $('clearReply').onclick = () => setReply(null);
+  function insertMention(name) {
+    const v = bodyEl.value;
+    bodyEl.value = v + (v && !v.endsWith(' ') ? ' ' : '') + '@' + name + ' ';
+    bodyEl.focus(); syncInput();
+  }
+  async function send() {
+    const body = bodyEl.value;
+    if (!body.trim() || busy) return;
+    if (utf8Bytes(body) > 262144) { $('err').textContent = 'Message exceeds 256 KiB.'; return; }
+    let to;
+    if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
+    else {
+      const known = new Set((state.agents || []).map(a => a.name));
+      const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
+      to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [defaultTarget()];
+    }
+    $('c-send').disabled = true; $('err').textContent = '';
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : 0 }) });
+      bodyEl.value = ''; setReply(null); hideMention(); syncInput();
+      follow = true; lastStructKey = '';
+      await load();
+    } catch (e) { $('err').textContent = e.message; syncInput(); }
+  }
+  $('c-send').onclick = send;
+
+
+  /* ---------- thread model ---------- */
+  /* Every thread, unfiltered: unread counting and the search palette need the
+   * whole board, not just the room or the focused task. */
+  function collectThreads() {
+    const msgs = state.messages || [];
+    const byId = new Map(msgs.map(m => [m.id, m]));
+    const rootOf = m => { let c = m, g = 0; while (c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
+    const threads = new Map();
+    msgs.forEach(m => {
+      const r = rootOf(m);
+      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map() });
+      const th = threads.get(r.id);
+      if (m.id === r.id) return;
+      if (m.kind === 'progress') th.progress.set(m.from, m);
+      else if (m.kind === 'status') { th.status = m.body.trim(); }
+      else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
+    });
+    return [...threads.values()].filter(th => th.root.kind !== 'progress')
+      .sort((a, b) => a.root.id - b.root.id).slice(-300);
+  }
+  function buildThreads() {
+    return collectThreads()
+      .filter(th => (!focusRoot || th.root.id === focusRoot) &&
+        (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))))
+      .slice(-80);
+  }
+  function matches(m, room) {
+    if (room === 'all') return true;
+    const to = m.to || [], rec = m.recipients || [];
+    if (room.startsWith('#')) return to.includes(room) || to.includes('*') || to.includes('all');
+    const n = room.slice(1);
+    return m.from === n || to.includes(room) || to.includes(n) || rec.includes(n);
+  }
+  function rebuildTraces() {
+    const msgs = state.messages || [];
+    const byId = new Map(msgs.map(m => [m.id, m]));
+    const rootOf = m => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
+    const seen = new Set();
+    msgs.forEach(m => {
+      if (m.kind !== 'progress' || !m.reply_to) return;
+      const root = rootOf(m); if (!root) return;
+      const key = root.id + ':' + m.from;
+      const p = parseProgress(m.body);
+      const cur = traces.get(key) || { lines: [], agent: m.from, taskId: root.id, closed: false };
+      cur.lines = merge(cur.lines, p.lines);
+      if (p.secs) cur.secs = p.secs;
+      if (p.status) cur.status = p.status;
+      cur.live = true; cur.closed = false;
+      if (!cur.lastId || m.id > cur.lastId) cur.lastId = m.id;
+      traces.set(key, cur); seen.add(key);
+    });
+    msgs.forEach(m => {
+      if (m.kind !== 'report' || !m.reply_to) return;
+      const root = rootOf(m); if (!root) return;
+      const tr = traces.get(root.id + ':' + m.from);
+      if (tr && (!tr.lastId || m.id > tr.lastId)) tr.closed = true;
+    });
+    traces.forEach((tr, k) => { if (!seen.has(k)) tr.closed = true; });
+  }
+
+  /* ---------- rendering ---------- */
+  async function stopTask(agent, taskId) {
+    if (!confirm(`Stop task #${taskId} on @${agent}?`)) return;
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead', to: ['@' + agent], kind: 'control', body: `stop ${taskId}`, reply_to: taskId }) });
+      toast(`Stop requested for #${taskId}`);
+    } catch (e) { toast(e.message); }
+  }
+
+  function hashTask() {
+    const m = location.hash.match(/^#task-(\d+)$/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  /* Which agents are working on what, derived from the message log: a progress
+     without a report means the task is still running. */
+  let runningByAgent = new Map();
+  let focusId = 0;
+  const pinned = new Map();   // messages fetched for a deep link outside the state window
+  const expandedReplies = new Set();
+  const threadMore = new Map();   // rootId -> has_more from the thread endpoint
+
+
+
+  /* A rerun is only useful if the agent inherits what went wrong last time:
+     the previous report, its status, and the tail of the execution trace. */
+  function rerunBody(rootId, agent) {
+    const msgs = state.messages || [];
+    const root = msgs.find(m => m.id === rootId);
+    if (!root) return null;
+    const reports = msgs.filter(m => m.reply_to === rootId && m.kind === 'report' && (!agent || m.from === agent));
+    const last = reports[reports.length - 1];
+    const tr = traces.get(rootId + ':' + (agent || (last && last.from) || ''));
+    const trace = tr ? tr.lines.slice(-15).join('\n') : '';
+    const parts = [`[rerun of #${rootId}]`, '', 'Original task:', clip(root.body, 4000)];
+    if (last) {
+      const rep = parseReport(last.body);
+      const stopped = !!rep && rep.status === 'stopped';
+      const prev = rep ? (rep.narrative || rep.chip || '') : String(last.body || '');
+      parts.push('', `Previous attempt (#${last.id}${stopped ? ', stopped by operator' : ''}):`, clip(prev, 2500));
+    }
+    if (trace) parts.push('', 'Last execution trace:', '```', clip(trace, 1800), '```');
+    parts.push('', 'Continue from the evidence above: do not repeat work that already succeeded.');
+    const body = parts.join('\n');
+    return { body: body.length > 15000 ? body.slice(0, 15000) : body, previousReport: last ? last.id : 0 };
+  }
+
+  async function rerunTask(rootId, agent) {
+    const built = rerunBody(rootId, agent);
+    if (!built) { toast('Task is not loaded'); return; }
+    if (!confirm(`Rerun task #${rootId}${agent ? ' on @' + agent : ''}?\nThe previous report and trace tail are attached.`)) return;
+    const body = built.body;
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead', to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
+        kind: 'task', body, reply_to: rootId }) });
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead', to: [agent ? '@' + agent : '#chatroom'], kind: 'status', body: 'open', reply_to: rootId }) });
+      toast(`Rerun dispatched for #${rootId}`);
+      lastStructKey = '';
+      await load();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function loadEarlier(rootId) {
+    const msgs = state.messages || [];
+    const byId = new Map(msgs.map(m => [m.id, m]));
+    const rootOf = m => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
+    const thread = msgs.filter(m => m.id === rootId || (rootOf(m) || {}).id === rootId);
+    const oldest = thread.reduce((n, m) => Math.min(n, m.id), rootId);
+    try {
+      const d = await api(`/messages/${rootId}?before=${oldest}&limit=50`);
+      (d.messages || []).forEach(m => pinned.set(m.id, m));
+      threadMore.set(rootId, !!d.has_more);
+      lastStructKey = '';
+      await load();
+      updateFocusBar();
+    } catch (e) { toast(e.message); }
+  }
+
+  function statusOf(th) {
+    if (th.status) return ['open', 'review', 'done'].includes(th.status) ? th.status : 'open';
+    if (th.progress.size) return 'running';
+    if (th.replies.some(x => x.kind === 'report')) return 'done';
+    return 'open';
+  }
+  function statusChip(status) {
+    const s = status === 'running' ? 'running' : status;
+    return `<span class="status-chip ${s}">${esc(s)}</span>`;
+  }
+  async function postStatus(taskId, status, agent) {
+    try {
+      await api('/messages', { method: 'POST', body: JSON.stringify({
+        from: 'lead',
+        to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
+        kind: 'status', body: status, reply_to: taskId }) });
+      toast(`Marked #${taskId} ${status}`);
+      lastStructKey = '';
+      await load();
+    } catch (e) { toast(e.message); }
+  }
+  let focusRoot = 0;
+  const THREAD_WINDOW = 25;
+  const TRACE_ROWS = 24;
+  let threadWindow = THREAD_WINDOW;
+  let scrolling = false, pendingRender = false, scrollTimer = null;
+  function focusTask(id) {
+    focusRoot = Number(id) || 0;
+    focusId = focusRoot;
+    document.body.classList.toggle('focused', !!focusRoot);
+    $('focusBar').hidden = !focusRoot;
+    if (focusRoot) {
+      location.hash = `task-${focusRoot}`;
+      $('focusTitle').textContent = `Task #${focusRoot}`;
+      markTaskRead(focusRoot);
+      lastStructKey = '';
+      renderTimeline(false);
+    }
+    updateFocusBar();
+  }
+  function updateFocusBar() {
+    if (!focusRoot) return;
+    const th = buildThreads().find(t => t.root.id === focusRoot);
+    const agentEl = document.querySelector(`.entry[data-task="${CSS.escape(String(focusRoot))}"]`);
+    const status = th ? statusOf(th) : (agentEl ? agentEl.getAttribute('data-status') : 'open');
+    const agent = agentEl ? agentEl.getAttribute('data-agent') : '';
+    const hasReport = th && th.replies.some(x => x.kind === 'report');
+    const older = threadMore.get(focusRoot)
+      ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
+    const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1">Rerun</button>` : '';
+    const actions = status === 'done'
+      ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
+         <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
+      : `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
+         <button type="button" class="ghost sm" data-set-status="done">Mark done</button>`;
+    // A task nobody should run any more (worker died, lease held): clear it.
+    const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
+    const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
+    const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
+    $('focusActions').innerHTML = older + rerun + actions + abandon;
+    $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () =>
+      postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
+    const ab = $('focusActions').querySelector('[data-abandon]');
+    if (ab) ab.onclick = async () => {
+      if (!confirm(`Abandon task #${focusRoot}? It leaves every queue and never runs.`)) return;
+      try { await api('/messages/' + ab.getAttribute('data-abandon') + '/abandon', { method: 'POST', body: '{}' }); toast(`Abandoned #${focusRoot}`); load(); }
+      catch (e) { toast(e.message); }
+    };
+    const le = $('focusActions').querySelector('[data-load-earlier]');
+    if (le) le.onclick = () => loadEarlier(focusRoot);
+    const rr = $('focusActions').querySelector('[data-rerun-focus]');
+    if (rr) rr.onclick = () => rerunTask(focusRoot, agent);
+  }
+  function closeFocus() {
+    if (!focusRoot) return;
+    focusRoot = 0; focusId = 0;
+    document.body.classList.remove('focused');
+    $('focusBar').hidden = true;
+    $('focusActions').innerHTML = '';
+    if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname);
+    lastStructKey = '';
+    renderTimeline(true);
+  }
+  $('focusBack').onclick = closeFocus;
+
+  function computeRunning(list) {
+    const map = new Map();
+    list.forEach(th => th.progress.forEach((pm, agent) => {
+      const tr = traces.get(th.root.id + ':' + agent);
+      const arr = map.get(agent) || [];
+      arr.push({ taskId: th.root.id, status: tr ? tr.status : '' });
+      map.set(agent, arr);
+    }));
+    runningByAgent = map;
+    const total = [...map.values()].reduce((n, a) => n + a.length, 0);
+    $('runPill').style.display = total ? '' : 'none';
+    $('runPillTxt').textContent = `${total} running`;
+    renderLiveBand();
+  }
+
+  function renderLiveBand() {
+    const band = $('liveBand');
+    const rows = [];
+    runningByAgent.forEach((jobs, agent) => jobs.forEach(j => {
+      const tr = traces.get(j.taskId + ':' + agent);
+      rows.push({ agent, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
+    }));
+    if (!rows.length) { band.hidden = true; band.innerHTML = ''; return; }
+    band.hidden = false;
+    band.innerHTML = rows.map(r => `<span class="live-chip">
+      <span class="dot busy"></span>
+      <span class="ag">${esc(r.agent)}</span>
+      <span class="task">#${esc(r.taskId)}</span>
+      <span class="ph">${esc(r.phase)}${r.secs ? ` · ${esc(r.secs)}s` : ''}</span>
+      <button type="button" data-live-open="${esc(r.taskId)}">open</button>
+      <button type="button" class="stop" data-live-stop="${esc(r.taskId)}|${esc(r.agent)}">stop</button>
+    </span>`).join('');
+    band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-live-open'))));
+    band.querySelectorAll('[data-live-stop]').forEach(b => b.onclick = () => {
+      const [id, agent] = b.getAttribute('data-live-stop').split('|');
+      stopTask(agent, Number(id));
+    });
+  }
+
+  function eventsHtml(key, events, cap = 0) {
+    const start = cap && events.length > cap ? events.length - cap : 0;
+    const head = start > 0
+      ? `<div class="ev ev-meta"><div class="ev-row"><span>${start} earlier events · Expand to load</span></div></div>` : '';
+    return head + events.slice(start).map((e, i) => {
+      i += start;
+      if (e.kind === 'tool') {
+        const openKey = key + '#' + i;
+        const isOpen = evOpen.has(openKey);
+        const hasMore = e.out.length || e.diff.length;
+        const failed = /failed/.test(e.result || '');
+        const dur = e.result ? (e.result.match(/(\d+(?:\.\d+)?(?:ms|s))/) || [])[1] : '';
+        return `<div class="ev ev-tool ${isOpen ? 'open' : ''}" data-ev="${esc(openKey)}"${hasMore ? '' : ' data-static="1"'}>
+          <div class="ev-row">
+            <span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span>
+            <span class="caret" style="opacity:${hasMore ? 1 : 0}">▸</span>
+            <span><span class="name">${esc(e.name || 'tool')}</span> <span class="detail">${esc(e.detail || '')}</span></span>
+            ${e.result ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}` : ''}
+            ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}− / ${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
+            ${e.out.length ? `<span class="ev-first">${esc(e.out[0])}${e.out.length > 1 ? ` +${e.out.length - 1}` : ''}</span>` : ''}
+          </div>
+          ${e.out.length ? `<div class="ev-out ${isOpen ? 'show' : ''}">${e.out.map(l => esc(l)).join('\n')}</div>` : ''}
+          ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
+        </div>`;
+      }
+      if (e.kind === 'text') return `<div class="ev-text">${mdBlock(e.lines.join('\n'))}</div>`;
+      if (e.kind === 'meta') return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'warn') return `<div class="ev ev-warn"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'diff') return `<div class="ev"><div class="ev-diff show">${e.lines.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div></div>`;
+      if (e.kind === 'out') return `<div class="ev ev-outline"><span class="ev-t"></span><pre>${e.lines.map(esc).join('\n')}</pre></div>`;
+      return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+    }).join('');
+  }
+
+  function runPanel(key, agent, live, status, secs, events, expanded, stopId = '') {
+    let shown = events;
+    if (filter !== 'all') {
+      const keep = events.filter(e =>
+        filter === 'tools' ? (e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out')
+          : filter === 'text' ? e.kind === 'text'
+            : (e.kind === 'warn' || (e.kind === 'tool' && /failed/.test(e.result || ''))));
+      shown = keep;
+    }
+    const toolCount = events.filter(e => e.kind === 'tool').length;
+    const lastTool = [...events].reverse().find(e => e.kind === 'tool');
+    const base = phaseOf(status);
+    const phase = !live && base === 'working' ? 'done' : (base === 'working' && lastTool ? lastTool.name : base);
+    const stamps = events.filter(e => e.t !== null).map(e => '+' + e.t + 's');
+    return `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
+      <header class="run-head">
+        <span class="tick"></span>
+        <span class="agent">${esc(agent)}</span>
+        <span class="phase">${esc(phase)}</span>
+        <button type="button" class="run-open" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
+        <span class="signal" aria-hidden="true">${signalBars(stamps)}</span>
+        <div class="spacer"></div>
+        <span class="chips">
+          ${secs ? `<span class="chip">${secs}s</span>` : ''}
+          <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
+        </span>
+        ${live ? `<button type="button" class="stop-btn run-stop" data-stop-id="${esc(stopId || String(key).split(':')[0])}">Stop</button>` : ''}
+        <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
+        <button type="button" class="run-copy">Copy</button>
+      </header>
+      ${(expanded || live) ? `<div class="run-tools">
+        ${['all', 'tools', 'text', 'warn'].map(f => `<button type="button" class="f ${filter === f ? 'on' : ''}" data-filter="${f}">${f === 'warn' ? 'warnings' : f}</button>`).join('')}
+        <div class="spacer"></div>
+        <button type="button" class="f" data-expand="1">open all</button>
+      </div>
+      <div class="run-body">${eventsHtml(key, shown, expanded ? 0 : (live ? TRACE_ROWS : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+    </section>`;
+  }
+
+  /* Every local mutation (expand a run, open a thread, switch a filter) rebuilds
+   * the timeline. Without an anchor the reader loses the line they were on: the
+   * feed keeps its scrollTop while the content above grows. Capture the first
+   * entry that is still on screen, then put it back where it was. */
+  function scrollHost() {
+    const feed = $('feedScroll');
+    if (feed && feed.scrollHeight > feed.clientHeight + 1) return feed;
+    return document.scrollingElement || document.documentElement;
+  }
+  function withAnchor(mutate) {
+    const host = scrollHost();
+    anchoring = true;
+    const entries = [...document.querySelectorAll('.entry[data-task]')];
+    let anchor = null;
+    for (const entry of entries) {
+      const rect = entry.getBoundingClientRect();
+      if (rect.bottom > 64) { anchor = { task: entry.getAttribute('data-task'), top: rect.top }; break; }
+    }
+    const previous = host.style.scrollBehavior;
+    host.style.scrollBehavior = 'auto';
+    mutate();
+    if (anchor) {
+      const again = document.querySelector(`.entry[data-task="${anchor.task}"]`);
+      if (again) {
+        const drift = again.getBoundingClientRect().top - anchor.top;
+        if (Math.abs(drift) >= 1) host.scrollTop += drift;
+      }
+    }
+    if (previous) host.style.scrollBehavior = previous;
+    else host.style.removeProperty('scroll-behavior');
+    anchoring = false;
+  }
+
+  function latestReplyId(th) {
+    let max = 0;
+    th.replies.forEach(r => { if (r.id > max) max = r.id; });
+    return max;
+  }
+  /* "New" means an agent wrote something in a thread after you last opened it.
+   * A fresh browser starts from "everything read" so first visit is calm. */
+  function refreshUnread(threads) {
+    if (!readMark) {
+      readMark = {};
+      threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
+      store.set('read', readMark);
+    }
+    const unread = new Map();
+    for (const th of threads) {
+      const last = latestReplyId(th);
+      if (!last || last <= (readMark[th.root.id] || 0)) continue;
+      const newest = th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+      if (newest.from && newest.from !== 'lead') unread.set(th.root.id, last);
+    }
+    notifyNewUnread(unread);
+    unreadByTask = unread;
+    const pill = $('unreadPill');
+    if (pill) { pill.hidden = unread.size === 0; pill.textContent = `${unread.size} new`; }
+    if (document.title !== (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal') {
+      document.title = (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal';
+    }
+    return unread;
+  }
+  /* One desktop notification per new agent report, only when the operator asked
+   * for alerts and the tab is not in front of them. */
+  function notifyNewUnread(unread) {
+    const grew = unread.size > lastUnreadCount;
+    lastUnreadCount = unread.size;
+    if (!grew || !alertsOn || !document.hidden) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    let newestId = 0;
+    for (const id of unread.keys()) if (id > newestId) newestId = id;
+    const th = collectThreads().find(t => t.root.id === newestId);
+    if (!th) return;
+    const last = th.replies[th.replies.length - 1];
+    const title = `@${last ? last.from : 'agent'} · #${newestId}`;
+    const body = oneLine(last ? last.body : th.root.body, 160);
+    try {
+      const n = new Notification(title, { body, tag: 'relay-' + newestId });
+      n.onclick = () => { window.focus(); selectRoom('all'); focusTask(newestId); n.close(); };
+    } catch (e) {}
+  }
+
+  function markTaskRead(id) {
+    const th = collectThreads().find(t => t.root.id === Number(id));
+    if (!th) return;
+    if (!readMark) readMark = {};
+    const last = latestReplyId(th);
+    if ((readMark[id] || 0) >= last) return;
+    readMark[id] = last;
+    store.set('read', readMark);
+    refreshUnread(collectThreads());
+  }
+  function markAllRead() {
+    const threads = collectThreads();
+    readMark = {};
+    threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
+    store.set('read', readMark);
+    refreshUnread(threads);
+    lastStructKey = ''; renderTimeline(false);
+  }
+
+  /* The board answers what the fleet is doing and what is stuck: one column
+   * per status, cards are tasks. The feed stays the detail view. */
+  const BOARD_COLUMNS = [['running', 'Running'], ['review', 'Review'], ['open', 'Open'], ['done', 'Done']];
+  function boardBuckets(unreadNow) {
+    const threads = collectThreads().filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)));
+    const buckets = { running: [], review: [], open: [], done: [] };
+    threads.forEach(th => { const st = statusOf(th); buckets[buckets[st] ? st : 'open'].push(th); });
+    Object.keys(buckets).forEach(k => buckets[k].sort((a, b) => b.root.id - a.root.id));
+    return buckets;
+  }
+  function renderBoard(unreadNow, force) {
+    const buckets = boardBuckets(unreadNow);
+    const key = 'board|' + activeRoom + '|' + BOARD_COLUMNS.map(([k]) => buckets[k].map(th =>
+      `${th.root.id}:${statusOf(th)}:${latestReplyId(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}`).join(',')).join('|');
+    if (!force && key === lastStructKey) return;
+    lastStructKey = key;
+    const card = th => {
+      const r = th.root;
+      const status = statusOf(th);
+      const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || r.from || '';
+      const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
+      const unread = unreadNow.has(r.id);
+      return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
+        <div class="bc-top"><span class="id">#${esc(r.id)}</span>${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
+        <div class="bc-title">${esc(plainTitle(r.body, 130))}</div>
+        <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${statusChip(status)}</div>
+      </button>`;
+    };
+    $('timeline').innerHTML = `<div class="board">${BOARD_COLUMNS.map(([k, label]) => `
+      <section class="board-col" data-col="${k}">
+        <h3>${label} <span class="cnt">${buckets[k].length}</span></h3>
+        <div class="board-cards">${buckets[k].map(card).join('') || '<div class="board-empty">—</div>'}</div>
+      </section>`).join('')}</div>`;
+    $('timeline').querySelectorAll('[data-board-open]').forEach(b => b.onclick = () => {
+      const id = Number(b.getAttribute('data-board-open'));
+      setView('feed');
+      focusTask(id);
+    });
+  }
+  function paintView() {
+    document.body.dataset.view = view;
+    $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', b.getAttribute('data-view') === view));
+  }
+  function setView(next) {
+    view = next === 'board' ? 'board' : 'feed';
+    store.set('view', view);
+    paintView();
+    if (view === 'board' && focusRoot) {
+      // The board is a fleet view, not a single task.
+      focusRoot = 0; focusId = 0;
+      document.body.classList.remove('focused');
+      $('focusBar').hidden = true; $('focusActions').innerHTML = '';
+      if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname);
+    }
+    lastStructKey = '';
+    renderTimeline(true);
+    // The feed was scrolled to its newest thread; the board starts at the top.
+    const sc = $('feedScroll'); if (sc) sc.scrollTop = 0;
+  }
+
+  function renderTimeline(force) {
+    const rt0 = performance.now();
+    const unreadNow = refreshUnread(collectThreads());
+    if (view === 'board') { renderBoard(unreadNow, force); return; }
+    const fullList = buildThreads();
+    rebuildTraces();
+    const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
+    const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
+    const sc = $('feedScroll');
+    if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
+    if (!force && scrolling) { pendingRender = true; return; }
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+    lastStructKey = structKey;
+
+    if (!fullList.length) {
+      $('timeline').innerHTML = `<div class="entry"><div class="entry-main">
+        <div class="entry-head"><span class="who">${esc(activeRoom)}</span></div>
+        <div class="body muted">No signal yet. Send a task below — address an agent with @ and watch it work.</div></div></div>`;
+      return;
+    }
+
+    const moreThreads = fullList.length > list.length
+      ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
+      : '';
+    $('timeline').innerHTML = moreThreads + list.map(th => {
+      const r = th.root;
+      const isCol = collapsed.has(r.id);
+      const liveRuns = [...th.progress.entries()].map(([agent, pm]) => {
+        const key = r.id + ':' + agent;
+        const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
+        const runId = pm && pm.reply_to ? pm.reply_to : pm && pm.id;
+        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parseEvents(tr.lines), runOpen.has(key), runId);
+      }).join('');
+      const finished = [...new Map(th.replies.filter((x: any) => x.kind === 'report' && traces.get(r.id + ':' + x.from) && traces.get(r.id + ':' + x.from).lines.length).map((x: any) => [x.from, x])).values()] as any[];
+      const doneRuns = finished.map(x => {
+        const key = r.id + ':' + x.from;
+        const tr = traces.get(key);
+        const node = { key, agent: x.from, live: false, status: 'finished', secs: tr.secs, events: parseEvents(tr.lines), expanded: runOpen.has(key) };
+        return runPanel(key, x.from, false, `finished${tr.secs ? ' · ' + tr.secs + 's' : ''}`, tr.secs, node.events, node.expanded);
+      }).join('');
+      const long = String(r.body || '').length > 2800;
+      const status = statusOf(th);
+      const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
+      const hasReport = th.replies.some(x => x.kind === 'report');
+      const seen = new Set();
+      const unique = th.replies.filter(c => {
+        if (c.kind !== 'report') return true;
+        const k = c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      });
+      const dupCount = th.replies.length - unique.length;
+      const visible = expandedReplies.has(r.id) ? unique : unique.slice(-15);
+      const hidden = unique.length - visible.length;
+      const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
+        ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
+        ${visible.map(c => {
+        const bad = c.kind === 'report' && isTimeout(c.body);
+        const repC = c.kind === 'report' ? parseReport(c.body) : null;
+        const longC = String(repC ? (repC.narrative || '') : (c.body || '')).length > 3600;
+        return `<div class="reply">
+          <div class="entry-head">
+            <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
+            <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            ${c.depth ? `<span class="kind">handoff d${esc(c.depth)}</span>` : ''}
+            <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
+            <div class="spacer"></div>
+            ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}">Full report</button>` : ''}
+            <span class="reply-acts">
+              <button type="button" class="act" data-reply="${esc(c.id)}">Reply</button>
+              <button type="button" class="act" data-copy="${esc(c.id)}">Copy</button>
+            </span>
+          </div>
+          ${replyHtml(c)}
+        </div>`;
+      }).join('')}</div>` : '';
+      if (r.kind === 'probe' && !probeOpen.has(r.id)) {
+        const pr = th.replies.find(x => x.kind === 'report');
+        const verdict = pr ? (isTimeout(pr.body) ? 'no answer' : 'answered') : (th.progress.size ? 'running' : 'open');
+        return `<article class="entry probe" data-task="${esc(r.id)}" data-status="${esc(status)}">
+          <div class="probe-row">
+            <span class="kind probe">probe</span>
+            <span class="probe-agent">${esc(agent || '—')}</span>
+            <span class="probe-verdict ${verdict === 'answered' ? 'ok' : ''}">${esc(verdict)}</span>
+            <span class="probe-text">${esc(oneLine(r.body, 110))}</span>
+            <div class="spacer"></div>
+            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <button type="button" class="act" data-probe-open="${esc(r.id)}">show</button>
+          </div>
+        </article>`;
+      }
+      const isUnread = unreadNow.has(r.id);
+      return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}"
+        data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
+        style="--node:${hue(r.from)}">
+        <div class="entry-main">
+          <div class="entry-head">
+            <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
+            <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
+            ${statusChip(status)}
+            ${isUnread ? `<span class="kind new">new</span>` : ''}
+            ${r.depth ? `<span class="kind">handoff d${esc(r.depth)}</span>` : ''}
+            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <div class="spacer"></div>
+            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Full report</button>` : ''}
+          </div>
+          <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
+          ${liveRuns}${doneRuns}
+          <div class="foot">
+            ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
+            <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
+            ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
+            <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
+          </div>
+          ${replies}
+        </div>
+      </article>`;
+    }).join('');
+
+    if (moreThreads) {
+      const el = document.getElementById('earlierThreads');
+      if (el) el.onclick = () => { threadWindow += THREAD_WINDOW; lastStructKey = ''; renderTimeline(false); };
+    }
+    bindTimeline();
+    computeRunning(fullList); renderAgents();
+    const stick = stickBottom || (follow && atBottom);
+    const settling = stick && firstLoad;
+    stickBottom = false;
+    if (stick) sc.scrollTop = sc.scrollHeight;
+    // The first paint is measured before fonts and the composer settle, so the
+    // feed would stop a hundred pixels short of the newest task.
+    if (settling) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
+    updateJump();
+    updateFocusBar();
+    perf.push(perf.renderMs, Math.round((performance.now() - rt0) * 10) / 10, 40);
+    perf.nodes = document.getElementsByTagName('*').length;
+    if (firstLoad && hashTask()) setTimeout(() => focusTask(hashTask()), 60);
+  }
+
+  function bindTimeline() {
+    const byId = new Map((state.messages || []).map(m => [m.id, m]));
+    const tl = $('timeline');
+    tl.querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => {
+      const id = Number(b.getAttribute('data-toggle'));
+      collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
+      withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+    });
+    tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-open'))));
+    tl.querySelectorAll('[data-probe-open]').forEach(b => b.onclick = () => {
+      probeOpen.add(Number(b.getAttribute('data-probe-open')));
+      withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+    });
+    tl.querySelectorAll('[data-rerun]').forEach(b => b.onclick = () => rerunTask(Number(b.getAttribute('data-rerun')), b.getAttribute('data-agent')));
+    tl.querySelectorAll('[data-show-earlier]').forEach(b => b.onclick = () => {
+      expandedReplies.add(Number(b.getAttribute('data-show-earlier')));
+      withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+    });
+    tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); });
+    tl.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) { try { await navigator.clipboard.writeText(m.body || ''); toast('Copied'); } catch (e) {} } });
+    tl.querySelectorAll('[data-at]').forEach(el => el.onclick = () => { const n = el.getAttribute('data-at'); if (n && n !== 'lead' && n !== 'system') insertMention(n); });
+    tl.querySelectorAll('.mention[data-m]').forEach(el => el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMention(m.slice(1)); });
+    tl.querySelectorAll('[data-body-toggle]').forEach(b => b.onclick = () => {
+      const body = document.getElementById(b.getAttribute('data-body-toggle')); if (!body) return;
+      b.textContent = body.classList.toggle('clamp') ? 'Full report' : 'Collapse';
+    });
+    tl.querySelectorAll('.copy-code').forEach(b => b.onclick = async () => {
+      try { await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || ''); toast('Code copied'); } catch (e) {}
+    });
+    tl.querySelectorAll('[data-run]').forEach(sec => {
+      const key = sec.getAttribute('data-run');
+      const toggle = sec.querySelector('.run-toggle');
+      if (toggle) toggle.onclick = () => {
+        runOpen.has(key) ? runOpen.delete(key) : runOpen.add(key);
+        withAnchor(() => {
+          sec.classList.toggle('open', runOpen.has(key));
+          toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
+        });
+      };
+      const open = sec.querySelector('.run-open');
+      if (open) open.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        focusTask(Number(sec.getAttribute('data-run').split(':')[0]));
+      };
+      const stopBtn = sec.querySelector('.run-stop');
+      if (stopBtn) stopBtn.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        // The panel is keyed by the thread root; the runner owns the message
+        // that is actually executing, so stop that one.
+        const agent = sec.getAttribute('data-run').split(':')[1];
+        const id = Number(stopBtn.getAttribute('data-stop-id') || sec.getAttribute('data-run').split(':')[0]);
+        stopTask(agent, id);
+      };
+      const copy = sec.querySelector('.run-copy');
+      if (copy) copy.onclick = async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const tr = traces.get(key);
+        try { await navigator.clipboard.writeText((tr ? tr.lines : []).join('\n')); toast('Trace copied'); } catch (err) {}
+      };
+      sec.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => {
+        filter = b.getAttribute('data-filter'); store.set('filter', filter);
+        withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+      });
+      sec.querySelectorAll('[data-expand]').forEach(b => b.onclick = () => {
+        const tr = traces.get(key);
+        if (!tr) return;
+        const n = parseEvents(tr.lines).length;
+        let any = false;
+        for (let i = 0; i < n; i++) { if (evOpen.has(key + '#' + i)) any = true; }
+        for (let i = 0; i < n; i++) { any ? evOpen.delete(key + '#' + i) : evOpen.add(key + '#' + i); }
+        b.textContent = any ? 'open all' : 'close all';
+        lastStructKey = ''; renderTimeline(false);
+      });
+      sec.querySelectorAll('[data-ev]').forEach(row => {
+        if (row.getAttribute('data-static')) return;
+        row.onclick = () => {
+          const k = row.getAttribute('data-ev');
+          evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+          row.classList.toggle('open');
+          row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+        };
+      });
+      const body = sec.querySelector('.run-body');
+      if (body) body.scrollTop = body.scrollHeight;
+    });
+    // Trace appendices inside reports share the event-row toggle and remember
+    // whether they are open per message.
+    tl.querySelectorAll('.report-trace [data-ev]').forEach(row => {
+      if (row.getAttribute('data-static')) return;
+      row.onclick = () => {
+        const k = row.getAttribute('data-ev');
+        evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+        row.classList.toggle('open');
+        row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+      };
+    });
+    tl.querySelectorAll('details.report-trace').forEach(d => {
+      const id = Number(d.getAttribute('data-trace-id'));
+      if (reportTraceOpen.has(id) !== d.open) d.open = reportTraceOpen.has(id);
+      d.addEventListener('toggle', () => {
+        if (d.open) reportTraceOpen.add(id); else reportTraceOpen.delete(id);
+      });
+    });
+  }
+
+  /* live-only patch: update run bodies without rebuilding the feed */
+  function patchRuns(list) {
+    list.forEach(th => {
+      th.progress.forEach((pm, agent) => {
+        const key = th.root.id + ':' + agent;
+        const sec = document.querySelector(`[data-run="${CSS.escape(key)}"]`);
+        const tr = traces.get(key);
+        if (!sec || !tr) return;
+        const body = sec.querySelector('.run-body');
+        if (!body) return;
+        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+        const evs = parseEvents(tr.lines);
+        const sig = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '') + '|' + (tr.secs || '') + '|' + filter;
+        if (tr.renderKey === sig) return;
+        tr.renderKey = sig;
+        const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
+        const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
+        const phaseEl = sec.querySelector('.phase');
+        if (phaseEl) phaseEl.textContent = phase;
+        const chips = sec.querySelectorAll('.chip');
+        if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
+        if (!evs.length) return;
+        const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
+        if (rebuild) {
+          body.innerHTML = eventsHtml(key, filter === 'all' ? evs : evs.filter(e => filter === 'tools' ? e.kind === 'tool' : filter === 'text' ? e.kind === 'text' : e.kind === 'warn'));
+        }
+        if (rebuild) {
+          evs.forEach((e, i) => {
+            if (e.kind !== 'tool') return;
+            const row: any = body.querySelector(`[data-ev="${CSS.escape(key + '#' + i)}"]`);
+            if (!row || row.getAttribute('data-static')) return;
+            const k = row.getAttribute('data-ev');
+            if (evOpen.has(k)) { row.classList.add('open'); row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.add('show')); }
+            row.onclick = () => {
+              evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+              row.classList.toggle('open');
+              row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+            };
+          });
+        }
+        if (nearBottom || follow) body.scrollTop = body.scrollHeight;
+      });
+    });
+  }
+
+  function updateJump() {
+    const sc = $('feedScroll');
+    const far = sc.scrollHeight - sc.scrollTop - sc.clientHeight > 220;
+    $('jumpBtn').classList.toggle('show', far && !follow);
+  }
+  $('feedScroll').addEventListener('scroll', () => {
+    const sc = $('feedScroll');
+    follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60;
+    store.set('follow', follow);
+    scrolling = true;
+    sampleFrames();
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrolling = false;
+      frameSampling = false;
+      perf.lastScrollP50 = perf.p(perf.frames, 0.5);
+      perf.lastScrollP95 = perf.p(perf.frames, 0.95);
+      if (pendingRender) { pendingRender = false; renderTimeline(false); }
+    }, 160);
+    updateJump();
+  }, { passive: true });
+  $('jumpBtn').onclick = () => {
+    follow = true; stickBottom = true;
+    const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; updateJump();
+  };
+
+  /* ---------- agents / feedback / metrics ---------- */
+  function agentCard(a) {
+    return `
+      <div class="card">
+        <div class="entry-head">
+          <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
+          <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
+          <div class="spacer"></div>
+          <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
+        </div>
+        <div class="muted mono" style="font-size:11px">${esc(a.harness || 'agent')}</div>
+        ${(() => {
+          const jobs = runningByAgent.get(a.name) || [];
+          if (!jobs.length) return `<div class="agent-status">${a.online ? 'idle' : 'no heartbeat'}</div>`;
+          return jobs.slice(0, a.slots || 1).map(j =>
+            `<div class="agent-status busy">#${esc(j.taskId)} · ${esc(phaseOf(j.status))} ·
+               <button type="button" data-focus="${esc(j.taskId)}">open</button></div>`).join('');
+        })()}
+        <div class="pills">
+          ${(a.slots || 1) > 1 ? `<span class="pill">${esc(a.slots)} slots</span>` : ''}
+          ${(a.caps || []).map(c => `<span class="pill cap">${esc(c)}</span>`).join('')}
+          ${(a.groups || []).map(g => `<span class="pill">#${esc(g)}</span>`).join('')}
+          ${a.pending ? `<span class="pill warn">queued ${esc(a.pending)}</span>` : ''}
+        </div>
+        <div class="row">
+          <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
+          ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
+        </div>
+      </div>`;
+  }
+  function otherAgent(a) {
+    return `<div class="card other">
+        <div class="entry-head">
+          <span class="who"><span class="sigil" style="background:${hue(a.name)}">${esc(initials(a.name))}</span>${esc(a.name)}</span>
+          <span class="dot ${a.closed ? 'closed' : (a.pending ? 'busy' : (a.online ? 'on' : ''))}"></span>
+          <div class="spacer"></div>
+          <span class="id">${a.closed ? 'closed' : (a.online ? 'online' : 'offline')}</span>
+        </div>
+        <div class="row">
+          <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
+        </div>
+      </div>`;
+  }
+  function renderAgents() {
+    const { group, members, others } = channelScope();
+    const note = group
+      ? `<div class="scope-note">${esc(members.length)} in #${esc(group.name)}</div>` : '';
+    const otherBlock = others.length ? `
+      <details class="others">
+        <summary>Other agents (${esc(others.length)})${group ? ' · not in #' + esc(group.name) : ''}</summary>
+        ${others.map(otherAgent).join('')}
+      </details>` : '';
+    const body = members.length ? members.map(agentCard).join('') + otherBlock : otherBlock;
+    $('panelAgents').innerHTML = (note + body) || '<div class="card muted" style="text-align:center">No agents connected.</div>';
+    $('panelAgents').querySelectorAll('[data-focus]').forEach(b => b.onclick = () =>
+      focusTask(Number(b.getAttribute('data-focus'))));
+    $('panelAgents').querySelectorAll('[data-at-agent]').forEach(b => b.onclick = () => insertMention(b.getAttribute('data-at-agent')));
+    $('panelAgents').querySelectorAll('[data-dm]').forEach(b => b.onclick = () => selectRoom(b.getAttribute('data-dm')));
+    $('panelAgents').querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
+      const name = b.getAttribute('data-close');
+      if (!confirm(`Close agent "${name}"?`)) return;
+      b.disabled = true;
+      try { await api('/agents/' + encodeURIComponent(name) + '/close', { method: 'POST', body: '{}' }); toast(`Closed ${name}`); load(); }
+      catch (e) { toast(e.message); b.disabled = false; }
+    });
+  }
+  async function refreshFeedback() {
+    try {
+      const d = await api('/feedback');
+      const items = (d && d.feedback) ? d.feedback : [];
+      $('fbList').innerHTML = items.length ? [...items].reverse().map(f => `
+        <div class="card">
+          <div class="entry-head">
+            <span class="kind ${f.status === 'accepted' || f.status === 'done' ? 'report' : 'task'}">${esc(f.status)}</span>
+            <span class="pill">${esc(f.category)}</span><span class="pill">${esc(f.severity)}</span>
+            <div class="spacer"></div><span class="id">#${esc(f.id)}</span>
+          </div>
+          <strong style="font-size:13.5px">${esc(f.title)}</strong>
+          <div class="muted" style="font-size:12.5px;white-space:pre-wrap">${esc(f.body)}</div>
+          <div class="row">
+            <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
+            <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="done">Done</button>
+            <button type="button" class="danger sm" data-fbt="${esc(f.id)}" data-st="rejected">Reject</button>
+          </div>
+        </div>`).join('') : '<div class="card muted" style="text-align:center">No feedback yet.</div>';
+      $('fbList').querySelectorAll('[data-fbt]').forEach(b => b.onclick = async () => {
+        await api('/feedback/' + encodeURIComponent(b.getAttribute('data-fbt')) + '/status', { method: 'POST', body: JSON.stringify({ status: b.getAttribute('data-st'), note: '' }) });
+        toast('Updated'); refreshFeedback();
+      });
+    } catch (e) {}
+  }
+  $('fbSubmitBtn').onclick = async () => {
+    const title = $('fb-title').value.trim(), body = $('fb-body').value.trim();
+    if (!title || !body) { toast('Title & details required'); return; }
+    $('fbSubmitBtn').disabled = true;
+    try {
+      await api('/feedback', { method: 'POST', body: JSON.stringify({ from: 'lead', category: $('fb-cat').value, severity: $('fb-sev').value, title, body }) });
+      $('fb-title').value = ''; $('fb-body').value = ''; toast('Feedback submitted'); refreshFeedback();
+    } catch (e) { toast(e.message); }
+    finally { $('fbSubmitBtn').disabled = false; }
+  };
+  async function refreshServerMetrics() {
+    try { serverMetrics = await api('/metrics'); } catch (e) {}
+    const r = [...metrics.rtts], s = [...r].sort((a, b) => a - b);
+    const avg = r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length) : '–';
+    const p95 = s.length ? s[Math.min(s.length - 1, Math.floor(s.length * .95))] : '–';
+    $('mRtt').textContent = `${r.length ? r[r.length - 1] : '–'} / ${avg} / ${p95} ms`;
+    const payload = JSON.stringify(state || {}).length;
+    $('mState').textContent = `${(payload / 1024).toFixed(1)} KB`;
+    $('mRender').textContent = `${perf.p(perf.renderMs, 0.5)} / ${perf.p(perf.renderMs, 0.95)} ms`;
+    $('mFrames').textContent = `${perf.lastScrollP50 || perf.p(perf.frames, 0.5)} / ${perf.lastScrollP95 || perf.p(perf.frames, 0.95)} ms`;
+    $('mLong').textContent = `${perf.longTasks.length} / ${Math.max(0, ...perf.longTasks)} ms`;
+    $('mNodes').textContent = String(perf.nodes || document.getElementsByTagName('*').length);
+    $('mPolls').textContent = `${metrics.pollsOk} / ${metrics.pollsErr}`;
+    const c: any = state.cluster || {};
+    $('mRaft').textContent = `${c.role || '–'} · T${c.term ?? 0} · C${c.commit ?? 0}`;
+    if (serverMetrics && serverMetrics.mailbox) {
+      const mb = serverMetrics.mailbox;
+      $('mMsgs').textContent = `${mb.messages_total} · ${(mb.message_body_bytes / 1024).toFixed(1)} KB`;
+      $('mConns').textContent = `${mb.active_conns} · ${mb.feedback_open}/${mb.feedback_total}`;
+      const ops = serverMetrics.ops || {};
+      $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index'].filter(k => ops[k])
+        .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
+    }
+  }
+  const metricsSnapshot = () => ({
+    client: { ...metrics, rtts: [...metrics.rtts].slice(-20) },
+    render: { p50: perf.p(perf.renderMs, 0.5), p95: perf.p(perf.renderMs, 0.95), samples: perf.renderMs.slice(-20) },
+    scroll: { p50: perf.lastScrollP50, p95: perf.lastScrollP95, frames: perf.frames.slice(-30) },
+    longTasks: perf.longTasks.slice(-10),
+    stateBytes: JSON.stringify(state || {}).length,
+    domNodes: perf.nodes,
+    viewport: [window.innerWidth, window.innerHeight],
+    ua: navigator.userAgent,
+    server: serverMetrics,
+  });
+  $('copyMetrics').onclick = async () => {
+    try { await navigator.clipboard.writeText(JSON.stringify(metricsSnapshot(), null, 2)); toast('Metrics copied'); } catch (e) {}
+  };
+  $('reportMetrics').onclick = async () => {
+    try {
+      await api('/feedback', { method: 'POST', body: JSON.stringify({
+        from: 'lead', category: 'perf', severity: 'low',
+        title: `client metrics ${new Date().toISOString().slice(0, 16)}`,
+        body: JSON.stringify(metricsSnapshot()).slice(0, 4000) }) });
+      toast('Metrics sent as feedback');
+    } catch (e) { toast(e.message); }
+  };
+
+  /* ---------- sheets ---------- */
+  $('openGroupBtn').onclick = () => {
+    $('g-name').value = ''; $('g-extra').value = ''; $('g-err').textContent = '';
+    $('g-picks').innerHTML = (state.agents || []).filter(a => !a.closed).map(a =>
+      `<label class="pill" style="cursor:pointer"><input type="checkbox" value="${esc(a.name)}" style="width:auto;margin-right:4px">${esc(a.name)}</label>`).join('');
+    $('groupSheet').classList.add('show');
+    setTimeout(() => $('g-name').focus(), 40);
+  };
+  $('closeGroup').onclick = () => $('groupSheet').classList.remove('show');
+  $('groupSheet').addEventListener('click', e => { if (e.target === $('groupSheet')) $('groupSheet').classList.remove('show'); });
+  $('saveGroupBtn').onclick = async () => {
+    const name = $('g-name').value.trim().replace(/^#/, '');
+    if (!name) { $('g-err').textContent = 'Name required.'; return; }
+    const members = [...new Set([...[...$('g-picks').querySelectorAll('input:checked')].map(i => i.value), ...$('g-extra').value.split(/[\s,]+/).filter(Boolean)])];
+    $('saveGroupBtn').disabled = true;
+    try {
+      await api('/groups', { method: 'POST', body: JSON.stringify({ name, members }) });
+      $('groupSheet').classList.remove('show'); toast(`#${name} created`);
+      await load(); selectRoom('#' + name);
+    } catch (e) { $('g-err').textContent = e.message; }
+    finally { $('saveGroupBtn').disabled = false; }
+  };
+  $('moreBtn').onclick = () => $('moreSheet').classList.add('show');
+  $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
+  $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
+  $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
+  $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
+
+  /* ---------- command palette: find anything, jump there ---------- */
+  function paletteRows(q) {
+    const query = q.trim().toLowerCase();
+    const rows = [];
+    const threads = collectThreads();
+    for (let i = threads.length - 1; i >= 0 && rows.length < 24; i--) {
+      const th = threads[i];
+      const texts = [th.root.body, ...th.replies.map(r => r.body)].map(t => String(t || ''));
+      const idMatch = query && ('#' + th.root.id) === query;
+      const bodyMatch = query && texts.some(t => t.toLowerCase().includes(query));
+      if (query && !idMatch && !bodyMatch) continue;
+      const last = th.replies[th.replies.length - 1];
+      const agent = [...th.progress.keys()][0] || (last ? last.from : '') || th.root.from || '';
+      let snip = oneLine(th.root.body, 90);
+      if (bodyMatch) {
+        const hit = texts.find(t => t.toLowerCase().includes(query));
+        const at = hit.toLowerCase().indexOf(query);
+        snip = oneLine(hit.slice(Math.max(0, at - 24), at + 100), 110);
+      }
+      const status = statusOf(th);
+      rows.push({ kind: 'task', label: `#${th.root.id} · ${snip}`, sub: `${agent ? '@' + agent + ' · ' : ''}${status}`,
+        run: () => { selectRoom('all'); focusTask(th.root.id); } });
+    }
+    (state.groups || []).forEach(g => {
+      const label = '#' + g.name;
+      if (query && !label.toLowerCase().includes(query) && !(g.members || []).join(' ').toLowerCase().includes(query)) return;
+      rows.push({ kind: 'channel', label, sub: `${(g.members || []).length} agents`,
+        run: () => { closeFocus(); selectRoom(label); } });
+    });
+    (state.agents || []).filter(a => !a.closed).forEach(a => {
+      const label = '@' + a.name;
+      if (query && !label.toLowerCase().includes(query) && !String(a.harness || '').toLowerCase().includes(query)) return;
+      rows.push({ kind: 'agent', label, sub: `${a.online ? 'online' : 'offline'} · ${a.harness || 'agent'}`,
+        run: () => { closeFocus(); selectRoom(label); } });
+    });
+    const cmds = [
+      { label: showProbes ? 'Hide probes' : 'Show probes', run: () => $('probeToggle').click() },
+      { label: follow ? 'Pause following' : 'Follow live signal', run: () => { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); } },
+      { label: 'Mark all read', run: () => { markAllRead(); toast('All tasks marked read'); } },
+      { label: 'New channel', run: () => $('openGroupBtn').click() },
+    ];
+    cmds.forEach(c => {
+      if (query && !c.label.toLowerCase().includes(query)) return;
+      rows.push({ kind: 'cmd', label: c.label, sub: '', run: c.run });
+    });
+    return rows;
+  }
+  function renderPalette(q) {
+    paletteItems = paletteRows(q);
+    if (paletteSel >= paletteItems.length) paletteSel = 0;
+    const list = $('paletteList');
+    if (!paletteItems.length) { list.innerHTML = '<div class="palette-empty">Nothing matches.</div>'; return; }
+    list.innerHTML = paletteItems.map((it, i) =>
+      `<div class="palette-row ${i === paletteSel ? 'sel' : ''}" data-pi="${i}" role="option">
+         <span class="pkind">${esc(it.kind)}</span>
+         <span class="plabel">${esc(it.label)}</span>
+         <span class="psub">${esc(it.sub || '')}</span>
+       </div>`).join('');
+    list.querySelectorAll('.palette-row').forEach(row => {
+      row.onclick = () => { paletteSel = Number(row.getAttribute('data-pi')); runPalette(); };
+    });
+    const sel = list.querySelector('.palette-row.sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  }
+  function openPalette() {
+    $('palette').classList.add('show');
+    const input = $('paletteInput');
+    input.value = ''; paletteSel = 0;
+    renderPalette('');
+    setTimeout(() => input.focus(), 0);
+  }
+  function closePalette() { $('palette').classList.remove('show'); }
+  function runPalette() {
+    const item = paletteItems[paletteSel];
+    if (!item) return;
+    closePalette();
+    item.run();
+  }
+  document.addEventListener('click', async e => {
+    const target = e.target as Element | null;
+    const chip = target && target.closest ? target.closest('code.path') : null;
+    if (!chip) return;
+    const text = chip.getAttribute('data-copy-path') || chip.textContent;
+    try { await navigator.clipboard.writeText(text); toast('Path copied: ' + text); }
+    catch (err) { toast('Copy failed'); }
+  });
+  $('paletteBtn').onclick = openPalette;
+  $('palette').addEventListener('click', e => { if (e.target === $('palette')) closePalette(); });
+  $('paletteInput').addEventListener('input', e => { paletteSel = 0; renderPalette(e.target.value); });
+  $('paletteInput').addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); paletteSel = Math.min(paletteItems.length - 1, paletteSel + 1); renderPalette(e.target.value); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); paletteSel = Math.max(0, paletteSel - 1); renderPalette(e.target.value); }
+    else if (e.key === 'Enter') { e.preventDefault(); runPalette(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
+  });
+  function paintAlerts() {
+    const btn = $('alertsToggle');
+    if (!btn) return;
+    const granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    btn.classList.toggle('off', !(alertsOn && granted));
+    btn.title = alertsOn && granted ? 'Desktop alerts on' : 'Desktop alerts off';
+  }
+  $('alertsToggle').onclick = async () => {
+    if (typeof Notification === 'undefined') { toast('This browser has no notifications'); return; }
+    if (!alertsOn || Notification.permission !== 'granted') {
+      let perm = Notification.permission;
+      if (perm !== 'granted') { try { perm = await Notification.requestPermission(); } catch (e) { perm = 'denied'; } }
+      alertsOn = perm === 'granted';
+      if (!alertsOn) toast('Notifications are blocked in the browser');
+    } else {
+      alertsOn = false;
+    }
+    store.set('alerts', alertsOn);
+    paintAlerts();
+    toast(alertsOn ? 'Desktop alerts on' : 'Desktop alerts off');
+  };
+  paintAlerts();
+  $('unreadPill').onclick = () => {
+    if (!unreadByTask.size) return;
+    const target = Math.max(...[...unreadByTask.keys()]);
+    selectRoom('all');
+    focusTask(target);
+  };
+
+  /* ---------- keyboard ---------- */
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault(); openPalette(); return;
+    }
+    if ((e.target as Element).matches('input, textarea, select')) return;
+    if (e.key === 'e') {
+      const keys = [...document.querySelectorAll('[data-run]')].map(x => x.getAttribute('data-run'));
+      const allOpen = keys.every(k => runOpen.has(k));
+      keys.forEach(k => allOpen ? runOpen.delete(k) : runOpen.add(k));
+      lastStructKey = ''; renderTimeline(false);
+    }
+    if (e.key === 'f') { follow = !follow; if (follow) { const sc = $('feedScroll'); sc.scrollTop = sc.scrollHeight; } updateJump(); toast(follow ? 'Following live signal' : 'Paused'); }
+    if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
+    if (e.key === 'Escape') {
+      if ($('palette').classList.contains('show')) { closePalette(); return; }
+      if (focusId) { closeFocus(); return; }
+      hideMention(); $('groupSheet').classList.remove('show'); $('moreSheet').classList.remove('show');
+    }
+  });
+
+  /* ---------- loop ---------- */
+  function renderState(s) {
+    if (pinned.size) {
+      const known = new Set((s.messages || []).map(m => m.id));
+      const extra = [...pinned.values()].filter(m => !known.has(m.id));
+      if (extra.length) s.messages = [...(s.messages || []), ...extra].sort((a, b) => a.id - b.id);
+    }
+    state = s;
+    const c: any = s.cluster || {};
+    const scope = channelScope();
+    const online = scope.members.filter(a => a.online && !a.closed).length;
+    const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
+    $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)} ${scopeLabel} · ${esc(c.role || '–')}`;
+    $('clusterPill').classList.toggle('down', !c.role);
+    $('clusterDot').className = 'dot ' + (c.role ? 'on' : 'closed');
+    if (firstLoad && s.groups && s.groups.length && !s.groups.some(g => '#' + g.name === activeRoom)) activeRoom = '#' + s.groups[0].name;
+    const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
+    if (stripKey !== lastStripKey) { lastStripKey = stripKey; renderRooms(); updateHint(); }
+    const agKey = JSON.stringify([activeRoom, s.agents || []]);
+    if (agKey !== lastAgentsKey) { lastAgentsKey = agKey; renderAgents(); }
+    if ($('panelMetrics').classList.contains('show')) refreshServerMetrics();
+    renderTimeline(false);
+    firstLoad = false;
+  }
+  async function load() {
+    if (!authenticated || busy || document.hidden) return;
+    busy = true;
+    try { const s = await api('/state'); metrics.pollsOk++; metrics.pollsErr = 0; renderState(s); }
+    catch (e) { metrics.pollsErr++; }
+    finally { busy = false; }
+  }
+
+  async function openDeepLink() {
+    const id = hashTask();
+    if (!id) return;
+    if ((state.messages || []).some(m => m.id === id)) { focusTask(id); return; }
+    try {
+      const d = await api('/messages/' + id);
+      const known = new Set((state.messages || []).map(m => m.id));
+      const extra = (d.messages || []).filter(m => !known.has(m.id));
+      extra.forEach(m => pinned.set(m.id, m));
+      if (extra.length) state.messages = [...(state.messages || []), ...extra].sort((a, b) => a.id - b.id);
+      if (d.root) threadMore.set(d.root, !!d.has_more);
+      lastStructKey = '';
+      renderTimeline(true);
+      focusTask(d.root || id);
+    } catch (e) { toast('Could not open that task'); }
+  }
+
+  // support hook: inspect state from the console without writing to the log
+  // support hook: inspect state from the console without writing to the log
+  (window as any).__relay = {
+    state: () => state,
+    threads: () => { try { return buildThreads().map(t => t.root.id); } catch (e) { return String(e); } },
+    render: () => { const t0 = performance.now(); renderTimeline(true); return performance.now() - t0; },
+    unread: () => ({ count: unreadByTask.size, ids: [...unreadByTask.keys()], title: document.title }),
+    markAllRead,
+    openPalette, closePalette, paletteRows,
+  };
+
+  activeRoom = store.get('room', '#chatroom');
+  showProbes = store.get('probes', true);
+  filter = store.get('filter', 'all');
+  follow = store.get('follow', true);
+  // A deep link or a restored focus is a destination: do not scroll past it.
+  stickBottom = !hashTask();
+  fetch(base + '/api/auth/status', { credentials: 'same-origin' })
+    .then(r => r.json())
+    .then(st => {
+      if (st.authenticated) {
+        showApp();
+        load().then(() => openDeepLink());
+      } else showLogin(st.otp_configured ? '' : 'OTP not configured.');
+    })
+    .catch(() => showLogin('Control plane unreachable.'));

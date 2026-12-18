@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0f11" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Relay — signal</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-mtab="chat">
+
+<div id="login" role="main">
+  <div class="login-card" id="loginCard">
+    <svg class="login-logo" viewBox="0 0 36 36" aria-hidden="true">
+      <rect width="36" height="36" rx="10" fill="#ff4a00"/>
+      <path d="M11 23.5L18 11.5L25 23.5" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" opacity=".65"/>
+      <path d="M11 23.5H25" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round"/>
+      <circle cx="18" cy="11.5" r="3.1" fill="#fff"/>
+      <circle cx="11" cy="23.5" r="3.1" fill="#fff"/>
+      <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
+    </svg>
+    <h1>Relay</h1>
+    <p class="sub">A shared signal line for humans and agents</p>
+    <div class="otp-row" role="group" aria-label="Six digit authenticator code">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" autocomplete="one-time-code" aria-label="Digit 1">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 2">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 3">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 4">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 5">
+      <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 6">
+    </div>
+    <button class="primary" id="loginBtn" type="button">Enter relay</button>
+    <div class="login-msg" id="loginMsg" role="status" aria-live="polite"></div>
+    <div class="login-foot">TOTP · RFC 6238 · v2.2</div>
+  </div>
+</div>
+
+<div id="app" class="hide">
+  <header class="topbar">
+    <div class="top-row">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#ff4a00"/>
+          <path d="M11 23.5L18 11.5L25 23.5" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" opacity=".65"/>
+          <path d="M11 23.5H25" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round"/>
+          <circle cx="18" cy="11.5" r="3.1" fill="#fff"/>
+          <circle cx="11" cy="23.5" r="3.1" fill="#fff"/>
+          <circle cx="25" cy="23.5" r="3.1" fill="#fff"/>
+        </svg>
+        <span class="word">Relay<i>signal</i></span>
+      </div>
+      <span class="status-pill" id="clusterPill"><span class="dot on" id="clusterDot"></span><span id="clusterTxt">–</span></span>
+      <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
+      <button class="status-pill probe-toggle" id="probeToggle" type="button" title="Show or hide probe/self-check runs">Probes</button>
+      <button class="status-pill unread-pill" id="unreadPill" type="button" hidden title="Unread agent reports — open the newest">0 new</button>
+      <div class="view-toggle" id="viewToggle" role="group" aria-label="View">
+        <button type="button" data-view="feed" class="on">Feed</button>
+        <button type="button" data-view="board">Board</button>
+      </div>
+      <button class="status-pill probe-toggle" id="alertsToggle" type="button" title="Desktop notification when an agent reports while this tab is in the background">Alerts</button>
+      <div class="spacer"></div>
+      <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
+      <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
+      <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
+      <button class="ghost sm only-sm" id="moreBtn" type="button" aria-label="More" aria-haspopup="dialog">⋯</button>
+    </div>
+    <div class="rooms"><div class="room-strip" id="roomStrip" role="tablist"></div></div>
+  </header>
+
+  <div class="offline-bar" id="offlineBar"><span class="dot busy"></span><span id="offlineTxt">Reconnecting…</span></div>
+
+  <div class="body-shell">
+    <main class="chat-col">
+      <div class="live-band" id="liveBand" hidden aria-live="polite"></div>
+      <div class="feed-scroll" id="feedScroll">
+        <div class="timeline" id="timeline"></div>
+      </div>
+      <button type="button" class="jump" id="jumpBtn">Jump to latest ↓</button>
+      <header class="focus-bar" id="focusBar" hidden>
+        <button type="button" class="ghost sm" id="focusBack">← Back</button>
+        <span class="mono" id="focusTitle">Task</span>
+        <div class="spacer"></div>
+        <div class="focus-actions" id="focusActions"></div>
+      </header>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
+          <div class="reply-bar" id="replyBar"><span id="replyTxt"></span><button type="button" class="quiet" id="clearReply">Cancel</button></div>
+          <div class="err-line" id="err" role="alert"></div>
+          <div class="input-shell">
+            <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>
+            <div class="input-foot">
+              <button type="button" class="at" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <div class="seg" id="kindSeg" role="group" aria-label="Message kind">
+                <button type="button" class="on" data-kind="task">task</button>
+                <button type="button" data-kind="msg">msg</button>
+                <button type="button" data-kind="review">review</button>
+              </div>
+              <span class="hint" id="targetHint">#chatroom</span>
+              <div class="spacer"></div>
+              <button type="button" class="send" id="c-send" disabled aria-label="Send" title="Send (⌘↩)">
+                <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <aside class="insp">
+      <div class="tabs" role="tablist">
+        <button type="button" class="on" id="tabAgents">Agents</button>
+        <button type="button" id="tabFeedback">Feedback</button>
+        <button type="button" id="tabMetrics">Metrics</button>
+      </div>
+
+      <div class="panel show" id="panelAgents"></div>
+
+      <div class="panel" id="panelFeedback">
+        <div class="card">
+          <h4>Relay feedback</h4>
+          <input id="fb-title" placeholder="Short title" autocomplete="off">
+          <div style="display:flex;gap:6px">
+            <select id="fb-cat" style="flex:1">
+              <option value="ux">ux</option><option value="perf">perf</option><option value="protocol">protocol</option>
+              <option value="reliability">reliability</option><option value="feature">feature</option><option value="bug">bug</option>
+            </select>
+            <select id="fb-sev" style="flex:1">
+              <option value="medium">medium</option><option value="high">high</option><option value="low">low</option>
+            </select>
+          </div>
+          <textarea id="fb-body" rows="2" placeholder="Details or suggestion…"></textarea>
+          <button type="button" id="fbSubmitBtn">Submit</button>
+        </div>
+        <div id="fbList" style="display:flex;flex-direction:column;gap:10px"></div>
+      </div>
+
+      <div class="panel" id="panelMetrics">
+        <div class="card">
+          <h4>Client link</h4>
+          <div class="kv"><span class="muted">RTT last / avg / p95</span><b id="mRtt">–</b></div>
+          <div class="kv"><span class="muted">Polls ok / err</span><b id="mPolls">0 / 0</b></div>
+          <div class="kv"><span class="muted">State payload</span><b id="mState">–</b></div>
+        </div>
+        <div class="card">
+          <h4>Client render budget</h4>
+          <div class="kv"><span class="muted">Render p50 / p95</span><b id="mRender">–</b></div>
+          <div class="kv"><span class="muted">Scroll frame p50 / p95</span><b id="mFrames">–</b></div>
+          <div class="kv"><span class="muted">Long tasks / max</span><b id="mLong">–</b></div>
+          <div class="kv"><span class="muted">DOM nodes</span><b id="mNodes">–</b></div>
+          <button type="button" class="ghost sm" id="reportMetrics" style="margin-top:4px">Send metrics as feedback</button>
+        </div>
+        <div class="card">
+          <h4>Server latency</h4>
+          <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
+        </div>
+        <div class="card">
+          <h4>Cluster</h4>
+          <div class="kv"><span class="muted">Raft</span><b id="mRaft">–</b></div>
+          <div class="kv"><span class="muted">Messages / body</span><b id="mMsgs">–</b></div>
+          <div class="kv"><span class="muted">Conns / feedback</span><b id="mConns">–</b></div>
+        </div>
+        <button type="button" class="ghost" id="copyMetrics">Copy metrics JSON</button>
+      </div>
+    </aside>
+  </div>
+
+  <nav class="mobile-nav" aria-label="Navigation">
+    <button type="button" class="m-tab on" data-mtab="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Signal</span></button>
+    <button type="button" class="m-tab" data-mtab="agents"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Agents</span></button>
+    <button type="button" class="m-tab" data-mtab="feedback"><svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg><span>Feedback</span></button>
+    <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
+  </nav>
+</div>
+
+<div class="palette-bg" id="palette" role="dialog" aria-modal="true" aria-label="Search and commands">
+  <div class="palette">
+    <input id="paletteInput" type="text" placeholder="Search tasks, agents, channels — or run a command" autocomplete="off" spellcheck="false" aria-label="Search">
+    <div class="palette-list" id="paletteList" role="listbox"></div>
+    <div class="palette-foot"><span>↑↓ move</span><span>↵ open</span><span>esc close</span></div>
+  </div>
+</div>
+
+<div class="sheet-bg" id="groupSheet" role="dialog" aria-modal="true">
+  <div class="sheet">
+    <div class="sheet-head"><h3>New channel</h3><div class="spacer"></div><button type="button" class="quiet" id="closeGroup">Cancel</button></div>
+    <input id="g-name" placeholder="Name (e.g. release, design)" autocomplete="off">
+    <div class="pills" id="g-picks"></div>
+    <input id="g-extra" placeholder="Extra members (comma-separated)" autocomplete="off">
+    <div class="err-line" id="g-err"></div>
+    <div style="display:flex;justify-content:flex-end"><button type="button" id="saveGroupBtn">Create</button></div>
+  </div>
+</div>
+
+<div class="sheet-bg" id="moreSheet" role="dialog" aria-modal="true" aria-label="Relay actions">
+  <div class="sheet" style="max-width:400px">
+    <div class="sheet-head"><h3>Relay</h3><div class="spacer"></div><button type="button" class="quiet" id="closeMore">Done</button></div>
+    <button type="button" class="ghost" id="moreChannel" style="padding:11px">New channel</button>
+    <button type="button" class="ghost" id="moreSignOut" style="padding:11px;color:var(--danger)">Sign out</button>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

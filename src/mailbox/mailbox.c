@@ -367,9 +367,11 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         int is_record = !strcmp(kind, "progress") || !strcmp(kind, "report") || !strcmp(kind, "status");
         int is_shutdown = !strcmp(kind, "shutdown");
         (void)is_record;
+        int broadcast = 0;
         for (int i = 0; i < msg->to.n; i++) {
             const char *t = msg->to.v[i];
             if (t[0] == '#') {
+                broadcast = 1;
                 group_t *g = find_group(m, t + 1);
                 if (g) {
                     for (int k = 0; k < g->members.n; k++) {
@@ -386,6 +388,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                     }
                 }
             } else if (!strncmp(t, "topic:", 6)) {
+                broadcast = 1;
                 const char *topic = t + 6;
                 for (int ai = 0; ai < m->n_agents; ai++) {
                     agent_t *a = &m->agents[ai];
@@ -393,6 +396,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                     if (sl_has(&a->topics, topic)) add_recipient(&msg->recipients, a->name);
                 }
             } else if (!strcmp(t, "*") || !strcmp(t, "all")) {
+                broadcast = 1;
                 for (int ai = 0; ai < m->n_agents; ai++) {
                     agent_t *a = &m->agents[ai];
                     if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
@@ -405,10 +409,12 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 add_recipient(&msg->recipients, name);
             }
         }
-        /* A broadcast that names agents belongs only to those agents. Routing
-         * is decided here, in the log: a recipient that skips a message must
-         * never consume it for the ones it was addressed to. */
-        if (msg->recipients.n > 1) {
+        /* A broadcast that names agents belongs only to those agents: the
+         * channel decides who can be addressed in it, and naming an agent that
+         * is not in this channel addresses nobody rather than everybody. A
+         * handle that names no known agent at all is text, not an address, and
+         * leaves the broadcast as it was. */
+        if (broadcast) {
             int all_named = 0;
             strlist named = {0};
             const char *p = msg->body;
@@ -423,7 +429,8 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                         if (n >= sizeof(name)) n = sizeof(name) - 1;
                         memcpy(name, p + 1, n); name[n] = 0;
                         if (!strcmp(name, "all") || !strcmp(name, "everyone")) { all_named = 1; break; }
-                        if (!sl_has(&named, name)) sl_push(&named, name);
+                        agent_t *known = find_agent(m, name);
+                        if (known && !sl_has(&named, name)) sl_push(&named, name);
                     }
                 } else {
                     q = p + 1;
@@ -435,14 +442,8 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 for (int i = 0; i < msg->recipients.n; i++) {
                     if (sl_has(&named, msg->recipients.v[i])) sl_push(&kept, msg->recipients.v[i]);
                 }
-                /* A mention that names nobody in the room leaves the routing as
-                 * it was: an unknown @handle must not silence a broadcast. */
-                if (kept.n > 0) {
-                    sl_free(&msg->recipients);
-                    msg->recipients = kept;
-                } else {
-                    sl_free(&kept);
-                }
+                sl_free(&msg->recipients);
+                msg->recipients = kept;
             }
             sl_free(&named);
         }
@@ -1758,19 +1759,45 @@ static void handle_log(hctx *x) {
     sb_puts(&out, "]}");
     send_json(x->c, 200, out.s); sb_free(&out);
 }
-static void serve_static(mailbox *m, hconn *c) {
+static const char *static_type(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return NULL;
+    if (!strcmp(dot, ".html")) return "text/html; charset=utf-8";
+    if (!strcmp(dot, ".js")) return "text/javascript; charset=utf-8";
+    if (!strcmp(dot, ".css")) return "text/css; charset=utf-8";
+    if (!strcmp(dot, ".svg")) return "image/svg+xml";
+    if (!strcmp(dot, ".json")) return "application/json; charset=utf-8";
+    if (!strcmp(dot, ".png")) return "image/png";
+    return NULL;
+}
+
+/* The web root is a small static tree: index.html, style.css, app.js and
+ * lib/*.js. Only those asset shapes are served; anything with a dot segment,
+ * a backslash or an unknown extension is a 404. */
+static void serve_static(mailbox *m, hconn *c, const char *rel) {
     const char *root = m->cfg.web_root ? m->cfg.web_root : "/opt/relay/web";
-    sb path; sb_init(&path); sb_printf(&path, "%s/index.html", root);
+    if (!rel || !*rel || !strcmp(rel, "/") || !strcmp(rel, "/ui") || !strcmp(rel, "/index.html")) rel = "/index.html";
+    if (rel[0] != '/' || strstr(rel, "..") || strchr(rel, '\\')) { send_err(c, 404, "not found"); return; }
+    for (const char *q = rel; *q; q++) {
+        unsigned char ch = (unsigned char)*q;
+        if (!(isalnum(ch) || ch == '/' || ch == '.' || ch == '_' || ch == '-')) { send_err(c, 404, "not found"); return; }
+    }
+    const char *type = static_type(rel);
+    if (!type) { send_err(c, 404, "not found"); return; }
+    sb path; sb_init(&path); sb_printf(&path, "%s%s", root, rel);
     FILE *f = fopen(path.s, "rb");
     sb_free(&path);
-    if (!f) { send_full(c, 404, "text/plain", NULL, "not found\n", 10); return; }
+    if (!f) { send_err(c, 404, "not found"); return; }
     sb b; sb_init(&b); char buf[8192];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sb_putn(&b, buf, n);
     fclose(f);
-    send_full(c, 200, "text/html; charset=utf-8",
-              "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
-              b.s, b.len);
+    const char *headers = NULL;
+    if (!strcmp(type, "text/html; charset=utf-8"))
+        headers = "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nCache-Control: no-cache\r\n";
+    else
+        headers = "Cache-Control: no-cache\r\n";
+    send_full(c, 200, type, headers, b.s, b.len);
     sb_free(&b);
 }
 
@@ -1910,11 +1937,14 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     if (!is_api) {
         /* web listener: static UI + auth + /api/... session auth */
         if (!strcmp(rest_raw, "/") || !strcmp(rest_raw, "/ui") || !strcmp(rest_raw, "/index.html")) {
-            if (!strcmp(r->method, "GET")) { serve_static(m, c); return; }
+            if (!strcmp(r->method, "GET")) { serve_static(m, c, rest_raw); return; }
             send_err_allow(c, 405, "GET", "method not allowed"); return;
         }
         if (!strncmp(rest_raw, "/api/auth/", 10)) { handle_auth(m, c, r, rest_raw + 10); return; }
-        if (strncmp(rest_raw, "/api/", 5) != 0) { send_err(c, 404, "not found"); return; }
+        if (strncmp(rest_raw, "/api/", 5) != 0) {
+            if (!strcmp(r->method, "GET")) { serve_static(m, c, rest_raw); return; }
+            send_err_allow(c, 405, "GET", "method not allowed"); return;
+        }
         char tok[128]; int authed = 0;
         if (cookie_token(r, tok, sizeof(tok))) {
             pthread_mutex_lock(&m->mu);

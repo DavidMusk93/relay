@@ -293,6 +293,7 @@ it, and the report keeps the evidence.
 - **Board view** — the header `Feed | Board` toggle switches the timeline for a fleet board: one column per status (`Running`, `Review`, `Open`, `Done`), a card per task (`#id`, title, agent, age, status chip, unread accent). A card click returns to the feed focused on that task; the live band is replaced by the running column. The view choice is remembered.
 - **Unread and attention** — a task is *new* when an agent reply landed after the last id you saw for it (persisted per task, counted across every room). The header shows `N new` and opens the newest, the document title carries `(N)`, the row gets a `new` chip and a left accent, and opening the task clears it.
 - **Desktop alerts** — the `Alerts` toggle asks for browser notification permission; with it on, one notification per new agent report appears only while the tab is in the background, and clicking it focuses relay and opens the task.
+- **Channel-scoped mentions** — the `@` picker in a channel lists that channel's members only; the mailbox narrows a broadcast to the agents named in its body, and naming a known agent that is not in the channel reaches nobody (a handle that names no known agent is text and changes nothing).
 - **Command palette** — `Ctrl/⌘K` or the Search button opens one field that searches every task's root and replies, channels, agents and a few commands (`Show/Hide probes`, `Pause following`, `Mark all read`, `New channel`). Arrows move, Enter jumps to the task in focus mode.
 - **Probes are low priority** — a run whose kind is `probe` renders as one dim line (agent, verdict, one-line summary, `show`), is excluded when the header `Probes` toggle is off, and gets no recorder panel until opened.
 - **Compressed runs** — a finished recorder panel is a single header line until expanded; live runs keep their trace visible. Trace rows are one line each with a fixed time gutter, a tool call carries its first output line inline (`ok 12ms · line 27 of output`) and the rest stays behind the row's expand affordance.
@@ -345,18 +346,18 @@ make docs-check    # md-lint table/layout check on all Markdown
 
 ## Repository layout
 
-| Path             | Contents                                                                                   |
-| ---------------- | ------------------------------------------------------------------------------------------ |
-| `cmd/`           | `relayd.c` daemon, `relay_ctl.c` operator tool.                                            |
-| `include/`       | Public headers: `raft.h`, `mailbox.h`, `mbproto.h`, `tls.h`, `httpc.h`, `otp.h`.           |
-| `src/`           | `raft/`, `mailbox/`, `mbproto/`, plus `util.c`, `tls.c`, `httpc.c`, `otp.c`.               |
-| `rs/relay-loop/` | Rust agent loop (std only, FFI to `libmbproto`).                                           |
-| `web/`           | Multi-agent group-chat workspace single page.                                              |
-| `tests/`         | DST, mailbox model, OTP vectors, mTLS/OTP integration test and its runner, Fil-C stubs.    |
-| `deploy/`        | Cluster deploy script, cloudflared path helper, systemd unit, node layout, wrapper script. |
-| `examples/`      | Harness manifests, team rules, run script, and the committed 3-agent chatroom example.     |
-| `scripts/`       | Toolchain fetch (`toolchain.sh`) and CI runner (`ci.sh`).                                  |
-| `docs/`          | Review checklist for reviewers.                                                            |
+| Path             | Contents                                                                                                                                                                                                                                                                         |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cmd/`           | `relayd.c` daemon, `relay_ctl.c` operator tool.                                                                                                                                                                                                                                  |
+| `include/`       | Public headers: `raft.h`, `mailbox.h`, `mbproto.h`, `tls.h`, `httpc.h`, `otp.h`.                                                                                                                                                                                                 |
+| `src/`           | `raft/`, `mailbox/`, `mbproto/`, plus `util.c`, `tls.c`, `httpc.c`, `otp.c`.                                                                                                                                                                                                     |
+| `rs/relay-loop/` | Rust agent loop (std only, FFI to `libmbproto`).                                                                                                                                                                                                                                 |
+| `web/`           | The workspace shell (`index.html`, `style.css`) and its TypeScript sources (`src/`: `app.ts` + `lib/{text,markdown,trace,report}.ts`). `npm run build` in `web/` runs `tsc` and emits the deployable tree in `web/dist/`; `web/test/*.test.mjs` (node:test) cover the libraries. |
+| `tests/`         | DST, mailbox model, OTP vectors, mTLS/OTP integration test and its runner, Fil-C stubs.                                                                                                                                                                                          |
+| `deploy/`        | Cluster deploy script, cloudflared path helper, systemd unit, node layout, wrapper script.                                                                                                                                                                                       |
+| `examples/`      | Harness manifests, team rules, run script, and the committed 3-agent chatroom example.                                                                                                                                                                                           |
+| `scripts/`       | Toolchain fetch (`toolchain.sh`) and CI runner (`ci.sh`).                                                                                                                                                                                                                        |
+| `docs/`          | Review checklist for reviewers.                                                                                                                                                                                                                                                  |
 
 ## Known boundaries and roadmap
 

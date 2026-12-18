@@ -362,6 +362,33 @@ def board_view(browser):
     return problems
 
 
+def mention_scope(browser):
+    """In a channel the @ picker offers that channel's agents only: naming an
+    agent outside the channel is not an address anyone can make from here."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(300)
+    for room, expected in (("#chatroom", ["pi-od", "pi-go", "agy-dev"]),
+                           ("#byte-devops", ["se", "velox", "fd", "e2e", "flowkit"])):
+        page.eval_on_selector(f'button[data-room="{room}"]', "el => el.click()")
+        page.wait_for_timeout(200)
+        page.eval_on_selector("#c-body", "el => { el.value = ''; el.focus(); }")
+        page.keyboard.type("@")
+        page.wait_for_timeout(150)
+        names = page.eval_on_selector_all(".m-opt .nm", "els => els.map(e => e.textContent.trim())")
+        got = [n.lstrip("@") for n in names]
+        if got != expected:
+            problems.append(f"{room}: @ picker must list its members only, saw {got}")
+        page.eval_on_selector("#c-body", "el => { el.value = ''; el.blur(); }")
+        page.eval_on_selector("#c-body", "el => el.dispatchEvent(new Event('input'))")
+        page.wait_for_timeout(100)
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -379,14 +406,15 @@ def main():
         check = browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
         check.goto("http://127.0.0.1:18792/", wait_until="load")
         check.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
-        scope_problems += scope(check, "#byte-devops", 6, 3)
-        scope_problems += scope(check, "#chatroom", 3, 6)
+        scope_problems += scope(check, "#byte-devops", 5, 3)
+        scope_problems += scope(check, "#chatroom", 3, 5)
         scope_problems += probe_and_density(check)
         scope_problems += anchor_and_rows(check)
         scope_problems += trace_and_navigation(browser)
         scope_problems += report_structure(check)
         scope_problems += navigation_features(browser)
         scope_problems += board_view(browser)
+        scope_problems += mention_scope(browser)
         browser.close()
     server.shutdown()
 
