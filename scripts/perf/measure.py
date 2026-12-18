@@ -319,6 +319,38 @@ def navigation_features(browser):
     return problems
 
 
+def board_view(browser):
+    """The board answers what the fleet is doing: one column per status, cards
+    open the task in the feed."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(300)
+    page.eval_on_selector('#viewToggle [data-view="board"]', "e => e.click()")
+    page.wait_for_timeout(300)
+    cols = page.eval_on_selector_all(".board-col", "els => els.map(c => [c.getAttribute('data-col'), c.querySelectorAll('.board-card').length])")
+    if [c[0] for c in cols] != ["running", "review", "open", "done"]:
+        problems.append(f"the board must render four status columns, saw {cols}")
+    if sum(c[1] for c in cols) == 0:
+        problems.append("the board must show task cards")
+    if page.eval_on_selector(".live-band", "e => getComputedStyle(e).display") != "none":
+        problems.append("the board replaces the live band with its running column")
+    if page.eval_on_selector("#feedScroll", "e => e.scrollTop") != 0:
+        problems.append("the board must start at the top")
+    page.eval_on_selector(".board-card", "e => e.click()")
+    page.wait_for_timeout(300)
+    if page.eval_on_selector_all(".board", "els => els.length"):
+        problems.append("clicking a board card must return to the feed")
+    if page.eval_on_selector("#focusBar", "e => e.hidden"):
+        problems.append("clicking a board card must focus that task")
+    if page.eval_on_selector("#focusTitle", "e => e.textContent").strip() == "Task #0":
+        problems.append("the focused task must be named")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -343,6 +375,7 @@ def main():
         scope_problems += trace_and_navigation(browser)
         scope_problems += report_structure(check)
         scope_problems += navigation_features(browser)
+        scope_problems += board_view(browser)
         browser.close()
     server.shutdown()
 
