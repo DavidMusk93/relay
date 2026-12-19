@@ -44,6 +44,13 @@ function reportNotes(notes) {
             pills.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Automated post-commit lint gate">lint · ${esc(lm[1])}</span>`);
             continue;
         }
+        const tm = s.match(/^tools:\s*nmem=(\d+)\s+cbm=(\d+)\s+grep=(\d+)\s+total=(\d+)/i);
+        if (tm) {
+            const [, nm, cb, gr, tot] = tm;
+            const grepHeavy = Number(gr) >= 4 && Number(nm) === 0 && Number(cb) === 0;
+            pills.push(`<span class="meta-pill tools-pill${grepHeavy ? ' grep-heavy' : ''}" title="Tool routing breakdown (nmem / codebase-memory-mcp / grep / total)">tools · nmem ${esc(nm)} · cbm ${esc(cb)} · grep ${esc(gr)} / ${esc(tot)}</span>`);
+            continue;
+        }
         rest.push(s);
     }
     let html = '';
@@ -66,14 +73,68 @@ function parsedEvents(tr) {
 function hasExecutionTrace(events) {
     return Array.isArray(events) && events.some(e => e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out' || e.kind === 'warn');
 }
-function reportTrace(trace, id) {
+function traceNotesPreview(events, narrative) {
+    const normNar = String(narrative || '').replace(/\s+/g, ' ').trim();
+    const notes = events.filter(e => {
+        if (e.kind !== 'text' || !e.lines || !e.lines.length)
+            return false;
+        const joined = e.lines.join(' ').replace(/\s+/g, ' ').trim();
+        if (!joined)
+            return false;
+        if (normNar && normNar.includes(joined.slice(0, 80)))
+            return false;
+        return true;
+    });
+    if (!notes.length)
+        return '';
+    const renderNote = (e) => {
+        const t = e.t !== null ? `<span class="trace-note-t">+${esc(e.t)}s</span>` : '';
+        return `<div class="trace-note">${t}<span class="trace-note-body">${esc(oneLine(e.lines.join(' '), 280))}</span></div>`;
+    };
+    const MAX_VISIBLE = 5;
+    const recent = notes.slice(-MAX_VISIBLE);
+    const hidden = notes.length - recent.length;
+    const earlier = hidden > 0
+        ? `<details class="trace-notes-more"><summary>${hidden} earlier ${hidden === 1 ? 'note' : 'notes'}</summary>${notes.slice(0, hidden).map(renderNote).join('')}</details>`
+        : '';
+    return `<div class="trace-notes">${earlier}${recent.map(renderNote).join('')}</div>`;
+}
+function traceSummaryLabel(events) {
+    let tools = 0, diffs = 0, texts = 0, warns = 0;
+    for (const e of events) {
+        if (e.kind === 'tool') {
+            tools++;
+            if (e.diff && e.diff.length)
+                diffs++;
+        }
+        else if (e.kind === 'diff')
+            diffs++;
+        else if (e.kind === 'text')
+            texts++;
+        else if (e.kind === 'warn')
+            warns++;
+    }
+    const parts = [];
+    if (tools)
+        parts.push(`${tools} ${tools === 1 ? 'tool' : 'tools'}`);
+    if (diffs)
+        parts.push(`${diffs} ${diffs === 1 ? 'edit' : 'edits'}`);
+    if (texts)
+        parts.push(`${texts} ${texts === 1 ? 'note' : 'notes'}`);
+    if (warns)
+        parts.push(`${warns} ${warns === 1 ? 'warn' : 'warns'}`);
+    return parts.length ? parts.join(' · ') : `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+}
+function reportTrace(trace, id, narrative = '') {
     const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
     const events = parseEvents(lines);
     if (!hasExecutionTrace(events))
         return '';
     const open = reportTraceOpen.has(Number(id));
-    return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
-        `<summary>execution trace · ${events.length} ${events.length === 1 ? 'event' : 'events'}</summary>` +
+    const notesHtml = traceNotesPreview(events, narrative);
+    return notesHtml +
+        `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
+        `<summary>execution trace · ${esc(traceSummaryLabel(events))}</summary>` +
         `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
 }
 function reportFields(raw) {
@@ -84,7 +145,7 @@ function fmtReport(raw, id) {
     let html = reportChip(f.chip);
     if (f.narrative)
         html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
-    html += reportTrace(f.trace, id);
+    html += reportTrace(f.trace, id, f.narrative);
     html += reportNotes(f.notes);
     return html;
 }
@@ -107,7 +168,7 @@ function replyHtml(c) {
         html = reportChip(f.chip);
         if (f.narrative)
             html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
-        html += reportTrace(f.trace, c.id);
+        html += reportTrace(f.trace, c.id, f.narrative);
         html += reportNotes(f.notes);
     }
     if (replyHtmlCache.size > 400)
