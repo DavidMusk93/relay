@@ -439,6 +439,7 @@ struct RunResult {
     timed_out: bool,
     cancelled: bool,
     spawn_error: Option<String>,
+    error_detail: String,
     stderr_tail: String,
     trace_tail: String,
 }
@@ -499,6 +500,8 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
         }
     } else if !output.is_empty() {
         ("ok", String::new(), truncate_reply(output, 12000))
+    } else if !result.error_detail.trim().is_empty() {
+        ("error", format!("agent {} failed: {}", name, result.error_detail.trim()), String::new())
     } else if !result.stderr_tail.trim().is_empty() {
         ("error", format!("agent {} failed: {}", name, result.stderr_tail.trim()), String::new())
     } else {
@@ -592,6 +595,19 @@ fn is_noise_stderr(line: &str) -> bool {
         || l.starts_with("[nmem-memory]")
         || l.starts_with("[clipvault-session]")
         || l.starts_with("Warning: No project session found")
+        || l.contains("codex_memories_write::")
+}
+
+fn is_transient_or_auth_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("access token")
+        || low.contains("sign in again")
+        || low.contains("unauthorized")
+        || low.contains("rate limit")
+        || low.contains("timed out")
+        || low.contains("connection refused")
+        || low.contains("502")
+        || low.contains("503")
 }
 
 // ---- runner adapters: format + session ownership ----------------------------
@@ -820,16 +836,20 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
         Flavor::CodexJson => {
             let mut cmd = Command::new(runner_bin(cfg));
             cmd.arg("exec");
-            if let Some(sid) = resume_sid {
-                // `exec resume` has no workspace flags: cwd (set by the caller) wins.
-                cmd.arg("resume").arg(sid);
+            if resume_sid.is_some() {
+                // `Usage: traecli exec resume [OPTIONS] [SESSION_ID] [PROMPT]`
+                // Put all options (including `-m <model>`) before SESSION_ID and PROMPT
+                // so model binding is strictly identical on fresh exec and resume.
+                cmd.arg("resume");
             }
             cmd.arg("--json");
             cmd.arg("--skip-git-repo-check");
             // Headless: there is nobody to answer an approval prompt (pi gets `--approve`).
             cmd.arg("-y");
             if !cfg.model.is_empty() { cmd.arg("-m").arg(&cfg.model); }
-            if resume_sid.is_none() {
+            if let Some(sid) = resume_sid {
+                cmd.arg(sid);
+            } else {
                 if !cfg.workdir.is_empty() { cmd.arg("-C").arg(&cfg.workdir); }
                 for dir in cfg.add_dirs.split(|c: char| c == ',' || c.is_whitespace()) {
                     if !dir.trim().is_empty() { cmd.arg("--add-dir").arg(dir.trim()); }
@@ -975,6 +995,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                 timed_out: false,
                 cancelled: false,
                 spawn_error: Some(e.to_string()),
+                error_detail: String::new(),
                 stderr_tail: String::new(),
                 trace_tail: String::new(),
             };
@@ -1148,21 +1169,26 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
-    if !succeeded && resume_sid.is_some() {
-        // A dead session id must not poison every later turn.
+    let error_detail = state.lock().map(|g| g.last_error.clone()).unwrap_or_default();
+    let stderr_tail: String = String::from_utf8_lossy(&err)
+        .lines().filter(|l| !is_noise_stderr(l)).rev().take(6)
+        .collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    if !succeeded && !cancelled && !timed_out && resume_sid.is_some()
+        && !is_transient_or_auth_error(&error_detail)
+        && !is_transient_or_auth_error(&stderr_tail) {
+        // Only drop a stored session id when the session itself is broken, not on
+        // auth expiry / transient network errors / operator stop / timeout.
         clear_session_id(cfg, session_key);
         log.log("resumed session failed; dropped the stored session id");
     }
-    let stderr_tail: String = String::from_utf8_lossy(&err)
-        .lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     let trace_tail = state.lock().map(|g| trace_tail(&g, 40)).unwrap_or_default();
     if !succeeded {
-        log.log(&format!("cli failed: timed_out={} stderr_tail={}", timed_out, stderr_tail));
+        log.log(&format!("cli failed: timed_out={} error_detail={} stderr_tail={}", timed_out, error_detail, stderr_tail));
     }
     if cancelled {
         log.log(&format!("task #{} stopped by operator", msg_id));
     }
-    RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, stderr_tail, trace_tail }
+    RunResult { output, succeeded, timed_out, cancelled, spawn_error: None, error_detail, stderr_tail, trace_tail }
 }
 
 #[derive(Clone)]
@@ -1774,7 +1800,7 @@ mod tests {
     fn report_json_carries_status_narrative_trace_and_notes() {
         let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
             output: output.into(), succeeded: false, timed_out, cancelled: false, spawn_error: None,
-            stderr_tail: err.into(), trace_tail: trace.into(),
+            error_detail: String::new(), stderr_tail: err.into(), trace_tail: trace.into(),
         };
         let timed = report_json("pi-od", &base("", true, "", "+1s turn 1 started\n+3s -> bash: ls"), &[]);
         assert!(timed.contains("\"status\":\"timeout\""), "{}", timed);
@@ -1785,8 +1811,13 @@ mod tests {
         assert!(partial.contains("half an answer"), "{}", partial);
         let err = report_json("pi-od", &base("", false, "auth failed", ""), &[]);
         assert!(err.contains("\"status\":\"error\"") && err.contains("auth failed"), "{}", err);
+        let prio = report_json("flowkit", &RunResult {
+            error_detail: "Your Trae access token has expired".into(),
+            ..base("", false, "unrelated stderr", "")
+        }, &[]);
+        assert!(prio.contains("Your Trae access token has expired") && !prio.contains("unrelated stderr"), "{}", prio);
         let ok = RunResult { output: "done".into(), succeeded: true, timed_out: false, cancelled: false,
-                             spawn_error: None, stderr_tail: String::new(), trace_tail: String::new() };
+                             spawn_error: None, error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new() };
         let mut notes = vec!["dispatched @velox (depth 1, message #7)".to_string()];
         let body = report_json("pi-od", &ok, &notes);
         assert!(body.contains("\"status\":\"ok\""), "{}", body);
@@ -2002,5 +2033,25 @@ mod tests {
             "process group stop took too long: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn codex_resume_places_model_option_before_session_id() {
+        let mut cfg = Config::default();
+        cfg.runner = "traex".into();
+        cfg.runner_format = "codex-json".into();
+        cfg.model = "DeepSeek-V4.1-Flash-1214".into();
+        cfg.session_dir = "/tmp".into();
+        let (cmd, stdin) = build_command(&cfg, "t4135", Some("01a289a4-0908"), "continue work");
+        assert!(stdin.is_none());
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let m_idx = args.iter().position(|a| a == "-m").expect("-m flag missing");
+        let s_idx = args.iter().position(|a| a == "01a289a4-0908").expect("session id missing");
+        assert_eq!(args[0], "exec");
+        assert_eq!(args[1], "resume");
+        assert_eq!(args[m_idx + 1], "DeepSeek-V4.1-Flash-1214");
+        assert!(m_idx < s_idx, "model option must precede session id: {:?}", args);
+        assert!(is_noise_stderr("2026-12-19T02:53:54Z ERROR codex_memories_write::phase2: model GPT-5.4 is unavailable"));
+        assert!(is_transient_or_auth_error("Your Trae access token has expired and cannot be refreshed."));
     }
 }

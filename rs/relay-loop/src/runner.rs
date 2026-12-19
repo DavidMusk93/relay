@@ -350,6 +350,7 @@ pub struct StreamState {
     pub usage_in: u64,
     pub usage_out: u64,
     pub cost_usd: f64,
+    pub last_error: String,
     usage_reported: bool,
 }
 
@@ -361,7 +362,7 @@ impl StreamState {
         StreamState {
             started: now, silence: now, turns: 0, text: String::new(), pending_text: String::new(), status: String::new(),
             trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
-            session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, usage_reported: false,
+            session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, last_error: String::new(), usage_reported: false,
         }
     }
     pub fn touch(&mut self) { self.silence = Instant::now(); }
@@ -756,7 +757,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
                 }
                 "error" => {
                     let msg = json_str_field(line, "message").unwrap_or_default();
-                    push_raw_trace(st, "!!", &one_line(&msg, 180));
+                    let clean = one_line(&msg, 180);
+                    if !clean.is_empty() { st.last_error = clean.clone(); }
+                    push_raw_trace(st, "!!", &clean);
                     st.status = format!("{} · warning", st.turn_label());
                 }
                 _ => {}
@@ -777,7 +780,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
         }
         "error" => {
             let msg = json_str_field(line, "message").unwrap_or_default();
-            push_raw_trace(st, "!!", &one_line(&msg, 180));
+            let clean = one_line(&msg, 180);
+            if !clean.is_empty() { st.last_error = clean.clone(); }
+            push_raw_trace(st, "!!", &clean);
         }
         _ => {}
     }
