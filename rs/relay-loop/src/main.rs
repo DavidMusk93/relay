@@ -570,7 +570,10 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
     let trace: Vec<String> = result.trace_tail.lines()
         .map(|l| l.trim_end())
         .filter(|l| !l.is_empty())
-        .map(|l| if l.chars().count() > 400 { l.chars().take(400).collect::<String>() } else { l.to_string() })
+        .map(|l| {
+            let cap = if l.contains(" >> ") { 1224 } else { 400 };
+            if l.chars().count() > cap { l.chars().take(cap).collect::<String>() } else { l.to_string() }
+        })
         .collect();
     let mut out = String::from("{\"v\":1,\"status\":");
     out.push_str(&json_string(status));
@@ -1262,7 +1265,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         clear_session_id(cfg, session_key);
         log.log("resumed session failed; dropped the stored session id");
     }
-    let trace_tail = state.lock().map(|g| trace_tail(&g, 120)).unwrap_or_default();
+    let trace_tail = state.lock().map(|g| trace_tail(&g, 300)).unwrap_or_default();
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} error_detail={} stderr_tail={}", timed_out, error_detail, stderr_tail));
     }

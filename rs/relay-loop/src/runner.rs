@@ -369,10 +369,32 @@ impl StreamState {
     pub fn turn_label(&self) -> String { format!("turn {}", self.turns.max(1)) }
 }
 
+const TEXT_LINE_MAX: usize = 1200;
+const TRACE_LINE_MAX: usize = 400;
+const TRACE_BUF_MAX: usize = 1000;
+
+fn is_priority_trace_line(line: &str) -> bool {
+    // Format is "+<secs>s <tag> <body>"
+    if let Some((_, rest)) = line.split_once(' ') {
+        return rest.starts_with(">> ") || rest.starts_with("!! ");
+    }
+    false
+}
+
+fn trim_trace_buf(trace: &mut Vec<String>) {
+    while trace.len() > TRACE_BUF_MAX {
+        if let Some(idx) = trace.iter().position(|l| !is_priority_trace_line(l)) {
+            trace.remove(idx);
+        } else {
+            trace.remove(0);
+        }
+    }
+}
+
 pub fn push_trace(st: &mut StreamState, text: &str) {
     let line = format!("+{}s {}", st.started.elapsed().as_secs(), text);
-    st.trace.push(one_line(&line, 400));
-    if st.trace.len() > 1000 { st.trace.drain(..st.trace.len() - 1000); }
+    st.trace.push(one_line(&line, TRACE_LINE_MAX));
+    trim_trace_buf(&mut st.trace);
 }
 
 fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
@@ -381,15 +403,16 @@ fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
     } else {
         format!("+{}s {} {}", st.started.elapsed().as_secs(), tag, body)
     };
-    st.trace.push(one_line(&line, 400));
-    if st.trace.len() > 1000 { st.trace.drain(..st.trace.len() - 1000); }
+    let cap = if tag == ">>" { TEXT_LINE_MAX + 24 } else { TRACE_LINE_MAX };
+    st.trace.push(one_line(&line, cap));
+    trim_trace_buf(&mut st.trace);
 }
 
 fn push_text_lines(st: &mut StreamState, text: &str) {
     for raw in text.lines() {
         let l = raw.trim();
         if l.is_empty() { continue; }
-        let formatted = one_line(l, 360);
+        let formatted = one_line(l, TEXT_LINE_MAX);
         let dup = st.trace.last().map(|t| t.ends_with(&format!(">> {}", formatted))).unwrap_or(false);
         if !dup { push_raw_trace(st, ">>", &formatted); }
     }
@@ -807,8 +830,9 @@ fn line_output(line: &str, st: &mut StreamState) {
     let l = line.trim_end();
     if l.is_empty() { return; }
     st.status = one_line(l, 120);
-    let last = st.trace.last().map(|t| t.ends_with(&format!(">> {}", one_line(l, 200)))).unwrap_or(false);
-    if !last { push_raw_trace(st, ">>", &one_line(l, 200)); }
+    let formatted = one_line(l, TEXT_LINE_MAX);
+    let last = st.trace.last().map(|t| t.ends_with(&format!(">> {}", formatted))).unwrap_or(false);
+    if !last { push_raw_trace(st, ">>", &formatted); }
     st.text.push_str(l);
     st.text.push('\n');
 }
@@ -886,9 +910,33 @@ pub fn format_progress(msg_id: i64, st: &StreamState) -> String {
     out
 }
 
-/// Last N trace lines, for a timeout report.
+/// Return up to `n` trace lines in chronological order, prioritizing assistant
+/// text (`>>`) and warning (`!!`) lines so heavy tool traffic does not evict
+/// human-readable reasoning and progress notes.
 pub fn trace_tail(st: &StreamState, n: usize) -> String {
-    st.trace.iter().rev().take(n).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+    if n == 0 || st.trace.is_empty() { return String::new(); }
+    if st.trace.len() <= n { return st.trace.join("\n"); }
+    let mut keep = vec![false; st.trace.len()];
+    let mut used = 0usize;
+    for i in (0..st.trace.len()).rev() {
+        if used >= n { break; }
+        if is_priority_trace_line(&st.trace[i]) {
+            keep[i] = true;
+            used += 1;
+        }
+    }
+    for i in (0..st.trace.len()).rev() {
+        if used >= n { break; }
+        if !keep[i] {
+            keep[i] = true;
+            used += 1;
+        }
+    }
+    st.trace.iter().enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -1087,5 +1135,21 @@ mod tests {
         let p_m2 = body.find(">> All green.").unwrap();
         assert!(p_t1 < p_r1 && p_r1 < p_m1 && p_m1 < p_t2 && p_t2 < p_m2,
                 "events must stay strictly chronological:\n{}", body);
+    }
+
+    #[test]
+    fn text_lines_are_preserved_across_heavy_tool_traffic_and_wider_cap() {
+        let mut st = StreamState::new();
+        let long_note = format!("plan: {}", "a".repeat(900));
+        push_text_lines(&mut st, &long_note);
+        for i in 0..1200 {
+            push_raw_trace(&mut st, "->", &format!("bash · step {}", i));
+        }
+        assert!(st.trace.iter().any(|l| l.contains(">> plan:") && l.len() > 800),
+                "assistant text should survive buffer trim and keep >800 chars");
+        let tail = trace_tail(&st, 50);
+        assert_eq!(tail.lines().count(), 50);
+        assert!(tail.contains(">> plan:"), "trace_tail must prioritize assistant text lines");
+        assert!(tail.contains("step 1199"), "trace_tail should fill remainder with newest tool lines");
     }
 }
