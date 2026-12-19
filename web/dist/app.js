@@ -1561,7 +1561,7 @@ function renderTimeline(force) {
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
             <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
-            ${(timedOut && agent) ? `<button type="button" class="act cont-hi" data-continue="${esc(r.id)}" data-agent="${esc(agent)}">Continue</button>` : ''}
+            ${(hasReport && agent && !th.progress.size) ? `<button type="button" class="act ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}">Continue</button>` : ''}
             ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
@@ -2444,6 +2444,41 @@ filter = store.get('filter', 'all');
 follow = store.get('follow', true);
 // A deep link or a restored focus is a destination: do not scroll past it.
 stickBottom = !hashTask();
+// Deterministic content-hash update detector: compares the loaded app.js?v=<hash>
+// against the server's index.html on tab focus and every 60s, so already-open
+// mobile/desktop tabs show a one-tap Reload pill instead of staying stale.
+const loadedScript = document.querySelector('script[type="module"][src*="app.js"]');
+const loadedHash = loadedScript ? ((loadedScript.getAttribute('src') || '').match(/v=([a-f0-9]+)/) || [])[1] || '' : '';
+let updateNotified = false;
+async function checkUiUpdate() {
+    if (!loadedHash || updateNotified)
+        return;
+    try {
+        const r = await fetch((base || '') + '/', { cache: 'no-store', credentials: 'same-origin' });
+        if (!r.ok)
+            return;
+        const html = await r.text();
+        const next = (html.match(/app\.js\?v=([a-f0-9]+)/) || [])[1] || '';
+        if (next && next !== loadedHash) {
+            updateNotified = true;
+            const bar = document.querySelector('.top-row');
+            if (bar && !document.getElementById('reloadUiBtn')) {
+                const btn = document.createElement('button');
+                btn.id = 'reloadUiBtn';
+                btn.type = 'button';
+                btn.className = 'status-pill unread-pill';
+                btn.textContent = 'Update · Reload';
+                btn.onclick = () => location.reload();
+                bar.insertBefore(btn, bar.querySelector('.spacer'));
+            }
+            toast('New Relay UI available — tap Update · Reload');
+        }
+    }
+    catch (e) { }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden)
+    checkUiUpdate(); });
+setInterval(checkUiUpdate, 60000);
 fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(st => {
