@@ -8,16 +8,16 @@
     return { secs: m ? Number(m[2]) : 0, status: m ? (m[3] || '').trim() : head, lines: rows.slice(1) };
   }
   export function merge(prev, next) {
-    if (!prev.length) return next.slice(-800);
+    if (!prev.length) return next.slice(-2000);
     if (!next.length) return prev;
     for (let k = Math.min(prev.length, next.length); k > 0; k--) {
       let ok = true;
       for (let i = 0; i < k; i++) if (prev[prev.length - k + i] !== next[i]) { ok = false; break; }
-      if (ok) return prev.concat(next.slice(k)).slice(-800);
+      if (ok) return prev.concat(next.slice(k)).slice(-2000);
     }
-    const seen = new Set(prev.slice(-200));
+    const seen = new Set(prev.slice(-400));
     const add = next.filter(l => !seen.has(l));
-    return add.length ? prev.concat(add).slice(-800) : prev;
+    return add.length ? prev.concat(add).slice(-2000) : prev;
   }
 export const TAGS = ['->', '<-', '±', '|', '>>', '::', '!!'];
   export function parseEvents(lines) {

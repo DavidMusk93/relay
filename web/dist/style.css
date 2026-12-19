@@ -429,9 +429,9 @@
   }
   .run-tools .f.on { background: rgba(255, 255, 255, .1); color: var(--rec-ink); }
   .run-body {
-    max-height: 180px; overflow: auto; padding: 3px 0 4px; scrollbar-width: thin; overscroll-behavior: contain;
+    max-height: 340px; overflow: auto; padding: 3px 0 4px; scrollbar-width: thin; overscroll-behavior: contain;
   }
-  .run.open .run-body { max-height: min(56vh, 560px); }
+  .run.open .run-body { max-height: min(72vh, 760px); }
   .run-body::-webkit-scrollbar { width: 8px; }
   .run-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 999px; }
 
@@ -512,7 +512,7 @@
   details.report-trace > summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--rec-dim); padding: 7px 0; list-style: none; }
   details.report-trace > summary::before { content: '▸ '; }
   details.report-trace[open] > summary::before { content: '▾ '; }
-  .report-trace-body { padding: 2px 0 8px; max-height: 320px; overflow: auto; }
+  .report-trace-body { padding: 2px 0 8px; max-height: min(65vh, 680px); overflow: auto; }
   .report-narrative > :first-child { margin-top: 0; }
   .reply + .report-trace, .report-notes + .report-trace { margin-top: 6px; }
   .report-notes { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line-2); font-size: 12.5px; color: var(--muted); }
@@ -563,7 +563,7 @@
   .input-shell:focus-within { box-shadow: var(--shadow-2), 0 0 0 3px var(--signal-soft); }
   .input-shell textarea {
     border: 0; background: transparent; padding: 3px 3px; resize: none; width: 100%;
-    min-height: 24px; max-height: 160px; box-shadow: none !important;
+    min-height: 28px; max-height: min(45vh, 420px); box-shadow: none !important;
     font-size: 15.5px; line-height: 1.45; letter-spacing: -.01em;
   }
   .input-foot { display: flex; align-items: center; gap: 5px; }

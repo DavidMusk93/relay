@@ -488,18 +488,18 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
             ("stopped", "stopped by operator".into(), String::new())
         } else {
             ("stopped", "stopped by operator — partial output".into(),
-             truncate_reply(output, 12000))
+             truncate_reply(output, 64000))
         }
     } else if result.timed_out {
         if !output.is_empty() {
-            ("timeout", "timed out — partial output".into(), truncate_reply(output, 12000))
+            ("timeout", "timed out — partial output".into(), truncate_reply(output, 64000))
         } else if !result.stderr_tail.trim().is_empty() {
             ("timeout", format!("agent {} timed out; last log: {}", name, result.stderr_tail.trim()), String::new())
         } else {
             ("timeout", format!("agent {} timed out before producing output", name), String::new())
         }
     } else if !output.is_empty() {
-        ("ok", String::new(), truncate_reply(output, 12000))
+        ("ok", String::new(), truncate_reply(output, 64000))
     } else if !result.error_detail.trim().is_empty() {
         ("error", format!("agent {} failed: {}", name, result.error_detail.trim()), String::new())
     } else if !result.stderr_tail.trim().is_empty() {
@@ -1181,7 +1181,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         clear_session_id(cfg, session_key);
         log.log("resumed session failed; dropped the stored session id");
     }
-    let trace_tail = state.lock().map(|g| trace_tail(&g, 40)).unwrap_or_default();
+    let trace_tail = state.lock().map(|g| trace_tail(&g, 120)).unwrap_or_default();
     if !succeeded {
         log.log(&format!("cli failed: timed_out={} error_detail={} stderr_tail={}", timed_out, error_detail, stderr_tail));
     }

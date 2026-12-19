@@ -27,11 +27,11 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define MAX_BODY (4u * 1024 * 1024)
+#define MAX_BODY (8u * 1024 * 1024)
 /* A task prompt is work, not a chat line: long descriptions with code and
- * logs are normal. The HTTP frame cap (MAX_BODY, 4 MiB) stays above this, and
+ * logs are normal. The HTTP frame cap (MAX_BODY, 8 MiB) stays above this, and
  * /v1/state clamps bodies so a large prompt cannot bloat every poll. */
-#define MAX_BODY_BYTES 262144u
+#define MAX_BODY_BYTES (2u * 1024 * 1024)
 #define MAX_FEEDBACK_TITLE 160u
 #define MAX_FEEDBACK_BODY 4096u
 #define MAX_FEEDBACK_NOTE 512u
@@ -587,13 +587,13 @@ static void sb_message(sb *b, const message_t *msg);
 /* The message as the feed sees it: a preview when long, so one large prompt
  * does not multiply into every 1.5 s poll. /v1/log, /v1/messages/{id} and poll
  * deliver the full body. */
-#define STATE_BODY_PREVIEW 4096u
+#define STATE_BODY_PREVIEW 16384u
 static void sb_message_preview(sb *b, const message_t *msg) {
     size_t full = strlen(msg->body);
     /* A task prompt can be huge and only needs a preview in the feed; a report
      * is a structured document the feed renders whole (bounded by the loop), so
      * a bigger preview keeps it parseable. */
-    size_t limit = !strcmp(msg->kind, "report") ? 32768u : STATE_BODY_PREVIEW;
+    size_t limit = !strcmp(msg->kind, "report") ? 98304u : STATE_BODY_PREVIEW;
     if (full <= limit) { sb_message(b, msg); return; }
     size_t cut = limit;
     while (cut > 0 && ((unsigned char)msg->body[cut] & 0xC0) == 0x80) cut--;
@@ -1223,7 +1223,7 @@ static void handle_send(hctx *x, const jval *b) {
     if (!valid_name(from)) { send_err(x->c, 400, "invalid from name"); return; }
     if (!x->is_admin && strcmp(from, x->principal) != 0) { send_err(x->c, 403, "from must match cert CN"); return; }
     if (!*body) { send_err(x->c, 400, "body required"); return; }
-    if (strlen(body) > MAX_BODY_BYTES) { send_err(x->c, 400, "body too large (max 16384 bytes)"); return; }
+    if (strlen(body) > MAX_BODY_BYTES) { send_err(x->c, 400, "body too large (max 2 MiB)"); return; }
     if (!valid_kind(kind)) { send_err(x->c, 400, "invalid kind (1-32 chars of A-Za-z0-9._-)"); return; }
     if (!x->is_admin && !strcmp(kind, "shutdown")) { send_err(x->c, 403, "shutdown kind requires admin"); return; }
     if (reply_to < 0) { send_err(x->c, 400, "invalid reply_to"); return; }

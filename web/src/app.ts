@@ -90,15 +90,25 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   }
   /* A reply: the "Full report" clamp applies to the narrative only, so the
    * trace summary and the notes stay reachable without unclamping. */
+  const replyHtmlCache = new Map<string, string>();
   function replyHtml(c) {
     const raw = String(c.body ?? '');
-    if (c.kind !== 'report') return `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
-    const f = reportFields(raw);
-    const longC = f.narrative.length > 3600;
-    let html = reportChip(f.chip);
-    if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
-    html += reportTrace(f.trace, c.id);
-    html += reportNotes(f.notes);
+    const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
+    const hit = replyHtmlCache.get(ck);
+    if (hit !== undefined) return hit;
+    let html: string;
+    if (c.kind !== 'report') {
+      html = `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+    } else {
+      const f = reportFields(raw);
+      const longC = f.narrative.length > 8000;
+      html = reportChip(f.chip);
+      if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
+      html += reportTrace(f.trace, c.id);
+      html += reportNotes(f.notes);
+    }
+    if (replyHtmlCache.size > 400) replyHtmlCache.clear();
+    replyHtmlCache.set(ck, html);
     return html;
   }
 
@@ -337,7 +347,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   const bodyEl = $('c-body');
   function syncInput() {
     bodyEl.style.height = 'auto';
-    bodyEl.style.height = Math.min(bodyEl.scrollHeight, 160) + 'px';
+    const cap = Math.min(420, Math.max(180, Math.round(window.innerHeight * 0.45)));
+    bodyEl.style.height = Math.min(bodyEl.scrollHeight, cap) + 'px';
     $('c-send').disabled = !bodyEl.value.trim() || !authenticated;
     updateMention();
   }
@@ -423,7 +434,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   async function send() {
     const body = bodyEl.value;
     if (!body.trim()) return;
-    if (utf8Bytes(body) > 262144) { $('err').textContent = 'Message exceeds 256 KiB.'; return; }
+    if (utf8Bytes(body) > 2097152) { $('err').textContent = 'Message exceeds 2 MiB.'; return; }
     // Slash commands in the composer for keyboard-first control.
     const trimmed = body.trim();
     if (trimmed.startsWith('/')) {
@@ -488,12 +499,24 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const threads = new Map();
     msgs.forEach(m => {
       const r = rootOf(m);
-      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map() });
+      if (!threads.has(r.id)) threads.set(r.id, { root: r, replies: [], progress: new Map(), progressByTarget: new Map() });
       const th = threads.get(r.id);
       if (m.id === r.id) return;
-      if (m.kind === 'progress') th.progress.set(m.from, m);
-      else if (m.kind === 'status') { th.status = m.body.trim(); }
-      else { th.replies.push(m); if (m.kind === 'report') th.progress.delete(m.from); }
+      const tid = m.reply_to || r.id;
+      if (m.kind === 'progress') {
+        th.progress.set(m.from, m);
+        if (!th.progressByTarget.has(tid)) th.progressByTarget.set(tid, new Map());
+        th.progressByTarget.get(tid).set(m.from, m);
+      } else if (m.kind === 'status') { th.status = m.body.trim(); }
+      else {
+        th.replies.push(m);
+        if (m.kind === 'report') {
+          const pm = th.progress.get(m.from);
+          if (!pm || m.id >= pm.id) th.progress.delete(m.from);
+          const bm = th.progressByTarget.get(tid);
+          if (bm) bm.delete(m.from);
+        }
+      }
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
       .sort((a, b) => a.root.id - b.root.id).slice(-300);
@@ -519,9 +542,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     msgs.forEach(m => {
       if (m.kind !== 'progress' || !m.reply_to) return;
       const root = rootOf(m); if (!root) return;
-      const key = root.id + ':' + m.from;
+      const targetId = m.reply_to || root.id;
+      const key = targetId + ':' + m.from;
       const p = parseProgress(m.body);
-      const cur = traces.get(key) || { lines: [], agent: m.from, taskId: root.id, closed: false };
+      const cur = traces.get(key) || { lines: [], agent: m.from, taskId: targetId, rootId: root.id, closed: false };
       cur.lines = merge(cur.lines, p.lines);
       if (p.secs) cur.secs = p.secs;
       if (p.status) cur.status = p.status;
@@ -532,7 +556,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     msgs.forEach(m => {
       if (m.kind !== 'report' || !m.reply_to) return;
       const root = rootOf(m); if (!root) return;
-      const tr = traces.get(root.id + ':' + m.from);
+      const targetId = m.reply_to || root.id;
+      const tr = traces.get(targetId + ':' + m.from);
       if (tr && (!tr.lastId || m.id > tr.lastId)) tr.closed = true;
     });
     traces.forEach((tr, k) => { if (!seen.has(k)) tr.closed = true; });
@@ -642,7 +667,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   }
   let focusRoot = 0;
   const THREAD_WINDOW = 25;
-  const TRACE_ROWS = 24;
+  const TRACE_ROWS = 60;
   let threadWindow = THREAD_WINDOW;
   let scrolling = false, pendingRender = false, scrollTimer = null;
   function focusTask(id) {
@@ -786,7 +811,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const band = $('liveBand');
     const rows = [];
     runningByAgent.forEach((jobs, agent) => jobs.forEach(j => {
-      const tr = traces.get(j.taskId + ':' + agent);
+      const tr = traces.get((j.stopId || j.taskId) + ':' + agent) || traces.get(j.taskId + ':' + agent);
       rows.push({ agent, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
     }));
     if (!rows.length) { band.hidden = true; band.innerHTML = ''; return; }
@@ -862,7 +887,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     </div>`;
   }
 
-  function runPanel(key, agent, live, status, secs, events, expanded, stopId = '') {
+  function runPanel(key, agent, live, status, secs, events, expanded, stopId = '', rootId = 0) {
     let shown = events;
     if (filter !== 'all') {
       const keep = events.filter(e =>
@@ -879,24 +904,26 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     // Live runs with no trace events yet stay a compact 1-line status bar
     // instead of an empty dark recorder box.
     if (live && !events.length) {
+      const focusTarget = rootId || String(key).split(':')[0];
       return `<section class="run live compact" data-run="${esc(key)}">
         <header class="run-head">
           <span class="tick"></span>
           <span class="agent">${esc(agent)}</span>
           <span class="phase">${esc(phase)}</span>
-          <button type="button" class="run-open" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
+          <button type="button" class="run-open" data-focus-root="${esc(focusTarget)}" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
           <div class="spacer"></div>
           <span class="chips">${secs ? `<span class="chip">${secs}s</span>` : ''}</span>
           <button type="button" class="run-stop stop-btn" data-stop-id="${esc(stopId || String(key).split(':')[0])}" title="Interrupt this runner">Stop</button>
         </header>
       </section>`;
     }
+    const focusTarget = rootId || String(key).split(':')[0];
     return semSummaryHtml(events, live) + `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
       <header class="run-head">
         <span class="tick"></span>
         <span class="agent">${esc(agent)}</span>
         <span class="phase">${esc(phase)}</span>
-        <button type="button" class="run-open" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
+        <button type="button" class="run-open" data-focus-root="${esc(focusTarget)}" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
         <span class="signal" aria-hidden="true">${signalBars(stamps)}</span>
         <div class="spacer"></div>
         <span class="chips">
@@ -912,7 +939,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, expanded ? 0 : (live ? TRACE_ROWS : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body">${eventsHtml(key, shown, (expanded || focusRoot) ? 0 : (live ? 32 : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
     </section>`;
   }
 
@@ -1117,7 +1144,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       let sub = statusOf(th);
       if (bucket === 'live') {
-        const tr = traces.get(r.id + ':' + agent);
+        const pm = th.progress.get(agent);
+        const tid = (pm && pm.reply_to) ? pm.reply_to : r.id;
+        const tr = traces.get(tid + ':' + agent) || traces.get(r.id + ':' + agent);
         const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
         sub = `${s ? s.stage : 'Running'}${tr && tr.secs ? ' · ' + tr.secs + 's' : ''}`;
       }
@@ -1169,7 +1198,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const fullList = buildThreads();
     rebuildTraces();
     const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
-    const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.keys()].sort().join(',')}`).join(';');
+    const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.entries()].map(([a, p]) => a + '@' + (p.reply_to || 0)).sort().join(',')}`).join(';');
     const sc = $('feedScroll');
     if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
     if (!force && scrolling) { pendingRender = true; return; }
@@ -1189,24 +1218,30 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     $('timeline').innerHTML = moreThreads + list.map(th => {
       const r = th.root;
       const isCol = collapsed.has(r.id);
-      const liveRuns = [...th.progress.entries()].map(([agent, pm]) => {
-        const key = r.id + ':' + agent;
-        const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
-        const runId = pm && pm.reply_to ? pm.reply_to : pm && pm.id;
-        return runPanel(key, agent, true, tr.status || parseProgress(pm.body).status, tr.secs, parsedEvents(tr), runOpen.has(key), runId);
-      }).join('');
-      const finished = [...new Map(th.replies.filter((x: any) => {
-        if (x.kind !== 'report') return false;
-        const tr = traces.get(r.id + ':' + x.from);
-        return tr && tr.lines.length && hasExecutionTrace(parsedEvents(tr));
-      }).map((x: any) => [x.from, x])).values()] as any[];
-      const doneRuns = finished.map(x => {
-        const key = r.id + ':' + x.from;
-        const tr = traces.get(key);
-        const node = { key, agent: x.from, live: false, status: 'finished', secs: tr.secs, events: parsedEvents(tr), expanded: runOpen.has(key) };
-        return runPanel(key, x.from, false, `finished${tr.secs ? ' · ' + tr.secs + 's' : ''}`, tr.secs, node.events, node.expanded);
-      }).join('');
-      const long = String(r.body || '').length > 2800;
+      const renderRunsFor = (targetId) => {
+        const liveMap = (th.progressByTarget && th.progressByTarget.get(targetId)) || new Map();
+        const liveHtml = [...liveMap.entries()].map(([ag, pm]) => {
+          const key = targetId + ':' + ag;
+          const tr = traces.get(key) || { lines: [], secs: 0, status: '' };
+          const runId = (pm && pm.reply_to) ? pm.reply_to : (pm && pm.id);
+          return runPanel(key, ag, true, tr.status || parseProgress(pm.body).status, tr.secs, parsedEvents(tr), runOpen.has(key), runId, r.id);
+        }).join('');
+        const fin = [...new Map(th.replies.filter((x: any) => {
+          if (x.kind !== 'report') return false;
+          if ((x.reply_to || r.id) !== targetId) return false;
+          if (liveMap.has(x.from)) return false;
+          const tr = traces.get(targetId + ':' + x.from);
+          return tr && tr.lines.length && hasExecutionTrace(parsedEvents(tr));
+        }).map((x: any) => [x.from, x])).values()] as any[];
+        const doneHtml = fin.map(x => {
+          const key = targetId + ':' + x.from;
+          const tr = traces.get(key);
+          return runPanel(key, x.from, false, `finished${tr.secs ? ' · ' + tr.secs + 's' : ''}`, tr.secs, parsedEvents(tr), runOpen.has(key), '', r.id);
+        }).join('');
+        return liveHtml + doneHtml;
+      };
+      const rootRuns = renderRunsFor(r.id);
+      const long = String(r.body || '').length > 6000;
       const status = statusOf(th);
       const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
       const hasReport = th.replies.some(x => x.kind === 'report');
@@ -1221,13 +1256,14 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       /* A long incident thread (many replies) folds to its newest reply: the
          feed stays scannable and the root stays visible. */
       const manyReplies = unique.length > 4 && !expandedReplies.has(r.id);
-      const visible = expandedReplies.has(r.id) ? unique : (manyReplies ? unique.slice(-1) : unique.slice(-15));
+      const visible = expandedReplies.has(r.id) ? unique : (manyReplies ? unique.slice(-2) : unique.slice(-15));
       const hidden = unique.length - visible.length;
       const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
         const bad = c.kind === 'report' && isTimeout(c.body);
-        const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 3600;
+        const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 8000;
+        const replyRuns = renderRunsFor(c.id);
         return `<div class="reply">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
@@ -1242,6 +1278,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             </span>
           </div>
           ${replyHtml(c)}
+          ${replyRuns}
         </div>`;
       }).join('')}</div>` : '';
       if (r.kind === 'probe' && !probeOpen.has(r.id)) {
@@ -1276,7 +1313,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Expand</button>` : ''}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
-          ${liveRuns}${doneRuns}
+          ${rootRuns}
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
             <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
@@ -1386,7 +1423,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const open = sec.querySelector('.run-open');
       if (open) open.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
-        focusTask(Number(sec.getAttribute('data-run').split(':')[0]));
+        const rootAttr = open.getAttribute('data-focus-root');
+        focusTask(Number(rootAttr || sec.getAttribute('data-run').split(':')[0]));
       };
       const stopBtn = sec.querySelector('.run-stop');
       if (stopBtn) stopBtn.onclick = (e) => {
@@ -1453,7 +1491,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   function patchRuns(list) {
     list.forEach(th => {
       th.progress.forEach((pm, agent) => {
-        const key = th.root.id + ':' + agent;
+        const targetId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
+        const key = targetId + ':' + agent;
         const sec = document.querySelector(`[data-run="${CSS.escape(key)}"]`);
         const tr = traces.get(key);
         if (!sec || !tr) return;

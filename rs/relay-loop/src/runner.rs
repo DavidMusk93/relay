@@ -371,8 +371,8 @@ impl StreamState {
 
 pub fn push_trace(st: &mut StreamState, text: &str) {
     let line = format!("+{}s {}", st.started.elapsed().as_secs(), text);
-    st.trace.push(one_line(&line, 240));
-    if st.trace.len() > 200 { st.trace.drain(..st.trace.len() - 200); }
+    st.trace.push(one_line(&line, 400));
+    if st.trace.len() > 1000 { st.trace.drain(..st.trace.len() - 1000); }
 }
 
 fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
@@ -381,15 +381,15 @@ fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
     } else {
         format!("+{}s {} {}", st.started.elapsed().as_secs(), tag, body)
     };
-    st.trace.push(one_line(&line, 240));
-    if st.trace.len() > 200 { st.trace.drain(..st.trace.len() - 200); }
+    st.trace.push(one_line(&line, 400));
+    if st.trace.len() > 1000 { st.trace.drain(..st.trace.len() - 1000); }
 }
 
 fn push_text_lines(st: &mut StreamState, text: &str) {
     for raw in text.lines() {
         let l = raw.trim();
         if l.is_empty() { continue; }
-        let formatted = one_line(l, 200);
+        let formatted = one_line(l, 360);
         let dup = st.trace.last().map(|t| t.ends_with(&format!(">> {}", formatted))).unwrap_or(false);
         if !dup { push_raw_trace(st, ">>", &formatted); }
     }
@@ -469,7 +469,7 @@ fn pi_line(line: &str, st: &mut StreamState) {
             }
             if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
             push_raw_trace(st, "", out.trim_end());
-            push_output_block(st, &result_text, 4);
+            push_output_block(st, &result_text, 12);
             st.status = format!("{} · finished {}", st.turn_label(), tool);
             st.tool_started = None;
         }
@@ -505,17 +505,17 @@ fn emit_edit_diff(line: &str, st: &mut StreamState) {
     let new_lines: Vec<&str> = new.lines().collect();
     let mut shown = 0;
     for l in &old_lines {
-        if shown >= 3 { break; }
+        if shown >= 10 { break; }
         if !new_lines.iter().any(|n| n == l) {
-            push_raw_trace(st, "±", &format!("- {}", one_line(l, 160)));
+            push_raw_trace(st, "±", &format!("- {}", one_line(l, 240)));
             shown += 1;
         }
     }
     shown = 0;
     for l in &new_lines {
-        if shown >= 3 { break; }
+        if shown >= 10 { break; }
         if !old_lines.iter().any(|o| o == l) {
-            push_raw_trace(st, "±", &format!("+ {}", one_line(l, 160)));
+            push_raw_trace(st, "±", &format!("+ {}", one_line(l, 240)));
             shown += 1;
         }
     }
@@ -692,15 +692,15 @@ fn codex_line(line: &str, st: &mut StreamState) {
                         }
                         if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
                         push_raw_trace(st, "", out.trim_end());
-                        push_output_block(st, &out_text, 4);
+                        push_output_block(st, &out_text, 12);
                         st.status = format!("{} · finished bash", st.turn_label());
                         st.tool_started = None;
                     } else {
                         st.tool_calls += 1;
                         st.last_tool = "bash".into();
                         st.tool_started = Some(Instant::now());
-                        st.status = format!("{} · bash {}", st.turn_label(), one_line(&command, 90));
-                        push_raw_trace(st, "->", &format!("bash · {}", one_line(&command, 200)));
+                        st.status = format!("{} · bash {}", st.turn_label(), one_line(&command, 120));
+                        push_raw_trace(st, "->", &format!("bash · {}", one_line(&command, 360)));
                     }
                 }
                 "mcp_tool_call" => {
@@ -719,7 +719,7 @@ fn codex_line(line: &str, st: &mut StreamState) {
                         }
                         if !preview.is_empty() { out.push_str(&format!(" · {}", preview)); }
                         push_raw_trace(st, "", out.trim_end());
-                        push_output_block(st, &result, 3);
+                        push_output_block(st, &result, 8);
                         st.status = format!("{} · finished {}", st.turn_label(), tool);
                         st.tool_started = None;
                     } else {
@@ -854,7 +854,7 @@ fn report_usage(st: &mut StreamState) {
 /* Progress bodies                                                     */
 /* ------------------------------------------------------------------ */
 
-pub const PROGRESS_BUDGET: usize = 2400;
+pub const PROGRESS_BUDGET: usize = 12000;
 
 /// Header line + newest trace lines. The header is what the UI shows while the
 /// body scrolls; the body is what proves *what* the agent is doing.
@@ -969,12 +969,13 @@ mod tests {
     #[test]
     fn tool_results_carry_expandable_output_lines() {
         let mut st = StreamState::new();
-        Flavor::PiJson.parse_line(
-            r#"{"type":"tool_execution_end","toolName":"bash","result":{"content":[{"type":"text","text":"line one\nline two\nline three\nline four\nline five"}]},"isError":false,"durationMs":90}"#, &mut st);
+        let body = (1..=15).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\\n");
+        let line = format!(r#"{{"type":"tool_execution_end","toolName":"bash","result":{{"content":[{{"type":"text","text":"{}"}}]}},"isError":false,"durationMs":90}}"#, body);
+        Flavor::PiJson.parse_line(&line, &mut st);
         let out: Vec<&String> = st.trace.iter().filter(|l| l.contains(" | ")).collect();
-        assert_eq!(out.len(), 4, "{:?}", st.trace);
-        assert!(out[0].ends_with("| line one"));
-        assert!(out[3].ends_with("| line four"), "bounded to four lines");
+        assert_eq!(out.len(), 12, "{:?}", st.trace);
+        assert!(out[0].ends_with("| line 1"));
+        assert!(out[11].ends_with("| line 12"), "bounded to twelve lines");
     }
 
     #[test]
@@ -990,12 +991,12 @@ mod tests {
     #[test]
     fn trace_stays_bounded_and_keeps_newest_lines() {
         let mut st = StreamState::new();
-        for i in 0..400 { push_trace(&mut st, &format!("-> tool{}: {}", i, "x".repeat(180))); }
+        for i in 0..1200 { push_trace(&mut st, &format!("-> tool{}: {}", i, "x".repeat(180))); }
         let body = format_progress(1, &st);
-        assert!(body.len() <= PROGRESS_BUDGET + 300, "len={}", body.len());
-        assert!(body.contains("tool399"));
+        assert!(body.len() <= PROGRESS_BUDGET + 500, "len={}", body.len());
+        assert!(body.contains("tool1199"));
         assert!(!body.contains("tool0:"), "old trace lines are dropped");
-        assert_eq!(st.trace.len(), 200);
+        assert_eq!(st.trace.len(), 1000);
     }
 
     #[test]
