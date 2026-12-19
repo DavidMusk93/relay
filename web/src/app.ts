@@ -1264,21 +1264,23 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const bad = c.kind === 'report' && isTimeout(c.body);
         const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 8000;
         const replyRuns = renderRunsFor(c.id);
+        const replyAgent = (c.kind === 'report' && c.from && c.from !== 'lead' && c.from !== 'system') ? c.from : '';
         return `<div class="reply">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
             ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
-            <div class="spacer"></div>
-            ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}">Full report</button>` : ''}
-            <span class="reply-acts">
-              <button type="button" class="act" data-reply="${esc(c.id)}">Reply</button>
-              <button type="button" class="act" data-copy="${esc(c.id)}">Copy</button>
-            </span>
           </div>
           ${replyHtml(c)}
           ${replyRuns}
+          <div class="foot reply-foot">
+            ${(replyAgent && !th.progress.size) ? `<button type="button" class="act ${bad ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(replyAgent)}">Continue</button>` : ''}
+            ${replyAgent ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(replyAgent)}">Rerun</button>` : ''}
+            <button type="button" class="act" data-reply="${esc(c.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(c.id)}">Copy</button>
+            ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
+          </div>
         </div>`;
       }).join('')}</div>` : '';
       if (r.kind === 'probe' && !probeOpen.has(r.id)) {
@@ -1292,6 +1294,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             <span class="probe-text">${esc(oneLine(r.body, 110))}</span>
             <div class="spacer"></div>
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
             <button type="button" class="act" data-probe-open="${esc(r.id)}">show</button>
           </div>
         </article>`;
@@ -1309,8 +1313,6 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             ${isUnread ? `<span class="kind new">new</span>` : ''}
             ${chainBadge(r)}
             <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
-            <div class="spacer"></div>
-            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}">Expand</button>` : ''}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
           ${rootRuns}
@@ -1321,6 +1323,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
+            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
           </div>
           ${replies}
         </div>
@@ -1380,7 +1383,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     tl.querySelectorAll('.mention[data-m]').forEach(el => el.onclick = () => { const m = el.getAttribute('data-m'); if (m && m.startsWith('@')) insertMention(m.slice(1)); });
     tl.querySelectorAll('[data-body-toggle]').forEach(b => b.onclick = () => {
       const body = document.getElementById(b.getAttribute('data-body-toggle')); if (!body) return;
-      b.textContent = body.classList.toggle('clamp') ? 'Full report' : 'Collapse';
+      const expandLabel = b.getAttribute('data-expand-label') || 'Expand';
+      b.textContent = body.classList.toggle('clamp') ? expandLabel : 'Collapse';
     });
     tl.querySelectorAll('.copy-code').forEach(b => b.onclick = async () => {
       try {
