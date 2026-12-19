@@ -114,7 +114,11 @@ impl Default for Config {
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             sync_repos: String::new(), tools_hint: String::new(), post_lint: false,
             session_dir: String::new(), preamble: String::new(),
-            nmem_hint: String::from("Shared team knowledge lives in nmem: consult it for prior design/decisions and record durable findings with your harness tools."),
+            nmem_hint: String::from(
+                "Knowledge & search routing: \
+                 (1) prior decisions, rationale, architecture history -> nmem first (and record durable findings there); \
+                 (2) code structure, symbol definitions, call graphs, module map -> codebase-memory-mcp first when available; \
+                 (3) exact literal string/regex/line lookup before edits -> rg/grep (avoid blind grep exploration)."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
@@ -506,6 +510,31 @@ fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Summarize search/knowledge tool usage from the execution trace so operators
+/// can see whether agents use nmem/codebase-memory-mcp or fall back to grep.
+fn tool_usage_note(trace: &str) -> Option<String> {
+    let (mut nmem, mut cbm, mut grep, mut total) = (0usize, 0usize, 0usize, 0usize);
+    for line in trace.lines() {
+        let Some((_, rest)) = line.split_once("-> ") else { continue };
+        total += 1;
+        let low = rest.to_ascii_lowercase();
+        let (tool, detail) = low.split_once(" · ").unwrap_or((low.as_str(), ""));
+        let tool = tool.trim();
+        if tool.contains("nowledge-mem") || tool.contains("nmem")
+            || ((tool == "bash" || tool == "shell" || tool == "exec") && detail.contains("nmem ")) {
+            nmem += 1;
+        } else if tool.contains("codebase-memory") || tool.contains("codebase_memory") {
+            cbm += 1;
+        } else if tool == "grep" || tool == "rg"
+            || ((tool == "bash" || tool == "shell" || tool == "exec")
+                && detail.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "grep" || w == "rg")) {
+            grep += 1;
+        }
+    }
+    if total == 0 { return None; }
+    Some(format!("tools: nmem={} cbm={} grep={} total={}", nmem, cbm, grep, total))
 }
 
 /// One report, structured: the web layer renders fields, it never parses
@@ -1508,6 +1537,9 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         }
     }
 
+    if let Some(note) = tool_usage_note(&result.trace_tail) {
+        notes.push(note);
+    }
     let reply = report_json(&cfg.name, &result, &notes);
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
@@ -1807,6 +1839,27 @@ mod tests {
         let out = truncate_reply(s, 10);
         assert!(out.starts_with("123456789\n...[truncated by relay-loop]"));
         assert!(truncate_reply("short", 12000) == "short");
+    }
+
+    #[test]
+    fn tool_usage_note_counts_nmem_cbm_and_grep() {
+        assert_eq!(tool_usage_note("+0s :: turn 1 started"), None);
+        let trace = [
+            "+0s -> nowledge-mem.read_working_memory",
+            "+1s -> bash · nmem m search relay",
+            "+2s -> codebase-memory-mcp.search_graph",
+            "+3s -> Grep · renderDiff",
+            "+4s -> bash · rg -n foo src/",
+            "+5s -> bash · make test",
+        ].join("\n");
+        assert_eq!(
+            tool_usage_note(&trace).as_deref(),
+            Some("tools: nmem=2 cbm=1 grep=2 total=6")
+        );
+        let d = Config::default();
+        assert!(d.nmem_hint.contains("nmem"));
+        assert!(d.nmem_hint.contains("codebase-memory-mcp"));
+        assert!(d.nmem_hint.contains("rg/grep"));
     }
 
     #[test]
