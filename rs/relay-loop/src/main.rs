@@ -94,6 +94,7 @@ struct Config {
     wait_kickoff_secs: u64,
     wait_ms: i64,
     turn_timeout_secs: u64,
+    turn_silence_kill_secs: u64,
     turn_cap_secs: u64,
     progress_secs: u64,
     log_file: Option<String>,
@@ -118,7 +119,7 @@ impl Default for Config {
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 1800, turn_cap_secs: 10800,
+            turn_timeout_secs: 1800, turn_silence_kill_secs: 3600, turn_cap_secs: 28800,
             progress_secs: 15, log_file: None,
         }
     }
@@ -149,7 +150,7 @@ fn usage() -> ! {
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
          reply_to, workdir, worktree_repo, worktree_base, worktree_root, sync_repos, tools_hint, post_lint, session_dir, preamble_file, nmem_hint, max_turns,
          max_session_turns, max_session_tokens, idle_exit,\n\
-         wait_kickoff, wait_ms, turn_timeout, turn_cap, progress_secs, log_file,\n\
+         wait_kickoff, wait_ms, turn_timeout, turn_silence_kill, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
          runner_format: pi-json | claude-json | codex-json | lines
          (default: pi for runner=pi, claude for runner=claude*, codex for runner=codex*/traex,
@@ -160,9 +161,10 @@ fn usage() -> ! {
          the preamble; max_session_tokens compares the *last* turn's input size, which is
          what a resumed session actually costs;
          turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
-         turn_cap is the hard wall-clock cap that kills the runner.\n\
+         turn_silence_kill is the hard silence limit that gracefully stops a stalled turn (0 = warn only);\n\
+         turn_cap is the hard wall-clock cap that gracefully stops the runner.\n\
          flags use dashes: --reply-to --workdir --session-dir --system-file --log-file\n\
-         --turn-timeout --turn-cap --progress-secs"
+         --turn-timeout --turn-silence-kill --turn-cap --progress-secs"
     );
     std::process::exit(2);
 }
@@ -214,6 +216,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
+        "turn_silence_kill" | "turn-silence-kill" => cfg.turn_silence_kill_secs = v.parse().unwrap_or(cfg.turn_silence_kill_secs),
         "turn_cap" | "turn-cap" => cfg.turn_cap_secs = v.parse().unwrap_or(cfg.turn_cap_secs),
         "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
         "log_file" | "log-file" => cfg.log_file = Some(v),
@@ -287,7 +290,7 @@ fn parse_args() -> Config {
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
             "--key" => "key", "--server-cn" => "server-cn", "--max-turns" => "max-turns",
             "--idle-exit" => "idle-exit", "--wait-kickoff" => "wait-kickoff", "--wait-ms" => "wait-ms",
-            "--turn-timeout" => "turn-timeout", "--turn-cap" => "turn-cap",
+            "--turn-timeout" => "turn-timeout", "--turn-silence-kill" => "turn-silence-kill", "--turn-cap" => "turn-cap",
             "--progress-secs" => "progress-secs", "--log-file" => "log-file",
             _ => { eprintln!("unknown arg: {}", k); usage(); }
         };
@@ -421,16 +424,44 @@ fn self_exit_due(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum TurnState { Running, Stalled, CapExceeded }
+enum TurnState { Running, Stalled, SilenceExceeded, CapExceeded }
 
-/// A turn is bounded by *silence*, not by wall-clock time: a long run that keeps
-/// emitting tool events or text stays alive. Only a genuinely silent runner is
-/// reported as stalled, and only the hard cap stops it.
-fn turn_state(start: Instant, last_event: Instant, idle: Duration, cap: Duration) -> TurnState {
+/// Two-tier heartbeat + hard wall-clock ceiling (Temporal/Codex/Claude style):
+/// - emitting events keeps a long turn alive past `idle` and `silence_kill`;
+/// - silence >= `idle` flags the turn as stalled (warn-only);
+/// - silence >= `silence_kill` (when non-zero) gracefully interrupts it;
+/// - wall-clock elapsed >= `cap` gracefully stops it even if still chatty.
+fn turn_state(start: Instant, last_event: Instant, idle: Duration, silence_kill: Duration, cap: Duration) -> TurnState {
     let now = Instant::now();
     if now.saturating_duration_since(start) >= cap { return TurnState::CapExceeded; }
-    if now.saturating_duration_since(last_event) >= idle { return TurnState::Stalled; }
+    let silent = now.saturating_duration_since(last_event);
+    if !silence_kill.is_zero() && silent >= silence_kill { return TurnState::SilenceExceeded; }
+    if silent >= idle { return TurnState::Stalled; }
     TurnState::Running
+}
+
+/// Best-effort diagnostic snapshot of a runner process (CPU ticks and open
+/// sockets). Strictly informational for stall logs — never used as a kill rule.
+fn proc_diag(pid: u32) -> String {
+    let mut parts = Vec::new();
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        if let Some(after_comm) = stat.rsplit_once(')').map(|(_, s)| s) {
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            // After ')': state is [0], utime is [11], stime is [12] (in clock ticks, usually 100 Hz).
+            if fields.len() > 12 {
+                let ut: u64 = fields[11].parse().unwrap_or(0);
+                let st: u64 = fields[12].parse().unwrap_or(0);
+                parts.push(format!("cpu {:.1}s", (ut + st) as f64 / 100.0));
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+        let socks = rd.flatten().filter(|e| {
+            fs::read_link(e.path()).map(|t| t.to_string_lossy().starts_with("socket:")).unwrap_or(false)
+        }).count();
+        parts.push(format!("sock {}", socks));
+    }
+    if parts.is_empty() { String::new() } else { format!(" · pid {} {}", pid, parts.join(" ")) }
 }
 
 struct RunResult {
@@ -1046,10 +1077,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     // events or text is never killed for being long. `turn_cap` is the hard
     // wall-clock ceiling that bounds a genuinely stuck runner.
     let silence_limit = Duration::from_secs(cfg.turn_timeout_secs.max(30));
+    let silence_kill = Duration::from_secs(cfg.turn_silence_kill_secs);
     let hard_cap = Duration::from_secs(cfg.turn_cap_secs.max(1));
     if let Ok(mut st) = state.lock() {
-        runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s · cap {}s",
-            cfg.runner, f.name(), silence_limit.as_secs(), hard_cap.as_secs()));
+        runner::push_trace(&mut st, &format!("runner {} ({}) started · silence {}s (kill {}s) · cap {}s",
+            cfg.runner, f.name(), silence_limit.as_secs(), silence_kill.as_secs(), hard_cap.as_secs()));
         if let Some(wt) = wt {
             let short = &wt.base_oid[..wt.base_oid.len().min(12)];
             runner::push_trace(&mut st, &format!("worktree {} ({}base {})",
@@ -1077,49 +1109,69 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let mut timed_out = false;
     let mut cancelled = false;
     let mut interrupt_sent: Option<Instant> = None;
+    let mut stop_for_timeout = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if cancel.is_requested() {
-                    if interrupt_sent.is_none() {
-                        interrupt_sent = Some(Instant::now());
-                        if let Ok(mut st) = state.lock() {
-                            runner::push_trace(&mut st, "stop requested — sending SIGTERM to process group");
-                            st.status = format!("{} · stopping", st.turn_label());
-                        }
-                        cancel.kill_group(SIGTERM);
-                    } else if interrupt_sent.map(|t| t.elapsed() >= Duration::from_millis(STOP_GRACE_MS)).unwrap_or(false) {
-                        cancelled = true;
+                if cancel.is_requested() && interrupt_sent.is_none() {
+                    interrupt_sent = Some(Instant::now());
+                    if let Ok(mut st) = state.lock() {
+                        runner::push_trace(&mut st, "stop requested — sending SIGTERM to process group");
+                        st.status = format!("{} · stopping", st.turn_label());
+                    }
+                    cancel.kill_group(SIGTERM);
+                }
+                if let Some(sent_at) = interrupt_sent {
+                    if sent_at.elapsed() >= Duration::from_millis(STOP_GRACE_MS) {
+                        if stop_for_timeout { timed_out = true; } else { cancelled = true; }
                         if let Ok(mut st) = state.lock() {
                             runner::push_trace(&mut st, "runner ignored SIGTERM — killing process group");
                         }
                         cancel.kill_group(SIGKILL);
                         let _ = child.kill(); let _ = child.wait(); break None;
                     }
-                }
-                let last_event = state.lock().map(|g| g.silence).unwrap_or(start);
-                match turn_state(start, last_event, silence_limit, hard_cap) {
-                    TurnState::CapExceeded => {
-                        timed_out = true;
-                        if let Ok(mut st) = state.lock() {
-                            runner::push_trace(&mut st, &format!("hard cap {}s reached — stopping runner", hard_cap.as_secs()));
-                        }
-                        cancel.kill_group(SIGKILL);
-                        let _ = child.kill(); let _ = child.wait(); break None;
-                    }
-                    TurnState::Stalled => {
-                        let due = stall_noted.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
-                        if due {
-                            stall_noted = Some(Instant::now());
-                            let silent_for = last_event.elapsed();
+                } else {
+                    let last_event = state.lock().map(|g| g.silence).unwrap_or(start);
+                    match turn_state(start, last_event, silence_limit, silence_kill, hard_cap) {
+                        TurnState::CapExceeded => {
+                            stop_for_timeout = true;
+                            timed_out = true;
+                            interrupt_sent = Some(Instant::now());
                             if let Ok(mut st) = state.lock() {
-                                runner::push_trace(&mut st, &format!("no output for {}s — still running (cap {}s)", silent_for.as_secs(), hard_cap.as_secs()));
-                                st.status = format!("{} · waiting on runner", st.turn_label());
+                                runner::push_trace(&mut st, &format!("hard cap {}s reached — sending SIGTERM to process group", hard_cap.as_secs()));
+                                st.status = format!("{} · stopping (cap)", st.turn_label());
+                            }
+                            cancel.kill_group(SIGTERM);
+                        }
+                        TurnState::SilenceExceeded => {
+                            stop_for_timeout = true;
+                            timed_out = true;
+                            interrupt_sent = Some(Instant::now());
+                            let silent_for = last_event.elapsed();
+                            let diag = proc_diag(child.id());
+                            if let Ok(mut st) = state.lock() {
+                                runner::push_trace(&mut st, &format!("silence kill {}s reached (no output for {}s{}) — sending SIGTERM to process group",
+                                    silence_kill.as_secs(), silent_for.as_secs(), diag));
+                                st.status = format!("{} · stopping (stalled)", st.turn_label());
+                            }
+                            cancel.kill_group(SIGTERM);
+                        }
+                        TurnState::Stalled => {
+                            let due = stall_noted.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
+                            if due {
+                                stall_noted = Some(Instant::now());
+                                let silent_for = last_event.elapsed();
+                                let diag = proc_diag(child.id());
+                                if let Ok(mut st) = state.lock() {
+                                    runner::push_trace(&mut st, &format!("no output for {}s — still running (silence kill {}s, cap {}s{})",
+                                        silent_for.as_secs(), silence_kill.as_secs(), hard_cap.as_secs(), diag));
+                                    st.status = format!("{} · waiting on runner", st.turn_label());
+                                }
                             }
                         }
+                        TurnState::Running => { stall_noted = None; }
                     }
-                    TurnState::Running => { stall_noted = None; }
                 }
                 let first_activity = !first_posted
                     && state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
@@ -1521,9 +1573,9 @@ fn main() {
         log.log(&format!("preflight failed: runner '{}' not found in PATH; refusing to register", bin));
         std::process::exit(1);
     }
-    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={} turn_timeout={}s turn_cap={}s",
+    log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={} turn_timeout={}s turn_silence_kill={}s turn_cap={}s",
                      cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency,
-                     cfg.turn_timeout_secs, cfg.turn_cap_secs));
+                     cfg.turn_timeout_secs, cfg.turn_silence_kill_secs, cfg.turn_cap_secs));
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let c = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if c.is_null() { eprintln!("mbp_new failed"); std::process::exit(1); }
@@ -1776,9 +1828,11 @@ mod tests {
         assert_eq!(strip_value_comment("chatroom"), "chatroom");
         let mut cfg = Config::default();
         apply_kv(&mut cfg, "turn_timeout", strip_value_comment("900   # silence budget"));
+        apply_kv(&mut cfg, "turn_silence_kill", strip_value_comment("1800 # hard silence stop"));
         apply_kv(&mut cfg, "turn_cap", strip_value_comment("3600 # hard cap"));
         apply_kv(&mut cfg, "reply_to", strip_value_comment("#chatroom"));
         assert_eq!(cfg.turn_timeout_secs, 900);
+        assert_eq!(cfg.turn_silence_kill_secs, 1800);
         assert_eq!(cfg.turn_cap_secs, 3600);
         assert_eq!(cfg.reply_to, "#chatroom");
     }
@@ -1870,13 +1924,23 @@ mod tests {
     fn turn_clock_bounds_silence_and_hard_cap() {
         let now = Instant::now();
         let idle = Duration::from_secs(300);
+        let silence_kill = Duration::from_secs(900);
         let cap = Duration::from_secs(3600);
         // long but chatty: last event 5s ago, 20 minutes in -> still running
-        assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(5), idle, cap), TurnState::Running);
-        // silent past the idle budget -> stalled, not killed
-        assert_eq!(turn_state(now - Duration::from_secs(600), now - Duration::from_secs(301), idle, cap), TurnState::Stalled);
+        assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(5), idle, silence_kill, cap), TurnState::Running);
+        // silent past the idle budget -> stalled (warn only)
+        assert_eq!(turn_state(now - Duration::from_secs(600), now - Duration::from_secs(301), idle, silence_kill, cap), TurnState::Stalled);
+        // silent past the silence kill budget -> graceful stop
+        assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(901), idle, silence_kill, cap), TurnState::SilenceExceeded);
+        // silence kill disabled (0) -> stays Stalled instead of killing
+        assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(901), idle, Duration::ZERO, cap), TurnState::Stalled);
         // past the hard cap -> stop even if it just emitted
-        assert_eq!(turn_state(now - Duration::from_secs(3601), now - Duration::from_secs(1), idle, cap), TurnState::CapExceeded);
+        assert_eq!(turn_state(now - Duration::from_secs(3601), now - Duration::from_secs(1), idle, silence_kill, cap), TurnState::CapExceeded);
+        // defaults match SOTA long-horizon settings: 30m warn, 60m silence kill, 8h cap
+        let d = Config::default();
+        assert_eq!(d.turn_timeout_secs, 1800);
+        assert_eq!(d.turn_silence_kill_secs, 3600);
+        assert_eq!(d.turn_cap_secs, 28800);
     }
 
     #[test]
