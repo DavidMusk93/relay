@@ -458,6 +458,76 @@ def send_while_polling(browser):
     return problems
 
 
+def mobile_layout_and_features(browser):
+    """Mobile (390x844) must have zero horizontal page overflow, working Queue tab,
+    working Search button, visible touch reply actions, and top focusBar + visible composer."""
+    problems = []
+    ctx = browser.new_context(viewport={"width": 390, "height": 844})
+    page = ctx.new_page()
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page.wait_for_timeout(300)
+
+    ov = page.evaluate("""() => ({
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        replyActsOp: [...document.querySelectorAll('.reply-acts')].slice(0, 3).map(e => getComputedStyle(e).opacity),
+        navCols: document.querySelectorAll('.mobile-nav .m-tab').length,
+        searchVis: getComputedStyle(document.getElementById('searchBtnSm')).display !== 'none',
+    })""")
+    if ov["docOverflow"] > 1:
+        problems.append(f"mobile document overflows horizontally by {ov['docOverflow']}px")
+    if ov["replyActsOp"] and any(o != "1" for o in ov["replyActsOp"]):
+        problems.append(f"mobile reply actions must be visible without hover, saw opacity {ov['replyActsOp']}")
+    if ov["navCols"] < 5:
+        problems.append(f"mobile nav must include Queue tab (expected 5 tabs, saw {ov['navCols']})")
+    if not ov["searchVis"]:
+        problems.append("mobile top bar must expose #searchBtnSm")
+
+    # Mobile Search opens command palette
+    page.click("#searchBtnSm")
+    page.wait_for_timeout(120)
+    if not page.evaluate("() => document.getElementById('palette').classList.contains('show')"):
+        problems.append("mobile #searchBtnSm did not open command palette")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(80)
+
+    # Mobile Queue tab displays Mission Queue full-screen and tapping an item opens it in chat
+    page.click('.m-tab[data-mtab="queue"]')
+    page.wait_for_timeout(150)
+    q = page.evaluate("""() => {
+        const qr = document.getElementById('queueRail');
+        const r = qr.getBoundingClientRect();
+        return {disp: getComputedStyle(qr).display, w: Math.round(r.width), h: Math.round(r.height),
+                items: qr.querySelectorAll('.qr-item').length};
+    }""")
+    if q["disp"] == "none" or q["w"] < 300 or q["h"] < 200 or q["items"] == 0:
+        problems.append(f"mobile Queue tab failed to show full-screen queue: {q}")
+    else:
+        page.click('#qrList .qr-item')
+        page.wait_for_timeout(200)
+        foc = page.evaluate("""() => {
+            const bar = document.getElementById('focusBar');
+            const comp = document.querySelector('.composer-wrap');
+            const br = bar.getBoundingClientRect();
+            const cr = comp.getBoundingClientRect();
+            return {mtab: document.body.getAttribute('data-mtab'),
+                    barHidden: bar.hidden, barTop: Math.round(br.top),
+                    compVis: getComputedStyle(comp).display !== 'none' && cr.height > 20,
+                    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
+        }""")
+        if foc["mtab"] != "chat" or foc["barHidden"]:
+            problems.append(f"tapping mobile queue item did not open focused task: {foc}")
+        if foc["barTop"] > 140:
+            problems.append(f"mobile focusBar should sit at top of chat column, saw top={foc['barTop']}")
+        if not foc["compVis"]:
+            problems.append(f"mobile focused view must keep composer visible: {foc}")
+        if foc["docOverflow"] > 1:
+            problems.append(f"mobile focused view overflows horizontally by {foc['docOverflow']}px")
+
+    ctx.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -486,6 +556,7 @@ def main():
         scope_problems += mention_scope(browser)
         scope_problems += live_regressions(browser)
         scope_problems += send_while_polling(browser)
+        scope_problems += mobile_layout_and_features(browser)
         browser.close()
     server.shutdown()
 

@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=934d2ea4">
+<link rel="stylesheet" href="style.css?v=44122026">
 </head>
 <body data-mtab="chat">
 
@@ -67,6 +67,7 @@
       <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
+      <button class="ghost sm only-sm" id="searchBtnSm" type="button" aria-label="Search tasks and agents" title="Search">⌕</button>
       <button class="ghost sm only-sm" id="moreBtn" type="button" aria-label="More" aria-haspopup="dialog">⋯</button>
     </div>
     <div class="rooms"><div class="room-strip" id="roomStrip" role="tablist"></div></div>
@@ -186,6 +187,7 @@
 
   <nav class="mobile-nav" aria-label="Navigation">
     <button type="button" class="m-tab on" data-mtab="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Signal</span></button>
+    <button type="button" class="m-tab" data-mtab="queue"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span>Queue</span><i class="m-badge" id="mQueueBadge" hidden>0</i></button>
     <button type="button" class="m-tab" data-mtab="agents"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Agents</span></button>
     <button type="button" class="m-tab" data-mtab="feedback"><svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg><span>Feedback</span></button>
     <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
@@ -214,15 +216,17 @@
 <div class="sheet-bg" id="moreSheet" role="dialog" aria-modal="true" aria-label="Relay actions">
   <div class="sheet" style="max-width:400px">
     <div class="sheet-head"><h3>Relay</h3><div class="spacer"></div><button type="button" class="quiet" id="closeMore">Done</button></div>
+    <button type="button" class="ghost" id="moreSearch" style="padding:11px">Search tasks &amp; agents</button>
+    <button type="button" class="ghost" id="moreView" style="padding:11px">Switch to Board view</button>
     <button type="button" class="ghost" id="moreChannel" style="padding:11px">New channel</button>
-    <button type="button" class="ghost" id="moreProbes" style="padding:11px">Show or hide probes</button>
-    <button type="button" class="ghost" id="moreAlerts" style="padding:11px">Desktop alerts</button>
+    <button type="button" class="ghost" id="moreProbes" style="padding:11px">Probes: Off</button>
+    <button type="button" class="ghost" id="moreAlerts" style="padding:11px">Desktop alerts: Off</button>
     <button type="button" class="ghost" id="moreSignOut" style="padding:11px;color:var(--danger)">Sign out</button>
   </div>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=03e96327"></script>
+<script type="module" src="app.js?v=b2219170"></script>
 </body>
 </html>

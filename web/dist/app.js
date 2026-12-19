@@ -361,7 +361,7 @@ $('tabMetrics').onclick = () => setTab('metrics');
 function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
     document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === tab));
-    if (tab !== 'chat')
+    if (tab !== 'chat' && tab !== 'queue')
         setTab(tab);
 }
 document.querySelectorAll('.m-tab').forEach(b => { b.onclick = () => setMobileTab(b.getAttribute('data-mtab')); });
@@ -852,6 +852,8 @@ let scrolling = false, pendingRender = false, scrollTimer = null;
 function focusTask(id) {
     focusRoot = Number(id) || 0;
     focusId = focusRoot;
+    if (focusRoot)
+        setMobileTab('chat');
     document.body.classList.toggle('focused', !!focusRoot);
     $('focusBar').hidden = !focusRoot;
     if (focusRoot) {
@@ -1361,6 +1363,12 @@ function renderQueueRail(unreadNow) {
     active.sort((a, b) => b.root.id - a.root.id);
     needs.sort((a, b) => b.root.id - a.root.id);
     recent.sort((a, b) => b.root.id - a.root.id);
+    const qBadge = $('mQueueBadge');
+    if (qBadge) {
+        const cnt = active.length + needs.length;
+        qBadge.hidden = cnt === 0;
+        qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
+    }
     const ordered = queueTab === 'active' ? active : queueTab === 'needs' ? needs : [...active, ...needs, ...recent.slice(0, 30)];
     queueIds = ordered.map(th => th.root.id);
     const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => `${th.root.id}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}`).join(',');
@@ -2071,10 +2079,24 @@ $('saveGroupBtn').onclick = async () => {
         $('saveGroupBtn').disabled = false;
     }
 };
-$('moreBtn').onclick = () => $('moreSheet').classList.add('show');
+function syncMoreSheet() {
+    if ($('moreView'))
+        $('moreView').textContent = view === 'board' ? 'Switch to Feed view' : 'Switch to Board view';
+    if ($('moreProbes'))
+        $('moreProbes').textContent = `Probes: ${showProbes ? 'Visible' : 'Hidden'}`;
+    if ($('moreAlerts'))
+        $('moreAlerts').textContent = `Desktop alerts: ${alertsOn ? 'On' : 'Off'}`;
+}
+if ($('searchBtnSm'))
+    $('searchBtnSm').onclick = openPalette;
+$('moreBtn').onclick = () => { syncMoreSheet(); $('moreSheet').classList.add('show'); };
 $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
 $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet'))
     $('moreSheet').classList.remove('show'); });
+if ($('moreSearch'))
+    $('moreSearch').onclick = () => { $('moreSheet').classList.remove('show'); openPalette(); };
+if ($('moreView'))
+    $('moreView').onclick = () => { $('moreSheet').classList.remove('show'); setMobileTab('chat'); setView(view === 'board' ? 'feed' : 'board'); };
 $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
 $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
 $('moreProbes').onclick = () => { $('moreSheet').classList.remove('show'); $('probeToggle').click(); };
