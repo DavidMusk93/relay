@@ -227,6 +227,75 @@ function renderDispatchCard(code) {
     const body = bodyLines.join('\n').trim();
     return `<div class="dispatch-card"><div class="dispatch-head"><span class="dispatch-tag">dispatch</span>${to ? `<span class="mention" data-m="${esc(to)}">${esc(to)}</span>` : ''}<span class="kind">${esc(kind)}</span></div>${body ? `<div class="dispatch-body">${mdBlock(body)}</div>` : ''}</div>`;
 }
+function intralineDiff(oldLine, newLine) {
+    if (oldLine.length > 400 || newLine.length > 400)
+        return [esc(oldLine), esc(newLine)];
+    const a = oldLine.slice(1), b = newLine.slice(1);
+    let p = 0;
+    while (p < a.length && p < b.length && a[p] === b[p])
+        p++;
+    let s = 0;
+    while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s])
+        s++;
+    const aMid = a.slice(p, a.length - s);
+    const bMid = b.slice(p, b.length - s);
+    if (!aMid && !bMid)
+        return [esc(oldLine), esc(newLine)];
+    if (p === 0 && s === 0)
+        return [esc(oldLine), esc(newLine)];
+    const aHtml = esc(oldLine[0]) + esc(a.slice(0, p)) + (aMid ? `<mark class="diff-word del">${esc(aMid)}</mark>` : '') + esc(a.slice(a.length - s));
+    const bHtml = esc(newLine[0]) + esc(b.slice(0, p)) + (bMid ? `<mark class="diff-word add">${esc(bMid)}</mark>` : '') + esc(b.slice(b.length - s));
+    return [aHtml, bHtml];
+}
+function renderDiff(code) {
+    const lines = code.split('\n');
+    let adds = 0, dels = 0;
+    let oldLn = null, newLn = null;
+    const rows = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^(diff --git |index |new file mode |deleted file mode |similarity index |rename from |rename to )/.test(line)
+            || /^\+{3}/.test(line) || /^-{3}/.test(line)) {
+            rows.push(`<div class="diff-row diff-file"><span class="diff-ln"></span><span class="diff-ln"></span><span class="diff-code">${esc(line)}</span></div>`);
+            continue;
+        }
+        const hm = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (hm) {
+            oldLn = Number(hm[1]);
+            newLn = Number(hm[2]);
+            rows.push(`<div class="diff-row diff-hunk"><span class="diff-ln">…</span><span class="diff-ln">…</span><span class="diff-code">${esc(line)}</span></div>`);
+            continue;
+        }
+        if (line.startsWith('-') && i + 1 < lines.length && lines[i + 1].startsWith('+')
+            && !lines[i + 1].startsWith('+++') && !line.startsWith('---')) {
+            const [delHtml, addHtml] = intralineDiff(line, lines[i + 1]);
+            dels++;
+            adds++;
+            const o = oldLn !== null ? String(oldLn++) : '';
+            const n = newLn !== null ? String(newLn++) : '';
+            rows.push(`<div class="diff-row diff-del"><span class="diff-ln">${o}</span><span class="diff-ln"></span><span class="diff-code">${delHtml}</span></div>`);
+            rows.push(`<div class="diff-row diff-add"><span class="diff-ln"></span><span class="diff-ln">${n}</span><span class="diff-code">${addHtml}</span></div>`);
+            i++;
+            continue;
+        }
+        if (line.startsWith('+')) {
+            adds++;
+            const n = newLn !== null ? String(newLn++) : '';
+            rows.push(`<div class="diff-row diff-add"><span class="diff-ln"></span><span class="diff-ln">${n}</span><span class="diff-code">${esc(line)}</span></div>`);
+        }
+        else if (line.startsWith('-')) {
+            dels++;
+            const o = oldLn !== null ? String(oldLn++) : '';
+            rows.push(`<div class="diff-row diff-del"><span class="diff-ln">${o}</span><span class="diff-ln"></span><span class="diff-code">${esc(line)}</span></div>`);
+        }
+        else {
+            const o = oldLn !== null ? String(oldLn++) : '';
+            const n = newLn !== null ? String(newLn++) : '';
+            rows.push(`<div class="diff-row diff-ctx"><span class="diff-ln">${o}</span><span class="diff-ln">${n}</span><span class="diff-code">${esc(line)}</span></div>`);
+        }
+    }
+    return { html: `<div class="diff-table">${rows.join('')}</div>`, adds, dels };
+}
 export function fmtBody(raw) {
     const parts = String(raw ?? '').split(/```/);
     const headings = [];
@@ -245,25 +314,9 @@ export function fmtBody(raw) {
             const lines = code.split('\n');
             const longCode = lines.length > 22;
             if (/^(diff|patch)$/i.test(lang)) {
-                let adds = 0, dels = 0;
-                const body = lines.map(line => {
-                    const safe = esc(line);
-                    if (/^\+{3}/.test(line) || /^-{3}/.test(line))
-                        return `<span class="diff-file">${safe}</span>`;
-                    if (/^@@/.test(line))
-                        return `<span class="diff-hunk">${safe}</span>`;
-                    if (/^\+/.test(line)) {
-                        adds++;
-                        return `<span class="diff-add">${safe}</span>`;
-                    }
-                    if (/^-/.test(line)) {
-                        dels++;
-                        return `<span class="diff-del">${safe}</span>`;
-                    }
-                    return safe;
-                }).join('\n');
-                const stats = `<span class="code-stats"><span class="diff-add">+${adds}</span> <span class="diff-del">−${dels}</span></span>`;
-                html += `<figure class="code diff${longCode ? ' code-fold' : ''}"><figcaption><span>${esc(lang)}</span>${stats}<div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+                const { html: diffHtml, adds, dels } = renderDiff(code);
+                const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
+                html += `<figure class="code diff${longCode ? ' code-fold' : ''}"><figcaption><span>${esc(lang)}</span>${stats}<div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
             }
             else {
                 const diagram = isAsciiDiagram(lang, code);

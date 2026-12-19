@@ -32,12 +32,16 @@ test('fenced code keeps the text and is copyable through codeStore', () => {
   assert.match(html, /<code>make test<\/code>/);
 });
 
-test('a diff fence colours added and removed lines', () => {
-  const html = fmtBody('```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n```');
+test('a diff fence renders structured rows with line numbers, stats, and intraline highlights', () => {
+  const html = fmtBody('```diff\n--- a/x\n+++ b/x\n@@ -10,2 +10,2 @@\n const keep = 1;\n-const value = old;\n+const value = new;\n```');
   assert.match(html, /class="code diff"/);
-  assert.match(html, /<span class="diff-del">-old<\/span>/);
-  assert.match(html, /<span class="diff-add">\+new<\/span>/);
-  assert.match(html, /<span class="diff-hunk">@@ -1 \+1 @@<\/span>/);
+  assert.match(html, /class="diff-stat-add">\+1<\/span>/);
+  assert.match(html, /class="diff-stat-del">−1<\/span>/);
+  assert.match(html, /class="diff-row diff-file".*--- a\/x/);
+  assert.match(html, /class="diff-row diff-hunk".*@@ -10,2 \+10,2 @@/);
+  assert.match(html, /class="diff-row diff-ctx"><span class="diff-ln">10<\/span><span class="diff-ln">10<\/span>/);
+  assert.match(html, /class="diff-row diff-del"><span class="diff-ln">11<\/span><span class="diff-ln"><\/span>.*<mark class="diff-word del">old<\/mark>/);
+  assert.match(html, /class="diff-row diff-add"><span class="diff-ln"><\/span><span class="diff-ln">11<\/span>.*<mark class="diff-word add">new<\/mark>/);
 });
 
 test('URLs and group/repo!iid become links', () => {

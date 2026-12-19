@@ -488,11 +488,11 @@
     white-space: pre-wrap; font-size: 10.5px; line-height: 1.45; color: var(--rec-dim);
   }
   .ev-out.show { display: block; }
-  .ev-diff { display: none; margin: 2px 0 4px 18px; border-radius: 6px; overflow: hidden; font-size: 11px; }
+  .ev-diff { display: none; margin: 4px 0 6px 18px; border-radius: 6px; overflow-x: auto; font-size: 11px; line-height: 1.5; border: 1px solid var(--rec-line); }
   .ev-diff.show { display: block; }
-  .ev-diff div { padding: 1px 8px; white-space: pre-wrap; }
-  .ev-diff .del { background: var(--rec-diff-del); color: var(--rec-err); }
-  .ev-diff .add { background: var(--rec-diff-add); color: var(--rec-ok); }
+  .ev-diff div { padding: 1px 10px; white-space: pre; min-width: max-content; }
+  .ev-diff .del { background: var(--rec-diff-del); color: var(--rec-err); box-shadow: inset 2px 0 0 var(--rec-err); }
+  .ev-diff .add { background: var(--rec-diff-add); color: var(--rec-ok); box-shadow: inset 2px 0 0 var(--rec-ok); }
   .ev-text { color: #ded9cd; font-family: var(--sans); font-size: 12.5px; line-height: 1.55; padding: 3px 11px 4px; }
   .ev-meta { color: var(--rec-dim); font-size: 10.5px; }
   .ev-warn { color: var(--rec-err); }
@@ -532,10 +532,22 @@
   .md-link:hover { border-bottom: 1px solid currentColor; }
   code.path { cursor: copy; border-bottom: 1px dashed var(--line-2); }
   code.path:hover { background: var(--signal-soft, rgba(255, 74, 0, .08)); }
-  figure.code.diff .diff-add { background: rgba(46, 160, 67, .14); display: inline-block; width: 100%; }
-  figure.code.diff .diff-del { background: rgba(248, 81, 73, .14); display: inline-block; width: 100%; }
-  figure.code.diff .diff-hunk { color: var(--faint); }
-  figure.code.diff .diff-file { color: var(--muted); }
+  figure.code.diff .diff-scroll { overflow-x: auto; }
+  figure.code.diff.code-fold .diff-scroll { max-height: 320px; overflow: hidden; }
+  .diff-table { display: flex; flex-direction: column; min-width: max-content; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 4px 0; }
+  .diff-row { display: grid; grid-template-columns: 3.4em 3.4em minmax(0, 1fr); align-items: baseline; padding-right: 14px; }
+  .diff-ln { text-align: right; padding: 0 7px 0 6px; color: var(--faint); font-size: 10.5px; user-select: none; -webkit-user-select: none; opacity: .75; }
+  .diff-code { white-space: pre; padding-left: 6px; }
+  .diff-row.diff-add { background: var(--ok-soft); box-shadow: inset 2px 0 0 var(--ok); }
+  .diff-row.diff-del { background: var(--danger-soft); box-shadow: inset 2px 0 0 var(--danger); }
+  .diff-row.diff-hunk { background: var(--accent-soft); color: var(--accent); font-size: 11px; padding-top: 2px; padding-bottom: 2px; margin-top: 2px; }
+  .diff-row.diff-file { background: var(--surface-3); color: var(--ink-2); font-weight: 600; font-size: 11.5px; padding-top: 3px; padding-bottom: 3px; border-top: 1px solid var(--line); }
+  .diff-row.diff-file:first-child { border-top: 0; }
+  .diff-word { color: inherit; border-radius: 3px; padding: 0 1px; }
+  .diff-word.add { background: rgba(15, 157, 110, .28); }
+  .diff-word.del { background: rgba(196, 43, 28, .25); }
+  .diff-stat-add { color: var(--ok); font-weight: 600; }
+  .diff-stat-del { color: var(--danger); font-weight: 600; }
   .md-table { margin: 8px 0; overflow-x: auto; }
   .md-table table { border-collapse: collapse; font-size: 13px; line-height: 1.45; }
   .md-table th, .md-table td { padding: 4px 10px; text-align: left; border-bottom: 1px solid var(--line-2); vertical-align: top; }

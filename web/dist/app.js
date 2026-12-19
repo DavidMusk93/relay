@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=5d2a7014';
+import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=2bde49ef';
 import { parseReport, reportParts, isTimeout } from './lib/report.js?v=35e21ce6';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
