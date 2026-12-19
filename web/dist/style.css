@@ -1,3 +1,15 @@
+  /* Self-hosted JetBrains Mono + Maple Mono CN (aligned with oterm's jb font stack) */
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-0.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-1.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-2.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-3.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-4.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-0-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-1-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-2-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-3-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+  @font-face { font-family: "relay mono jb"; src: url("./fonts/jb-4-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+FF00-FFEF, U+4E00-9FFF; }
+
   :root {
     --bg: #f6f5f2;
     --surface: #fffdfa;
@@ -34,8 +46,8 @@
     --shadow-1: 0 1px 2px rgba(22, 23, 26, .06), 0 0 0 .5px rgba(22, 23, 26, .05);
     --shadow-2: 0 10px 30px rgba(22, 23, 26, .10), 0 0 0 .5px rgba(22, 23, 26, .06);
     --shadow-3: 0 28px 70px rgba(22, 23, 26, .18), 0 0 0 .5px rgba(22, 23, 26, .08);
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto, "Noto Sans", sans-serif;
-    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "SF Pro Text", "Noto Sans", sans-serif;
+    --mono: "relay mono jb", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
     --ease: cubic-bezier(.32, .72, 0, 1);
     --safe-b: env(safe-area-inset-bottom, 0px);
     --safe-t: env(safe-area-inset-top, 0px);

@@ -1825,6 +1825,7 @@ static const char *static_type(const char *path) {
     if (!strcmp(dot, ".svg")) return "image/svg+xml";
     if (!strcmp(dot, ".json")) return "application/json; charset=utf-8";
     if (!strcmp(dot, ".png")) return "image/png";
+    if (!strcmp(dot, ".woff2")) return "font/woff2";
     return NULL;
 }
 
@@ -1851,7 +1852,9 @@ static void serve_static(mailbox *m, hconn *c, const char *rel) {
     fclose(f);
     const char *headers = NULL;
     if (!strcmp(type, "text/html; charset=utf-8"))
-        headers = "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\n";
+        headers = "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self' data:; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\n";
+    else if (!strcmp(type, "font/woff2"))
+        headers = "Cache-Control: public, max-age=31536000, immutable\r\n";
     else
         headers = "Cache-Control: no-store\r\n";
     send_full(c, 200, type, headers, b.s, b.len);

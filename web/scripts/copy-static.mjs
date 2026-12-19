@@ -3,7 +3,7 @@
 // content-hash query strings on HTML and module imports so neither browsers nor
 // CDN edges can mix stale and fresh ES modules after a deploy.
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,6 +11,15 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 copyFileSync(join(root, 'style.css'), join(dist, 'style.css'));
+
+const fontsSrc = join(root, 'fonts');
+if (existsSync(fontsSrc)) {
+  const fontsDst = join(dist, 'fonts');
+  mkdirSync(fontsDst, { recursive: true });
+  for (const name of readdirSync(fontsSrc)) {
+    if (name.endsWith('.woff2')) copyFileSync(join(fontsSrc, name), join(fontsDst, name));
+  }
+}
 
 const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8);
 
