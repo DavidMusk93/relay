@@ -118,7 +118,8 @@ impl Default for Config {
                 "Knowledge & search routing: \
                  (1) prior decisions, rationale, architecture history -> nmem first (and record durable findings there); \
                  (2) code structure, symbol definitions, call graphs, module map -> codebase-memory-mcp first when available; \
-                 (3) exact literal string/regex/line lookup before edits -> rg/grep (avoid blind grep exploration)."),
+                 (3) exact literal string/regex/line lookup before edits -> rg/grep (avoid blind grep exploration). \
+                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
@@ -1176,6 +1177,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let mut last_progress = Instant::now();
     let mut last_sent_tail: Option<String> = None;
     let mut last_sent_at = Instant::now();
+    let mut last_minute_pulse = Instant::now();
     let mut stall_noted: Option<Instant> = None;
     let mut first_posted = false;
     let mut timed_out = false;
@@ -1257,10 +1259,22 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                         format!("{}\n!! {}", body, one_line(&err_line, 200))
                     } else { body };
                     let has_new_lines = body.lines().count() > 1;
+                    // Every 60s of quiet execution, attach a lightweight proc_diag pulse
+                    // (elapsed + cpu + open sockets) so operators always get a 1-minute
+                    // heartbeat at zero LLM token cost.
+                    let minute_pulse = last_minute_pulse.elapsed() >= Duration::from_secs(60);
+                    let body = if minute_pulse && !has_new_lines {
+                        last_minute_pulse = Instant::now();
+                        let diag = proc_diag(child.id());
+                        if !diag.is_empty() { format!("{}{}", body, diag) } else { body }
+                    } else {
+                        if has_new_lines { last_minute_pulse = Instant::now(); }
+                        body
+                    };
                     // Keep the heartbeat inside the mailbox ONLINE_WINDOW_MS (45s).
-                    // When no new trace lines arrived, send only the 1-line header (~60 B)
+                    // When no new trace lines arrived, send only the 1-line header (~60-90 B)
                     // instead of re-posting a 10+ KiB duplicate snapshot.
-                    if first_activity || has_new_lines || last_sent_at.elapsed() > Duration::from_secs(25) {
+                    if first_activity || has_new_lines || minute_pulse || last_sent_at.elapsed() > Duration::from_secs(25) {
                         first_posted = true;
                         last_sent_tail = next_tail;
                         last_sent_at = Instant::now();

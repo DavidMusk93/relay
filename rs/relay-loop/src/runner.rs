@@ -408,6 +408,23 @@ fn push_raw_trace(st: &mut StreamState, tag: &str, body: &str) {
     trim_trace_buf(&mut st.trace);
 }
 
+/// Detect a bare `sleep N` (>= 30s) in a shell command for observability.
+/// Never kills or blocks execution — simply surfaces a trace hint.
+fn detect_blind_sleep(cmd: &str) -> Option<u64> {
+    let mut it = cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|');
+    while let Some(tok) = it.next() {
+        if tok == "sleep" {
+            if let Some(arg) = it.find(|s| !s.is_empty()) {
+                let num = arg.trim_end_matches(|c: char| c == 's' || c == 'S');
+                if let Ok(secs) = num.parse::<u64>() {
+                    if secs >= 30 { return Some(secs); }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn push_text_lines(st: &mut StreamState, text: &str) {
     for raw in text.lines() {
         let l = raw.trim();
@@ -724,6 +741,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
                         st.tool_started = Some(Instant::now());
                         st.status = format!("{} · bash {}", st.turn_label(), one_line(&command, 120));
                         push_raw_trace(st, "->", &format!("bash · {}", one_line(&command, 360)));
+                        if let Some(secs) = detect_blind_sleep(&command) {
+                            push_raw_trace(st, "!!", &format!("wait: blind sleep {}s — prefer condition wait or capped backoff", secs));
+                        }
                     }
                 }
                 "mcp_tool_call" => {
@@ -1213,5 +1233,14 @@ mod tests {
         assert!(delta.contains("<- bash ok 10ms"), "1 overlap line keeps FE merge aligned: {}", delta);
         assert!(delta.contains(">> done step 1"));
         assert_ne!(tail3, tail2);
+    }
+
+    #[test]
+    fn detect_blind_sleep_flags_long_waits_only() {
+        assert_eq!(detect_blind_sleep("sleep 2 && echo ok"), None);
+        assert_eq!(detect_blind_sleep("sleep 29"), None);
+        assert_eq!(detect_blind_sleep("sleep 30"), Some(30));
+        assert_eq!(detect_blind_sleep("echo waiting; sleep 120s && check"), Some(120));
+        assert_eq!(detect_blind_sleep("echo 'no sleep here'"), None);
     }
 }
