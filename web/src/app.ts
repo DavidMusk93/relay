@@ -565,7 +565,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
-      .sort((a, b) => a.root.id - b.root.id).slice(-300);
+      .sort((a, b) => threadLastActivity(a) - threadLastActivity(b)).slice(-300);
+  }
+  function threadLastActivity(th) {
+    let last = th.root.id || 0;
+    for (const r of th.replies) if (r.id > last) last = r.id;
+    for (const p of th.progress.values()) if (p.id > last) last = p.id;
+    return last;
   }
   function buildThreads() {
     return collectThreads()
@@ -1097,7 +1103,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const threads = collectThreads().filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)));
     const buckets = { running: [], review: [], open: [], done: [] };
     threads.forEach(th => { const st = statusOf(th); buckets[buckets[st] ? st : 'open'].push(th); });
-    Object.keys(buckets).forEach(k => buckets[k].sort((a, b) => b.root.id - a.root.id));
+    Object.keys(buckets).forEach(k => buckets[k].sort((a, b) => threadLastActivity(b) - threadLastActivity(a)));
     return buckets;
   }
   function renderBoard(unreadNow, force) {
@@ -1169,9 +1175,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       else if (isNeeds) needs.push(th);
       else recent.push(th);
     }
-    active.sort((a, b) => b.root.id - a.root.id);
-    needs.sort((a, b) => b.root.id - a.root.id);
-    recent.sort((a, b) => b.root.id - a.root.id);
+    active.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
+    needs.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
+    recent.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     const qBadge = $('mQueueBadge');
     if (qBadge) {
       const cnt = active.length + needs.length;
