@@ -293,6 +293,73 @@ function renderDiff(code: string): { html: string; adds: number; dels: number } 
   return { html: `<div class="diff-table">${rows.join('')}</div>`, adds, dels };
 }
 
+const LANG_KEYWORDS: Record<string, Set<string>> = {
+  c: new Set(['if','else','for','while','do','switch','case','default','break','continue','return','struct','union','enum','typedef','static','const','extern','inline','sizeof','void','int','long','short','char','unsigned','signed','float','double','bool','true','false','NULL','include','define']),
+  rust: new Set(['fn','let','mut','const','static','pub','use','mod','struct','enum','trait','impl','where','for','in','while','loop','if','else','match','return','break','continue','async','await','move','ref','type','as','unsafe','extern','crate','super','self','Self','true','false','Some','None','Ok','Err']),
+  js: new Set(['const','let','var','function','return','if','else','for','while','do','switch','case','default','break','continue','new','class','extends','import','export','from','as','try','catch','finally','throw','async','await','typeof','instanceof','in','of','true','false','null','undefined','interface','type','enum','implements','public','private','readonly']),
+  py: new Set(['def','class','return','if','elif','else','for','while','break','continue','pass','import','from','as','try','except','finally','raise','with','yield','lambda','and','or','not','in','is','True','False','None','async','await','global','nonlocal']),
+  sh: new Set(['if','then','elif','else','fi','for','in','do','done','while','until','case','esac','function','return','exit','export','local','set','unset','echo','printf','cd','ls','grep','rg','sed','awk','curl','ssh','scp','git','make','cargo','npm','systemctl','true','false']),
+  sql: new Set(['SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','DROP','ALTER','INDEX','JOIN','LEFT','RIGHT','INNER','OUTER','ON','GROUP','BY','ORDER','HAVING','LIMIT','OFFSET','AS','AND','OR','NOT','NULL','IS','IN','EXISTS','DISTINCT','COUNT','SUM','AVG','MIN','MAX','UNION','ALL','CASE','WHEN','THEN','ELSE','END']),
+  go: new Set(['package','import','func','var','const','type','struct','interface','map','chan','go','defer','return','if','else','for','range','switch','case','default','select','break','continue','fallthrough','true','false','nil','make','new','len','cap','append']),
+};
+
+function normLang(lang: string): string {
+  const l = lang.toLowerCase();
+  if (/^(ts|tsx|js|jsx|mjs|cjs|typescript|javascript)$/.test(l)) return 'js';
+  if (/^(rs|rust)$/.test(l)) return 'rust';
+  if (/^(c|h|cc|cpp|cxx|hpp|zig)$/.test(l)) return 'c';
+  if (/^(py|python)$/.test(l)) return 'py';
+  if (/^(sh|bash|zsh|shell|console)$/.test(l)) return 'sh';
+  if (/^(sql|postgres|sqlite)$/.test(l)) return 'sql';
+  if (/^(go|golang)$/.test(l)) return 'go';
+  if (/^(json|jsonc)$/.test(l)) return 'json';
+  if (/^(yaml|yml|toml|ini|conf)$/.test(l)) return 'kv';
+  return '';
+}
+
+function highlightCode(code: string, lang: string): string {
+  const kind = normLang(lang);
+  if (!kind || code.length > 24000) return esc(code);
+  if (kind === 'json') {
+    return esc(code).replace(
+      /(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;)(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
+      (m, str, colon, lit, num) => {
+        if (str) return colon ? `<span class="tok-key">${str}</span>${colon}` : `<span class="tok-str">${str}</span>`;
+        if (lit) return `<span class="tok-kw">${lit}</span>`;
+        if (num) return `<span class="tok-num">${num}</span>`;
+        return m;
+      }
+    );
+  }
+  const kw = LANG_KEYWORDS[kind];
+  const tokenRe = kind === 'sh' || kind === 'py' || kind === 'kv'
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_-]*\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  let out = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(code)) !== null) {
+    out += esc(code.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('//') || tok.startsWith('/*') || (tok.startsWith('#') && (kind === 'sh' || kind === 'py' || kind === 'kv')) || (tok.startsWith('--') && kind === 'sql')) {
+      out += `<span class="tok-com">${esc(tok)}</span>`;
+    } else if (tok[0] === '"' || tok[0] === '\'' || tok[0] === '`') {
+      out += `<span class="tok-str">${esc(tok)}</span>`;
+    } else if (/^\d|^0x/i.test(tok)) {
+      out += `<span class="tok-num">${esc(tok)}</span>`;
+    } else if (kw && (kw.has(tok) || (kind === 'sql' && kw.has(tok.toUpperCase())))) {
+      out += `<span class="tok-kw">${esc(tok)}</span>`;
+    } else if (/^[A-Z][A-Za-z0-9_]+$/.test(tok) && kind !== 'sql' && kind !== 'kv') {
+      out += `<span class="tok-ty">${esc(tok)}</span>`;
+    } else {
+      out += esc(tok);
+    }
+    last = m.index + tok.length;
+  }
+  out += esc(code.slice(last));
+  return out;
+}
+
 export function fmtBody(raw: unknown): string {
   const parts = String(raw ?? '').split(/```/);
   const headings: HeadingRef[] = [];
@@ -318,7 +385,8 @@ export function fmtBody(raw: unknown): string {
         const diagram = isAsciiDiagram(lang, code);
         const cls = `code${diagram ? ' diagram' : ''}${longCode && !diagram ? ' code-fold' : ''}`;
         const label = diagram ? 'diagram' : (lang || 'code');
-        html += `<figure class="${cls}"><figcaption><span>${esc(label)}</span><div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${esc(code)}</code></pre></figure>`;
+        const body = diagram ? esc(code) : highlightCode(code, lang);
+        html += `<figure class="${cls}"><figcaption><span>${esc(label)}</span><div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
       }
     } else if (seg.trim()) {
       html += mdBlock(seg, headings);

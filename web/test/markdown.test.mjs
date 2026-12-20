@@ -29,7 +29,7 @@ test('fenced code keeps the text and is copyable through codeStore', () => {
   assert.ok(m, 'copy button has a code id');
   assert.equal(codeStore.get(m[1]), 'make test');
   assert.match(html, /<figcaption><span>bash<\/span>/);
-  assert.match(html, /<code>make test<\/code>/);
+  assert.match(html, /<code><span class="tok-kw">make<\/span> test<\/code>/);
 });
 
 test('a diff fence renders structured rows with line numbers, stats, and intraline highlights', () => {
@@ -99,4 +99,16 @@ test('structured report generates TOC for >=3 headings, diagram badge, and dispa
   assert.match(html, /class="code diagram"/);
   assert.match(html, /class="dispatch-card"/);
   assert.match(html, /data-m="@velox"/);
+});
+
+test('fenced code blocks get zero-dependency syntax highlight tokens', () => {
+  const rs = fmtBody('```rust\n// hi\nfn main() { let x = 42; let s = "ok"; }\n```');
+  assert.match(rs, /<span class="tok-com">\/\/ hi<\/span>/);
+  assert.match(rs, /<span class="tok-kw">fn<\/span>/);
+  assert.match(rs, /<span class="tok-num">42<\/span>/);
+  assert.match(rs, /<span class="tok-str">&quot;ok&quot;<\/span>/);
+  const js = fmtBody('```json\n{"ok": true, "n": 3}\n```');
+  assert.match(js, /<span class="tok-key">&quot;ok&quot;<\/span>/);
+  assert.match(js, /<span class="tok-kw">true<\/span>/);
+  assert.match(js, /<span class="tok-num">3<\/span>/);
 });

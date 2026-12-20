@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=2bde49ef';
+import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=e5ef3352';
 import { parseReport, reportParts, isTimeout } from './lib/report.js?v=35e21ce6';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -89,7 +89,7 @@ function traceNotesPreview(events, narrative) {
         return '';
     const renderNote = (e) => {
         const t = e.t !== null ? `<span class="trace-note-t">+${esc(e.t)}s</span>` : '';
-        return `<div class="trace-note">${t}<span class="trace-note-body">${esc(oneLine(e.lines.join(' '), 280))}</span></div>`;
+        return `<div class="trace-note">${t}<div class="trace-note-body">${esc(e.lines.join('\n'))}</div></div>`;
     };
     const MAX_VISIBLE = 5;
     const recent = notes.slice(-MAX_VISIBLE);
@@ -1551,10 +1551,13 @@ function renderTimeline(force) {
         <div class="body muted">No signal yet. Send a task below — address an agent with @ and watch it work.</div></div></div>`;
         return;
     }
+    const filterBanner = activeRoom.startsWith('@')
+        ? `<div class="view-note"><span>Viewing recent messages involving <b>${esc(activeRoom)}</b> (up to 80 threads). New messages send directly to <b>${esc(activeRoom)}</b>.</span><button type="button" class="act" id="clearAgentFilter">Show all</button></div>`
+        : '';
     const moreThreads = fullList.length > list.length
         ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
         : '';
-    $('timeline').innerHTML = moreThreads + list.map(th => {
+    $('timeline').innerHTML = filterBanner + moreThreads + list.map(th => {
         const r = th.root;
         const isCol = collapsed.has(r.id);
         const renderRunsFor = (targetId) => {
@@ -1622,6 +1625,7 @@ function renderTimeline(force) {
           <div class="foot reply-foot">
             ${(replyAgent && !th.progress.size) ? `<button type="button" class="act ${bad ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(replyAgent)}">Continue</button>` : ''}
             ${replyAgent ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(replyAgent)}">Rerun</button>` : ''}
+            ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report and send to another agent">Forward</button>` : ''}
             <button type="button" class="act" data-reply="${esc(c.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(c.id)}">Copy</button>
             ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
@@ -1674,6 +1678,11 @@ function renderTimeline(force) {
         </div>
       </article>`;
     }).join('');
+    if (activeRoom.startsWith('@')) {
+        const cf = document.getElementById('clearAgentFilter');
+        if (cf)
+            cf.onclick = () => selectRoom('all');
+    }
     if (moreThreads) {
         const el = document.getElementById('earlierThreads');
         if (el)
@@ -1727,6 +1736,19 @@ function bindTimeline() {
     });
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m)
         setReply(m); });
+    tl.querySelectorAll('[data-forward]').forEach(b => b.onclick = () => {
+        const m = byId.get(Number(b.getAttribute('data-forward')));
+        if (!m)
+            return;
+        const f = m.kind === 'report' ? reportFields(m.body) : { narrative: String(m.body || '') };
+        const snippet = clip(String(f.narrative || m.body || '').trim(), 2000);
+        bodyEl.value = `@ [from @${m.from} · #${m.id}]\n${snippet}\n\nPlease review and incorporate these findings.`;
+        bodyEl.focus();
+        bodyEl.setSelectionRange(1, 1);
+        syncInput();
+        showMention();
+        toast(`Forwarding #${m.id} — pick target @agent`);
+    });
     tl.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) {
         try {
             await navigator.clipboard.writeText(m.body || '');
@@ -1996,7 +2018,7 @@ function agentCard(a) {
         </div>
         <div class="row">
           <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
-          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}" title="Filter timeline to @${esc(a.name)} and send directly to them">Filter</button>
           ${a.closed ? '' : `<button type="button" class="danger sm" data-close="${esc(a.name)}">Close</button>`}
         </div>
       </div>`;
@@ -2011,7 +2033,7 @@ function otherAgent(a) {
         </div>
         <div class="row">
           <button type="button" class="ghost sm" data-at-agent="${esc(a.name)}">@Mention</button>
-          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}">DM</button>
+          <button type="button" class="ghost sm" data-dm="@${esc(a.name)}" title="Filter timeline to @${esc(a.name)} and send directly to them">Filter</button>
         </div>
       </div>`;
 }

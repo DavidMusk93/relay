@@ -391,6 +391,27 @@
   .code.code-fold pre { max-height: 290px; overflow: hidden; position: relative; }
   .code.diagram pre { line-height: 1.28; font-size: 12px; }
   .code code { background: none; padding: 0; font-size: 12.3px; line-height: 1.5; }
+  /* Zero-dependency syntax highlight tokens (light & dark tuned) */
+  .tok-com { color: var(--faint); font-style: italic; }
+  .tok-str { color: #0b6e4f; }
+  .tok-num { color: #b45309; }
+  .tok-kw  { color: #7c3aed; font-weight: 500; }
+  .tok-ty  { color: #0b5fff; }
+  .tok-key { color: #0369a1; }
+  @media (prefers-color-scheme: dark) {
+    .tok-str { color: #6ee7b7; }
+    .tok-num { color: #fcd34d; }
+    .tok-kw  { color: #c4b5fd; }
+    .tok-ty  { color: #93c5fd; }
+    .tok-key { color: #7dd3fc; }
+  }
+  .view-note {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 10px; padding: 7px 12px; border-radius: 9px;
+    background: var(--accent-soft); color: var(--ink-2); font-size: 12px;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .view-note b { font-family: var(--mono); color: var(--accent); font-weight: 600; }
   .dispatch-card {
     margin: 10px 0; padding: 9px 12px; border-radius: 10px; background: var(--surface-2);
     box-shadow: inset 0 0 0 1px var(--line); border-left: 3px solid var(--accent);
@@ -529,7 +550,7 @@
   }
   .trace-note { display: flex; align-items: baseline; gap: 8px; }
   .trace-note-t { font-family: var(--mono); font-size: 10.5px; color: var(--faint); flex: 0 0 auto; min-width: 34px; }
-  .trace-note-body { overflow-wrap: anywhere; }
+  .trace-note-body { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 0; }
   details.trace-notes-more > summary {
     cursor: pointer; font-family: var(--mono); font-size: 10.5px; color: var(--faint);
     padding: 1px 0 3px; list-style: none;
