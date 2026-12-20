@@ -596,7 +596,12 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
-      .sort((a, b) => threadLastActivity(a) - threadLastActivity(b)).slice(-300);
+      .sort((a, b) => {
+        const al = a.progress.size > 0 ? 1 : 0;
+        const bl = b.progress.size > 0 ? 1 : 0;
+        if (al !== bl) return al - bl;
+        return threadLastActivity(a) - threadLastActivity(b);
+      }).slice(-300);
   }
   function threadLastActivity(th) {
     let last = th.root.id || 0;
@@ -1379,6 +1384,18 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         seen.add(k); return true;
       });
       const dupCount = th.replies.length - unique.length;
+      const isReplyLive = (cid) => {
+        const m = th.progressByTarget && th.progressByTarget.get(cid);
+        return !!(m && m.size > 0);
+      };
+      // Keep replies with actively running agents at the bottom of the thread
+      // (and never fold them away behind `manyReplies`).
+      unique.sort((a, b) => {
+        const al = isReplyLive(a.id) ? 1 : 0;
+        const bl = isReplyLive(b.id) ? 1 : 0;
+        if (al !== bl) return al - bl;
+        return a.id - b.id;
+      });
       /* A long incident thread (many replies) folds to its newest reply: the
          feed stays scannable and the root stays visible. */
       const manyReplies = unique.length > 4 && !expandedReplies.has(r.id);
