@@ -600,13 +600,15 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const al = a.progress.size > 0 ? 1 : 0;
         const bl = b.progress.size > 0 ? 1 : 0;
         if (al !== bl) return al - bl;
+        // Keep active jobs in a stable order (by root.id) so heartbeats never leapfrog them.
+        if (al === 1) return a.root.id - b.root.id;
         return threadLastActivity(a) - threadLastActivity(b);
       }).slice(-300);
   }
   function threadLastActivity(th) {
     let last = th.root.id || 0;
     for (const r of th.replies) if (r.id > last) last = r.id;
-    for (const p of th.progress.values()) if (p.id > last) last = p.id;
+    // Exclude progress heartbeats: they arrive every 10-25s and would cause layout jumping.
     return last;
   }
   function buildThreads() {
