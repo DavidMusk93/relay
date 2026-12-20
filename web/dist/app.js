@@ -279,6 +279,10 @@ const store = {
     catch (e) { } },
 };
 readMark = store.get('read', null);
+const dismissedNeeds = new Map(Object.entries(store.get('dismissedNeeds', {}) || {}).map(([k, v]) => [Number(k), Number(v)]));
+function saveDismissedNeeds() {
+    store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
+}
 alertsOn = store.get('alerts', false);
 view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
 activeRoom = store.get('room', '') || '';
@@ -1555,11 +1559,14 @@ function renderQueueRail(unreadNow) {
         const r = th.root;
         const st = statusOf(th);
         const isLive = th.progress.size > 0;
-        const hasBad = th.replies.some((x) => x.kind === 'report' && (isTimeout(x.body) || (reportFields(x.body).notes || []).some((n) => /^lint:.*\b(fail|error)\b/i.test(n))));
-        const hasAsk = th.replies.some((x) => /```relay-(ask|decision)\b/i.test(String(x.body || '')));
-        // "Needs you" is strictly actionable items (review, error/timeout/lint-fail,
-        // or explicit relay-ask decision cards) — never drown it in plain unread ok reports.
-        const isNeeds = !isLive && (st === 'review' || hasBad || hasAsk);
+        const lastReport = [...th.replies].reverse().find((x) => x.kind === 'report');
+        const hasBad = !!(lastReport && (isTimeout(lastReport.body) || (reportFields(lastReport.body).notes || []).some((n) => /^lint:.*\b(fail|error)\b/i.test(n))));
+        const hasAsk = !!(lastReport && /```relay-(ask|decision)\b/i.test(String(lastReport.body || '')));
+        const dismissedAt = dismissedNeeds.get(r.id) || 0;
+        const latestId = latestReplyId(th);
+        const isDismissed = dismissedAt >= latestId && latestId > 0;
+        // "Needs you" is strictly actionable, undismissed, non-terminal items.
+        const isNeeds = !isLive && !isDismissed && st !== 'done' && st !== 'abandoned' && (st === 'review' || hasBad || hasAsk);
         if (isLive)
             active.push(th);
         else if (isNeeds)
@@ -1595,6 +1602,9 @@ function renderQueueRail(unreadNow) {
             sub = `${s ? s.stage : 'Running'}${tr && tr.secs ? ' · ' + tr.secs + 's' : ''}`;
         }
         const cls = `qr-item ${focusRoot === r.id ? 'sel' : ''} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''}`;
+        const dismissBtn = bucket === 'needs'
+            ? `<span class="qr-dismiss" role="button" tabindex="0" data-qr-dismiss="${esc(r.id)}" data-qr-latest="${esc(latestReplyId(th))}" title="Dismiss from Needs you">×</span>`
+            : '';
         return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}">
         <div class="qr-row">
           <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
@@ -1602,6 +1612,7 @@ function renderQueueRail(unreadNow) {
           <span class="id">#${esc(r.id)}</span>
           <div class="spacer"></div>
           <span class="id">${esc(relTime(last.ts))}</span>
+          ${dismissBtn}
         </div>
         <div class="qr-text">${esc(plainTitle(r.body, 72))}</div>
         <div class="qr-sub">${esc(sub)}</div>
@@ -1623,6 +1634,17 @@ function renderQueueRail(unreadNow) {
         html = needs.length ? needs.map(t => item(t, 'needs')).join('') : '<div class="qr-empty">All caught up.</div>';
     }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
+    listEl.querySelectorAll('[data-qr-dismiss]').forEach(x => x.onclick = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const id = Number(x.getAttribute('data-qr-dismiss'));
+        const latest = Number(x.getAttribute('data-qr-latest')) || id;
+        dismissedNeeds.set(id, latest);
+        saveDismissedNeeds();
+        lastQueueKey = '';
+        renderQueueRail(refreshUnread(collectThreads()));
+        toast(`Dismissed #${id} from Needs you`);
+    });
     listEl.querySelectorAll('[data-qr-open]').forEach(b => b.onclick = () => {
         const id = Number(b.getAttribute('data-qr-open'));
         if (view === 'board')
