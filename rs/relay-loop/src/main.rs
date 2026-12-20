@@ -634,6 +634,46 @@ fn extract_mentions(body: &str) -> Vec<String> {
     out
 }
 
+/// Return the on-disk path of our own executable, stripping Linux's ` (deleted)`
+/// suffix when the running binary was atomically replaced via rename/unlink.
+fn self_exe_path() -> Option<std::path::PathBuf> {
+    let p = env::current_exe().ok()?;
+    let s = p.to_string_lossy();
+    if let Some(clean) = s.strip_suffix(" (deleted)") {
+        Some(std::path::PathBuf::from(clean))
+    } else {
+        Some(p)
+    }
+}
+
+/// Fingerprint of a binary on disk: (inode, size, mtime_ms).
+/// Uses Unix metadata so atomic `mv` replacements are detected even with same size/mtime.
+#[cfg(unix)]
+fn binary_fingerprint(path: &Path) -> Option<(u64, u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 { return None; }
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    Some((meta.ino(), meta.len(), mtime))
+}
+
+#[cfg(unix)]
+fn binary_is_settled(path: &Path, settle: Duration) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    let Ok(mtime) = meta.modified() else { return false };
+    mtime.elapsed().map(|age| age >= settle).unwrap_or(false)
+}
+
+/// Return true if the binary on disk differs from `start_fp` and has been
+/// untouched for at least `settle` (avoids restarting mid-build/mid-copy).
+#[cfg(unix)]
+fn binary_update_ready(path: &Path, start_fp: (u64, u64, u128), settle: Duration) -> bool {
+    match binary_fingerprint(path) {
+        Some(cur) if cur != start_fp => binary_is_settled(path, settle),
+        _ => false,
+    }
+}
+
 fn should_trigger_for_mentions(self_name: &str, body: &str) -> bool {
     let mentions = extract_mentions(body);
     if mentions.is_empty() { return true; }
@@ -1661,8 +1701,26 @@ fn main() {
         workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w)));
     }
 
+    let exe_path = self_exe_path();
+    let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
+    let mut draining_for_update = false;
+    let mut last_update_check = Instant::now();
     let mut first_started: Option<Instant> = None;
     loop {
+        if let (Some(path), Some(fp)) = (exe_path.as_deref(), start_bin_fp) {
+            if !draining_for_update && last_update_check.elapsed() >= Duration::from_secs(15) {
+                last_update_check = Instant::now();
+                if binary_update_ready(path, fp, Duration::from_secs(3)) {
+                    draining_for_update = true;
+                    log.log(&format!("binary updated on disk ({}) — draining {} active slot(s) before auto-restart",
+                                     path.display(), active.load(Ordering::SeqCst)));
+                }
+            }
+            if draining_for_update && active.load(Ordering::SeqCst) == 0 {
+                log.log("drain complete; exiting cleanly for supervisor auto-update restart");
+                break;
+            }
+        }
         let done = turns.load(Ordering::SeqCst);
         let idle_since = *last_activity.lock().unwrap();
         if self_exit_due(done, cfg.max_turns, idle_since, first_started, cfg.idle_exit_secs, cfg.wait_kickoff_secs) {
@@ -1782,6 +1840,12 @@ fn main() {
                 // whoever it names instead of consuming it for them.
                 if !note_skip(&skipped, id) {
                     log.log(&format!("skip message #{} (addressed to another agent)", id));
+                }
+                continue;
+            }
+            if draining_for_update {
+                if !note_skip(&skipped, id) {
+                    log.log(&format!("skip message #{} (draining for auto-update)", id));
                 }
                 continue;
             }
@@ -2007,6 +2071,24 @@ mod tests {
         assert_eq!(d.turn_timeout_secs, 1800);
         assert_eq!(d.turn_silence_kill_secs, 3600);
         assert_eq!(d.turn_cap_secs, 28800);
+    }
+
+    #[test]
+    fn binary_update_ready_detects_replacement_after_settle() {
+        let dir = env::temp_dir().join(format!("relay-upd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("relay-loop");
+        fs::write(&bin, b"v1").unwrap();
+        let fp1 = binary_fingerprint(&bin).unwrap();
+        assert!(!binary_update_ready(&bin, fp1, Duration::ZERO), "unchanged binary must not trigger");
+        // Atomic replace changes inode/content.
+        let tmp = dir.join("relay-loop.new");
+        fs::write(&tmp, b"v2-longer").unwrap();
+        fs::rename(&tmp, &bin).unwrap();
+        assert!(binary_update_ready(&bin, fp1, Duration::ZERO), "replaced binary must trigger");
+        assert!(!binary_update_ready(&bin, fp1, Duration::from_secs(60)), "must wait for settle window");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
