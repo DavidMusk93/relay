@@ -1176,6 +1176,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
     let mut last_progress = Instant::now();
     let mut last_sent_tail: Option<String> = None;
+    let mut last_sent_err = String::new();
     let mut last_sent_at = Instant::now();
     let mut last_minute_pulse = Instant::now();
     let mut stall_noted: Option<Instant> = None;
@@ -1255,7 +1256,8 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                         .map(|st| format_progress_delta(msg_id, &st, last_sent_tail.as_deref()))
                         .unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
-                    let body = if body.lines().count() <= 1 && !err_line.is_empty() {
+                    let body = if body.lines().count() <= 1 && !err_line.is_empty() && err_line != last_sent_err {
+                        last_sent_err = err_line.clone();
                         format!("{}\n!! {}", body, one_line(&err_line, 200))
                     } else { body };
                     let has_new_lines = body.lines().count() > 1;
