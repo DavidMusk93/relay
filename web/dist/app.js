@@ -1233,6 +1233,52 @@ function semSummaryHtml(events, live) {
       ${(chks || files) ? `<div class="sem-chips">${chks}${files}</div>` : ''}
     </div>`;
 }
+function runFootHtml(events, secs, live) {
+    let chars = 0, tools = 0, lastT = secs || 0;
+    let usageLine = '';
+    let outTokens = 0;
+    for (const e of events) {
+        if (e.t !== null && e.t > lastT)
+            lastT = e.t;
+        if (e.kind === 'tool') {
+            tools++;
+            chars += String(e.detail || '').length;
+            if (e.out)
+                for (const l of e.out)
+                    chars += l.length;
+            if (e.diff)
+                for (const l of e.diff)
+                    chars += l.length;
+        }
+        else if (e.kind === 'text' && e.lines) {
+            for (const l of e.lines)
+                chars += l.length;
+        }
+        else if (e.kind === 'meta' && /^usage\s+/i.test(e.text || '')) {
+            usageLine = e.text;
+            const om = String(e.text).match(/\bout\s+([\d.]+)([kmb]?)/i);
+            if (om) {
+                const mul = om[2].toLowerCase() === 'm' ? 1e6 : om[2].toLowerCase() === 'b' ? 1e9 : om[2].toLowerCase() === 'k' ? 1e3 : 1;
+                outTokens = Number(om[1]) * mul;
+            }
+        }
+    }
+    const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
+    const fmtDur = (s) => s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+    const estTok = Math.round(chars / 3.5);
+    const tpsBase = outTokens > 0 ? outTokens : estTok;
+    const tps = lastT > 0 ? (tpsBase / lastT) : 0;
+    const tokLabel = usageLine
+        ? `<span class="rf-item rf-usage">${esc(usageLine)}</span>`
+        : `<span class="rf-item" title="Estimated from streamed text and tool payloads (~3.5 chars/token)">~${fmtTok(estTok)} tok</span>`;
+    const tpsLabel = lastT > 0 && tpsBase > 0
+        ? `<span class="rf-item rf-tps" title="${outTokens > 0 ? 'Output tokens / elapsed seconds' : 'Estimated tokens / elapsed seconds'}">${outTokens > 0 ? '' : '~'}${tps >= 10 ? Math.round(tps) : tps.toFixed(1)} tok/s</span>`
+        : '';
+    const durLabel = lastT > 0 ? `<span class="rf-item">${fmtDur(lastT)}</span>` : '';
+    const toolLabel = tools ? `<span class="rf-item">${tools} ${tools === 1 ? 'tool' : 'tools'}</span>` : '';
+    const stateLabel = `<span class="rf-dot ${live ? 'live' : 'done'}"></span><span class="rf-item">${live ? 'live' : 'done'}</span>`;
+    return `<footer class="run-foot">${stateLabel}${tokLabel}${tpsLabel}<div class="spacer"></div>${toolLabel}${durLabel}</footer>`;
+}
 function runPanel(key, agent, live, status, secs, events, expanded, stopId = '', rootId = 0) {
     let shown = events;
     if (filter !== 'all') {
@@ -1285,6 +1331,7 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '',
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
       <div class="run-body">${eventsHtml(key, shown, (expanded || focusRoot) ? 0 : (live ? 32 : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      ${runFootHtml(events, secs, live)}
     </section>`;
 }
 /* Every local mutation (expand a run, open a thread, switch a filter) rebuilds
