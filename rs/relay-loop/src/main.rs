@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod runner;
 mod worktree;
-use runner::{Flavor, StreamState, format_progress, human_tokens, trace_tail, one_line};
+use runner::{Flavor, StreamState, format_progress_delta, human_tokens, trace_tail, one_line};
 use worktree::TaskWorktree;
 
 #[repr(C)]
@@ -1134,7 +1134,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     }
     let progress_iv = Duration::from_secs(cfg.progress_secs.max(5));
     let mut last_progress = Instant::now();
-    let mut last_sent_body = String::new();
+    let mut last_sent_tail: Option<String> = None;
     let mut last_sent_at = Instant::now();
     let mut stall_noted: Option<Instant> = None;
     let mut first_posted = false;
@@ -1209,15 +1209,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                     && state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
                 if first_activity || (cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv) {
                     last_progress = Instant::now();
-                    let body = state.lock().map(|st| format_progress(msg_id, &st)).unwrap_or_default();
+                    let (body, next_tail) = state.lock()
+                        .map(|st| format_progress_delta(msg_id, &st, last_sent_tail.as_deref()))
+                        .unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
                     let body = if body.lines().count() <= 1 && !err_line.is_empty() {
                         format!("{}\n!! {}", body, one_line(&err_line, 200))
                     } else { body };
+                    let has_new_lines = body.lines().count() > 1;
                     // Keep the heartbeat inside the mailbox ONLINE_WINDOW_MS (45s).
-                    if first_activity || body != last_sent_body || last_sent_at.elapsed() > Duration::from_secs(25) {
+                    // When no new trace lines arrived, send only the 1-line header (~60 B)
+                    // instead of re-posting a 10+ KiB duplicate snapshot.
+                    if first_activity || has_new_lines || last_sent_at.elapsed() > Duration::from_secs(25) {
                         first_posted = true;
-                        last_sent_body = body.clone();
+                        last_sent_tail = next_tail;
                         last_sent_at = Instant::now();
                         post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id);
                     }
@@ -1240,7 +1245,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     // after already carries the trace tail.
     if !cancelled {
         if let Ok(st) = state.lock() {
-            let body = format_progress(msg_id, &st);
+            let (body, _) = format_progress_delta(msg_id, &st, last_sent_tail.as_deref());
             if body.lines().count() > 1 { post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id); }
         }
     }
@@ -1781,14 +1786,19 @@ fn main() {
                 continue;
             }
             if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {
-                // Every slot is busy: leave new tasks queued instead of overshooting.
-                log.log(&format!("skip message #{} (no free slot)", id));
+                // Every slot is busy: leave new tasks queued, log once per id, and avoid tight spin.
+                if !note_skip(&skipped, id) {
+                    log.log(&format!("skip message #{} (no free slot)", id));
+                }
+                thread::sleep(Duration::from_millis(500));
                 continue;
             }
             {
                 let mut seen = in_flight.lock().unwrap();
                 if !seen.insert(id) {
-                    log.log(&format!("skip message #{} (already in flight)", id));
+                    if !note_skip(&skipped, id) {
+                        log.log(&format!("skip message #{} (already in flight)", id));
+                    }
                     continue;
                 }
             }

@@ -910,6 +910,45 @@ pub fn format_progress(msg_id: i64, st: &StreamState) -> String {
     out
 }
 
+/// Compact 1-line progress header (`#msg_id · Xs · status`), used both as the
+/// first line of progress bodies and as a low-cost keep-alive heartbeat.
+pub fn format_progress_header(msg_id: i64, st: &StreamState) -> String {
+    let elapsed = st.started.elapsed().as_secs();
+    let head = if st.status.is_empty() {
+        format!("#{} · {}s · working", msg_id, elapsed)
+    } else {
+        format!("#{} · {}s · {}", msg_id, elapsed, st.status)
+    };
+    one_line(&head, 300)
+}
+
+/// Format an incremental progress payload containing only trace lines emitted
+/// after `last_sent_tail` (plus at most 1 overlap line for FE merge continuity).
+/// Falls back to a header-only heartbeat when nothing new was emitted.
+pub fn format_progress_delta(msg_id: i64, st: &StreamState, last_sent_tail: Option<&str>) -> (String, Option<String>) {
+    let head = format_progress_header(msg_id, st);
+    let newest_tail = st.trace.last().cloned();
+    let start_idx = match last_sent_tail {
+        None => 0,
+        Some(prev) => match st.trace.iter().rposition(|l| l == prev) {
+            Some(pos) if pos + 1 >= st.trace.len() => return (head, newest_tail),
+            Some(pos) => pos, // include 1 overlap line so FE merge() aligns cleanly
+            None => st.trace.len().saturating_sub(20),
+        },
+    };
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = head.len();
+    for l in st.trace[start_idx..].iter().rev() {
+        if total + l.len() + 1 > PROGRESS_BUDGET { break; }
+        total += l.len() + 1;
+        kept.push(l.clone());
+    }
+    kept.reverse();
+    let mut out = head;
+    for l in kept { out.push('\n'); out.push_str(&l); }
+    (out, newest_tail)
+}
+
 /// Return up to `n` trace lines in chronological order, prioritizing assistant
 /// text (`>>`) and warning (`!!`) lines so heavy tool traffic does not evict
 /// human-readable reasoning and progress notes.
@@ -1151,5 +1190,28 @@ mod tests {
         assert_eq!(tail.lines().count(), 50);
         assert!(tail.contains(">> plan:"), "trace_tail must prioritize assistant text lines");
         assert!(tail.contains("step 1199"), "trace_tail should fill remainder with newest tool lines");
+    }
+
+    #[test]
+    fn format_progress_delta_sends_header_only_when_idle_and_only_new_lines() {
+        let mut st = StreamState::new();
+        push_raw_trace(&mut st, "->", "bash · ls");
+        push_raw_trace(&mut st, "<-", "bash ok 10ms");
+        let (first, tail1) = format_progress_delta(42, &st, None);
+        assert!(first.contains("-> bash · ls"));
+        assert!(first.contains("<- bash ok 10ms"));
+
+        // No new lines -> header-only keep-alive heartbeat (~30-60 bytes).
+        let (hb, tail2) = format_progress_delta(42, &st, tail1.as_deref());
+        assert_eq!(hb.lines().count(), 1, "idle heartbeat must be header-only: {}", hb);
+        assert_eq!(tail2, tail1);
+
+        // One new line -> only overlap + new line, not the whole history.
+        push_raw_trace(&mut st, ">>", "done step 1");
+        let (delta, tail3) = format_progress_delta(42, &st, tail2.as_deref());
+        assert!(!delta.contains("-> bash · ls"), "old lines must not be resent: {}", delta);
+        assert!(delta.contains("<- bash ok 10ms"), "1 overlap line keeps FE merge aligned: {}", delta);
+        assert!(delta.contains(">> done step 1"));
+        assert_ne!(tail3, tail2);
     }
 }
