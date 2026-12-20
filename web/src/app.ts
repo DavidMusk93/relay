@@ -543,12 +543,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
     }
     let to;
-    if (activeRoom.startsWith('#') || activeRoom.startsWith('@')) to = [activeRoom];
-    else {
-      const known = new Set((state.agents || []).map(a => a.name));
-      const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
-      to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [defaultTarget()];
-    }
+    const known = new Set((state.agents || []).map(a => a.name));
+    const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
+    if (activeRoom.startsWith('#')) to = [activeRoom];
+    else if (activeRoom.startsWith('@')) to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [activeRoom];
+    else to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [defaultTarget()];
     $('c-send').disabled = true; $('err').textContent = '';
     try {
       await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : (focusRoot || 0) }) });
