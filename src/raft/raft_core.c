@@ -13,7 +13,7 @@
 
 #define RFT_MAGIC 0x31544652u /* "RFT1" little-endian */
 #define META_MAGIC 0x31464D52u /* "RMF1" */
-#define MAX_FRAME (64u * 1024u * 1024u)
+#define MAX_FRAME (256u * 1024u * 1024u)
 #define MAX_LOG_ENTRIES (2000000)
 
 enum frame_type {

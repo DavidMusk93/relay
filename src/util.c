@@ -386,7 +386,7 @@ char *http_request(const char *method, const char *url, const char *content_type
     free(hostport);
     if (!ok) { close(fd); return NULL; }
     size_t rawlen = 0;
-    char *raw = sock_read_all(fd, 32u * 1024 * 1024, &rawlen);
+    char *raw = sock_read_all(fd, 256u * 1024 * 1024, &rawlen);
     close(fd);
     if (!raw) return NULL;
     /* parse status line */
