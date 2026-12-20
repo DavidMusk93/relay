@@ -820,7 +820,17 @@ fn codex_line(line: &str, st: &mut StreamState) {
             report_usage(st);
         }
         "turn.failed" => {
-            push_raw_trace(st, "!!", "turn failed");
+            let msg = find_key(line, "error")
+                .and_then(|at| json_str_field(&line[at..], "message"))
+                .or_else(|| json_str_field(line, "message"))
+                .unwrap_or_default();
+            let clean = one_line(&msg, 180);
+            if !clean.is_empty() {
+                st.last_error = clean.clone();
+                push_raw_trace(st, "!!", &format!("turn failed: {}", clean));
+            } else {
+                push_raw_trace(st, "!!", "turn failed");
+            }
             st.status = format!("{} · failed", st.turn_label());
         }
         "error" => {
@@ -1249,5 +1259,16 @@ mod tests {
         assert_eq!(detect_blind_sleep("sleep 30"), Some(30));
         assert_eq!(detect_blind_sleep("echo waiting; sleep 120s && check"), Some(120));
         assert_eq!(detect_blind_sleep("echo 'no sleep here'"), None);
+    }
+
+    #[test]
+    fn codex_turn_failed_captures_error_message() {
+        let mut st = StreamState::new();
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.failed","error":{"message":"429 Too Many Requests: retry after 30s"}}"#,
+            &mut st,
+        );
+        assert_eq!(st.last_error, "429 Too Many Requests: retry after 30s");
+        assert!(st.trace.iter().any(|l| l.contains("turn failed: 429 Too Many Requests")));
     }
 }

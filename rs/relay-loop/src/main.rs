@@ -10,7 +10,7 @@ use std::os::raw::{c_char, c_int};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -96,6 +96,8 @@ struct Config {
     turn_timeout_secs: u64,
     turn_silence_kill_secs: u64,
     turn_cap_secs: u64,
+    rate_limit_retries: u32,
+    rate_limit_max_wait_secs: u64,
     progress_secs: u64,
     log_file: Option<String>,
 }
@@ -125,6 +127,7 @@ impl Default for Config {
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 1800, turn_silence_kill_secs: 3600, turn_cap_secs: 28800,
+            rate_limit_retries: 6, rate_limit_max_wait_secs: 300,
             progress_secs: 15, log_file: None,
         }
     }
@@ -223,6 +226,8 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
         "turn_silence_kill" | "turn-silence-kill" => cfg.turn_silence_kill_secs = v.parse().unwrap_or(cfg.turn_silence_kill_secs),
         "turn_cap" | "turn-cap" => cfg.turn_cap_secs = v.parse().unwrap_or(cfg.turn_cap_secs),
+        "rate_limit_retries" | "rate-limit-retries" => cfg.rate_limit_retries = v.parse().unwrap_or(cfg.rate_limit_retries).min(20),
+        "rate_limit_max_wait" | "rate-limit-max-wait" => cfg.rate_limit_max_wait_secs = v.parse().unwrap_or(cfg.rate_limit_max_wait_secs).clamp(5, 1800),
         "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
         "log_file" | "log-file" => cfg.log_file = Some(v),
         _ => {}
@@ -704,14 +709,112 @@ fn is_noise_stderr(line: &str) -> bool {
 
 fn is_transient_or_auth_error(detail: &str) -> bool {
     let low = detail.to_ascii_lowercase();
-    low.contains("access token")
+    is_rate_limit_error(detail)
+        || low.contains("access token")
         || low.contains("sign in again")
         || low.contains("unauthorized")
-        || low.contains("rate limit")
         || low.contains("timed out")
         || low.contains("connection refused")
         || low.contains("502")
         || low.contains("503")
+}
+
+/// Detect API rate-limit / capacity errors that are safe to retry with backoff.
+fn is_rate_limit_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("ratelimit")
+        || low.contains("too many requests")
+        || low.contains("quota")
+        || low.contains("throttl")
+        || low.contains("overloaded")
+        || low.contains("capacity")
+        || low.contains("limit reached")
+}
+
+/// Extract a retry delay in seconds from messages like `retry after 42s`,
+/// `retry-after: 42`, or `try again in 15 seconds`.
+fn parse_retry_after_secs(detail: &str) -> Option<u64> {
+    let low = detail.to_ascii_lowercase();
+    for pat in ["retry-after:", "retry-after ", "retry after ", "try again in "] {
+        if let Some(idx) = low.find(pat) {
+            let rest = low[idx + pat.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 { return Some(n); }
+            }
+        }
+    }
+    None
+}
+
+/// Exponential backoff (30s -> 60s -> 120s -> 240s -> cap) with up to ~15%
+/// deterministic jitter so concurrent slots do not wake up in lockstep.
+fn rate_limit_backoff_secs(attempt: u32, detail: &str, max_wait_secs: u64, jitter_seed: u64) -> u64 {
+    let cap = max_wait_secs.max(5);
+    let base = if let Some(ra) = parse_retry_after_secs(detail) {
+        ra.max(10).min(cap)
+    } else {
+        let shift = attempt.min(5);
+        30u64.saturating_mul(1u64 << shift).min(cap)
+    };
+    let jitter_max = (base / 7).max(1);
+    let jitter = (jitter_seed.wrapping_mul(2654435761) >> 16) % (jitter_max + 1);
+    base.saturating_add(jitter).min(cap)
+}
+
+/// Process-wide cooldown deadline (unix epoch seconds) shared across all slots
+/// so a 429 on one slot slows down sibling slots sharing the same API quota.
+static RATE_LIMIT_UNTIL_EPOCH_S: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn bump_rate_limit_cooldown(wait_secs: u64) -> u64 {
+    let target = now_epoch_secs().saturating_add(wait_secs);
+    let mut cur = RATE_LIMIT_UNTIL_EPOCH_S.load(Ordering::Relaxed);
+    while target > cur {
+        match RATE_LIMIT_UNTIL_EPOCH_S.compare_exchange_weak(
+            cur, target, Ordering::AcqRel, Ordering::Relaxed,
+        ) {
+            Ok(_) => return target,
+            Err(v) => cur = v,
+        }
+    }
+    cur
+}
+
+fn remaining_rate_limit_cooldown_secs() -> u64 {
+    let until = RATE_LIMIT_UNTIL_EPOCH_S.load(Ordering::Relaxed);
+    until.saturating_sub(now_epoch_secs())
+}
+
+/// Sleep until `until_epoch_s` in 1s ticks, honoring operator cancel and
+/// posting periodic live progress updates. Returns `false` if cancelled.
+fn wait_rate_limit_cooldown(
+    c: *mut MbpClient, cfg: &Config, msg_id: i64, cancel: &CancelHandle,
+    label: &str, until_epoch_s: u64, log: &mut Logger,
+) -> bool {
+    let mut last_post = Instant::now() - Duration::from_secs(60);
+    loop {
+        if cancel.is_requested() {
+            return false;
+        }
+        let rem = until_epoch_s.saturating_sub(now_epoch_secs());
+        if rem == 0 {
+            return true;
+        }
+        if cfg.progress_secs > 0 && last_post.elapsed().as_secs() >= cfg.progress_secs.max(10) {
+            let note = format!("#{} · rate limited · {} ({}s left)\n!! {}", msg_id, label, rem, label);
+            post_progress(c, &cfg.name, &cfg.reply_to, &note, msg_id);
+            last_post = Instant::now();
+            log.log(&format!("task #{} waiting for rate-limit cooldown: {} ({}s left)", msg_id, label, rem));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 // ---- runner adapters: format + session ownership ----------------------------
@@ -1661,13 +1764,60 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     };
 
     let prompt = prompt_for(&task_cfg, t, task_wt.as_ref());
+    let f = flavor(&task_cfg);
     let t0 = Instant::now();
     if task_cfg.progress_secs > 0 {
         let note = format!("Started working on #{} ({}{})…", t.id, task_cfg.harness_name,
             if task_cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
         post_progress(c, &task_cfg.name, &task_cfg.reply_to, &note, t.id);
     }
-    let result = run_cli(&task_cfg, c, t.id, &prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
+
+    let mut rl_attempts: u32 = 0;
+    let mut active_prompt = prompt.clone();
+    let result = loop {
+        // Align with any process-wide rate-limit cooldown triggered by sibling slots.
+        let shared_rem = remaining_rate_limit_cooldown_secs();
+        if shared_rem > 0 {
+            let stagger = (slot as u64).saturating_mul(3);
+            let until = now_epoch_secs().saturating_add(shared_rem + stagger);
+            let label = format!("shared cooldown (slot {})", slot + 1);
+            if !wait_rate_limit_cooldown(c, &task_cfg, t.id, &t.cancel, &label, until, log) {
+                break RunResult {
+                    output: String::new(), succeeded: false, timed_out: false, cancelled: true,
+                    spawn_error: None, error_detail: String::new(), stderr_tail: String::new(),
+                    trace_tail: "!! cancelled during rate-limit cooldown".into(),
+                };
+            }
+        }
+        let res = run_cli(&task_cfg, c, t.id, &active_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
+        let rate_limited = !res.succeeded
+            && !res.timed_out
+            && !res.cancelled
+            && res.spawn_error.is_none()
+            && (is_rate_limit_error(&res.error_detail) || is_rate_limit_error(&res.stderr_tail));
+        if rate_limited && rl_attempts < task_cfg.rate_limit_retries {
+            let detail = if !res.error_detail.is_empty() { res.error_detail.as_str() } else { res.stderr_tail.as_str() };
+            let wait_secs = rate_limit_backoff_secs(rl_attempts, detail, task_cfg.rate_limit_max_wait_secs, (t.id as u64).wrapping_add(slot as u64));
+            let until = bump_rate_limit_cooldown(wait_secs);
+            rl_attempts += 1;
+            let label = format!("retrying {}/{}", rl_attempts, task_cfg.rate_limit_retries);
+            log.log(&format!("task #{} hit API rate limit ({}); backoff {}s ({})", t.id, one_line(detail, 120), wait_secs, label));
+            if !wait_rate_limit_cooldown(c, &task_cfg, t.id, &t.cancel, &label, until, log) {
+                break RunResult {
+                    output: res.output, succeeded: false, timed_out: false, cancelled: true,
+                    spawn_error: None, error_detail: res.error_detail, stderr_tail: res.stderr_tail,
+                    trace_tail: res.trace_tail,
+                };
+            }
+            if supports_resume(f) && read_session_id(&task_cfg, &session_key).is_some() {
+                active_prompt = "The previous attempt hit an API rate limit and paused. Please continue from where you left off without redoing completed work.".into();
+            } else {
+                active_prompt = prompt.clone();
+            }
+            continue;
+        }
+        break res;
+    };
     if let Some(err) = result.spawn_error.as_ref() {
         if let Some(wt) = task_wt.as_ref() {
             let _ = worktree::finalize(wt);
@@ -1678,11 +1828,17 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         thread::sleep(Duration::from_secs(5));
         return false;
     }
-    log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={}",
-        t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key));
+    log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={} rl_retries={}",
+        t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key, rl_attempts));
 
     let mut notes: Vec<String> = Vec::new();
-    let f = flavor(&task_cfg);
+    if rl_attempts > 0 {
+        if result.succeeded {
+            notes.push(format!("rate limit: recovered after {} automatic retry(s)", rl_attempts));
+        } else if !result.cancelled && (is_rate_limit_error(&result.error_detail) || is_rate_limit_error(&result.stderr_tail)) {
+            notes.push(format!("rate limit: exhausted {} automatic retries (session preserved)", rl_attempts));
+        }
+    }
     if let Some(sid) = if supports_resume(f) { read_session_id(&task_cfg, &session_key) } else { None } {
         notes.push(format!("session: {} ({})", session_key, &sid[..sid.len().min(12)]));
     } else if f == Flavor::PiJson {
@@ -2434,5 +2590,34 @@ mod tests {
         assert!(m_idx < s_idx, "model option must precede session id: {:?}", args);
         assert!(is_noise_stderr("2026-12-19T02:53:54Z ERROR codex_memories_write::phase2: model GPT-5.4 is unavailable"));
         assert!(is_transient_or_auth_error("Your Trae access token has expired and cannot be refreshed."));
+    }
+
+    #[test]
+    fn rate_limit_detection_and_backoff_work() {
+        assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
+        assert!(is_rate_limit_error("API rate_limit_exceeded, please retry after 42s"));
+        assert!(is_rate_limit_error("Model capacity overloaded"));
+        assert!(!is_rate_limit_error("syntax error: unexpected token"));
+        assert!(!is_rate_limit_error("Your access token has expired"));
+
+        assert_eq!(parse_retry_after_secs("Retry-After: 45"), Some(45));
+        assert_eq!(parse_retry_after_secs("please retry after 12s"), Some(12));
+        assert_eq!(parse_retry_after_secs("try again in 90 seconds"), Some(90));
+        assert_eq!(parse_retry_after_secs("no hint here"), None);
+
+        let w0 = rate_limit_backoff_secs(0, "429", 300, 1);
+        let w1 = rate_limit_backoff_secs(1, "429", 300, 1);
+        let w4 = rate_limit_backoff_secs(4, "429", 300, 1);
+        assert!((30..=35).contains(&w0), "w0={}", w0);
+        assert!((60..=70).contains(&w1), "w1={}", w1);
+        assert_eq!(w4, 300, "backoff must cap at max_wait_secs");
+        let w_ra = rate_limit_backoff_secs(0, "retry after 75s", 300, 0);
+        assert!((75..=86).contains(&w_ra), "w_ra={}", w_ra);
+
+        let mut cfg = Config::default();
+        apply_kv(&mut cfg, "rate_limit_retries", "4");
+        apply_kv(&mut cfg, "rate_limit_max_wait", "180");
+        assert_eq!(cfg.rate_limit_retries, 4);
+        assert_eq!(cfg.rate_limit_max_wait_secs, 180);
     }
 }
