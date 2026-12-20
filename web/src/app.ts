@@ -1302,7 +1302,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const tid = (pm && pm.reply_to) ? pm.reply_to : r.id;
         const tr = traces.get(tid + ':' + agent) || traces.get(r.id + ':' + agent);
         const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
-        sub = `${s ? s.stage : 'Running'}${tr && tr.secs ? ' · ' + tr.secs + 's' : ''}`;
+        const dur = tr && tr.secs
+          ? (tr.secs >= 3600 ? `${Math.floor(tr.secs / 3600)}h${Math.floor((tr.secs % 3600) / 60)}m` : tr.secs >= 60 ? `${Math.floor(tr.secs / 60)}m` : `${tr.secs}s`)
+          : '';
+        const act = s && s.currentAction ? ' · ' + oneLine(s.currentAction, 38) : '';
+        sub = `${s ? s.stage : 'Running'}${dur ? ' · ' + dur : ''}${act}`;
       }
       const cls = `qr-item ${focusRoot === r.id ? 'sel' : ''} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''}`;
       const dismissBtn = bucket === 'needs'

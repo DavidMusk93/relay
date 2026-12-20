@@ -1576,6 +1576,61 @@ static void handle_poll(hctx *x, const char *name) {
 }
 static long long msg_root(mailbox *m, long long id);
 
+/* Lightweight team awareness snapshot (<2 KiB, zero Raft writes):
+   online agents + active live_progress headers + last 5 report titles. */
+static void handle_pulse(hctx *x) {
+    mailbox *m = x->m;
+    sb out; sb_init(&out);
+    long long now = now_ms();
+    long long lp_now = wall_ms();
+    pthread_mutex_lock(&m->mu);
+    sb_puts(&out, "{\"agents\":[");
+    int ae = 0;
+    for (int i = 0; i < m->n_agents; i++) {
+        agent_t *a = &m->agents[i];
+        if (a->closed) continue;
+        int online = a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS;
+        if (!online) continue;
+        if (ae++) sb_putc(&out, ',');
+        sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
+        sb_printf(&out, ",\"slots\":%d,\"pending\":%d,\"caps\":", a->slots, a->qn);
+        sb_strlist(&out, &a->caps);
+        sb_putc(&out, '}');
+    }
+    sb_puts(&out, "],\"live\":[");
+    int le = 0;
+    for (int i = 0; i < MAX_LIVE_PROG; i++) {
+        live_prog_t *lp = &m->live_prog[i];
+        if (!lp->used || !lp->body) continue;
+        if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) continue;
+        const char *nl = strchr(lp->body, '\n');
+        size_t hlen = nl ? (size_t)(nl - lp->body) : lp->body_len;
+        if (hlen > 160) hlen = 160;
+        if (le++) sb_putc(&out, ',');
+        sb_printf(&out, "{\"task_id\":%lld,\"from\":", lp->task_id);
+        sb_json_str(&out, lp->from, strlen(lp->from));
+        sb_puts(&out, ",\"head\":"); sb_json_str(&out, lp->body, hlen);
+        sb_putc(&out, '}');
+    }
+    sb_puts(&out, "],\"recent_reports\":[");
+    int re = 0;
+    for (int i = m->n_msgs - 1; i >= 0 && re < 5; i--) {
+        message_t *msg = m->msgs[i];
+        if (strcmp(msg->kind, "report") != 0) continue;
+        const char *s = msg->body;
+        size_t slen = strlen(s);
+        if (slen > 160) slen = 160;
+        if (re++) sb_putc(&out, ',');
+        sb_printf(&out, "{\"id\":%lld,\"reply_to\":%lld,\"from\":", msg->id, msg->reply_to);
+        sb_json_str(&out, msg->from, strlen(msg->from));
+        sb_puts(&out, ",\"preview\":"); sb_json_str(&out, s, slen);
+        sb_putc(&out, '}');
+    }
+    sb_puts(&out, "]}");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -2202,6 +2257,10 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
 
     const char *rest = x.rest;
     const char *method = r->method;
+    if (!strcmp(rest, "/v1/pulse")) {
+        if (!strcmp(method, "GET")) { handle_pulse(&x); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
     if (!strcmp(rest, "/v1/state")) {
         if (!strcmp(method, "GET")) { handle_state(&x); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;

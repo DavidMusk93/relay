@@ -1529,6 +1529,57 @@ fn preflight_nmem(body: &str) -> String {
     format!("\nPre-flight nmem hits for '{}' (verify against current source):\n{}", q, lines.join("\n"))
 }
 
+/// Best-effort live team awareness from `GET /v1/pulse` (<2 KiB, 2s timeout):
+/// shows online teammates, slot utilization, active tasks, and last completions.
+/// Falls back to the static local harness roster when unreachable.
+fn preflight_team_pulse(cfg: &Config) -> String {
+    if cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
+        return String::new();
+    }
+    let url = format!("{}/v1/pulse", cfg.server.trim_end_matches('/'));
+    let out = Command::new("curl")
+        .args(["--noproxy", "*", "-sS", "-m", "2",
+               "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+        .output();
+    let Ok(o) = out else { return String::new() };
+    if !o.status.success() { return String::new() };
+    let body = String::from_utf8_lossy(&o.stdout);
+    if !body.trim().starts_with('{') { return String::new(); }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(pos) = body.find("\"live\":[") {
+        let rest = &body[pos + 8..];
+        if let Some(end) = rest.find(']') {
+            let chunk = &rest[..end];
+            let mut count = 0;
+            for item in chunk.split("},{") {
+                let from = runner::json_str_field(item, "from").unwrap_or_default();
+                let head = runner::json_str_field(item, "head").unwrap_or_default();
+                if from.is_empty() || from == cfg.name || head.is_empty() { continue; }
+                lines.push(format!("  @{} LIVE: {}", from, one_line(&head, 110)));
+                count += 1;
+                if count >= 6 { break; }
+            }
+        }
+    }
+    if let Some(pos) = body.find("\"recent_reports\":[") {
+        let rest = &body[pos + 18..];
+        if let Some(end) = rest.find(']') {
+            let chunk = &rest[..end];
+            let mut count = 0;
+            for item in chunk.split("},{") {
+                let from = runner::json_str_field(item, "from").unwrap_or_default();
+                let preview = runner::json_str_field(item, "preview").unwrap_or_default();
+                if from.is_empty() || preview.is_empty() { continue; }
+                lines.push(format!("  @{} recent: {}", from, one_line(&preview, 96)));
+                count += 1;
+                if count >= 4 { break; }
+            }
+        }
+    }
+    if lines.is_empty() { return String::new(); }
+    format!("\nLive squad pulse (avoid duplicate work; coordinate via ```relay-dispatch):\n{}", lines.join("\n"))
+}
+
 fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
     let handoff = if t.depth > 0 {
@@ -1562,10 +1613,11 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
         String::new()
     };
     let roster = preflight_team_roster(cfg);
+    let pulse = preflight_team_pulse(cfg);
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, nmem_ctx, orchestrate
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, pulse, nmem_ctx, orchestrate
     )
 }
 
