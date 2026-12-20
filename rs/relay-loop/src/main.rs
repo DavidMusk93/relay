@@ -1451,6 +1451,84 @@ fn chain_csv(chain: &[String]) -> String {
     chain.join(",")
 }
 
+/// Build a compact team roster from sibling `*.harness` files so every agent
+/// knows its teammates and their exact nmem-grounded capabilities for dispatch.
+fn preflight_team_roster(cfg: &Config) -> String {
+    if cfg.harness_file.trim().is_empty() { return String::new(); }
+    let Some(dir) = Path::new(&cfg.harness_file).parent() else { return String::new() };
+    let Ok(rd) = fs::read_dir(dir) else { return String::new() };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("harness") { continue; }
+        let Ok(txt) = fs::read_to_string(&p) else { continue };
+        let (mut name, mut caps) = (String::new(), String::new());
+        for line in txt.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = strip_value_comment(v).trim();
+                if k == "name" { name = v.to_string(); }
+                else if k == "caps" { caps = v.to_string(); }
+            }
+        }
+        if name.is_empty() || name == cfg.name || caps.is_empty() { continue; }
+        rows.push((name, caps));
+    }
+    if rows.is_empty() { return String::new(); }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("\nTeam roster (delegate cross-repo work via ```relay-dispatch):");
+    for (n, c) in rows {
+        out.push_str(&format!("\n  @{}: {}", n, c));
+    }
+    out
+}
+
+/// Extract up to 6 concise search terms from a task body for pre-flight nmem lookup.
+fn preflight_nmem_query(body: &str) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in body.split_whitespace() {
+        let t = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '@' && c != '#');
+        if t.is_empty() || t.starts_with('@') || t.starts_with('#') || t.starts_with("http") { continue; }
+        if t.chars().count() < 2 { continue; }
+        let low = t.to_ascii_lowercase();
+        if matches!(low.as_str(), "the" | "and" | "for" | "with" | "this" | "that" | "from" | "are" | "was" | "you" | "all" | "use" | "not" | "but" | "can" | "please" | "continue" | "remaining" | "work" | "task" | "fix" | "run" | "check") {
+            continue;
+        }
+        if !terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            terms.push(t.to_string());
+        }
+        if terms.len() >= 6 { break; }
+    }
+    terms.join(" ")
+}
+
+/// Best-effort pre-flight nmem search (bounded to 3s). Never fails or blocks a task.
+fn preflight_nmem(body: &str) -> String {
+    let q = preflight_nmem_query(body);
+    if q.is_empty() { return String::new(); }
+    let out = Command::new("timeout")
+        .args(["3", "nmem", "m", "search", &q, "-n", "4"])
+        .output();
+    let Ok(o) = out else { return String::new() };
+    if !o.status.success() { return String::new(); }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('─') || l.starts_with("ID ") || l.starts_with("Found ") { continue; }
+        // Keep only lines that look like a real memory match row (ID prefix or title text).
+        let clean = one_line(l, 160);
+        if !clean.is_empty() {
+            lines.push(format!("  - {}", clean));
+        }
+        if lines.len() >= 4 { break; }
+    }
+    if lines.is_empty() { return String::new(); }
+    format!("\nPre-flight nmem hits for '{}' (verify against current source):\n{}", q, lines.join("\n"))
+}
+
 fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
     let handoff = if t.depth > 0 {
@@ -1483,9 +1561,11 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     } else {
         String::new()
     };
+    let roster = preflight_team_roster(cfg);
+    let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, orchestrate
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, nmem_ctx, orchestrate
     )
 }
 
@@ -2086,6 +2166,28 @@ mod tests {
         assert_eq!(d.turn_timeout_secs, 1800);
         assert_eq!(d.turn_silence_kill_secs, 3600);
         assert_eq!(d.turn_cap_secs, 28800);
+    }
+
+    #[test]
+    fn preflight_team_roster_and_nmem_query_work() {
+        let dir = env::temp_dir().join(format!("relay-roster-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let self_h = dir.join("gw.harness");
+        fs::write(&self_h, "name = gw\ncaps = gateway,cube\n").unwrap();
+        fs::write(dir.join("fd.harness"), "name = fd\ncaps = fringedb,storage # comment\n").unwrap();
+        fs::write(dir.join("se.harness"), "name = se\ncaps = stream_engine,velox_stream\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.name = "gw".into();
+        cfg.harness_file = self_h.to_string_lossy().to_string();
+        let roster = preflight_team_roster(&cfg);
+        assert!(roster.contains("@fd: fringedb,storage"), "{}", roster);
+        assert!(roster.contains("@se: stream_engine,velox_stream"), "{}", roster);
+        assert!(!roster.contains("@gw:"), "must exclude self: {}", roster);
+        let q = preflight_nmem_query("@flowkit please check fringedb ssd-cache bfi in #byte-devops https://example.com");
+        assert!(q.contains("fringedb") && q.contains("ssd-cache") && q.contains("bfi"), "{}", q);
+        assert!(!q.contains("@flowkit") && !q.contains("#byte-devops") && !q.contains("https"), "{}", q);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
