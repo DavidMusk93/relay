@@ -620,7 +620,18 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   function matches(m, room) {
     if (room === 'all') return true;
     const to = m.to || [], rec = m.recipients || [];
-    if (room.startsWith('#')) return to.includes(room) || to.includes('*') || to.includes('all');
+    if (room.startsWith('#')) {
+      if (to.includes(room) || to.includes('*') || to.includes('all')) return true;
+      // Include direct @agent tasks addressed to members of this channel (e.g. #9212 -> @e2e).
+      const gname = room.slice(1);
+      const grp = (state.groups || []).find(g => g.name === gname);
+      if (grp && Array.isArray(grp.members) && grp.members.length) {
+        const members = new Set(grp.members);
+        if (rec.some(n => members.has(n))) return true;
+        if (to.some(t => typeof t === 'string' && t.startsWith('@') && members.has(t.slice(1)))) return true;
+      }
+      return false;
+    }
     const n = room.slice(1);
     return m.from === n || to.includes(room) || to.includes(n) || rec.includes(n);
   }
@@ -1248,12 +1259,15 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const st = statusOf(th);
       const isLive = th.progress.size > 0;
       const hasBad = th.replies.some((x: any) => x.kind === 'report' && (isTimeout(x.body) || (reportFields(x.body).notes || []).some((n: string) => /^lint:.*\b(fail|error)\b/i.test(n))));
-      const isNeeds = !isLive && (unreadNow.has(r.id) || st === 'review' || hasBad);
+      const hasAsk = th.replies.some((x: any) => /```relay-(ask|decision)\b/i.test(String(x.body || '')));
+      // "Needs you" is strictly actionable items (review, error/timeout/lint-fail,
+      // or explicit relay-ask decision cards) — never drown it in plain unread ok reports.
+      const isNeeds = !isLive && (st === 'review' || hasBad || hasAsk);
       if (isLive) active.push(th);
       else if (isNeeds) needs.push(th);
       else recent.push(th);
     }
-    active.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
+    active.sort((a, b) => a.root.id - b.root.id);
     needs.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     recent.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     const qBadge = $('mQueueBadge');
