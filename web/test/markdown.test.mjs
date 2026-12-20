@@ -112,3 +112,11 @@ test('fenced code blocks get zero-dependency syntax highlight tokens', () => {
   assert.match(js, /<span class="tok-kw">true<\/span>/);
   assert.match(js, /<span class="tok-num">3<\/span>/);
 });
+
+test('relay-ask blocks render interactive decision cards', () => {
+  const html = fmtBody('```relay-ask\nquestion: Merge MR !42?\n- Approve and merge\n- Hold for review\n```');
+  assert.match(html, /class="ask-card"/);
+  assert.match(html, /Merge MR !42\?/);
+  assert.match(html, /data-ask-reply="Approve and merge"/);
+  assert.match(html, /data-ask-reply="Hold for review"/);
+});

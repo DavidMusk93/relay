@@ -126,9 +126,29 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   function reportFields(raw) {
     return reportParts(raw);
   }
+  function outcomeBar(trace) {
+    const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
+    const events = parseEvents(lines);
+    if (!hasExecutionTrace(events)) return '';
+    const s = summarizeActivity(events);
+    if (!s.files.length && !s.checks.length) return '';
+    const files = s.files.slice(0, 6).map(f => {
+      const base = f.path.split('/').pop() || f.path;
+      const stat = (f.adds || f.dels) ? ` +${f.adds}/−${f.dels}` : '';
+      return `<button type="button" class="outcome-file" data-copy-path="${esc(f.path)}" title="Click to copy ${esc(f.path)}">${esc(base)}${esc(stat)}</button>`;
+    }).join('');
+    const moreFiles = s.files.length > 6 ? `<span class="outcome-more">+${s.files.length - 6}</span>` : '';
+    const checks = s.checks.slice(0, 4).map(c => {
+      const cls = c.ok === true ? 'ok' : c.ok === false ? 'fail' : '';
+      const icon = c.ok === true ? '✓' : c.ok === false ? '✗' : '·';
+      return `<span class="outcome-chk ${cls}" title="${esc(c.cmd)}">${icon} ${esc(oneLine(c.cmd, 28))}${c.dur ? ` ${esc(c.dur)}` : ''}</span>`;
+    }).join('');
+    return `<div class="outcome-bar">${checks}${files}${moreFiles}</div>`;
+  }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
+    html += outcomeBar(f.trace);
     if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id, f.narrative);
     html += reportNotes(f.notes);
@@ -149,6 +169,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const f = reportFields(raw);
       const longC = f.narrative.length > 8000;
       html = reportChip(f.chip);
+      html += outcomeBar(f.trace);
       if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
       html += reportTrace(f.trace, c.id, f.narrative);
       html += reportNotes(f.notes);
@@ -351,10 +372,21 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
   function updateHint() {
     const t = defaultTarget();
-    $('targetHint').textContent = focusRoot ? `thread #${focusRoot} · session bound` : t;
-    $('c-body').placeholder = focusRoot
-      ? `Continue #${focusRoot} in bound session…  @ to address an agent`
-      : `Broadcast to ${t}…  @ to address one agent`;
+    if (focusRoot) {
+      const th = collectThreads().find(x => x.root.id === focusRoot);
+      const ag = th ? ([...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '') : '';
+      const isLive = !!(th && th.progress.size);
+      const target = ag ? `@${ag}` : t;
+      $('targetHint').textContent = `→ ${target} · #${focusRoot} · session bound${isLive ? ' · running' : ''}`;
+      $('c-body').placeholder = isLive
+        ? `Enter queues for ${target} after this turn · /steer interrupts now`
+        : `Continue #${focusRoot} with ${target} in bound session…`;
+    } else {
+      $('targetHint').textContent = activeRoom.startsWith('@') ? `→ ${t} (direct)` : `→ ${t} (new thread)`;
+      $('c-body').placeholder = activeRoom.startsWith('@')
+        ? `Direct task to ${t}…`
+        : `Broadcast to ${t}…  @ to address one agent`;
+    }
   }
   /* An agent belongs to a channel when the channel lists it as a member (or the
    * agent declares the channel itself). Everything else is not hidden, but it
@@ -1320,7 +1352,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 8000;
         const replyRuns = renderRunsFor(c.id);
         const replyAgent = (c.kind === 'report' && c.from && c.from !== 'lead' && c.from !== 'system') ? c.from : '';
-        return `<div class="reply">
+        return `<div class="reply" data-msg-id="${esc(c.id)}">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
@@ -1358,7 +1390,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
       const isUnread = unreadNow.has(r.id);
       const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
-      return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}"
+      return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(r.from)}">
         <div class="entry-main">
@@ -1438,6 +1470,19 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     });
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); });
+    tl.querySelectorAll('[data-ask-reply]').forEach(b => b.onclick = () => {
+      const host = b.closest('[data-msg-id]');
+      const mid = host ? Number(host.getAttribute('data-msg-id')) : 0;
+      const m = mid ? byId.get(mid) : null;
+      const choice = b.getAttribute('data-ask-reply') || '';
+      if (m) setReply(m, false);
+      const who = (m && m.from && m.from !== 'lead' && m.from !== 'system') ? '@' + m.from + ' ' : '';
+      bodyEl.value = `${who}${choice}`;
+      bodyEl.focus();
+      bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
+      syncInput();
+      toast('Decision ready — press Enter to send');
+    });
     tl.querySelectorAll('[data-forward]').forEach(b => b.onclick = () => {
       const m = byId.get(Number(b.getAttribute('data-forward')));
       if (!m) return;
@@ -1725,11 +1770,24 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           <strong style="font-size:13.5px">${esc(f.title)}</strong>
           <div class="muted" style="font-size:12.5px;white-space:pre-wrap">${esc(f.body)}</div>
           <div class="row">
+            <button type="button" class="ghost sm" data-fb-task="${esc(f.id)}" data-fb-title="${esc(f.title)}" data-fb-body="${esc(f.body)}" title="Convert this feedback into a task in the composer">→ Task</button>
             <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
             <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="done">Done</button>
             <button type="button" class="danger sm" data-fbt="${esc(f.id)}" data-st="rejected">Reject</button>
           </div>
         </div>`).join('') : '<div class="card muted" style="text-align:center">No feedback yet.</div>';
+      $('fbList').querySelectorAll('[data-fb-task]').forEach(b => b.onclick = () => {
+        const id = b.getAttribute('data-fb-task') || '';
+        const title = b.getAttribute('data-fb-title') || '';
+        const body = b.getAttribute('data-fb-body') || '';
+        bodyEl.value = `@ [feedback #${id}] ${title}\n\n${body}`;
+        setMobileTab('chat');
+        bodyEl.focus();
+        bodyEl.setSelectionRange(1, 1);
+        syncInput();
+        showMention();
+        toast(`Feedback #${id} loaded — pick target @agent`);
+      });
       $('fbList').querySelectorAll('[data-fbt]').forEach(b => b.onclick = async () => {
         await api('/feedback/' + encodeURIComponent(b.getAttribute('data-fbt')) + '/status', { method: 'POST', body: JSON.stringify({ status: b.getAttribute('data-st'), note: '' }) });
         toast('Updated'); refreshFeedback();

@@ -230,6 +230,29 @@ function renderDispatchCard(code: string): string {
   return `<div class="dispatch-card"><div class="dispatch-head"><span class="dispatch-tag">dispatch</span>${to ? `<span class="mention" data-m="${esc(to)}">${esc(to)}</span>` : ''}<span class="kind">${esc(kind)}</span></div>${body ? `<div class="dispatch-body">${mdBlock(body)}</div>` : ''}</div>`;
 }
 
+function renderAskCard(code: string): string {
+  let question = '';
+  const options: string[] = [];
+  for (const raw of code.split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (/^(question|ask|prompt):/i.test(t)) {
+      question = t.replace(/^(question|ask|prompt):/i, '').trim();
+    } else if (/^[-*]\s+/.test(t)) {
+      options.push(t.replace(/^[-*]\s+/, '').trim());
+    } else if (!question) {
+      question = t;
+    }
+  }
+  const btns = options.map(opt =>
+    `<button type="button" class="ask-opt" data-ask-reply="${esc(opt)}">${esc(opt)}</button>`
+  ).join('');
+  return `<div class="ask-card"><div class="ask-head"><span class="ask-tag">decision needed</span></div>` +
+    (question ? `<div class="ask-q">${mdInline(question)}</div>` : '') +
+    (btns ? `<div class="ask-opts">${btns}</div>` : '') +
+    `</div>`;
+}
+
 function intralineDiff(oldLine: string, newLine: string): [string, string] {
   if (oldLine.length > 400 || newLine.length > 400) return [esc(oldLine), esc(newLine)];
   const a = oldLine.slice(1), b = newLine.slice(1);
@@ -371,6 +394,10 @@ export function fmtBody(raw: unknown): string {
       const code = (nl >= 0 ? seg.slice(nl + 1) : seg).replace(/\n$/, '');
       if (/^relay-dispatch$/i.test(lang)) {
         html += renderDispatchCard(code);
+        return;
+      }
+      if (/^relay-(ask|decision)$/i.test(lang)) {
+        html += renderAskCard(code);
         return;
       }
       const id = 'c' + (++codeSeq);
