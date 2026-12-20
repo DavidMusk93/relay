@@ -201,7 +201,7 @@ function replyHtml(c) {
 }
 /* ---------- state ---------- */
 let authenticated = false, timer = null, busy = false, firstLoad = true;
-let state = { cluster: {}, agents: [], groups: [], messages: [] };
+let state = { cluster: {}, agents: [], groups: [], messages: [], live_progress: [] };
 let activeRoom = '';
 let replyTo = null;
 let kind = 'task';
@@ -764,27 +764,28 @@ function collectThreads() {
         const th = threads.get(r.id);
         if (m.id === r.id)
             return;
-        const tid = m.reply_to || r.id;
-        if (m.kind === 'progress') {
-            th.progress.set(m.from, m);
-            if (!th.progressByTarget.has(tid))
-                th.progressByTarget.set(tid, new Map());
-            th.progressByTarget.get(tid).set(m.from, m);
-        }
-        else if (m.kind === 'status') {
+        if (m.kind === 'status') {
             th.status = m.body.trim();
         }
-        else {
+        else if (m.kind !== 'progress') {
             th.replies.push(m);
-            if (m.kind === 'report') {
-                const pm = th.progress.get(m.from);
-                if (!pm || m.id >= pm.id)
-                    th.progress.delete(m.from);
-                const bm = th.progressByTarget.get(tid);
-                if (bm)
-                    bm.delete(m.from);
-            }
         }
+    });
+    // Ephemeral live progress comes exclusively from relayd's in-memory table.
+    const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
+    liveList.forEach((lp) => {
+        const tid = Number(lp.task_id || 0);
+        if (!tid || !byId.has(tid))
+            return;
+        const r = rootOf(byId.get(tid));
+        if (!r || !threads.has(r.id))
+            return;
+        const th = threads.get(r.id);
+        const synthetic = { id: Number(lp.seq || 0), from: lp.from, kind: 'progress', body: lp.body, ts: lp.ts, reply_to: tid };
+        th.progress.set(lp.from, synthetic);
+        if (!th.progressByTarget.has(tid))
+            th.progressByTarget.set(tid, new Map());
+        th.progressByTarget.get(tid).set(lp.from, synthetic);
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
         .sort((a, b) => {
@@ -840,16 +841,17 @@ function rebuildTraces() {
     const rootOf = m => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12)
         c = byId.get(c.reply_to); return c; };
     const seen = new Set();
-    msgs.forEach(m => {
-        if (m.kind !== 'progress' || !m.reply_to)
+    const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
+    liveList.forEach((lp) => {
+        const tid = Number(lp.task_id || 0);
+        if (!tid || !byId.has(tid))
             return;
-        const root = rootOf(m);
+        const root = rootOf(byId.get(tid));
         if (!root)
             return;
-        const targetId = m.reply_to || root.id;
-        const key = targetId + ':' + m.from;
-        const p = parseProgress(m.body);
-        const cur = traces.get(key) || { lines: [], agent: m.from, taskId: targetId, rootId: root.id, closed: false };
+        const key = tid + ':' + lp.from;
+        const p = parseProgress(lp.body);
+        const cur = traces.get(key) || { lines: [], agent: lp.from, taskId: tid, rootId: root.id, closed: false };
         cur.lines = merge(cur.lines, p.lines);
         if (p.secs)
             cur.secs = p.secs;
@@ -857,8 +859,8 @@ function rebuildTraces() {
             cur.status = p.status;
         cur.live = true;
         cur.closed = false;
-        if (!cur.lastId || m.id > cur.lastId)
-            cur.lastId = m.id;
+        if (!cur.lastId || Number(lp.seq || 0) > cur.lastId)
+            cur.lastId = Number(lp.seq || 0);
         traces.set(key, cur);
         seen.add(key);
     });

@@ -110,6 +110,17 @@ typedef struct {
 
 typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
 
+#define MAX_LIVE_PROG 128
+typedef struct {
+    int used;
+    long long task_id;
+    long long ts;
+    long long seq;
+    char from[64];
+    char *body;
+    size_t body_len;
+} live_prog_t;
+
 struct mailbox {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -124,6 +135,8 @@ struct mailbox {
     message_t **msgs; int n_msgs, cap_msgs;
     feedback_t **feedbacks; int n_feedbacks, cap_feedbacks;
     metric_slot metrics[M_COUNT];
+    live_prog_t live_prog[MAX_LIVE_PROG];
+    long long live_prog_seq;
 
     session_t *sessions;
     char totp_secret[64];
@@ -308,8 +321,90 @@ static void clear_state(mailbox *m) {
     free(m->groups); m->groups = NULL; m->n_groups = 0;
     for (int i = 0; i < m->n_msgs; i++) message_free(m->msgs[i]);
     free(m->msgs); m->msgs = NULL; m->n_msgs = 0; m->cap_msgs = 0;
+    for (int i = 0; i < MAX_LIVE_PROG; i++) { free(m->live_prog[i].body); m->live_prog[i].body = NULL; m->live_prog[i].used = 0; }
     for (int i = 0; i < m->n_feedbacks; i++) feedback_free(m->feedbacks[i]);
     free(m->feedbacks); m->feedbacks = NULL; m->n_feedbacks = 0; m->cap_feedbacks = 0;
+}
+
+/* Ephemeral in-memory progress table (never enters Raft log or snapshots). */
+static void live_prog_clear_locked(mailbox *m, long long task_id, const char *from) {
+    for (int i = 0; i < MAX_LIVE_PROG; i++) {
+        if (m->live_prog[i].used && m->live_prog[i].task_id == task_id && !strcmp(m->live_prog[i].from, from)) {
+            free(m->live_prog[i].body);
+            memset(&m->live_prog[i], 0, sizeof(m->live_prog[i]));
+        }
+    }
+}
+
+static void live_prog_put_locked(mailbox *m, long long task_id, const char *from, long long ts, const char *body) {
+    int slot = -1, oldest = 0;
+    long long oldest_ts = 0;
+    for (int i = 0; i < MAX_LIVE_PROG; i++) {
+        if (m->live_prog[i].used && m->live_prog[i].task_id == task_id && !strcmp(m->live_prog[i].from, from)) {
+            slot = i;
+            break;
+        }
+        if (!m->live_prog[i].used && slot < 0) slot = i;
+        if (m->live_prog[i].used && (oldest_ts == 0 || m->live_prog[i].ts < oldest_ts)) {
+            oldest_ts = m->live_prog[i].ts;
+            oldest = i;
+        }
+    }
+    if (slot < 0) slot = oldest;
+    live_prog_t *lp = &m->live_prog[slot];
+    const char *nl = strchr(body, '\n');
+    sb merged; sb_init(&merged);
+    if (lp->used && !nl && lp->body && lp->body[0]) {
+        /* Header-only keep-alive: update header line, keep accumulated trace lines. */
+        const char *old_nl = strchr(lp->body, '\n');
+        sb_puts(&merged, body);
+        if (old_nl) sb_puts(&merged, old_nl);
+    } else if (lp->used && nl && lp->body && lp->body[0]) {
+        /* Delta update: keep new header + previous trace + new lines (bounded to 24 KiB). */
+        const char *old_nl = strchr(lp->body, '\n');
+        sb_putn(&merged, body, (size_t)(nl - body));
+        if (old_nl) sb_puts(&merged, old_nl);
+        const char *new_lines = nl + 1;
+        const char *next_nl = strchr(new_lines, '\n');
+        if (old_nl && next_nl) {
+            size_t first_len = (size_t)(next_nl - new_lines);
+            size_t old_len = strlen(old_nl);
+            if (first_len > 0 && old_len >= first_len && !memcmp(old_nl + old_len - first_len, new_lines, first_len)) {
+                sb_puts(&merged, next_nl);
+            } else {
+                sb_puts(&merged, nl);
+            }
+        } else {
+            sb_puts(&merged, nl);
+        }
+    } else {
+        sb_puts(&merged, body);
+    }
+    /* Keep bounded to 24 KiB per live run: trim oldest lines after header. */
+    if (merged.len > 24576u) {
+        const char *h_end = strchr(merged.s, '\n');
+        if (h_end) {
+            size_t hlen = (size_t)(h_end - merged.s);
+            size_t drop = merged.len - 24576u;
+            const char *cut = h_end + 1 + drop;
+            const char *nl2 = strchr(cut, '\n');
+            if (nl2) {
+                sb trimmed; sb_init(&trimmed);
+                sb_putn(&trimmed, merged.s, hlen);
+                sb_puts(&trimmed, nl2);
+                sb_free(&merged);
+                merged = trimmed;
+            }
+        }
+    }
+    free(lp->body);
+    lp->used = 1;
+    lp->task_id = task_id;
+    lp->ts = ts;
+    lp->seq = ++m->live_prog_seq;
+    snprintf(lp->from, sizeof(lp->from), "%s", from);
+    lp->body = merged.s;
+    lp->body_len = merged.len;
 }
 
 static void apply_command(mailbox *m, long long index, const char *data, size_t len) {
@@ -457,6 +552,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             free(msg->state); msg->state = xstrdup("done");
         }
         m->msgs[m->n_msgs++] = msg;
+        if (!strcmp(msg->kind, "report") && msg->reply_to > 0) {
+            live_prog_clear_locked(m, msg->reply_to, msg->from);
+        }
         if (!is_record) {
             for (int i = 0; i < msg->recipients.n; i++) {
                 agent_t *a = ensure_agent(m, msg->recipients.v[i]);
@@ -681,10 +779,13 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
     const jval *msgs = j_get(root, "messages");
     for (int i = 0; i < j_len(msgs); i++) {
         const jval *jm = j_at(msgs, i);
+        const char *mkind = j_str(j_get(jm, "kind"), "msg");
+        /* Drop legacy persisted progress messages on restore so snapshots stay compact. */
+        if (!strcmp(mkind, "progress")) continue;
         message_t *msg = xcalloc(1, sizeof(*msg));
         msg->id = j_int(j_get(jm, "id"), 0);
         msg->from = xstrdup(j_str(j_get(jm, "from"), ""));
-        msg->kind = xstrdup(j_str(j_get(jm, "kind"), "msg"));
+        msg->kind = xstrdup(mkind);
         msg->body = xstrdup(j_str(j_get(jm, "body"), ""));
         msg->ts = j_int(j_get(jm, "ts"), 0);
         msg->reply_to = j_int(j_get(jm, "reply_to"), 0);
@@ -1239,6 +1340,20 @@ static void handle_send(hctx *x, const jval *b) {
     for (int i = 0; i < to.n; i++) {
         if (!valid_target(to.v[i])) { sl_free(&to); send_err(x->c, 400, "invalid target (use @name, #group, topic:x, or *)"); return; }
     }
+    /* Ephemeral progress never enters the Raft log or snapshots. */
+    if (!strcmp(kind, "progress")) {
+        sl_free(&to);
+        sl_free(&chain);
+        pthread_mutex_lock(&m->mu);
+        live_prog_put_locked(m, reply_to, from, wall_ms(), body);
+        agent_t *sa = find_agent(m, from);
+        if (sa) sa->last_seen_ms = now_ms();
+        pthread_cond_broadcast(&m->cv);
+        pthread_mutex_unlock(&m->mu);
+        send_json(x->c, 200, "{\"ok\":true,\"ephemeral\":true}");
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+        return;
+    }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"send\",\"from\":"); sb_json_str(&cmd, from, strlen(from));
     sb_puts(&cmd, ",\"to\":"); sb_strlist(&cmd, &to);
@@ -1568,6 +1683,22 @@ static void handle_state(hctx *x) {
     for (int k = 0; k < nwin; k++) {
         if (emitted++) sb_putc(&out, ',');
         sb_message_preview(&out, m->msgs[win[k]]);
+    }
+    sb_puts(&out, "],\"live_progress\":[");
+    int lp_emitted = 0;
+    long long lp_now = wall_ms();
+    for (int i = 0; i < MAX_LIVE_PROG; i++) {
+        live_prog_t *lp = &m->live_prog[i];
+        if (!lp->used || !lp->body) continue;
+        /* Expire stale live entries after 12 hours without updates. */
+        if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) continue;
+        if (lp_emitted++) sb_putc(&out, ',');
+        sb_puts(&out, "{\"task_id\":"); sb_printf(&out, "%lld", lp->task_id);
+        sb_puts(&out, ",\"from\":"); sb_json_str(&out, lp->from, strlen(lp->from));
+        sb_puts(&out, ",\"ts\":"); sb_printf(&out, "%lld", lp->ts);
+        sb_puts(&out, ",\"seq\":"); sb_printf(&out, "%lld", lp->seq);
+        sb_puts(&out, ",\"body\":"); sb_json_str(&out, lp->body, lp->body_len);
+        sb_putc(&out, '}');
     }
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
