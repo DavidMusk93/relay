@@ -145,7 +145,7 @@ int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **o
     snprintf(path, sizeof(path), "/v1/agents/%s/poll?wait=%d&max=%d", enc, wait_s, max >= 0 ? max : 10);
     free(enc);
     int status = 0; char *resp = NULL; size_t len = 0;
-    int rc = mp_http(c, "GET", path, NULL, wait_ms + 10000, &status, &resp, &len);
+    int rc = mp_http(c, "GET", path, NULL, wait_ms + 15000, &status, &resp, &len);
     if (rc != 0) { set_err(c, "poll transport error"); free(resp); return -1; }
     if (status == 410) { set_err(c, "agent closed"); free(resp); return -2; }
     if (status != 200) { set_err(c, "poll failed: status=%d resp=%s", status, resp ? resp : ""); free(resp); return -1; }

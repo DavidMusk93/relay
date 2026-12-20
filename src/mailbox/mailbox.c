@@ -2032,8 +2032,8 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         if (!strcmp(norm, "/v1/")) { send_err(c, 404, "not found"); return; }
         int wait_s = 0; char wb[32];
         if (query_param(r->query, "wait", wb, sizeof(wb))) wait_s = atoi(wb);
-        int timeout_ms = (wait_s + 15) * 1000;
-        if (timeout_ms < 15000) timeout_ms = 15000;
+        int timeout_ms = (wait_s + 20) * 1000;
+        if (timeout_ms < 20000) timeout_ms = 20000;
         if (forward_to_leader(m, c, r, norm, "lead", 1, timeout_ms)) return;
         if (!raft_rt_is_leader(m->rt)) { send_err(c, 503, "no leader"); return; }
         x.is_api = 0; x.is_admin = 1;
@@ -2058,8 +2058,8 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         if (strncmp(rest_raw, "/v1/", 4) != 0) { send_err(c, 404, "not found"); return; }
         int wait_s = 0; char wb[32];
         if (query_param(r->query, "wait", wb, sizeof(wb))) wait_s = atoi(wb);
-        int timeout_ms = (wait_s + 15) * 1000;
-        if (timeout_ms < 15000) timeout_ms = 15000;
+        int timeout_ms = (wait_s + 20) * 1000;
+        if (timeout_ms < 20000) timeout_ms = 20000;
         if (forward_to_leader(m, c, r, rest_raw, principal, is_admin, timeout_ms)) return;
         if (!raft_rt_is_leader(m->rt)) { send_err(c, 503, "no leader"); return; }
         x.is_api = 1; x.is_admin = is_admin;
