@@ -1576,6 +1576,14 @@ static void handle_poll(hctx *x, const char *name) {
 }
 static long long msg_root(mailbox *m, long long id);
 
+/* Truncate byte length to <= max without splitting a multi-byte UTF-8 sequence. */
+static size_t utf8_clip_len(const char *s, size_t len, size_t max) {
+    if (len <= max) return len;
+    size_t n = max;
+    while (n > 0 && (((unsigned char)s[n]) & 0xC0) == 0x80) n--;
+    return n;
+}
+
 /* Lightweight team awareness snapshot (<2 KiB, zero Raft writes):
    online agents + active live_progress headers + last 5 report titles. */
 static void handle_pulse(hctx *x) {
@@ -1605,7 +1613,7 @@ static void handle_pulse(hctx *x) {
         if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) continue;
         const char *nl = strchr(lp->body, '\n');
         size_t hlen = nl ? (size_t)(nl - lp->body) : lp->body_len;
-        if (hlen > 160) hlen = 160;
+        hlen = utf8_clip_len(lp->body, hlen, 160);
         if (le++) sb_putc(&out, ',');
         sb_printf(&out, "{\"task_id\":%lld,\"from\":", lp->task_id);
         sb_json_str(&out, lp->from, strlen(lp->from));
@@ -1619,7 +1627,7 @@ static void handle_pulse(hctx *x) {
         if (strcmp(msg->kind, "report") != 0) continue;
         const char *s = msg->body;
         size_t slen = strlen(s);
-        if (slen > 160) slen = 160;
+        slen = utf8_clip_len(s, slen, 160);
         if (re++) sb_putc(&out, ',');
         sb_printf(&out, "{\"id\":%lld,\"reply_to\":%lld,\"from\":", msg->id, msg->reply_to);
         sb_json_str(&out, msg->from, strlen(msg->from));
