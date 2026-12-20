@@ -348,6 +348,7 @@ pub struct StreamState {
     pub tool_calls: u32,
     pub session_id: Option<String>,
     pub usage_in: u64,
+    pub usage_cached_in: u64,
     pub usage_out: u64,
     pub cost_usd: f64,
     pub last_error: String,
@@ -362,7 +363,7 @@ impl StreamState {
         StreamState {
             started: now, silence: now, turns: 0, text: String::new(), pending_text: String::new(), status: String::new(),
             trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
-            session_id: None, usage_in: 0, usage_out: 0, cost_usd: 0.0, last_error: String::new(), usage_reported: false,
+            session_id: None, usage_in: 0, usage_cached_in: 0, usage_out: 0, cost_usd: 0.0, last_error: String::new(), usage_reported: false,
         }
     }
     pub fn touch(&mut self) { self.silence = Instant::now(); }
@@ -812,8 +813,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
             if let Some(at) = find_key(line, "usage") {
                 let sub = &line[at..];
                 let inp = json_number_field(sub, "input_tokens").unwrap_or(0).max(0) as u64;
+                let cached = json_number_field(sub, "cached_input_tokens").unwrap_or(0).max(0) as u64;
                 let out = json_number_field(sub, "output_tokens").unwrap_or(0).max(0) as u64;
-                if inp > 0 || out > 0 { st.usage_in = inp; st.usage_out = out; }
+                if inp > 0 || out > 0 { st.usage_in = inp; st.usage_cached_in = cached; st.usage_out = out; }
             }
             report_usage(st);
         }
@@ -889,7 +891,12 @@ fn read_cost(line: &str, key: &str) -> f64 {
 fn report_usage(st: &mut StreamState) {
     if st.usage_reported || (st.usage_in == 0 && st.usage_out == 0 && st.cost_usd == 0.0) { return; }
     st.usage_reported = true;
-    let mut note = format!("usage in {} out {}", human_tokens(st.usage_in), human_tokens(st.usage_out));
+    let mut note = if st.usage_cached_in > 0 && st.usage_in > 0 {
+        let pct = (st.usage_cached_in.min(st.usage_in) * 100) / st.usage_in;
+        format!("usage in {} ({}% cached) out {}", human_tokens(st.usage_in), pct, human_tokens(st.usage_out))
+    } else {
+        format!("usage in {} out {}", human_tokens(st.usage_in), human_tokens(st.usage_out))
+    };
     if st.cost_usd > 0.0 { note.push_str(&format!(" · ${:.4}", st.cost_usd)); }
     push_raw_trace(st, "::", &note);
 }
@@ -1127,7 +1134,7 @@ mod tests {
         assert!(body.contains("<- bash ok"), "{}", body);
         assert!(body.contains("| 64/64 seeds passed"), "{}", body);
         assert!(body.contains(">> Tests pass."), "{}", body);
-        assert!(body.contains("usage in 91.8k out 100"), "{}", body);
+        assert!(body.contains("usage in 91.8k (52% cached) out 100"), "{}", body);
     }
 
     #[test]
