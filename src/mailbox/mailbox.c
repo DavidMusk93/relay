@@ -1507,7 +1507,7 @@ static void handle_state(hctx *x) {
     const char *seen_from[300];
     int nseen = 0;
     size_t used = 0;
-    const size_t budget = 96 * 1024;
+    const size_t budget = 512 * 1024;
     for (int i = n - 1; i >= 0 && nwin < 300; i--) {
         message_t *msg = m->msgs[i];
         if (!strcmp(msg->kind, "progress")) {
@@ -1525,8 +1525,10 @@ static void handle_state(hctx *x) {
                 nseen++;
             }
         }
-        size_t sz = strlen(msg->body) + 300;
-        if (nwin >= 20 && used + sz > budget) break;
+        size_t blen = strlen(msg->body);
+        size_t pcap = !strcmp(msg->kind, "report") ? 8192u : STATE_BODY_PREVIEW;
+        size_t sz = (blen > pcap ? pcap : blen) + 300;
+        if (nwin >= 60 && used + sz > budget) break;
         used += sz;
         win[nwin++] = i;
     }
