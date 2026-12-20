@@ -1719,21 +1719,26 @@ fn main() {
 
     let exe_path = self_exe_path();
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
-    let mut draining_for_update = false;
+    let mut update_pending = false;
     let mut last_update_check = Instant::now();
     let mut first_started: Option<Instant> = None;
     loop {
         if let (Some(path), Some(fp)) = (exe_path.as_deref(), start_bin_fp) {
-            if !draining_for_update && last_update_check.elapsed() >= Duration::from_secs(15) {
+            if !update_pending && last_update_check.elapsed() >= Duration::from_secs(15) {
                 last_update_check = Instant::now();
                 if binary_update_ready(path, fp, Duration::from_secs(3)) {
-                    draining_for_update = true;
-                    log.log(&format!("binary updated on disk ({}) — draining {} active slot(s) before auto-restart",
-                                     path.display(), active.load(Ordering::SeqCst)));
+                    update_pending = true;
+                    let cur = active.load(Ordering::SeqCst);
+                    if cur > 0 {
+                        log.log(&format!("binary updated on disk ({}) — will auto-restart when all {} active slot(s) finish (still accepting new tasks)",
+                                         path.display(), cur));
+                    } else {
+                        log.log(&format!("binary updated on disk ({}) — idle, exiting for auto-restart", path.display()));
+                    }
                 }
             }
-            if draining_for_update && active.load(Ordering::SeqCst) == 0 {
-                log.log("drain complete; exiting cleanly for supervisor auto-update restart");
+            if update_pending && active.load(Ordering::SeqCst) == 0 {
+                log.log("all slots idle; exiting cleanly for supervisor auto-update restart");
                 break;
             }
         }
@@ -1856,12 +1861,6 @@ fn main() {
                 // whoever it names instead of consuming it for them.
                 if !note_skip(&skipped, id) {
                     log.log(&format!("skip message #{} (addressed to another agent)", id));
-                }
-                continue;
-            }
-            if draining_for_update {
-                if !note_skip(&skipped, id) {
-                    log.log(&format!("skip message #{} (draining for auto-update)", id));
                 }
                 continue;
             }
