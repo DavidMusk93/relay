@@ -1087,32 +1087,57 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   }
   function closeFocus() {
     if (!focusRoot) return;
-    const prev = focusRoot;
-    focusRoot = 0; focusId = 0;
-    if (replyTo && replyTo.id === prev) setReply(null);
-    updateHint();
-    document.body.classList.remove('focused');
-    $('focusBar').hidden = true;
-    $('focusActions').innerHTML = '';
-    if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname);
-    lastStructKey = '';
-    renderTimeline(true);
+    focusTask(0);
   }
   $('focusBack').onclick = closeFocus;
 
   function computeRunning(list) {
-    const map = new Map();
-    list.forEach(th => th.progress.forEach((pm, agent) => {
-      const tr = traces.get(th.root.id + ':' + agent);
+    // Count real active tasks directly from state.live_progress keyed by (agent, task_id),
+    // never from per-thread progress maps (which collapse 2 concurrent tasks in the same thread).
+    const map = new Map<string, { taskId: number; stopId: number; status: string }[]>();
+    const byId = new Map((state.messages || []).map((m: any) => [m.id, m]));
+    const rootOf = (m: any) => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
+    const seen = new Set<string>();
+    const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
+    const now = Date.now();
+    for (const lp of liveList) {
+      const agent = String(lp.from || '');
+      const stopId = Number(lp.task_id || 0);
+      if (!agent || !stopId) continue;
+      // Ignore stale progress entries with no heartbeat for >3 minutes.
+      if (lp.ts && now - Number(lp.ts) > 180_000) continue;
+      const key = `${agent}:${stopId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const r = byId.has(stopId) ? rootOf(byId.get(stopId)) : null;
+      const taskId = r ? r.id : stopId;
+      const tr = traces.get(stopId + ':' + agent) || traces.get(taskId + ':' + agent);
       const arr = map.get(agent) || [];
-      const stopId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
-      arr.push({ taskId: th.root.id, stopId, status: tr ? tr.status : '' });
+      arr.push({ taskId, stopId, status: tr ? tr.status : '' });
       map.set(agent, arr);
-    }));
+    }
+    // Fallback if live_progress is absent (legacy state snapshots).
+    if (!liveList.length) {
+      list.forEach(th => th.progress.forEach((pm, agent) => {
+        const stopId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
+        const key = `${agent}:${stopId}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const tr = traces.get(th.root.id + ':' + agent);
+        const arr = map.get(agent) || [];
+        arr.push({ taskId: th.root.id, stopId, status: tr ? tr.status : '' });
+        map.set(agent, arr);
+      }));
+    }
     runningByAgent = map;
-    const total = [...map.values()].reduce((n, a) => n + a.length, 0);
+    // Keep numerator and denominator strictly aligned to the same agent scope.
     const scope = channelScope();
-    const totalSlots = scope.members.filter((a: any) => a.online && !a.closed).reduce((n: number, a: any) => n + (a.slots || 1), 0);
+    const scopedAgents = scope.members.filter((a: any) => a.online && !a.closed);
+    const scopedNames = new Set(scopedAgents.map((a: any) => a.name));
+    const total = [...map.entries()]
+      .filter(([ag]) => scopedNames.has(ag))
+      .reduce((n, [, arr]) => n + arr.length, 0);
+    const totalSlots = scopedAgents.reduce((n: number, a: any) => n + Math.max(1, a.slots || 1), 0);
     $('runPill').style.display = total ? '' : 'none';
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
     renderLiveBand();
