@@ -1745,6 +1745,13 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
     let session_key = thread_session_key(thread_root);
 
+    // Emit an immediate heartbeat before sync/worktree prep so the FE shows the task right away.
+    if cfg.progress_secs > 0 {
+        let note = format!("#{} · 0s · preparing workspace{}", t.id,
+            if cfg.concurrency > 1 { format!(" · slot {}", slot + 1) } else { String::new() });
+        post_progress(c, &cfg.name, &cfg.reply_to, &note, t.id);
+    }
+
     // Keep shared harness repos (e.g. flowkit) fast-forwarded when clean.
     for repo in cfg.sync_repos.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|s| !s.trim().is_empty()) {
         match worktree::sync_repo_ff(repo.trim()) {
@@ -1760,7 +1767,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         } else {
             cfg.worktree_root.clone()
         };
-        match worktree::prepare(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root) {
+        match worktree::prepare_for_slot(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root, slot) {
             Ok(wt) => {
                 let short = &wt.base_oid[..wt.base_oid.len().min(12)];
                 log.log(&format!("task #{} slot {} (session {}): worktree {} at {} (base {})",

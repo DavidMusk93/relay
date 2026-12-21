@@ -179,6 +179,83 @@ pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Resu
     })
 }
 
+/// Fast path for concurrent slots: reuse a warm `slot-<slot>` worktree via
+/// `git checkout --detach <base_oid> && git clean -fd` instead of checking out
+/// 15k+ files from scratch on every task. Falls back to `task-<thread_root>`
+/// if the thread already has a worktree or the slot dir holds unpushed work.
+pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64, slot: u32) -> Result<TaskWorktree, String> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err("worktree_repo is empty".to_string());
+    }
+    try_fetch_origin(repo);
+    let (target_ref, base_res) = resolve_target_ref(repo, base_ref);
+    let base_oid = base_res?;
+    if base_oid.is_empty() {
+        return Err(format!("could not resolve base ref '{}' in {}", target_ref, repo));
+    }
+    fs::create_dir_all(root).map_err(|e| format!("create worktree root {}: {}", root, e))?;
+    let abs_root = fs::canonicalize(root)
+        .map_err(|e| format!("canonicalize worktree root {}: {}", root, e))?;
+
+    // Preserve thread-specific worktree if one already exists (e.g. follow-up with commits).
+    let task_path = abs_root.join(format!("task-{}", thread_root));
+    if task_path.is_dir() && git_output(&task_path.to_string_lossy(), &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+        let task_str = task_path.to_string_lossy().to_string();
+        if is_clean(&task_str) {
+            if git_output(&task_str, &["rebase", &base_oid]).is_err() {
+                let _ = git_output(&task_str, &["rebase", "--abort"]);
+            }
+        }
+        return Ok(TaskWorktree {
+            repo: repo.to_string(),
+            path: task_str,
+            base_oid,
+            target_ref,
+            reused: true,
+        });
+    }
+
+    let slot_path = abs_root.join(format!("slot-{}", slot));
+    let slot_str = slot_path.to_string_lossy().to_string();
+    if slot_path.is_dir() && git_output(&slot_str, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+        if is_clean(&slot_str) {
+            let head_ok = git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok();
+            let _ = git_output(&slot_str, &["clean", "-fd"]);
+            if head_ok {
+                return Ok(TaskWorktree {
+                    repo: repo.to_string(),
+                    path: slot_str,
+                    base_oid,
+                    target_ref,
+                    reused: true,
+                });
+            }
+        }
+        // Slot dir is dirty/busy with retained work; fall back to isolated task dir.
+        let _ = git_output(repo, &["worktree", "prune"]);
+        let task_str = task_path.to_string_lossy().to_string();
+        git_output(repo, &["worktree", "add", "--detach", &task_str, &base_oid])?;
+        return Ok(TaskWorktree {
+            repo: repo.to_string(),
+            path: task_str,
+            base_oid,
+            target_ref,
+            reused: false,
+        });
+    }
+
+    let _ = git_output(repo, &["worktree", "prune"]);
+    git_output(repo, &["worktree", "add", "--detach", &slot_str, &base_oid])?;
+    Ok(TaskWorktree {
+        repo: repo.to_string(),
+        path: slot_str,
+        base_oid,
+        target_ref,
+        reused: false,
+    })
+}
+
 /// Inspect a thread worktree after the runner exits:
 /// - clean with no new commits -> remove & prune
 /// - committed & clean -> fetch + rebase onto latest base ref so changes stay aligned
@@ -197,6 +274,15 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
         .filter(|s| !s.is_empty());
 
     if !has_commits && !is_dirty {
+        let is_slot_pool = Path::new(&wt.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("slot-"))
+            .unwrap_or(false);
+        if is_slot_pool {
+            // Keep warm slot worktree on disk so the next task reuses it in <1s.
+            return Ok(WorktreeDisposition::Removed);
+        }
         if git_output(&wt.repo, &["worktree", "remove", &wt.path]).is_err() {
             git_output(&wt.repo, &["worktree", "remove", "--force", &wt.path])?;
         }
