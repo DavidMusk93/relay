@@ -64,6 +64,9 @@ test('tableToChartSpec auto-detects numeric comparison tables and skips text tab
   assert.equal(spec.series[1].unit, 'ns/row');
   assert.equal(spec.series.length, 2);
   assert.deepEqual(spec.series[0].values, [7.35, 45.62]);
+  const splitSvg = renderBarSvg(spec);
+  assert.ok(splitSvg.includes('rc-subplots'), 'mixed-unit bar chart must split into per-unit subplots');
+  assert.ok(splitSvg.includes('rc-sub-lbl">ms<') && splitSvg.includes('rc-sub-lbl">ns/row<'));
   const btn = autoChartButtonForTable(['Name', 'Latency'], [['A', '10 ms'], ['B', '25 ms']]);
   assert.ok(btn.includes('data-rc-expand='));
 });

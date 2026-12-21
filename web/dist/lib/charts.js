@@ -69,30 +69,45 @@ function fmtVal(n, unit = '') {
     return unit ? `${num} ${unit}` : num;
 }
 export function renderBarSvg(spec, hidden = new Set()) {
-    const W = 680, H = 220, padL = 56, padR = 16, padT = 16, padB = 38;
+    const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
+    const units = [...new Set(active.map(x => x.s.unit || spec.unit || ''))];
+    // Split mixed-unit bar charts into per-unit subplots so small units (e.g. ms)
+    // are never flattened by large units (e.g. MB).
+    if (units.length > 1) {
+        return `<div class="rc-subplots">${units.map(u => {
+            const subSeries = active.filter(x => (x.s.unit || spec.unit || '') === u);
+            const subSpec = { ...spec, unit: u, series: subSeries.map(x => x.s) };
+            const subLbl = u ? `<div class="rc-sub-lbl">${esc(u)}</div>` : '';
+            return `<div class="rc-subplot">${subLbl}${renderSingleBarSvg(subSpec, subSeries.map(x => x.idx))}</div>`;
+        }).join('')}</div>`;
+    }
+    return renderSingleBarSvg({ ...spec, unit: units[0] || spec.unit, series: active.map(x => x.s) }, active.map(x => x.idx));
+}
+function renderSingleBarSvg(spec, colorIndices) {
+    const W = 620, H = 196, padL = 44, padR = 10, padT = 12, padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const labels = spec.labels || [];
-    const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
+    const active = spec.series.map((s, i) => ({ s, idx: colorIndices[i] ?? i }));
     const allVals = active.flatMap(x => x.s.values);
     const maxV = Math.max(1e-9, ...allVals, 0);
-    const yMax = maxV * 1.12;
+    const yMax = maxV * 1.1;
     const nGroups = Math.max(1, labels.length);
     const groupW = plotW / nGroups;
     const barGap = 4;
-    const barW = Math.max(6, Math.min(44, (groupW - 14 - barGap * Math.max(0, active.length - 1)) / Math.max(1, active.length)));
+    const barW = Math.max(8, Math.min(48, (groupW - 14 - barGap * Math.max(0, active.length - 1)) / Math.max(1, active.length)));
     const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
         const y = padT + plotH * (1 - f);
         const val = fmtVal(yMax * f);
         return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
-            `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(val)}</text>`;
+            `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(val)}</text>`;
     }).join('');
     const bars = [];
     for (let i = 0; i < labels.length; i++) {
         const gx = padL + i * groupW + (groupW - (active.length * barW + Math.max(0, active.length - 1) * barGap)) / 2;
         active.forEach(({ s, idx }, si) => {
             const v = s.values[i] ?? 0;
-            const h = Math.max(1, (Math.max(0, v) / yMax) * plotH);
+            const h = Math.max(1.5, (Math.max(0, v) / yMax) * plotH);
             const x = gx + si * (barW + barGap);
             const y = padT + plotH - h;
             const color = s.color || PALETTE[idx % PALETTE.length];
@@ -101,12 +116,12 @@ export function renderBarSvg(spec, hidden = new Set()) {
         });
         const lx = padL + i * groupW + groupW / 2;
         const lbl = labels[i].length > 16 ? labels[i].slice(0, 15) + '…' : labels[i];
-        bars.push(`<text x="${lx.toFixed(1)}" y="${H - 12}" class="rc-axis" text-anchor="middle">${esc(lbl)}</text>`);
+        bars.push(`<text x="${lx.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(lbl)}</text>`);
     }
     return `<svg viewBox="0 0 ${W} ${H}" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}</svg>`;
 }
 export function renderLineSvg(spec, hidden = new Set()) {
-    const W = 680, H = 220, padL = 56, padR = 16, padT = 16, padB = 38;
+    const W = 620, H = 196, padL = 44, padR = 10, padT = 12, padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const labels = spec.labels || [];
