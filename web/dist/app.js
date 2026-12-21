@@ -2368,7 +2368,7 @@ $('jumpBtn').onclick = () => {
     sc.scrollTop = sc.scrollHeight;
     updateJump();
 };
-/* ---------- agents / feedback / metrics ---------- */
+/* ---------- agents / metrics ---------- */
 function agentCard(a) {
     const jobs = runningByAgent.get(a.name) || [];
     const slots = Math.max(1, a.slots || 1);

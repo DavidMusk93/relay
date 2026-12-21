@@ -1833,72 +1833,6 @@ static void handle_message_thread(hctx *x, long long id) {
     send_json(x->c, 200, out.s); sb_free(&out);
 }
 
-static void handle_feedback_list(hctx *x) {
-    mailbox *m = x->m;
-    sb out; sb_init(&out); sb_puts(&out, "{\"feedback\":[");
-    pthread_mutex_lock(&m->mu);
-    for (int i = 0; i < m->n_feedbacks; i++) {
-        if (i) sb_putc(&out, ',');
-        sb_feedback(&out, m->feedbacks[i]);
-    }
-    pthread_mutex_unlock(&m->mu);
-    sb_puts(&out, "]}");
-    send_json(x->c, 200, out.s); sb_free(&out);
-}
-static void handle_feedback_create(hctx *x, const jval *b) {
-    mailbox *m = x->m;
-    long long t0 = now_ms();
-    const char *from = j_str(j_get(b, "from"), x->is_admin ? "lead" : x->principal);
-    const char *category = j_str(j_get(b, "category"), "general");
-    const char *severity = j_str(j_get(b, "severity"), "medium");
-    const char *title = j_str(j_get(b, "title"), "");
-    const char *body = j_str(j_get(b, "body"), "");
-    if (!*from || !valid_name(from)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid from name"); return; }
-    if (!x->is_admin && strcmp(from, x->principal) != 0) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 403, "from must match cert CN"); return; }
-    if (!valid_kind(category)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid category (1-32 chars of A-Za-z0-9._-)"); return; }
-    if (!valid_severity(severity)) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "invalid severity (low, medium, high)"); return; }
-    if (!*title || strlen(title) > MAX_FEEDBACK_TITLE) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "title required (max 160 bytes)"); return; }
-    if (!*body || strlen(body) > MAX_FEEDBACK_BODY) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 400, "body required (max 4096 bytes)"); return; }
-    sb cmd; sb_init(&cmd);
-    sb_puts(&cmd, "{\"op\":\"feedback\",\"from\":"); sb_json_str(&cmd, from, strlen(from));
-    sb_puts(&cmd, ",\"category\":"); sb_json_str(&cmd, category, strlen(category));
-    sb_puts(&cmd, ",\"severity\":"); sb_json_str(&cmd, severity, strlen(severity));
-    sb_puts(&cmd, ",\"title\":"); sb_json_str(&cmd, title, strlen(title));
-    sb_puts(&cmd, ",\"body\":"); sb_json_str(&cmd, body, strlen(body));
-    sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
-    long long idx = 0;
-    int rc = propose(m, &cmd, &idx);
-    sb_free(&cmd);
-    if (rc == 0) {
-        sb out; sb_init(&out); sb_printf(&out, "{\"ok\":true,\"id\":%lld}", idx);
-        send_json(x->c, 200, out.s); sb_free(&out);
-        metric_record(m, M_FEEDBACK, now_ms() - t0, 0);
-    } else if (rc == -1) { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
-    else { metric_record(m, M_FEEDBACK, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
-}
-static void handle_feedback_status(hctx *x, long long id, const jval *b) {
-    mailbox *m = x->m;
-    if (!x->is_admin) { send_err(x->c, 403, "admin required"); return; }
-    const char *status = j_str(j_get(b, "status"), "");
-    const char *note = j_str(j_get(b, "note"), "");
-    if (!valid_feedback_status(status)) { send_err(x->c, 400, "invalid status (open, accepted, deferred, done, rejected)"); return; }
-    if (strlen(note) > MAX_FEEDBACK_NOTE) { send_err(x->c, 400, "note too long (max 512 bytes)"); return; }
-    pthread_mutex_lock(&m->mu);
-    int exists = find_feedback(m, id) != NULL;
-    pthread_mutex_unlock(&m->mu);
-    if (!exists) { send_err(x->c, 404, "feedback not found"); return; }
-    sb cmd; sb_init(&cmd);
-    sb_printf(&cmd, "{\"op\":\"feedback_status\",\"id\":%lld,\"status\":", id);
-    sb_json_str(&cmd, status, strlen(status));
-    sb_puts(&cmd, ",\"note\":"); sb_json_str(&cmd, note, strlen(note));
-    sb_printf(&cmd, ",\"ts\":%lld}", wall_ms());
-    long long idx = 0;
-    int rc = propose(m, &cmd, &idx);
-    sb_free(&cmd);
-    if (rc == 0) send_json(x->c, 200, "{\"ok\":true}");
-    else if (rc == -1) send_err(x->c, 503, "not leader");
-    else send_err(x->c, 500, "propose failed");
-}
 static void sort_u32(uint32_t *a, int n) {
     for (int i = 1; i < n; i++) {
         uint32_t k = a[i]; int j = i - 1;
@@ -2276,29 +2210,6 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     if (!strcmp(rest, "/v1/metrics")) {
         if (!strcmp(method, "GET")) { handle_metrics(&x); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;
-    }
-    if (!strcmp(rest, "/v1/feedback")) {
-        if (!strcmp(method, "GET")) { handle_feedback_list(&x); return; }
-        if (!strcmp(method, "POST")) {
-            jval *b = json_parse(r->body ? r->body : "");
-            if (!b) { send_err(c, 400, "bad json"); return; }
-            handle_feedback_create(&x, b); json_free(b); return;
-        }
-        send_err_allow(c, 405, "GET, POST", "method not allowed"); return;
-    }
-    if (!strncmp(rest, "/v1/feedback/", 13)) {
-        const char *p = rest + 13;
-        const char *slash = strchr(p, '/');
-        if (slash && !strcmp(slash, "/status")) {
-            if (!strcmp(method, "POST")) {
-                long long id = 0;
-                if (!parse_pos_id(p, slash, &id)) { send_err(c, 400, "invalid feedback id"); return; }
-                jval *b = json_parse(r->body ? r->body : "");
-                if (!b) { send_err(c, 400, "bad json"); return; }
-                handle_feedback_status(&x, id, b); json_free(b); return;
-            }
-            send_err_allow(c, 405, "POST", "method not allowed"); return;
-        }
     }
     if (!strcmp(rest, "/v1/agents")) {
         if (!strcmp(method, "GET")) { handle_agents(&x); return; }

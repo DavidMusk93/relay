@@ -888,7 +888,7 @@
     .insp .tabs { display: none; }
     body[data-mtab="chat"] .chat-col { display: flex; }
     body[data-mtab="queue"] .queue-rail { display: flex; }
-    body[data-mtab="agents"] .insp, body[data-mtab="feedback"] .insp, body[data-mtab="metrics"] .insp { display: flex; }
+    body[data-mtab="agents"] .insp, body[data-mtab="metrics"] .insp { display: flex; }
     .mobile-nav { display: grid; }
     .run-body { max-height: 240px; }
     .ev { padding: 0 8px; }
