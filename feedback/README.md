@@ -11,4 +11,5 @@ Inspired by `ai-gen/feedback/`, every operator correction or architectural defec
 | [0005](0005-worktree-toolchains-diff-and-token-efficiency.md) | Warm shared worktrees, Orca-style diff drawer, 60s trace resync, and `omp` token rules | done | `cargo test` (`46/46`) + `npm test` (`32/32`) | `97d73fa`, `2acf021`, `7d2482b`, `be4e952` |
 | [0006](0006-audit-gaps-and-feedback-removal.md) | Audit close-out: remove FE/BE feedback leftovers and register `layerfs-mcp` | done | `make release` + `npm test` (`32/32`) + 3/3 deploy | `b96e348` |
 | [0007](0007-css-integrity-gate.md) | Mechanical CSS/HTML integrity gate in `npm test` | done | `web/test/css-integrity.test.mjs` (`37/37`) | `3bf989d` |
-| [0008](0008-process-group-reap-and-grep-guard.md) | First-principles fix for orphan grep storms (PGID reap + fail-fast guard) | done | `cargo test` (`46/46`) + wrapper probe | pending |
+| [0008](0008-process-group-reap-and-grep-guard.md) | First-principles fix for orphan grep storms (PGID reap + fail-fast guard) | done | `cargo test` (`46/46`) + wrapper probe | `5072c32` |
+| [0009](0009-intelligent-ui-charts.md) | Intelligent UI charts: compact layout, subplots, shared crosshair hover | done | `web/test/charts.test.mjs` (`42/42`) + 3/3 deploy | `73caa68`, `f88a849`, `a4c8e30`, `c4caa46`, `83787f3`, `050656f`, `4e20e5c` |
