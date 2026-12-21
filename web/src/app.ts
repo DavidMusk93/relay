@@ -378,24 +378,46 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if (!rootId) return '';
     const th = collectThreads().find(x => x.root.id === rootId);
     if (!th) return '';
-    return [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
+    const live = [...th.progress.keys()][0];
+    if (live) return live;
+    const latestReport = [...th.replies].reverse().find((x: any) => x.kind === 'report');
+    return latestReport ? latestReport.from : '';
+  }
+  function composerTarget(bodyText?: string) {
+    const raw = typeof bodyText === 'string' ? bodyText : (bodyEl ? bodyEl.value : '');
+    const known = new Set((state.agents || []).map((a: any) => a.name));
+    const ms = [...raw.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
+    const th = focusRoot
+      ? collectThreads().find(t => t.root.id === focusRoot)
+      : (replyTo ? threadOfMessage(replyTo.id) : null);
+    const threadRootId = th ? th.root.id : 0;
+    const boundAgent = threadRootId ? focusedThreadAgent(threadRootId) : '';
+    const isLive = !!(th && th.progress.size);
+    const fallback = defaultTarget();
+    let to: string[];
+    if (ms.length) to = [...new Set(ms)].map(n => '@' + n);
+    else if (boundAgent) to = ['@' + boundAgent];
+    else if (activeRoom.startsWith('@')) to = [activeRoom];
+    else to = [fallback];
+    const replyToId = replyTo ? replyTo.id : (focusRoot || 0);
+    const label = to.join(', ');
+    return { to, replyToId, threadRootId, boundAgent, isLive, label };
   }
   function updateHint() {
-    const t = defaultTarget();
+    const ct = composerTarget();
     if (focusRoot) {
-      const th = collectThreads().find(x => x.root.id === focusRoot);
-      const ag = focusedThreadAgent(focusRoot);
-      const isLive = !!(th && th.progress.size);
-      const target = ag ? `@${ag}` : t;
-      $('targetHint').textContent = `→ ${target} · #${focusRoot} · session bound${isLive ? ' · running' : ''}`;
-      $('c-body').placeholder = isLive
-        ? `Enter queues for ${target} after this turn · /steer interrupts now`
-        : `Continue #${focusRoot} with ${target} in bound session…`;
+      $('targetHint').textContent = `→ ${ct.label} · #${focusRoot} · session bound${ct.isLive ? ' · running' : ''}`;
+      $('c-body').placeholder = ct.isLive
+        ? `Enter queues for ${ct.label} after this turn · /steer interrupts now`
+        : `Continue #${focusRoot} with ${ct.label} in bound session…`;
+    } else if (replyTo && ct.threadRootId) {
+      $('targetHint').textContent = `→ ${ct.label} · reply #${replyTo.id}`;
+      $('c-body').placeholder = `Reply to #${replyTo.id} (${ct.label})…`;
     } else {
-      $('targetHint').textContent = activeRoom.startsWith('@') ? `→ ${t} (direct)` : `→ ${t} (new thread)`;
+      $('targetHint').textContent = activeRoom.startsWith('@') ? `→ ${ct.label} (direct)` : `→ ${ct.label} (new thread)`;
       $('c-body').placeholder = activeRoom.startsWith('@')
-        ? `Direct task to ${t}…`
-        : `Broadcast to ${t}…  @ to address one agent`;
+        ? `Direct task to ${ct.label}…`
+        : `Broadcast to ${ct.label}…  @ to address one agent`;
     }
   }
   /* An agent belongs to a channel when the channel lists it as a member (or the
@@ -439,6 +461,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const cap = Math.min(420, Math.max(180, Math.round(window.innerHeight * 0.45)));
     bodyEl.style.height = Math.min(bodyEl.scrollHeight, cap) + 'px';
     $('c-send').disabled = !bodyEl.value.trim() || !authenticated;
+    updateHint();
     updateMention();
   }
   bodyEl.addEventListener('input', syncInput);
@@ -510,21 +533,29 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const threads = collectThreads();
     return threads.find(t => t.root.id === msgId || t.replies.some((r: any) => r.id === msgId)) || null;
   }
-  function setReply(m, autoMention = true) {
-    if (m) {
-      if (focusRoot) {
-        const th = threadOfMessage(m.id);
-        if (th && th.root.id !== focusRoot) focusTask(th.root.id);
-      }
+  function setReply(m, focus = true) {
+    if (!m) {
+      replyTo = null;
+      $('replyBar').classList.remove('show');
+      updateHint();
+      return;
+    }
+    const th = threadOfMessage(m.id);
+    if (th && focus && focusRoot !== th.root.id) {
+      openTask(th.root.id);
+    }
+    // In focused mode, the top focusBar already represents the root thread.
+    // Only show the secondary replyBar when targeting a specific child message.
+    if (th && focusRoot === th.root.id && m.id === th.root.id) {
+      replyTo = null;
+      $('replyBar').classList.remove('show');
+    } else {
       replyTo = m;
       $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
       $('replyBar').classList.add('show');
-      if (autoMention && m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from)) insertMention(m.from);
-      else if (autoMention) bodyEl.focus();
-    } else {
-      replyTo = null;
-      $('replyBar').classList.remove('show');
     }
+    updateHint();
+    if (focus) bodyEl.focus();
   }
   $('clearReply').onclick = () => setReply(null);
   function insertMention(name) {
@@ -546,7 +577,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         ? collectThreads().find(t => t.root.id === focusRoot)
         : (replyTo ? threadOfMessage(replyTo.id) : null);
       const tid = th ? th.root.id : 0;
-      const agent = th ? ([...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || '') : '';
+      const agent = tid ? focusedThreadAgent(tid) : '';
       if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
         if (!tid) { toast(`Focus or reply to a task before using /${cmd}`); return; }
         bodyEl.value = ''; hideMention(); syncInput();
@@ -567,24 +598,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         return;
       }
     }
-    let to: string[];
-    const known = new Set((state.agents || []).map(a => a.name));
-    const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
-    const boundAgent = focusRoot ? focusedThreadAgent(focusRoot) : '';
-    if (ms.length) to = [...new Set(ms)].map(n => '@' + n);
-    else if (boundAgent) to = ['@' + boundAgent];
-    else if (activeRoom.startsWith('@')) to = [activeRoom];
-    else to = [defaultTarget()];
+    const ct = composerTarget(body);
     $('c-send').disabled = true; $('err').textContent = '';
     try {
-      await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : (focusRoot || 0) }) });
+      await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
       bodyEl.value = '';
-      if (focusRoot) {
-        const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
-        if (rootMsg) setReply(rootMsg, false);
-      } else {
-        setReply(null);
-      }
+      // Never re-open a redundant replyBar after sending; focusRoot already anchors the thread.
+      setReply(null, false);
       hideMention(); syncInput();
       follow = true; lastStructKey = '';
       await load();
@@ -801,6 +821,22 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   const TRACE_ROWS = 60;
   let threadWindow = THREAD_WINDOW;
   let scrolling = false, pendingRender = false, scrollTimer = null;
+  function openTask(id) {
+    const numId = Number(id) || 0;
+    if (!numId) { focusTask(0); return; }
+    if (view === 'board') setView('feed');
+    if (activeRoom !== 'all') {
+      const th = collectThreads().find(t => t.root.id === numId);
+      const visible = th && (matches(th.root, activeRoom) || th.replies.some((r: any) => matches(r, activeRoom)));
+      if (!visible) {
+        activeRoom = 'all';
+        store.set('room', 'all');
+        renderRooms();
+        renderAgents();
+      }
+    }
+    focusTask(numId);
+  }
   function focusTask(id) {
     focusRoot = Number(id) || 0;
     focusId = focusRoot;
@@ -811,11 +847,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       location.hash = `task-${focusRoot}`;
       $('focusTitle').textContent = `Task #${focusRoot}`;
       markTaskRead(focusRoot);
-      const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
-      if (rootMsg) setReply(rootMsg, false);
+      replyTo = null;
+      $('replyBar').classList.remove('show');
     } else {
+      $('focusTitle').textContent = '';
       if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname + location.search);
-      setReply(null);
+      replyTo = null;
+      $('replyBar').classList.remove('show');
     }
     updateHint();
     lastStructKey = '';
@@ -958,7 +996,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       <button type="button" data-live-open="${esc(r.taskId)}">open</button>
       <button type="button" class="stop" data-live-stop="${esc(r.taskId)}|${esc(r.agent)}">stop</button>
     </span>`).join('');
-    band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-live-open'))));
+    band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-live-open'))));
     band.querySelectorAll('[data-live-stop]').forEach(b => b.onclick = () => {
       const [id, agent] = b.getAttribute('data-live-stop').split('|');
       stopTask(agent, Number(id));
@@ -1314,7 +1352,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     }
     const ordered = queueTab === 'active' ? active : queueTab === 'needs' ? needs : [...active, ...needs, ...recent.slice(0, 30)];
     queueIds = ordered.map(th => th.root.id);
-    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => `${th.root.id}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}`).join(',');
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => {
+      const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
+      return `${th.root.id}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
+    }).join(',');
     if (qKey === lastQueueKey) return;
     lastQueueKey = qKey;
 
@@ -1375,9 +1416,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       toast(`Dismissed #${id} from Needs you`);
     });
     listEl.querySelectorAll('[data-qr-open]').forEach(b => b.onclick = () => {
-      const id = Number(b.getAttribute('data-qr-open'));
-      if (view === 'board') setView('feed');
-      focusTask(id);
+      openTask(Number(b.getAttribute('data-qr-open')));
     });
   }
   if ($('qrTabs')) {
@@ -1577,12 +1616,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
       withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     });
-    tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => focusTask(Number(b.getAttribute('data-open'))));
+    tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-open'))));
     tl.querySelectorAll('[data-continue]').forEach(b => b.onclick = () => {
       const id = Number(b.getAttribute('data-continue'));
-      const ag = b.getAttribute('data-agent') || '';
-      focusTask(id);
-      bodyEl.value = ag ? `@${ag} 继续完成剩余工作` : '继续完成剩余工作';
+      openTask(id);
+      bodyEl.value = '继续完成剩余工作';
       bodyEl.focus();
       bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
       syncInput();
@@ -2214,12 +2252,20 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     renderTimeline(false);
     firstLoad = false;
   }
+  let pendingReload = false;
   async function load() {
-    if (!authenticated || busy || document.hidden) return;
+    if (!authenticated || document.hidden) return;
+    if (busy) { pendingReload = true; return; }
     busy = true;
     try { const s = await api('/state'); metrics.pollsOk++; metrics.pollsErr = 0; renderState(s); }
     catch (e) { metrics.pollsErr++; }
-    finally { busy = false; }
+    finally {
+      busy = false;
+      if (pendingReload && authenticated && !document.hidden) {
+        pendingReload = false;
+        void load();
+      }
+    }
   }
 
   async function openDeepLink() {
@@ -2228,6 +2274,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if ((state.messages || []).some(m => m.id === id)) { focusTask(id); return; }
     try {
       const d = await api('/messages/' + id);
+      // Ownership check: ignore stale response if user navigated elsewhere while fetching.
+      if (hashTask() !== id) return;
       const known = new Set((state.messages || []).map(m => m.id));
       const extra = (d.messages || []).filter(m => !known.has(m.id));
       extra.forEach(m => pinned.set(m.id, m));
@@ -2250,7 +2298,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     openPalette, closePalette, paletteRows,
   };
 
-  activeRoom = store.get('room', '#chatroom');
+  activeRoom = store.get('room', 'all');
   showProbes = store.get('probes', true);
   filter = store.get('filter', 'all');
   follow = store.get('follow', true);

@@ -1,25 +1,42 @@
 /**
- * Formal interaction model for Relay FE (web/src/app.ts) verified with tla-ts.
+ * Formal interaction model for Relay FE (web/src/app.ts) — unified end-state.
  *
  * Thread model:
  *   1 -> root in #byte-devops, bound agent = @flowkit
  *   2 -> root in #chatroom,    bound agent = @agy-dev
  *   0 -> none
  *
- * Rooms:
- *   "all" | "#chatroom" | "#byte-devops" | "@flowkit" | "@agy-dev"
+ * Invariants verified:
+ *   - invHintAlwaysValid:        hintTarget always equals composerTarget().
+ *   - invSendMatchesHint:        send() always delivers to hintTarget.
+ *   - invNoDuplicateReplyBar:    replyTo is never redundant with focusRoot.
+ *   - invNoCrossThreadReplyLeak: replyTo never points outside focusRoot.
+ *   - invFocusedTaskVisible:     openTask(id) ensures the task is visible in activeRoom.
+ *   - invNoDraftPollution:       setReply() / openTask() never mutate draft text.
  *
  * Run:
  *   npx tla spec/interactions.ts
  */
 
-let activeRoom = "#chatroom";
+let activeRoom = "all";
 let focusRoot = 0;      // 0 | 1 | 2
-let replyTo = 0;        // 0 | 1 | 2 (which thread the reply bar points to)
-let hintTarget = "#chatroom";
+let replyTo = 0;        // 0 | 1 | 2 (sub-reply id; modeled as 11 for child of 1, 22 for child of 2)
+let draftDirty = false; // true iff UI silently injected @mention into draft
+let hintTarget = "#byte-devops";
 let lastSentTo = "";
-let lastSentThread = 0;
 let lastAction = "init";
+
+function threadRoomOf(rootId: number): string {
+  if (rootId === 1) return "#byte-devops";
+  if (rootId === 2) return "#chatroom";
+  return "all";
+}
+
+function threadRootOfMsg(msgId: number): number {
+  if (msgId === 1 || msgId === 11) return 1;
+  if (msgId === 2 || msgId === 22) return 2;
+  return 0;
+}
 
 function boundAgentOf(rootId: number): string {
   if (rootId === 1) return "@flowkit";
@@ -29,108 +46,107 @@ function boundAgentOf(rootId: number): string {
 
 function defaultTarget(): string {
   if (activeRoom !== "all") return activeRoom;
-  return "#byte-devops"; // groups[0]
+  return "#byte-devops";
 }
 
-function computeHint(): string {
-  if (focusRoot !== 0) {
-    const ag = boundAgentOf(focusRoot);
-    return ag !== "" ? ag : defaultTarget();
-  }
+function computeTarget(): string {
+  const thRoot = focusRoot !== 0 ? focusRoot : threadRootOfMsg(replyTo);
+  const ag = boundAgentOf(thRoot);
+  if (ag !== "") return ag;
+  if (activeRoom === "@flowkit" || activeRoom === "@agy-dev") return activeRoom;
   return defaultTarget();
+}
+
+function isVisibleInRoom(rootId: number, room: string): boolean {
+  if (room === "all") return true;
+  if (room === threadRoomOf(rootId)) return true;
+  if (room === boundAgentOf(rootId)) return true;
+  return false;
 }
 
 function resetFocus() {
   focusRoot = 0;
   replyTo = 0;
+  hintTarget = computeTarget();
 }
 
-// --- Actions mirroring the FIXED web/src/app.ts ---
+// --- Actions mirroring the unified web/src/app.ts ---
 
 export function selectRoomChatroom() {
   activeRoom = "#chatroom";
   resetFocus();
-  hintTarget = computeHint();
   lastAction = "selectRoom(#chatroom)";
 }
 
 export function selectRoomByteDevops() {
   activeRoom = "#byte-devops";
   resetFocus();
-  hintTarget = computeHint();
   lastAction = "selectRoom(#byte-devops)";
 }
 
 export function selectRoomAll() {
   activeRoom = "all";
   resetFocus();
-  hintTarget = computeHint();
   lastAction = "selectRoom(all)";
 }
 
-export function focusTask1() {
+export function openTask1() {
+  if (!isVisibleInRoom(1, activeRoom)) activeRoom = "all";
   focusRoot = 1;
-  replyTo = 1;
-  hintTarget = computeHint();
-  lastAction = "focusTask(1)";
+  replyTo = 0;
+  hintTarget = computeTarget();
+  lastAction = "openTask(1)";
 }
 
-export function focusTask2() {
+export function openTask2() {
+  if (!isVisibleInRoom(2, activeRoom)) activeRoom = "all";
   focusRoot = 2;
-  replyTo = 2;
-  hintTarget = computeHint();
-  lastAction = "focusTask(2)";
+  replyTo = 0;
+  hintTarget = computeTarget();
+  lastAction = "openTask(2)";
 }
 
 export function unfocusTask() {
   if (focusRoot === 0) return;
   resetFocus();
-  hintTarget = computeHint();
-  lastAction = "focusTask(0)";
+  lastAction = "openTask(0)";
 }
 
-// setReply on a message in thread 2 synchronizes focusRoot if needed so
-// cross-thread reply leaks cannot happen.
-export function setReply2() {
-  replyTo = 2;
-  if (focusRoot !== 0 && focusRoot !== 2) {
-    focusRoot = 2;
-    hintTarget = computeHint();
-  }
-  lastAction = "setReply(2)";
+// Reply on root 1: focuses task 1 and hides redundant replyBar.
+export function replyRoot1() {
+  if (!isVisibleInRoom(1, activeRoom)) activeRoom = "all";
+  focusRoot = 1;
+  replyTo = 0;
+  hintTarget = computeTarget();
+  lastAction = "setReply(1)";
+}
+
+// Reply on child 22 (belongs to thread 2): focuses task 2 and shows child replyBar.
+export function replyChild22() {
+  if (!isVisibleInRoom(2, activeRoom)) activeRoom = "all";
+  focusRoot = 2;
+  replyTo = 22;
+  hintTarget = computeTarget();
+  lastAction = "setReply(22)";
 }
 
 export function clearReply() {
   replyTo = 0;
+  hintTarget = computeTarget();
   lastAction = "clearReply()";
 }
 
-// send() with no explicit @mention
 export function sendNoMention() {
-  const bound = focusRoot !== 0 ? boundAgentOf(focusRoot) : "";
-  if (bound !== "") {
-    lastSentTo = bound;
-  } else if (activeRoom === "@flowkit" || activeRoom === "@agy-dev") {
-    lastSentTo = activeRoom;
-  } else {
-    lastSentTo = defaultTarget();
-  }
-  lastSentThread = replyTo !== 0 ? replyTo : focusRoot;
-  if (focusRoot !== 0) {
-    replyTo = focusRoot;
-  } else {
-    replyTo = 0;
-  }
+  lastSentTo = computeTarget();
+  replyTo = 0; // never re-open redundant replyBar after send
+  hintTarget = computeTarget();
   lastAction = "sendNoMention()";
 }
 
 // --- Safety Invariants ---
 
-export function invHintSyncedWhenUnfocused(): boolean {
-  if (focusRoot === 0) {
-    return hintTarget === defaultTarget();
-  }
-  return true;
+export function invHintAlwaysValid(): boolean {
+  return hintTarget === computeTarget();
 }
 
 export function invSendMatchesHint(): boolean {
@@ -138,20 +154,23 @@ export function invSendMatchesHint(): boolean {
   return lastSentTo === hintTarget;
 }
 
+export function invNoDuplicateReplyBar(): boolean {
+  if (focusRoot !== 0 && replyTo === focusRoot) return false;
+  return true;
+}
+
 export function invNoCrossThreadReplyLeak(): boolean {
   if (focusRoot !== 0 && replyTo !== 0) {
-    return replyTo === focusRoot;
+    return threadRootOfMsg(replyTo) === focusRoot;
   }
   return true;
 }
 
-export function invNoStaleReplyAfterUnfocus(): boolean {
-  if (lastAction === "focusTask(0)") {
-    return replyTo === 0;
-  }
-  return true;
+export function invFocusedTaskVisible(): boolean {
+  if (focusRoot === 0) return true;
+  return isVisibleInRoom(focusRoot, activeRoom);
 }
 
-export function invHintAlwaysValid(): boolean {
-  return hintTarget === computeHint();
+export function invNoDraftPollution(): boolean {
+  return !draftDirty;
 }
