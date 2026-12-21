@@ -196,6 +196,10 @@ export function renderDataTable(spec: ChartSpec): string {
 export function renderChartCard(raw: string): string | null {
   const spec = parseChartSpec(raw);
   if (!spec) return null;
+  return renderChartFromSpec(spec);
+}
+
+function renderChartFromSpec(spec: ChartSpec): string {
   const id = `rc-${++chartSeq}`;
   chartStore.set(id, spec);
   if (chartStore.size > 200) {
@@ -226,4 +230,63 @@ export function renderChartCard(raw: string): string | null {
     <div class="rc-body" id="${esc(id)}-body">${body}</div>
     <div class="rc-tip" id="${esc(id)}-tip">Hover data points for exact values</div>
   </div>`;
+}
+
+function stripMdCell(s: string): string {
+  return String(s ?? '').replace(/[*_`~]/g, '').replace(/<[^>]+>/g, '').trim();
+}
+
+function parseCellNumber(s: string): { value: number; unit: string } | null {
+  const clean = stripMdCell(s).replace(/,/g, '');
+  const m = clean.match(/^(-?\d+(?:\.\d+)?)\s*(%|ms|s|us|ns\/row|ns|KiB|MiB|GiB|KB|MB|GB|B|x|X)?$/);
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) return null;
+  return { value, unit: m[2] || '' };
+}
+
+/** Detect numeric Markdown comparison tables and derive a ChartSpec automatically. */
+export function tableToChartSpec(header: string[], rows: string[][]): ChartSpec | null {
+  if (!header || header.length < 2 || !rows || rows.length < 2) return null;
+  const labels = rows.map(r => stripMdCell(r[0] || '') || '#');
+  const series: ChartSeries[] = [];
+  let detectedUnit = '';
+  for (let col = 1; col < header.length; col++) {
+    const parsed = rows.map(r => parseCellNumber(r[col] || ''));
+    const numericCount = parsed.filter(Boolean).length;
+    if (numericCount < 2 || numericCount < Math.ceil(rows.length * 0.6)) continue;
+    const unit = parsed.find(Boolean)?.unit || '';
+    if (!detectedUnit && unit) detectedUnit = unit;
+    series.push({
+      name: stripMdCell(header[col] || `Col ${col}`),
+      values: parsed.map(p => p ? p.value : 0),
+    });
+  }
+  if (!series.length) return null;
+  return {
+    type: 'bar',
+    title: 'Comparison',
+    unit: detectedUnit,
+    labels,
+    series,
+  };
+}
+
+/** Register an auto-detected chart for a Markdown table and return a toggle button HTML. */
+export function autoChartButtonForTable(header: string[], rows: string[][]): string {
+  const spec = tableToChartSpec(header, rows);
+  if (!spec) return '';
+  const id = `rc-${++chartSeq}`;
+  chartStore.set(id, spec);
+  if (chartStore.size > 200) {
+    const first = chartStore.keys().next().value;
+    if (first) chartStore.delete(first);
+  }
+  return `<button type="button" class="rc-auto-btn" data-rc-expand="${esc(id)}" title="Visualize this comparison table as an interactive chart">Chart</button>`;
+}
+
+/** Render a stored ChartSpec by id (used by auto-detected Markdown table toggle). */
+export function renderStoredChart(id: string): string {
+  const spec = chartStore.get(id);
+  return spec ? renderChartFromSpec(spec) : '';
 }

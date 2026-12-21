@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard } from './charts.js';
+import { renderChartCard, autoChartButtonForTable } from './charts.js';
 
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map<string, string>();
@@ -84,7 +84,9 @@ export function mdTableHtml(header: string[], rows: string[][], aligns: string[]
   const attr = (i: number) => (aligns[i] ? ` style="text-align:${aligns[i]}"` : '');
   const th = header.map((c, i) => `<th${attr(i)}>${mdInline(c)}</th>`).join('');
   const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
-  return `<div class="md-table"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
+  const chartBtn = autoChartButtonForTable(header, rows);
+  const bar = chartBtn ? `<div class="rc-auto-bar">${chartBtn}</div>` : '';
+  return `<div class="md-table">${bar}<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
 }
 
 type HeadingRef = { id: string; level: number; text: string };

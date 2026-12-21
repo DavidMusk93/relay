@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard } from './charts.js';
+import { renderChartCard, autoChartButtonForTable } from './charts.js';
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map();
 let codeSeq = 0;
@@ -73,7 +73,9 @@ export function mdTableHtml(header, rows, aligns = []) {
     const attr = (i) => (aligns[i] ? ` style="text-align:${aligns[i]}"` : '');
     const th = header.map((c, i) => `<th${attr(i)}>${mdInline(c)}</th>`).join('');
     const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
-    return `<div class="md-table"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
+    const chartBtn = autoChartButtonForTable(header, rows);
+    const bar = chartBtn ? `<div class="rc-auto-bar">${chartBtn}</div>` : '';
+    return `<div class="md-table">${bar}<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
 }
 function renderListItem(text) {
     const task = text.match(/^\[([ xX])\]\s+(.*)$/);

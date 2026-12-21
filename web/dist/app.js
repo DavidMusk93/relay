@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=42ea2ff4';
+import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=f30ba1b7';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b4a5bc86';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable } from './lib/charts.js';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -295,6 +295,27 @@ document.addEventListener('click', (ev) => {
     const revBtn = t.closest('[data-request-review]');
     if (revBtn) {
         void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
+        return;
+    }
+    const expandChart = t.closest('[data-rc-expand]');
+    if (expandChart) {
+        const id = expandChart.getAttribute('data-rc-expand') || '';
+        const tbl = expandChart.closest('.md-table');
+        if (!tbl || !id)
+            return;
+        const existing = tbl.querySelector('.rc-card');
+        if (existing) {
+            existing.remove();
+            expandChart.textContent = 'Chart';
+        }
+        else {
+            const html = renderStoredChart(id);
+            if (html) {
+                tbl.insertAdjacentHTML('afterbegin', html);
+                expandChart.textContent = 'Hide chart';
+                trackUx('chart_auto_open');
+            }
+        }
         return;
     }
     const modeBtn = t.closest('[data-rc-mode]');

@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable } from './lib/charts.js';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -264,6 +264,25 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const revBtn = t.closest('[data-request-review]') as HTMLElement | null;
     if (revBtn) {
       void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
+      return;
+    }
+    const expandChart = t.closest('[data-rc-expand]') as HTMLElement | null;
+    if (expandChart) {
+      const id = expandChart.getAttribute('data-rc-expand') || '';
+      const tbl = expandChart.closest('.md-table') as HTMLElement | null;
+      if (!tbl || !id) return;
+      const existing = tbl.querySelector('.rc-card');
+      if (existing) {
+        existing.remove();
+        expandChart.textContent = 'Chart';
+      } else {
+        const html = renderStoredChart(id);
+        if (html) {
+          tbl.insertAdjacentHTML('afterbegin', html);
+          expandChart.textContent = 'Hide chart';
+          trackUx('chart_auto_open');
+        }
+      }
       return;
     }
     const modeBtn = t.closest('[data-rc-mode]') as HTMLElement | null;

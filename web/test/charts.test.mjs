@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseChartSpec, renderChartCard, renderBarSvg, renderLineSvg, renderDataTable } from '../dist/lib/charts.js';
+import { parseChartSpec, renderChartCard, renderBarSvg, renderLineSvg, renderDataTable, tableToChartSpec, autoChartButtonForTable } from '../dist/lib/charts.js';
 
 test('parseChartSpec validates bar/line/stat payloads and rejects invalid JSON', () => {
   assert.equal(parseChartSpec('not json'), null);
@@ -47,4 +47,21 @@ test('renderChartCard escapes hostile titles and supports bar/line/table views',
   assert.ok(line.includes('<path d="M'));
   const tbl = renderDataTable(spec);
   assert.ok(tbl.includes('<table>'));
+});
+
+test('tableToChartSpec auto-detects numeric comparison tables and skips text tables', () => {
+  assert.equal(tableToChartSpec(['Item', 'Note'], [['a', 'foo'], ['b', 'bar']]), null);
+  const spec = tableToChartSpec(
+    ['Engine', 'median', 'ns/row'],
+    [
+      ['Kernel', '7.35 ms', '12.24 ns/row'],
+      ['DuckDB', '45.62 ms', '75.97 ns/row'],
+    ],
+  );
+  assert.ok(spec);
+  assert.equal(spec.unit, 'ms');
+  assert.equal(spec.series.length, 2);
+  assert.deepEqual(spec.series[0].values, [7.35, 45.62]);
+  const btn = autoChartButtonForTable(['Name', 'Latency'], [['A', '10 ms'], ['B', '25 ms']]);
+  assert.ok(btn.includes('data-rc-expand='));
 });
