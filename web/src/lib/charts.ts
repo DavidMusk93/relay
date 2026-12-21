@@ -129,20 +129,31 @@ function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
 
   const bars: string[] = [];
   for (let i = 0; i < labels.length; i++) {
-    const gx = padL + i * groupW + (groupW - (nSeries * effBarW + (nSeries - 1) * barGap)) / 2;
+    const colX = padL + i * groupW;
+    const gx = colX + (groupW - (nSeries * effBarW + (nSeries - 1) * barGap)) / 2;
+    const items: { n: string; v: string; c: string }[] = [];
+    const groupBars: string[] = [];
     active.forEach(({ s, idx }, si) => {
       const v = s.values[i] ?? 0;
       const h = Math.max(1.5, (Math.max(0, v) / yMax) * plotH);
       const x = gx + si * (effBarW + barGap);
       const y = padT + plotH - h;
       const color = s.color || PALETTE[idx % PALETTE.length];
-      const tip = `${labels[i]} · ${s.name}: ${fmtVal(v, s.unit || spec.unit)}`;
       const valStr = fmtVal(v, s.unit || spec.unit);
-      bars.push(
-        `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-name="${esc(s.name)}" data-rc-val="${esc(valStr)}" data-rc-color="${esc(color)}"><title>${esc(tip)}</title></rect>`
+      items.push({ n: s.name, v: valStr, c: color });
+      groupBars.push(
+        `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar"/>`
       );
     });
-    const lx = padL + i * groupW + groupW / 2;
+    const tip = `${labels[i]} · ${items.map(it => `${it.n}: ${it.v}`).join(' · ')}`;
+    bars.push(
+      `<g class="rc-bar-col">` +
+      `<rect x="${colX.toFixed(1)}" y="${padT}" width="${groupW.toFixed(1)}" height="${plotH}" rx="4" class="rc-col-hl"/>` +
+      groupBars.join('') +
+      `<rect x="${colX.toFixed(1)}" y="${padT}" width="${groupW.toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
+      `</g>`
+    );
+    const lx = colX + groupW / 2;
     const lbl = labels[i].length > 16 ? labels[i].slice(0, 15) + '…' : labels[i];
     bars.push(`<text x="${lx.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(lbl)}</text>`);
   }
@@ -174,6 +185,7 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   }).join('');
 
   const paths: string[] = [];
+  const colPts: { name: string; color: string; val: string; y: number }[][] = Array.from({ length: labels.length }, () => []);
   active.forEach(({ s, idx }) => {
     const color = s.color || PALETTE[idx % PALETTE.length];
     const pts = s.values.map((v, i) => {
@@ -183,24 +195,40 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
     });
     const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
     paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`);
-    for (const p of pts) {
-      const valStr = fmtVal(p.v, s.unit || spec.unit);
-      const tip = `${p.lbl} · ${s.name}: ${valStr}`;
-      paths.push(
-        `<g class="rc-pt-g">` +
-        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.6" fill="${color}" stroke="var(--surface)" stroke-width="1.5" class="rc-pt"/>` +
-        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="11" fill="transparent" class="rc-pt-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(p.lbl)}" data-rc-name="${esc(s.name)}" data-rc-val="${esc(valStr)}" data-rc-color="${esc(color)}"><title>${esc(tip)}</title></circle>` +
-        `</g>`
-      );
-    }
+    pts.forEach((p, i) => {
+      if (i < colPts.length) {
+        colPts[i].push({ name: s.name, color, val: fmtVal(p.v, s.unit || spec.unit), y: p.y });
+      }
+    });
   });
+  // Shared vertical hover columns so hovering any X position reveals every curve simultaneously.
+  const sliceW = plotW / Math.max(1, n - 1);
+  const cols: string[] = [];
+  for (let i = 0; i < labels.length; i++) {
+    const x = padL + (i / (n - 1)) * plotW;
+    const hitX = Math.max(padL, x - sliceW / 2);
+    const hitW = Math.min(W - padR, x + sliceW / 2) - hitX;
+    const entries = colPts[i] || [];
+    const items = entries.map(e => ({ n: e.name, v: e.val, c: e.color }));
+    const tip = `${labels[i]} · ${items.map(it => `${it.n}: ${it.v}`).join(' · ')}`;
+    const dots = entries.map(e =>
+      `<circle cx="${x.toFixed(1)}" cy="${e.y.toFixed(1)}" r="3.6" fill="${e.color}" stroke="var(--surface)" stroke-width="1.5" class="rc-pt"/>`
+    ).join('');
+    cols.push(
+      `<g class="rc-x-col">` +
+      `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" class="rc-crosshair"/>` +
+      dots +
+      `<rect x="${hitX.toFixed(1)}" y="${padT}" width="${Math.max(12, hitW).toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
+      `</g>`
+    );
+  }
   const step = Math.max(1, Math.ceil(labels.length / 8));
   const xLabels = labels.map((l, i) => {
     if (i % step !== 0 && i !== labels.length - 1) return '';
     const x = padL + (i / (n - 1)) * plotW;
     return `<text x="${x.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(l.length > 12 ? l.slice(0, 11) + '…' : l)}</text>`;
   }).join('');
-  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${xLabels}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${cols.join('')}${xLabels}</svg>`;
 }
 
 export function renderStatCards(spec: ChartSpec): string {

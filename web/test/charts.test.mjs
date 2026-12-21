@@ -92,28 +92,36 @@ test('compact dynamic SVG width avoids empty horizontal padding and preserves se
   assert.ok(html.includes(`style="max-width:${w}px"`), 'SVG must cap its rendered width to viewBox width');
 });
 
-test('bar and line charts emit structured hover attributes and generous line hit targets', () => {
+test('multi-series bar and line charts emit shared X-column hover tooltips with all curves', () => {
   const barSpec = parseChartSpec(JSON.stringify({
     type: 'bar',
     labels: ['A', 'B'],
-    series: [{ name: 'Kernel', unit: 'ms', values: [7.35, 45.62] }],
+    series: [
+      { name: 'Kernel', unit: 'ms', values: [7.35, 45.62] },
+      { name: 'DuckDB', unit: 'ms', values: [12.5, 60.0] },
+    ],
   }));
   const barHtml = renderBarSvg(barSpec);
-  assert.ok(barHtml.includes('data-rc-lbl="A"') && barHtml.includes('data-rc-val="7.35 ms"'));
-  assert.ok(barHtml.includes('data-rc-name="Kernel"') && barHtml.includes('data-rc-color='));
+  assert.ok(barHtml.includes('rc-bar-col') && barHtml.includes('rc-col-hit'));
+  assert.ok(barHtml.includes('Kernel: 7.35 ms · DuckDB: 12.5 ms'), 'bar hover must include all series in the group');
+  assert.ok(barHtml.includes('data-rc-items='));
 
   const lineSpec = parseChartSpec(JSON.stringify({
     type: 'line',
     labels: ['t1', 't2'],
-    series: [{ name: 'p95', unit: 'ms', values: [10, 20] }],
+    series: [
+      { name: 'p50', unit: 'ms', values: [10, 20] },
+      { name: 'p95', unit: 'ms', values: [30, 40] },
+    ],
   }));
   const lineHtml = renderLineSvg(lineSpec);
-  assert.ok(lineHtml.includes('rc-pt-hit') && lineHtml.includes('r="11"'), 'line points need generous hover hit targets');
-  assert.ok(lineHtml.includes('data-rc-val="10 ms"'));
+  assert.ok(lineHtml.includes('rc-x-col') && lineHtml.includes('rc-crosshair'), 'line charts need shared vertical crosshair columns');
+  assert.ok(lineHtml.includes('p50: 10 ms · p95: 30 ms'), 'line hover must display all curves at the same X coordinate');
+  assert.ok(lineHtml.includes('data-rc-items='));
 
   const cardHtml = renderChartCard(JSON.stringify({
-    type: 'bar',
-    labels: ['A', 'B'],
+    type: 'line',
+    labels: ['t1', 't2'],
     series: [{ name: 'S', values: [1, 2] }],
   }));
   assert.ok(cardHtml.includes('rc-float-tip'), 'chart card must include floating hover tooltip element');

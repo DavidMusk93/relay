@@ -336,19 +336,28 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const id = card.getAttribute('data-rc-id') || '';
     const tip = hit.getAttribute('data-rc-tip') || '';
     const lbl = hit.getAttribute('data-rc-lbl') || '';
-    const name = hit.getAttribute('data-rc-name') || '';
-    const val = hit.getAttribute('data-rc-val') || '';
-    const color = hit.getAttribute('data-rc-color') || 'var(--accent)';
+    const itemsRaw = hit.getAttribute('data-rc-items') || '';
     const tipEl = document.getElementById(id + '-tip');
     if (tipEl) tipEl.textContent = tip;
     const ftip = document.getElementById(id + '-ftip') as HTMLElement | null;
     if (!ftip) return;
-    if (val) {
+    let items: { n: string; v: string; c: string }[] = [];
+    if (itemsRaw) {
+      try {
+        const parsed = JSON.parse(itemsRaw);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch {
+        items = [];
+      }
+    }
+    if (items.length) {
       ftip.innerHTML =
         `<div class="rc-ft-lbl">${esc(lbl)}</div>` +
-        `<div class="rc-ft-row"><span class="rc-swatch" style="background:${esc(color)}"></span>` +
-        `<span class="rc-ft-name">${esc(name)}</span>` +
-        `<span class="rc-ft-val">${esc(val)}</span></div>`;
+        items.map(it =>
+          `<div class="rc-ft-row"><span class="rc-swatch" style="background:${esc(it.c || 'var(--accent)')}"></span>` +
+          `<span class="rc-ft-name">${esc(it.n)}</span>` +
+          `<span class="rc-ft-val">${esc(it.v)}</span></div>`
+        ).join('');
     } else {
       ftip.textContent = tip;
     }
