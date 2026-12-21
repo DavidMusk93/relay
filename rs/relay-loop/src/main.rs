@@ -121,6 +121,11 @@ impl Default for Config {
                  (1) prior decisions, rationale, architecture history -> nmem first (and record durable findings there); \
                  (2) code structure, symbol definitions, call graphs, module map -> codebase-memory-mcp first when available; \
                  (3) exact literal string/regex/line lookup before edits -> rg/grep (avoid blind grep exploration). \
+                 Tooling & workspace rules: \
+                 (1) prefer existing scripts/applets (e.g. flowkit/scripts/, code-lint, mr-lint, md-lint, nmem-lint) over raw bash one-liners; \
+                 (2) install missing tools promptly; for Python use `uv` + managed Python (shared `.tmp/venvs` across worktrees — do not hardcode per-worktree venv paths); \
+                 (3) keep scratch artifacts under `flowkit/.tmp/` and promote durable value to `flowkit/{docs,scripts,src}/`; \
+                 (4) use `tla-ts` (`tla <spec.ts>`) for formal verification; use LayerFS Workspace on repos that adopt it. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,

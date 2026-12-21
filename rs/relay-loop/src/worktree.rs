@@ -132,6 +132,25 @@ pub fn sync_repo_ff(repo: &str) -> Result<String, String> {
 }
 
 /// Materialize or reuse an isolated git worktree for a thread (`task-<thread_root>`).
+#[cfg(unix)]
+fn link_shared_venvs(repo: &str, wt_path: &str) {
+    let src = Path::new(repo).join(".tmp").join("venvs");
+    if !src.is_dir() {
+        return;
+    }
+    let dst_tmp = Path::new(wt_path).join(".tmp");
+    let dst = dst_tmp.join("venvs");
+    if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+        return;
+    }
+    if fs::create_dir_all(&dst_tmp).is_ok() {
+        let _ = std::os::unix::fs::symlink(&src, &dst);
+    }
+}
+
+#[cfg(not(unix))]
+fn link_shared_venvs(_repo: &str, _wt_path: &str) {}
+
 /// Fetches origin first so new worktrees start aligned with the latest base ref,
 /// and rebases clean reused worktrees onto the latest base ref.
 pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Result<TaskWorktree, String> {
@@ -207,6 +226,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
                 let _ = git_output(&task_str, &["rebase", "--abort"]);
             }
         }
+        link_shared_venvs(repo, &task_str);
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
@@ -223,6 +243,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
             let head_ok = git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok();
             let _ = git_output(&slot_str, &["clean", "-fd"]);
             if head_ok {
+                link_shared_venvs(repo, &slot_str);
                 return Ok(TaskWorktree {
                     repo: repo.to_string(),
                     path: slot_str,
@@ -236,6 +257,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
         let _ = git_output(repo, &["worktree", "prune"]);
         let task_str = task_path.to_string_lossy().to_string();
         git_output(repo, &["worktree", "add", "--detach", &task_str, &base_oid])?;
+        link_shared_venvs(repo, &task_str);
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
@@ -247,6 +269,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
 
     let _ = git_output(repo, &["worktree", "prune"]);
     git_output(repo, &["worktree", "add", "--detach", &slot_str, &base_oid])?;
+    link_shared_venvs(repo, &slot_str);
     Ok(TaskWorktree {
         repo: repo.to_string(),
         path: slot_str,
