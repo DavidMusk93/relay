@@ -125,7 +125,8 @@ impl Default for Config {
                  (1) prefer existing scripts/applets (e.g. flowkit/scripts/, code-lint, mr-lint, md-lint, nmem-lint) over raw bash one-liners; \
                  (2) install missing tools promptly; for Python use `uv` + managed Python (shared `.tmp/venvs` across worktrees — do not hardcode per-worktree venv paths); \
                  (3) keep scratch artifacts under `flowkit/.tmp/` and promote durable value to `flowkit/{docs,scripts,src}/`; \
-                 (4) use `tla-ts` (`tla <spec.ts>`) for formal verification; use LayerFS Workspace on repos that adopt it. \
+                 (4) use `tla-ts` (`tla <spec.ts>`) for formal verification; use LayerFS Workspace on repos that adopt it; \
+                 (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
@@ -1724,6 +1725,15 @@ fn preflight_team_pulse(cfg: &Config) -> String {
 }
 
 fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
+    prompt_for_mode(cfg, t, wt, false)
+}
+
+/// omp-style append-only prompt builder:
+/// - First turn (`is_resume = false`): static workspace/tools/roster rules first,
+///   dynamic pulse/nmem hits appended at the tail for maximum prefix-cache reuse.
+/// - Resumed turn (`is_resume = true`): skip static boilerplate already in the
+///   session cache; keep only the message, thread anchor, and live pulse tail.
+fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume: bool) -> String {
     let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
     let handoff = if t.depth > 0 {
         format!("\nThis task was handed off by {} (depth {}{}). Treat the work above as context you inherited.",
@@ -1737,6 +1747,13 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
             w.path, w.repo, &w.base_oid[..w.base_oid.len().min(12)]),
         None => format!("Shared workdir: {}", cfg.workdir),
     };
+    let pulse = preflight_team_pulse(cfg);
+    if is_resume && t.kind != "review" {
+        return format!(
+            "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply to {}. {}.{}",
+            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, pulse
+        );
+    }
     let tools = if cfg.tools_hint.trim().is_empty() {
         String::new()
     } else {
@@ -1756,7 +1773,6 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
         String::new()
     };
     let roster = preflight_team_roster(cfg);
-    let pulse = preflight_team_pulse(cfg);
     let code_notes_hint = if t.kind == "review" {
         "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block."
     } else {
@@ -1765,7 +1781,7 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
         "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, pulse, nmem_ctx, code_notes_hint, orchestrate
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, orchestrate, code_notes_hint, nmem_ctx, pulse
     )
 }
 
@@ -1815,8 +1831,9 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         None
     };
 
-    let prompt = prompt_for(&task_cfg, t, task_wt.as_ref());
     let f = flavor(&task_cfg);
+    let is_resume = supports_resume(f) && read_session_id(&task_cfg, &session_key).is_some();
+    let prompt = prompt_for_mode(&task_cfg, t, task_wt.as_ref(), is_resume);
     let t0 = Instant::now();
     if task_cfg.progress_secs > 0 {
         let note = format!("Started working on #{} ({}{})…", t.id, task_cfg.harness_name,
@@ -2668,6 +2685,20 @@ mod tests {
         assert!(rjson.contains("\"status\":\"error\""), "must not report ok on failed run: {}", rjson);
         assert!(rjson.contains("failed (partial output)"), "{}", rjson);
         assert!(rjson.contains("I checked MR 3041"), "{}", rjson);
+
+        let mut pcfg = Config::default();
+        pcfg.name = "flowkit".into();
+        pcfg.reply_to = "#byte-devops".into();
+        pcfg.tools_hint = "code-lint, mr-lint".into();
+        let ptask = Task {
+            id: 99, from: "lead".into(), kind: "task".into(), body: "continue".into(),
+            reply_to: 1, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
+        };
+        let full_p = prompt_for_mode(&pcfg, &ptask, None, false);
+        let res_p = prompt_for_mode(&pcfg, &ptask, None, true);
+        assert!(full_p.contains("Harness tools for your role"), "first turn carries tools");
+        assert!(!res_p.contains("Harness tools for your role"), "resumed turn skips static boilerplate: {}", res_p);
+        assert!(res_p.len() < full_p.len(), "resumed prompt must be smaller than first turn");
 
         assert_eq!(parse_retry_after_secs("Retry-After: 45"), Some(45));
         assert_eq!(parse_retry_after_secs("please retry after 12s"), Some(12));

@@ -1,0 +1,11 @@
+# Relay Feedback Ledger
+
+Inspired by `ai-gen/feedback/`, every operator correction or architectural defect becomes an immutable numbered record bound to concrete verification (unit tests, `tla-ts` specs, and commits).
+
+| ID | Title | Status | Gate / Verification | Commit |
+|---|---|---|---|---|
+| [0001](0001-fe-unified-composer-and-open-task.md) | Unified `composerTarget()` and `openTask()` state machine | done | `web/spec/interactions.ts` (`1082` states, `0` errors) | `40fdf7f`, `fe6fe8f`, `56ecfdc` |
+| [0002](0002-fe-lifecycle-and-ownership.md) | FE refresh lifecycle, deep-link ownership, latest owner, and dismiss cache key | done | `web/spec/lifecycle_ownership.ts` (`3901` states, `0` errors) | `56ecfdc` |
+| [0003](0003-mr-ci-stage-boundary.md) | MR CI stage boundary (`pre-merge` vs `[Pipeline][after merge] `) | done | `web/spec/mr_ci_gate.ts` (`1153` states, `0` errors) + `flowkit AGENTS.md` | `03938db`, `d6f167a4` |
+| [0004](0004-traex-4070-backoff-and-terminal-status.md) | `traex code=4070` rate-limit backoff and truthful partial-output error status | done | `web/spec/loop_retry.ts` + `cargo test` (`46/46`) | `c2f2678`, `63c9643`, `d21d6df` |
+| [0005](0005-worktree-toolchains-diff-and-token-efficiency.md) | Warm shared worktrees, Orca-style diff drawer, 60s trace resync, and `omp` token rules | done | `cargo test` (`46/46`) + `npm test` (`32/32`) | `97d73fa`, `2acf021`, `7d2482b`, `be4e952` |
