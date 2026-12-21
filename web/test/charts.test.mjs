@@ -91,3 +91,30 @@ test('compact dynamic SVG width avoids empty horizontal padding and preserves se
   assert.ok(w < 360, `2-group single-series subplot must stay compact, got width=${w}`);
   assert.ok(html.includes(`style="max-width:${w}px"`), 'SVG must cap its rendered width to viewBox width');
 });
+
+test('bar and line charts emit structured hover attributes and generous line hit targets', () => {
+  const barSpec = parseChartSpec(JSON.stringify({
+    type: 'bar',
+    labels: ['A', 'B'],
+    series: [{ name: 'Kernel', unit: 'ms', values: [7.35, 45.62] }],
+  }));
+  const barHtml = renderBarSvg(barSpec);
+  assert.ok(barHtml.includes('data-rc-lbl="A"') && barHtml.includes('data-rc-val="7.35 ms"'));
+  assert.ok(barHtml.includes('data-rc-name="Kernel"') && barHtml.includes('data-rc-color='));
+
+  const lineSpec = parseChartSpec(JSON.stringify({
+    type: 'line',
+    labels: ['t1', 't2'],
+    series: [{ name: 'p95', unit: 'ms', values: [10, 20] }],
+  }));
+  const lineHtml = renderLineSvg(lineSpec);
+  assert.ok(lineHtml.includes('rc-pt-hit') && lineHtml.includes('r="11"'), 'line points need generous hover hit targets');
+  assert.ok(lineHtml.includes('data-rc-val="10 ms"'));
+
+  const cardHtml = renderChartCard(JSON.stringify({
+    type: 'bar',
+    labels: ['A', 'B'],
+    series: [{ name: 'S', values: [1, 2] }],
+  }));
+  assert.ok(cardHtml.includes('rc-float-tip'), 'chart card must include floating hover tooltip element');
+});

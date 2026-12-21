@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard, autoChartButtonForTable } from './charts.js?v=5811c755';
+import { renderChartCard, autoChartButtonForTable } from './charts.js?v=50d22f56';
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map();
 let codeSeq = 0;

@@ -119,7 +119,8 @@ function renderSingleBarSvg(spec, colorIndices) {
             const y = padT + plotH - h;
             const color = s.color || PALETTE[idx % PALETTE.length];
             const tip = `${labels[i]} · ${s.name}: ${fmtVal(v, s.unit || spec.unit)}`;
-            bars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></rect>`);
+            const valStr = fmtVal(v, s.unit || spec.unit);
+            bars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-name="${esc(s.name)}" data-rc-val="${esc(valStr)}" data-rc-color="${esc(color)}"><title>${esc(tip)}</title></rect>`);
         });
         const lx = padL + i * groupW + groupW / 2;
         const lbl = labels[i].length > 16 ? labels[i].slice(0, 15) + '…' : labels[i];
@@ -160,8 +161,12 @@ export function renderLineSvg(spec, hidden = new Set()) {
         const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
         paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`);
         for (const p of pts) {
-            const tip = `${p.lbl} · ${s.name}: ${fmtVal(p.v, s.unit || spec.unit)}`;
-            paths.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.6" fill="${color}" class="rc-pt" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></circle>`);
+            const valStr = fmtVal(p.v, s.unit || spec.unit);
+            const tip = `${p.lbl} · ${s.name}: ${valStr}`;
+            paths.push(`<g class="rc-pt-g">` +
+                `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.6" fill="${color}" stroke="var(--surface)" stroke-width="1.5" class="rc-pt"/>` +
+                `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="11" fill="transparent" class="rc-pt-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(p.lbl)}" data-rc-name="${esc(s.name)}" data-rc-val="${esc(valStr)}" data-rc-color="${esc(color)}"><title>${esc(tip)}</title></circle>` +
+                `</g>`);
         }
     });
     const step = Math.max(1, Math.ceil(labels.length / 8));
@@ -233,7 +238,8 @@ function renderChartFromSpec(spec) {
     </div>
     ${legend ? `<div class="rc-legend">${legend}</div>` : ''}
     <div class="rc-body" id="${esc(id)}-body">${body}</div>
-    <div class="rc-tip" id="${esc(id)}-tip">Hover data points for exact values</div>
+    <div class="rc-float-tip" id="${esc(id)}-ftip" aria-hidden="true"></div>
+    <div class="rc-tip" id="${esc(id)}-tip">Hover bars or points for exact values</div>
   </div>`;
 }
 function stripMdCell(s) {

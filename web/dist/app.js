@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
 import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=f30ba1b7';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b4a5bc86';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=5811c755';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=50d22f56';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -357,17 +357,83 @@ document.addEventListener('click', (ev) => {
         }
     }
 });
-document.addEventListener('mouseover', (ev) => {
+const hideChartTip = (card) => {
+    if (!card)
+        return;
+    const id = card.getAttribute('data-rc-id') || '';
+    const ftip = document.getElementById(id + '-ftip');
+    if (ftip)
+        ftip.classList.remove('show');
+    const tipEl = document.getElementById(id + '-tip');
+    if (tipEl)
+        tipEl.textContent = 'Hover bars or points for exact values';
+};
+const showChartTip = (ev) => {
     const t = ev.target;
-    if (!t)
+    if (!t || !t.closest)
         return;
-    const tip = t.getAttribute && t.getAttribute('data-rc-tip');
-    if (!tip)
+    const hit = t.closest('[data-rc-tip]');
+    const card = (hit || t).closest('.rc-card');
+    if (!hit || !card)
         return;
-    const card = t.closest('.rc-card');
-    const tipEl = card ? document.getElementById((card.getAttribute('data-rc-id') || '') + '-tip') : null;
+    const id = card.getAttribute('data-rc-id') || '';
+    const tip = hit.getAttribute('data-rc-tip') || '';
+    const lbl = hit.getAttribute('data-rc-lbl') || '';
+    const name = hit.getAttribute('data-rc-name') || '';
+    const val = hit.getAttribute('data-rc-val') || '';
+    const color = hit.getAttribute('data-rc-color') || 'var(--accent)';
+    const tipEl = document.getElementById(id + '-tip');
     if (tipEl)
         tipEl.textContent = tip;
+    const ftip = document.getElementById(id + '-ftip');
+    if (!ftip)
+        return;
+    if (val) {
+        ftip.innerHTML =
+            `<div class="rc-ft-lbl">${esc(lbl)}</div>` +
+                `<div class="rc-ft-row"><span class="rc-swatch" style="background:${esc(color)}"></span>` +
+                `<span class="rc-ft-name">${esc(name)}</span>` +
+                `<span class="rc-ft-val">${esc(val)}</span></div>`;
+    }
+    else {
+        ftip.textContent = tip;
+    }
+    ftip.classList.add('show');
+    const crect = card.getBoundingClientRect();
+    const tw = ftip.offsetWidth || 140;
+    const th = ftip.offsetHeight || 42;
+    let x = ev.clientX - crect.left + 12;
+    let y = ev.clientY - crect.top - th - 10;
+    if (x + tw + 8 > crect.width)
+        x = Math.max(8, ev.clientX - crect.left - tw - 12);
+    if (y < 8)
+        y = Math.min(crect.height - th - 8, ev.clientY - crect.top + 14);
+    ftip.style.left = `${Math.round(x)}px`;
+    ftip.style.top = `${Math.round(y)}px`;
+};
+document.addEventListener('mouseover', (ev) => {
+    showChartTip(ev);
+});
+document.addEventListener('mousemove', (ev) => {
+    const t = ev.target;
+    if (!t || !t.closest)
+        return;
+    if (t.closest('[data-rc-tip]'))
+        showChartTip(ev);
+});
+document.addEventListener('mouseout', (ev) => {
+    const t = ev.target;
+    const rel = ev.relatedTarget;
+    if (!t || !t.closest)
+        return;
+    const hit = t.closest('[data-rc-tip]');
+    if (!hit)
+        return;
+    if (rel && rel.closest && rel.closest('[data-rc-tip]') === hit)
+        return;
+    if (!rel || !rel.closest || !rel.closest('[data-rc-tip]')) {
+        hideChartTip(hit.closest('.rc-card'));
+    }
 });
 document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
