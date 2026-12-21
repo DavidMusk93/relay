@@ -51,7 +51,7 @@
     --ease: cubic-bezier(.32, .72, 0, 1);
     --safe-b: env(safe-area-inset-bottom, 0px);
     --safe-t: env(safe-area-inset-top, 0px);
-    --feed: 920px;
+    --feed: 1360px;
     --insp: 332px;
   }
   @media (prefers-color-scheme: dark) {
@@ -208,7 +208,7 @@
   .r-chip.active { background: var(--ink); color: var(--bg); }
   .r-chip .n { font-size: 10px; opacity: .6; }
 
-  .body-shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 272px minmax(0, 1fr); }
+  .body-shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); }
   @media (max-width: 1200px) { .body-shell { grid-template-columns: minmax(0, 1fr); } .queue-rail { display: none; } }
 
   /* mission control queue rail */
@@ -330,7 +330,7 @@
   .kind.shutdown { color: var(--danger); background: var(--danger-soft); }
   .id { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 
-  .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 78ch; }
+  .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 110ch; }
   .body.clamp { max-height: 320px; overflow: hidden; position: relative; }
   .body.clamp::after, .reply-body.clamp::after {
     content: ""; position: absolute; inset: auto 0 0; height: 64px; pointer-events: none;
@@ -572,7 +572,7 @@
   .replies { margin-top: 8px; padding-left: 14px; border-left: 1.5px solid var(--line-2); display: flex; flex-direction: column; gap: 10px; }
   .replies.collapsed { display: none; }
   .reply { display: flex; flex-direction: column; gap: 4px; }
-  .reply-body { font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 78ch; }
+  .reply-body { font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 110ch; }
   /* A report is narrative + the execution trace it came with. Render the trace
      as a structured, collapsible block instead of letting raw trace lines fall
      through markdown as paragraphs. */
@@ -719,7 +719,7 @@
   .jump.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
 
   /* inspector */
-  .insp { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 92vw); z-index: 820; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px; padding: 14px 14px 22px; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -12px 0 36px rgba(0,0,0,.28); transform: translateX(105%); transition: transform .18s ease; pointer-events: none; }
+  .insp { position: fixed; top: 0; right: 0; bottom: 0; width: min(380px, 92vw); z-index: 820; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 10px; padding: 14px 14px 22px; background: var(--glass, var(--surface)); -webkit-backdrop-filter: blur(22px); backdrop-filter: blur(22px); border-left: 1px solid var(--line); box-shadow: -12px 0 36px rgba(0,0,0,.22); transform: translateX(105%); transition: transform .2s cubic-bezier(.22,1,.36,1); pointer-events: none; }
   body.insp-open .insp { transform: translateX(0); pointer-events: auto; }
   .insp-backdrop { position: fixed; inset: 0; z-index: 810; background: rgba(0,0,0,.35); opacity: 0; pointer-events: none; transition: opacity .16s ease; }
   body.insp-open .insp-backdrop { opacity: 1; pointer-events: auto; }
@@ -946,25 +946,25 @@
   }
 
 /* ---------- Orca-style code diff card & drawer ---------- */
-.diff-card{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2,rgba(128,128,128,.06));font-size:12px}
+.diff-card{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);font-size:12px}
 .diff-card-stat{font-family:var(--mono);font-size:11.5px;display:inline-flex;align-items:center;gap:6px}
 .diff-card-stat .add{color:var(--ok,#22c55e)}
 .diff-card-stat .del{color:var(--bad,#ef4444)}
 .diff-card-actions{margin-left:auto;display:inline-flex;gap:6px}
-.diff-overlay{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.55);display:flex;align-items:stretch;justify-content:center;padding:24px}
-.diff-drawer{width:min(1200px,100%);background:var(--bg);border:1px solid var(--border);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,.4)}
-.diff-drawer-hd{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface);font-size:13px}
+.diff-overlay{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.48);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);display:flex;align-items:stretch;justify-content:center;padding:20px}
+.diff-drawer{width:min(1440px,100%);background:var(--surface);border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:var(--shadow-3)}
+.diff-drawer-hd{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--surface-2);font-size:13px}
 .diff-drawer-hd .title{font-weight:600;font-family:var(--mono)}
 .diff-drawer-hd .spacer{flex:1}
-.diff-drawer-body{flex:1;display:grid;grid-template-columns:260px 1fr;min-height:0;overflow:hidden}
-.diff-files{border-right:1px solid var(--border);overflow-y:auto;padding:6px;background:var(--surface)}
-.diff-file-btn{width:100%;display:flex;align-items:center;gap:6px;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:var(--fg);font-family:var(--mono);font-size:11.5px;text-align:left;cursor:pointer}
-.diff-file-btn:hover,.diff-file-btn.on{background:var(--surface-2,rgba(128,128,128,.12))}
+.diff-drawer-body{flex:1;display:grid;grid-template-columns:280px 1fr;min-height:0;overflow:hidden}
+.diff-files{border-right:1px solid var(--line);overflow-y:auto;padding:6px;background:var(--surface)}
+.diff-file-btn{width:100%;display:flex;align-items:center;gap:6px;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:var(--ink);font-family:var(--mono);font-size:11.5px;text-align:left;cursor:pointer}
+.diff-file-btn:hover,.diff-file-btn.on{background:var(--surface-2)}
 .diff-file-btn .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .diff-file-btn .note-dot{width:6px;height:6px;border-radius:50%;background:var(--warn,#f59e0b);flex-shrink:0}
 .diff-file-btn .st{font-size:10.5px;opacity:.85;white-space:nowrap}
 .diff-main{overflow:auto;padding:12px 14px;min-width:0}
-.diff-note-box{margin:0 0 10px;padding:8px 10px;border-left:3px solid var(--warn,#f59e0b);background:var(--surface-2,rgba(245,158,11,.08));border-radius:0 6px 6px 0;font-size:12.5px}
+.diff-note-box{margin:0 0 10px;padding:8px 10px;border-left:3px solid var(--warn,#f59e0b);background:var(--surface-2);border-radius:0 8px 8px 0;font-size:12.5px}
 .diff-note-hd{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-family:var(--mono);font-size:12px;font-weight:600}
 .diff-note-hd .spacer{flex:1}
-@media (max-width:760px){.diff-overlay{padding:8px}.diff-drawer-body{grid-template-columns:1fr;grid-template-rows:150px 1fr}.diff-files{border-right:0;border-bottom:1px solid var(--border)}}
+@media (max-width:760px){.diff-overlay{padding:8px}.diff-drawer-body{grid-template-columns:1fr;grid-template-rows:150px 1fr}.diff-files{border-right:0;border-bottom:1px solid var(--line)}}
