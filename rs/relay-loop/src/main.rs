@@ -1781,7 +1781,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     let code_notes_hint = if t.kind == "review" {
         "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block."
     } else {
-        "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`)."
+        "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`). For benchmarks/comparisons, emit a fenced ```relay-chart JSON block (`{\"type\":\"bar\"|\"line\"|\"stat\",\"title\":\"...\",\"unit\":\"ms\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}`) for interactive visualization."
     };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(

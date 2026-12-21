@@ -1,6 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -263,7 +264,50 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const revBtn = t.closest('[data-request-review]') as HTMLElement | null;
     if (revBtn) {
       void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
+      return;
     }
+    const modeBtn = t.closest('[data-rc-mode]') as HTMLElement | null;
+    if (modeBtn) {
+      const id = modeBtn.getAttribute('data-rc-for') || '';
+      const mode = modeBtn.getAttribute('data-rc-mode') || 'chart';
+      const spec = getChartSpec(id);
+      const card = modeBtn.closest('.rc-card') as HTMLElement | null;
+      const bodyElChart = document.getElementById(id + '-body');
+      if (!spec || !card || !bodyElChart) return;
+      card.setAttribute('data-rc-view', mode);
+      card.querySelectorAll('[data-rc-mode]').forEach(b => b.classList.toggle('on', b === modeBtn));
+      const hidden = new Set<number>();
+      card.querySelectorAll('[data-rc-leg].off').forEach(b => hidden.add(Number(b.getAttribute('data-rc-idx'))));
+      if (mode === 'table') bodyElChart.innerHTML = renderDataTable(spec);
+      else if (mode === 'json') bodyElChart.innerHTML = `<figure class="code"><pre><code>${esc(JSON.stringify(spec, null, 2))}</code></pre></figure>`;
+      else bodyElChart.innerHTML = spec.type === 'line' ? renderLineSvg(spec, hidden) : spec.type === 'stat' ? renderStatCards(spec) : renderBarSvg(spec, hidden);
+      trackUx('chart_mode_' + mode);
+      return;
+    }
+    const legBtn = t.closest('[data-rc-leg]') as HTMLElement | null;
+    if (legBtn) {
+      const id = legBtn.getAttribute('data-rc-leg') || '';
+      const spec = getChartSpec(id);
+      const card = legBtn.closest('.rc-card') as HTMLElement | null;
+      const bodyElChart = document.getElementById(id + '-body');
+      if (!spec || !card || !bodyElChart) return;
+      legBtn.classList.toggle('off');
+      legBtn.classList.toggle('on', !legBtn.classList.contains('off'));
+      if (card.getAttribute('data-rc-view') === 'chart') {
+        const hidden = new Set<number>();
+        card.querySelectorAll('[data-rc-leg].off').forEach(b => hidden.add(Number(b.getAttribute('data-rc-idx'))));
+        bodyElChart.innerHTML = spec.type === 'line' ? renderLineSvg(spec, hidden) : renderBarSvg(spec, hidden);
+      }
+    }
+  });
+  document.addEventListener('mouseover', (ev) => {
+    const t = ev.target as HTMLElement | null;
+    if (!t) return;
+    const tip = t.getAttribute && t.getAttribute('data-rc-tip');
+    if (!tip) return;
+    const card = t.closest('.rc-card') as HTMLElement | null;
+    const tipEl = card ? document.getElementById((card.getAttribute('data-rc-id') || '') + '-tip') : null;
+    if (tipEl) tipEl.textContent = tip;
   });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {

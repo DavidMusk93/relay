@@ -1,4 +1,5 @@
 import { esc } from './text.js';
+import { renderChartCard } from './charts.js';
 
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map<string, string>();
@@ -399,6 +400,10 @@ export function fmtBody(raw: unknown): string {
       if (/^relay-(ask|decision)$/i.test(lang)) {
         html += renderAskCard(code);
         return;
+      }
+      if (/^relay-chart$/i.test(lang)) {
+        const chartHtml = renderChartCard(code);
+        if (chartHtml) { html += chartHtml; return; }
       }
       const id = 'c' + (++codeSeq);
       codeStore.set(id, code);
