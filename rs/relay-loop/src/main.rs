@@ -1388,8 +1388,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                     && state.lock().map(|g| g.trace.len() >= 2).unwrap_or(false);
                 if first_activity || (cfg.progress_secs > 0 && last_progress.elapsed() >= progress_iv) {
                     last_progress = Instant::now();
+                    let minute_pulse = last_minute_pulse.elapsed() >= Duration::from_secs(60);
+                    // On the 60s quiet pulse, force a bounded tail resync (pass None)
+                    // so operators always see recent trace lines even after a relayd restart.
                     let (body, next_tail) = state.lock()
-                        .map(|st| format_progress_delta(msg_id, &st, last_sent_tail.as_deref()))
+                        .map(|st| format_progress_delta(msg_id, &st, if minute_pulse { None } else { last_sent_tail.as_deref() }))
                         .unwrap_or_default();
                     let err_line = live_err.lock().map(|g| g.clone()).unwrap_or_default();
                     let body = if body.lines().count() <= 1 && !err_line.is_empty() && err_line != last_sent_err {
@@ -1400,8 +1403,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                     // Every 60s of quiet execution, attach a lightweight proc_diag pulse
                     // (elapsed + cpu + open sockets) so operators always get a 1-minute
                     // heartbeat at zero LLM token cost.
-                    let minute_pulse = last_minute_pulse.elapsed() >= Duration::from_secs(60);
-                    let body = if minute_pulse && !has_new_lines {
+                    let body = if minute_pulse {
                         last_minute_pulse = Instant::now();
                         let diag = proc_diag(child.id());
                         if !diag.is_empty() { format!("{}{}", body, diag) } else { body }
