@@ -23,15 +23,23 @@ if (existsSync(fontsSrc)) {
 
 const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8);
 
-// Version every ./lib/*.js import inside dist/app.js so CDN/browser caches
-// cannot serve a mismatched module export after a deploy.
+// Version every ./lib/*.js import inside dist/app.js (and nested ./charts.js
+// inside dist/lib/markdown.js) so CDN/browser caches cannot serve a mismatched
+// module export after a deploy.
 let appJs = readFileSync(join(dist, 'app.js'), 'utf8');
-for (const mod of ['text.js', 'markdown.js', 'report.js', 'trace.js']) {
+for (const mod of ['text.js', 'markdown.js', 'report.js', 'charts.js', 'trace.js']) {
   const v = hashOf(join(dist, 'lib', mod));
   appJs = appJs.replaceAll(`'./lib/${mod}'`, `'./lib/${mod}?v=${v}'`);
   appJs = appJs.replaceAll(`"./lib/${mod}"`, `"./lib/${mod}?v=${v}"`);
 }
 writeFileSync(join(dist, 'app.js'), appJs);
+
+const mdPath = join(dist, 'lib', 'markdown.js');
+let mdJs = readFileSync(mdPath, 'utf8');
+const chartsV = hashOf(join(dist, 'lib', 'charts.js'));
+mdJs = mdJs.replaceAll(`'./charts.js'`, `'./charts.js?v=${chartsV}'`);
+mdJs = mdJs.replaceAll(`"./charts.js"`, `"./charts.js?v=${chartsV}"`);
+writeFileSync(mdPath, mdJs);
 
 const cssV = hashOf(join(dist, 'style.css'));
 const appV = hashOf(join(dist, 'app.js'));

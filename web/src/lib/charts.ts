@@ -53,6 +53,7 @@ export function parseChartSpec(raw: string): ChartSpec | null {
     series.push({
       name: String(s.name ?? `Series ${series.length + 1}`),
       values,
+      unit: typeof s.unit === 'string' && s.unit.trim() ? s.unit.trim() : undefined,
       color: typeof s.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(s.color) ? s.color : undefined,
     });
   }
@@ -100,18 +101,24 @@ export function renderBarSvg(spec: ChartSpec, hidden: Set<number> = new Set()): 
 }
 
 function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
-  const W = 620, H = 196, padL = 44, padR = 10, padT = 12, padB = 28;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const padL = 42, padR = 12, padT = 12, padB = 26, H = 180;
   const labels = spec.labels || [];
   const active = spec.series.map((s, i) => ({ s, idx: colorIndices[i] ?? i }));
   const allVals = active.flatMap(x => x.s.values);
   const maxV = Math.max(1e-9, ...allVals, 0);
   const yMax = maxV * 1.1;
   const nGroups = Math.max(1, labels.length);
-  const groupW = plotW / nGroups;
+  const nSeries = Math.max(1, active.length);
   const barGap = 4;
-  const barW = Math.max(8, Math.min(48, (groupW - 14 - barGap * Math.max(0, active.length - 1)) / Math.max(1, active.length)));
+  const barW = nSeries <= 2 ? 32 : nSeries <= 4 ? 22 : 16;
+  const groupContentW = nSeries * barW + (nSeries - 1) * barGap;
+  const maxLabelLen = Math.max(3, ...labels.map(l => Math.min(16, l.length)));
+  const minGroupW = Math.max(groupContentW + 20, Math.min(110, maxLabelLen * 6.8 + 14));
+  const plotW = Math.max(180, Math.min(640, nGroups * minGroupW));
+  const W = Math.round(padL + plotW + padR);
+  const plotH = H - padT - padB;
+  const groupW = plotW / nGroups;
+  const effBarW = Math.max(8, Math.min(barW, (groupW - 12 - barGap * (nSeries - 1)) / nSeries));
 
   const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
     const y = padT + plotH * (1 - f);
@@ -122,29 +129,27 @@ function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
 
   const bars: string[] = [];
   for (let i = 0; i < labels.length; i++) {
-    const gx = padL + i * groupW + (groupW - (active.length * barW + Math.max(0, active.length - 1) * barGap)) / 2;
+    const gx = padL + i * groupW + (groupW - (nSeries * effBarW + (nSeries - 1) * barGap)) / 2;
     active.forEach(({ s, idx }, si) => {
       const v = s.values[i] ?? 0;
       const h = Math.max(1.5, (Math.max(0, v) / yMax) * plotH);
-      const x = gx + si * (barW + barGap);
+      const x = gx + si * (effBarW + barGap);
       const y = padT + plotH - h;
       const color = s.color || PALETTE[idx % PALETTE.length];
       const tip = `${labels[i]} · ${s.name}: ${fmtVal(v, s.unit || spec.unit)}`;
       bars.push(
-        `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></rect>`
+        `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></rect>`
       );
     });
     const lx = padL + i * groupW + groupW / 2;
     const lbl = labels[i].length > 16 ? labels[i].slice(0, 15) + '…' : labels[i];
     bars.push(`<text x="${lx.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(lbl)}</text>`);
   }
-  return `<svg viewBox="0 0 ${W} ${H}" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}</svg>`;
 }
 
 export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()): string {
-  const W = 620, H = 196, padL = 44, padR = 10, padT = 12, padB = 28;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const padL = 44, padR = 12, padT = 12, padB = 26, H = 180;
   const labels = spec.labels || [];
   const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
   const allVals = active.flatMap(x => x.s.values);
@@ -156,6 +161,9 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   const maxV = rawMax + rawSpan * 0.12;
   const span = Math.max(1e-9, maxV - minV);
   const n = Math.max(2, labels.length);
+  const plotW = Math.max(220, Math.min(640, (n - 1) * 68));
+  const W = Math.round(padL + plotW + padR);
+  const plotH = H - padT - padB;
 
   const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
     const y = padT + plotH * (1 - f);
@@ -183,9 +191,9 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   const xLabels = labels.map((l, i) => {
     if (i % step !== 0 && i !== labels.length - 1) return '';
     const x = padL + (i / (n - 1)) * plotW;
-    return `<text x="${x.toFixed(1)}" y="${H - 12}" class="rc-axis" text-anchor="middle">${esc(l.length > 12 ? l.slice(0, 11) + '…' : l)}</text>`;
+    return `<text x="${x.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(l.length > 12 ? l.slice(0, 11) + '…' : l)}</text>`;
   }).join('');
-  return `<svg viewBox="0 0 ${W} ${H}" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${xLabels}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${xLabels}</svg>`;
 }
 
 export function renderStatCards(spec: ChartSpec): string {

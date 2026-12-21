@@ -70,3 +70,24 @@ test('tableToChartSpec auto-detects numeric comparison tables and skips text tab
   const btn = autoChartButtonForTable(['Name', 'Latency'], [['A', '10 ms'], ['B', '25 ms']]);
   assert.ok(btn.includes('data-rc-expand='));
 });
+
+test('compact dynamic SVG width avoids empty horizontal padding and preserves series unit', () => {
+  const spec = parseChartSpec(JSON.stringify({
+    type: 'bar',
+    title: 'Small',
+    labels: ['A', 'B'],
+    series: [
+      { name: 'lat', unit: 'ms', values: [7, 45] },
+      { name: 'cost', unit: 'ns/row', values: [12, 76] },
+    ],
+  }));
+  assert.equal(spec.series[0].unit, 'ms');
+  assert.equal(spec.series[1].unit, 'ns/row');
+  const html = renderBarSvg(spec);
+  assert.ok(html.includes('rc-subplots'), 'mixed-unit relay-chart JSON must split into subplots');
+  const m = html.match(/viewBox="0 0 (\d+) (\d+)"/);
+  assert.ok(m, 'SVG must have viewBox');
+  const w = Number(m[1]);
+  assert.ok(w < 360, `2-group single-series subplot must stay compact, got width=${w}`);
+  assert.ok(html.includes(`style="max-width:${w}px"`), 'SVG must cap its rendered width to viewBox width');
+});
