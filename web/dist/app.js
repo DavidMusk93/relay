@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore } from './lib/markdown.js?v=426d5350';
-import { parseReport, reportParts, isTimeout } from './lib/report.js?v=35e21ce6';
+import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=1feb40b0';
+import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b4a5bc86';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -161,10 +161,149 @@ function outcomeBar(trace) {
     }).join('');
     return `<div class="outcome-bar">${checks}${files}${moreFiles}</div>`;
 }
+function diffCard(diff, id, author = '') {
+    if (!diff || !Array.isArray(diff.files) || !diff.files.length)
+        return '';
+    const reviewer = suggestReviewer(diff.files.map((x) => x.path), author);
+    const trunc = diff.truncated ? ' · truncated' : '';
+    return `<div class="diff-card">
+      <span class="diff-card-stat"><strong>${diff.files.length} file${diff.files.length === 1 ? '' : 's'}</strong><span class="add">+${diff.adds || 0}</span><span class="del">−${diff.dels || 0}</span>${esc(trunc)}</span>
+      <span class="diff-card-actions">
+        <button type="button" class="ghost sm" data-open-diff="${esc(id)}">View Diff</button>
+        <button type="button" class="ghost sm" data-request-review="${esc(id)}" data-reviewer="${esc(reviewer)}">Review @${esc(reviewer)}</button>
+      </span>
+    </div>`;
+}
+function closeDiffDrawer() {
+    const el = document.getElementById('diffOverlay');
+    if (el)
+        el.remove();
+}
+function openDiffDrawer(msgId) {
+    closeDiffDrawer();
+    const msg = (state.messages || []).find((m) => m.id === msgId);
+    if (!msg) {
+        toast('Report not loaded');
+        return;
+    }
+    const f = reportFields(msg.body);
+    const diff = f.diff;
+    if (!diff || !diff.files || !diff.files.length) {
+        toast('No diff attached to #' + msgId);
+        return;
+    }
+    const notes = parseRelayNotes(f.narrative || '');
+    const byFile = splitPatchByFile(diff.patch || '');
+    const reviewer = suggestReviewer(diff.files.map((x) => x.path), msg.from || '');
+    let activeFile = diff.files[0].path;
+    const overlay = document.createElement('div');
+    overlay.id = 'diffOverlay';
+    overlay.className = 'diff-overlay';
+    overlay.onclick = (e) => { if (e.target === overlay)
+        closeDiffDrawer(); };
+    const renderDrawer = () => {
+        const fileBtns = diff.files.map((df) => {
+            const base = df.path.split('/').pop() || df.path;
+            const hasNote = notes.has(df.path) || notes.has(base);
+            return `<button type="button" class="diff-file-btn ${df.path === activeFile ? 'on' : ''}" data-df="${esc(df.path)}" title="${esc(df.path)}">
+          ${hasNote ? '<span class="note-dot" title="Agent annotation"></span>' : ''}
+          <span class="nm">${esc(base)}</span>
+          <span class="st"><span style="color:var(--ok,#22c55e)">+${df.adds || 0}</span> <span style="color:var(--bad,#ef4444)">−${df.dels || 0}</span></span>
+        </button>`;
+        }).join('');
+        const base = activeFile.split('/').pop() || activeFile;
+        const noteText = notes.get(activeFile) || notes.get(base) || '';
+        const rawChunk = byFile.get(activeFile) || (diff.files.length === 1 ? (diff.patch || '') : '');
+        const rendered = rawChunk ? renderDiff(rawChunk).html : '<div class="muted">No hunk captured (patch truncated or binary file).</div>';
+        overlay.innerHTML = `<div class="diff-drawer" role="dialog" aria-label="Code Diff #${esc(msgId)}">
+        <div class="diff-drawer-hd">
+          <span class="title">Diff #${esc(msgId)}</span>
+          <span class="diff-card-stat"><span>${diff.files.length} files</span><span class="add">+${diff.adds || 0}</span><span class="del">−${diff.dels || 0}</span></span>
+          <span class="spacer"></span>
+          <button type="button" class="ghost sm" id="diffReqRev">Request Review @${esc(reviewer)}</button>
+          <button type="button" class="ghost sm" id="diffCloseBtn">Close</button>
+        </div>
+        <div class="diff-drawer-body">
+          <div class="diff-files">${fileBtns}</div>
+          <div class="diff-main">
+            <div class="diff-note-hd">
+              <span>${esc(activeFile)}</span>
+              <span class="spacer"></span>
+              <button type="button" class="ghost sm" id="diffAskFile">Ask about file</button>
+            </div>
+            ${noteText ? `<div class="diff-note-box"><strong>Agent note:</strong> ${esc(noteText)}</div>` : ''}
+            <div class="diff-block">${rendered}</div>
+          </div>
+        </div>
+      </div>`;
+        overlay.querySelector('#diffCloseBtn')?.addEventListener('click', closeDiffDrawer);
+        overlay.querySelector('#diffReqRev')?.addEventListener('click', () => { closeDiffDrawer(); void requestCodeReview(msgId, reviewer); });
+        overlay.querySelector('#diffAskFile')?.addEventListener('click', () => {
+            closeDiffDrawer();
+            openTask(threadOfMessage(msgId)?.root.id || msgId);
+            bodyEl.value = `Regarding \`${activeFile}\` in #${msgId}: `;
+            bodyEl.focus();
+            syncInput();
+        });
+        overlay.querySelectorAll('[data-df]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                activeFile = btn.getAttribute('data-df') || activeFile;
+                renderDrawer();
+            });
+        });
+    };
+    renderDrawer();
+    document.body.appendChild(overlay);
+}
+async function requestCodeReview(msgId, reviewerHint) {
+    const msg = (state.messages || []).find((m) => m.id === msgId);
+    if (!msg) {
+        toast('Report not loaded');
+        return;
+    }
+    const f = reportFields(msg.body);
+    const files = f.diff && Array.isArray(f.diff.files) ? f.diff.files : [];
+    const reviewer = reviewerHint || suggestReviewer(files.map((x) => x.path), msg.from || '');
+    const fileList = files.map((x) => `- ${x.path} (+${x.adds || 0} -${x.dels || 0})`).join('\n');
+    const th = threadOfMessage(msgId);
+    const rootId = th ? th.root.id : msgId;
+    const body = `Please review changes from #${msgId} (author @${msg.from}).\n${fileList ? `\nChanged files:\n${fileList}\n` : ''}\nFocus on bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete \`path:line\` findings.`;
+    try {
+        await api('/messages', { method: 'POST', body: JSON.stringify({
+                from: 'lead', to: ['@' + reviewer], kind: 'review', body, reply_to: rootId
+            }) });
+        toast(`Review requested from @${reviewer}`);
+        lastStructKey = '';
+        await load();
+    }
+    catch (e) {
+        toast(e.message);
+    }
+}
+document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    if (!t)
+        return;
+    const openBtn = t.closest('[data-open-diff]');
+    if (openBtn) {
+        openDiffDrawer(Number(openBtn.getAttribute('data-open-diff')));
+        return;
+    }
+    const revBtn = t.closest('[data-request-review]');
+    if (revBtn) {
+        void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
+    }
+});
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
+        closeDiffDrawer();
+    }
+});
 function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
     html += outcomeBar(f.trace);
+    html += diffCard(f.diff, id, '');
     if (f.narrative)
         html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id, f.narrative);
@@ -189,6 +328,7 @@ function replyHtml(c) {
         const longC = f.narrative.length > 8000;
         html = reportChip(f.chip);
         html += outcomeBar(f.trace);
+        html += diffCard(f.diff, c.id, c.from || '');
         if (f.narrative)
             html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
         html += reportTrace(f.trace, c.id, f.narrative);

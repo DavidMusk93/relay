@@ -316,6 +316,59 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub path: String,
+    pub adds: u32,
+    pub dels: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSummary {
+    pub files: Vec<DiffFile>,
+    pub adds: u32,
+    pub dels: u32,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+/// Capture `git diff <base_oid>` (covers committed AND uncommitted changes in the
+/// task worktree) as per-file line stats plus a bounded unified diff patch.
+pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> {
+    if !Path::new(&wt.path).exists() || wt.base_oid.trim().is_empty() {
+        return None;
+    }
+    let numstat = git_output(&wt.path, &["diff", "--numstat", &wt.base_oid]).ok()?;
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut total_adds: u32 = 0;
+    let mut total_dels: u32 = 0;
+    for line in numstat.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(a), Some(d), Some(p)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let path = p.trim();
+        if path.is_empty() { continue; }
+        let adds = a.parse::<u32>().unwrap_or(0);
+        let dels = d.parse::<u32>().unwrap_or(0);
+        total_adds = total_adds.saturating_add(adds);
+        total_dels = total_dels.saturating_add(dels);
+        files.push(DiffFile { path: path.to_string(), adds, dels });
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let raw_patch = git_output(&wt.path, &["diff", "--no-color", "-U3", &wt.base_oid]).unwrap_or_default();
+    let (patch, truncated) = if raw_patch.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !raw_patch.is_char_boundary(end) { end -= 1; }
+        // Prefer cutting cleanly at a newline.
+        if let Some(nl) = raw_patch[..end].rfind('\n') { end = nl; }
+        (raw_patch[..end].to_string(), true)
+    } else {
+        (raw_patch, false)
+    };
+    Some(DiffSummary { files, adds: total_adds, dels: total_dels, patch, truncated })
+}
+
 /// Run mechanical lint gates (`code-lint`, `md-lint`) on files committed in a
 /// task worktree relative to `wt.base_oid`. Returns concise `lint: ...` notes
 /// for `report_json.notes`. Skips tools not present in PATH or when no matching

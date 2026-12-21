@@ -548,6 +548,10 @@ fn tool_usage_note(trace: &str) -> Option<String> {
 /// did, `narrative` is the agent's own text, `trace` is the tail of its
 /// execution trace and `notes` are the loop's dispatch/limits notes.
 fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
+    report_json_with_diff(name, result, notes, None)
+}
+
+fn report_json_with_diff(name: &str, result: &RunResult, notes: &[String], diff: Option<&worktree::DiffSummary>) -> String {
     let output = result.output.trim();
     let (status, chip, narrative): (&str, String, String) = if result.cancelled {
         if output.is_empty() {
@@ -601,7 +605,20 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
         if i > 0 { out.push(','); }
         out.push_str(&json_string(truncate_reply(note.trim(), 300).as_str()));
     }
-    out.push_str("]}");
+    out.push_str("]");
+    if let Some(d) = diff {
+        out.push_str(&format!(",\"diff\":{{\"adds\":{},\"dels\":{},\"truncated\":{},\"files\":[",
+            d.adds, d.dels, if d.truncated { "true" } else { "false" }));
+        for (i, f) in d.files.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!("{{\"path\":{},\"adds\":{},\"dels\":{}}}",
+                json_string(&f.path), f.adds, f.dels));
+        }
+        out.push_str("],\"patch\":");
+        out.push_str(&json_string(&d.patch));
+        out.push('}');
+    }
+    out.push('}');
     out
 }
 
@@ -1733,10 +1750,15 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
     };
     let roster = preflight_team_roster(cfg);
     let pulse = preflight_team_pulse(cfg);
+    let code_notes_hint = if t.kind == "review" {
+        "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block."
+    } else {
+        "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`)."
+    };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, pulse, nmem_ctx, orchestrate
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, pulse, nmem_ctx, code_notes_hint, orchestrate
     )
 }
 
@@ -1867,6 +1889,10 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     } else if f == Flavor::PiJson {
         notes.push(format!("session: {} (pi)", session_key));
     }
+    let diff_summary = task_wt.as_ref().and_then(|wt| worktree::collect_diff(wt, 24 * 1024));
+    if let Some(d) = diff_summary.as_ref() {
+        notes.push(format!("diff: {} file(s) (+{} -{})", d.files.len(), d.adds, d.dels));
+    }
     if let Some(wt) = task_wt.as_ref() {
         match worktree::finalize(wt) {
             Ok(disp) => {
@@ -1915,7 +1941,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     if let Some(note) = tool_usage_note(&result.trace_tail) {
         notes.push(note);
     }
-    let reply = report_json(&cfg.name, &result, &notes);
+    let reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref());
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));

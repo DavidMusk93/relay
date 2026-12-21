@@ -2,6 +2,20 @@
 // Historical pre-JSON reports still present in the Raft log have their trailing
 // execution trace / status line separated so raw "+12s | ..." lines never spill
 // into prose paragraphs.
+export type DiffFile = {
+  path: string;
+  adds: number;
+  dels: number;
+};
+
+export type DiffData = {
+  adds: number;
+  dels: number;
+  truncated?: boolean;
+  files: DiffFile[];
+  patch: string;
+};
+
 export type ReportData = {
   v?: number;
   status?: string;
@@ -9,6 +23,7 @@ export type ReportData = {
   narrative?: string;
   trace?: string[];
   notes?: string[];
+  diff?: DiffData;
 };
 
 export type ReportParts = {
@@ -16,6 +31,7 @@ export type ReportParts = {
   narrative: string;
   trace: string[];
   notes: string[];
+  diff: DiffData | null;
 };
 
 export function parseReport(raw: unknown): ReportData | null {
@@ -36,10 +52,11 @@ export function reportParts(raw: unknown): ReportParts {
       narrative: r.narrative || '',
       trace: Array.isArray(r.trace) ? r.trace : [],
       notes: Array.isArray(r.notes) ? r.notes : [],
+      diff: (r.diff && Array.isArray(r.diff.files) && r.diff.files.length > 0) ? r.diff : null,
     };
   }
   let s = String(raw ?? '');
-  const out: ReportParts = { chip: '', narrative: '', trace: [], notes: [] };
+  const out: ReportParts = { chip: '', narrative: '', trace: [], notes: [], diff: null };
   const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
   const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
   if (bracketed) { out.chip = bracketed[1]; s = s.slice(bracketed[0].length); }
@@ -59,3 +76,54 @@ export const isTimeout = (b: unknown): boolean => {
   if (r) return r.status === 'timeout';
   return /^timed out/.test(reportParts(b).chip);
 };
+
+/** Parse agent file annotations from fenced ```relay-notes blocks in narrative. */
+export function parseRelayNotes(narrative: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const re = /```relay-notes\s*\n([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(narrative || '')))) {
+    for (const raw of m[1].split('\n')) {
+      const line = raw.trim().replace(/^[-*]\s*/, '');
+      const idx = line.indexOf(':');
+      if (idx <= 0) continue;
+      const file = line.slice(0, idx).replace(/`/g, '').trim();
+      const note = line.slice(idx + 1).trim();
+      if (file && note) map.set(file, note);
+    }
+  }
+  return map;
+}
+
+/** Suggest the best repo-specialist reviewer agent for a changed file list. */
+export function suggestReviewer(paths: string[], author = ''): string {
+  const joined = paths.join(' ').toLowerCase();
+  const rules: [RegExp, string][] = [
+    [/stream_engine|velox_stream|ingest|compaction|flush/, 'se'],
+    [/fringedb|\bwal\b|sidecar|parquet|reopen|metadata/, 'fd'],
+    [/\bvelox\b|arrow|operators|expression/, 'velox'],
+    [/gateway|tiview|cube|gw-pulse|auth/, 'gw'],
+    [/\be2e\b|baton|cmake-foundation|cdn-hourly/, 'e2e'],
+    [/flowkit|harness|lint|skills|agents\.md/, 'flowkit'],
+  ];
+  for (const [re, ag] of rules) {
+    if (re.test(joined) && ag !== author) return ag;
+  }
+  return author !== 'flowkit' ? 'flowkit' : 'se';
+}
+
+/** Split a unified diff patch into per-file sections keyed by target path. */
+export function splitPatchByFile(patch: string): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!patch) return out;
+  const parts = patch.split(/^diff --git /m);
+  for (const raw of parts) {
+    if (!raw.trim()) continue;
+    const chunk = 'diff --git ' + raw;
+    const first = raw.split('\n')[0] || '';
+    const m = first.match(/\bb\/([^\s]+)/);
+    const path = m ? m[1] : '';
+    if (path) out.set(path, chunk);
+  }
+  return out;
+}

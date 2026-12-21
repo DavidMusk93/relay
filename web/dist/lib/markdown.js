@@ -270,7 +270,7 @@ function intralineDiff(oldLine, newLine) {
     const bHtml = esc(newLine[0]) + esc(b.slice(0, p)) + (bMid ? `<mark class="diff-word add">${esc(bMid)}</mark>` : '') + esc(b.slice(b.length - s));
     return [aHtml, bHtml];
 }
-function renderDiff(code) {
+export function renderDiff(code) {
     const lines = code.split('\n');
     let adds = 0, dels = 0;
     let oldLn = null, newLn = null;

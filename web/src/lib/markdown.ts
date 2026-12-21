@@ -269,7 +269,7 @@ function intralineDiff(oldLine: string, newLine: string): [string, string] {
   return [aHtml, bHtml];
 }
 
-function renderDiff(code: string): { html: string; adds: number; dels: number } {
+export function renderDiff(code: string): { html: string; adds: number; dels: number } {
   const lines = code.split('\n');
   let adds = 0, dels = 0;
   let oldLn: number | null = null, newLn: number | null = null;

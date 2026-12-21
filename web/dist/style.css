@@ -938,3 +938,27 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
   }
+
+/* ---------- Orca-style code diff card & drawer ---------- */
+.diff-card{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2,rgba(128,128,128,.06));font-size:12px}
+.diff-card-stat{font-family:var(--mono);font-size:11.5px;display:inline-flex;align-items:center;gap:6px}
+.diff-card-stat .add{color:var(--ok,#22c55e)}
+.diff-card-stat .del{color:var(--bad,#ef4444)}
+.diff-card-actions{margin-left:auto;display:inline-flex;gap:6px}
+.diff-overlay{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.55);display:flex;align-items:stretch;justify-content:center;padding:24px}
+.diff-drawer{width:min(1200px,100%);background:var(--bg);border:1px solid var(--border);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,.4)}
+.diff-drawer-hd{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface);font-size:13px}
+.diff-drawer-hd .title{font-weight:600;font-family:var(--mono)}
+.diff-drawer-hd .spacer{flex:1}
+.diff-drawer-body{flex:1;display:grid;grid-template-columns:260px 1fr;min-height:0;overflow:hidden}
+.diff-files{border-right:1px solid var(--border);overflow-y:auto;padding:6px;background:var(--surface)}
+.diff-file-btn{width:100%;display:flex;align-items:center;gap:6px;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:var(--fg);font-family:var(--mono);font-size:11.5px;text-align:left;cursor:pointer}
+.diff-file-btn:hover,.diff-file-btn.on{background:var(--surface-2,rgba(128,128,128,.12))}
+.diff-file-btn .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.diff-file-btn .note-dot{width:6px;height:6px;border-radius:50%;background:var(--warn,#f59e0b);flex-shrink:0}
+.diff-file-btn .st{font-size:10.5px;opacity:.85;white-space:nowrap}
+.diff-main{overflow:auto;padding:12px 14px;min-width:0}
+.diff-note-box{margin:0 0 10px;padding:8px 10px;border-left:3px solid var(--warn,#f59e0b);background:var(--surface-2,rgba(245,158,11,.08));border-radius:0 6px 6px 0;font-size:12.5px}
+.diff-note-hd{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-family:var(--mono);font-size:12px;font-weight:600}
+.diff-note-hd .spacer{flex:1}
+@media (max-width:760px){.diff-overlay{padding:8px}.diff-drawer-body{grid-template-columns:1fr;grid-template-rows:150px 1fr}.diff-files{border-right:0;border-bottom:1px solid var(--border)}}

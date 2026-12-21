@@ -18,10 +18,11 @@ export function reportParts(raw) {
             narrative: r.narrative || '',
             trace: Array.isArray(r.trace) ? r.trace : [],
             notes: Array.isArray(r.notes) ? r.notes : [],
+            diff: (r.diff && Array.isArray(r.diff.files) && r.diff.files.length > 0) ? r.diff : null,
         };
     }
     let s = String(raw ?? '');
-    const out = { chip: '', narrative: '', trace: [], notes: [] };
+    const out = { chip: '', narrative: '', trace: [], notes: [], diff: null };
     const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
     const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
     if (bracketed) {
@@ -47,3 +48,57 @@ export const isTimeout = (b) => {
         return r.status === 'timeout';
     return /^timed out/.test(reportParts(b).chip);
 };
+/** Parse agent file annotations from fenced ```relay-notes blocks in narrative. */
+export function parseRelayNotes(narrative) {
+    const map = new Map();
+    const re = /```relay-notes\s*\n([\s\S]*?)```/gi;
+    let m;
+    while ((m = re.exec(String(narrative || '')))) {
+        for (const raw of m[1].split('\n')) {
+            const line = raw.trim().replace(/^[-*]\s*/, '');
+            const idx = line.indexOf(':');
+            if (idx <= 0)
+                continue;
+            const file = line.slice(0, idx).replace(/`/g, '').trim();
+            const note = line.slice(idx + 1).trim();
+            if (file && note)
+                map.set(file, note);
+        }
+    }
+    return map;
+}
+/** Suggest the best repo-specialist reviewer agent for a changed file list. */
+export function suggestReviewer(paths, author = '') {
+    const joined = paths.join(' ').toLowerCase();
+    const rules = [
+        [/stream_engine|velox_stream|ingest|compaction|flush/, 'se'],
+        [/fringedb|\bwal\b|sidecar|parquet|reopen|metadata/, 'fd'],
+        [/\bvelox\b|arrow|operators|expression/, 'velox'],
+        [/gateway|tiview|cube|gw-pulse|auth/, 'gw'],
+        [/\be2e\b|baton|cmake-foundation|cdn-hourly/, 'e2e'],
+        [/flowkit|harness|lint|skills|agents\.md/, 'flowkit'],
+    ];
+    for (const [re, ag] of rules) {
+        if (re.test(joined) && ag !== author)
+            return ag;
+    }
+    return author !== 'flowkit' ? 'flowkit' : 'se';
+}
+/** Split a unified diff patch into per-file sections keyed by target path. */
+export function splitPatchByFile(patch) {
+    const out = new Map();
+    if (!patch)
+        return out;
+    const parts = patch.split(/^diff --git /m);
+    for (const raw of parts) {
+        if (!raw.trim())
+            continue;
+        const chunk = 'diff --git ' + raw;
+        const first = raw.split('\n')[0] || '';
+        const m = first.match(/\bb\/([^\s]+)/);
+        const path = m ? m[1] : '';
+        if (path)
+            out.set(path, chunk);
+    }
+    return out;
+}
