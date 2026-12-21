@@ -130,30 +130,10 @@
     <aside class="insp">
       <div class="tabs" role="tablist">
         <button type="button" class="on" id="tabAgents">Agents</button>
-        <button type="button" id="tabFeedback">Feedback</button>
         <button type="button" id="tabMetrics">Metrics</button>
       </div>
 
       <div class="panel show" id="panelAgents"></div>
-
-      <div class="panel" id="panelFeedback">
-        <div class="card">
-          <h4>Relay feedback</h4>
-          <input id="fb-title" placeholder="Short title" autocomplete="off">
-          <div style="display:flex;gap:6px">
-            <select id="fb-cat" style="flex:1">
-              <option value="ux">ux</option><option value="perf">perf</option><option value="protocol">protocol</option>
-              <option value="reliability">reliability</option><option value="feature">feature</option><option value="bug">bug</option>
-            </select>
-            <select id="fb-sev" style="flex:1">
-              <option value="medium">medium</option><option value="high">high</option><option value="low">low</option>
-            </select>
-          </div>
-          <textarea id="fb-body" rows="2" placeholder="Details or suggestion…"></textarea>
-          <button type="button" id="fbSubmitBtn">Submit</button>
-        </div>
-        <div id="fbList" style="display:flex;flex-direction:column;gap:10px"></div>
-      </div>
 
       <div class="panel" id="panelMetrics">
         <div class="card">
@@ -168,7 +148,6 @@
           <div class="kv"><span class="muted">Scroll frame p50 / p95</span><b id="mFrames">–</b></div>
           <div class="kv"><span class="muted">Long tasks / max</span><b id="mLong">–</b></div>
           <div class="kv"><span class="muted">DOM nodes</span><b id="mNodes">–</b></div>
-          <button type="button" class="ghost sm" id="reportMetrics" style="margin-top:4px">Send metrics as feedback</button>
         </div>
         <div class="card">
           <h4>Server latency</h4>
@@ -178,7 +157,7 @@
           <h4>Cluster</h4>
           <div class="kv"><span class="muted">Raft</span><b id="mRaft">–</b></div>
           <div class="kv"><span class="muted">Messages / body</span><b id="mMsgs">–</b></div>
-          <div class="kv"><span class="muted">Conns / feedback</span><b id="mConns">–</b></div>
+          <div class="kv"><span class="muted">Active conns</span><b id="mConns">–</b></div>
         </div>
         <button type="button" class="ghost" id="copyMetrics">Copy metrics JSON</button>
       </div>
@@ -189,7 +168,6 @@
     <button type="button" class="m-tab on" data-mtab="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Signal</span></button>
     <button type="button" class="m-tab" data-mtab="queue"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span>Queue</span><i class="m-badge" id="mQueueBadge" hidden>0</i></button>
     <button type="button" class="m-tab" data-mtab="agents"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Agents</span></button>
-    <button type="button" class="m-tab" data-mtab="feedback"><svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg><span>Feedback</span></button>
     <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
   </nav>
 </div>
@@ -227,6 +205,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=bc06625d"></script>
+<script type="module" src="app.js?v=0f4dba9a"></script>
 </body>
 </html>

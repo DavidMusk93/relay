@@ -566,13 +566,11 @@ $('logout').onclick = async () => { try {
 catch (e) { } showLogin(''); };
 /* ---------- panels ---------- */
 function setTab(tab) {
-    ['agents', 'feedback', 'metrics'].forEach(t => {
+    ['agents', 'metrics'].forEach(t => {
         const cap = t[0].toUpperCase() + t.slice(1);
         $('tab' + cap).classList.toggle('on', t === tab);
         $('panel' + cap).classList.toggle('show', t === tab);
     });
-    if (tab === 'feedback')
-        refreshFeedback();
     if (tab === 'metrics')
         refreshServerMetrics();
 }
@@ -596,7 +594,6 @@ $('probeToggle').classList.toggle('off', !showProbes);
 $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => setView(b.getAttribute('data-view')));
 paintView();
 $('tabAgents').onclick = () => setTab('agents');
-$('tabFeedback').onclick = () => setTab('feedback');
 $('tabMetrics').onclick = () => setTab('metrics');
 function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
@@ -2450,67 +2447,6 @@ function renderAgents() {
         }
     });
 }
-async function refreshFeedback() {
-    try {
-        const d = await api('/feedback');
-        const items = (d && d.feedback) ? d.feedback : [];
-        $('fbList').innerHTML = items.length ? [...items].reverse().map(f => `
-        <div class="card">
-          <div class="entry-head">
-            <span class="kind ${f.status === 'accepted' || f.status === 'done' ? 'report' : 'task'}">${esc(f.status)}</span>
-            <span class="pill">${esc(f.category)}</span><span class="pill">${esc(f.severity)}</span>
-            <div class="spacer"></div><span class="id">#${esc(f.id)}</span>
-          </div>
-          <strong style="font-size:13.5px">${esc(f.title)}</strong>
-          <div class="muted" style="font-size:12.5px;white-space:pre-wrap">${esc(f.body)}</div>
-          <div class="row">
-            <button type="button" class="ghost sm" data-fb-task="${esc(f.id)}" data-fb-title="${esc(f.title)}" data-fb-body="${esc(f.body)}" title="Convert this feedback into a task in the composer">→ Task</button>
-            <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="accepted">Accept</button>
-            <button type="button" class="ghost sm" data-fbt="${esc(f.id)}" data-st="done">Done</button>
-            <button type="button" class="danger sm" data-fbt="${esc(f.id)}" data-st="rejected">Reject</button>
-          </div>
-        </div>`).join('') : '<div class="card muted" style="text-align:center">No feedback yet.</div>';
-        $('fbList').querySelectorAll('[data-fb-task]').forEach(b => b.onclick = () => {
-            const id = b.getAttribute('data-fb-task') || '';
-            const title = b.getAttribute('data-fb-title') || '';
-            const body = b.getAttribute('data-fb-body') || '';
-            bodyEl.value = `@ [feedback #${id}] ${title}\n\n${body}`;
-            setMobileTab('chat');
-            bodyEl.focus();
-            bodyEl.setSelectionRange(1, 1);
-            syncInput();
-            showMention();
-            toast(`Feedback #${id} loaded — pick target @agent`);
-        });
-        $('fbList').querySelectorAll('[data-fbt]').forEach(b => b.onclick = async () => {
-            await api('/feedback/' + encodeURIComponent(b.getAttribute('data-fbt')) + '/status', { method: 'POST', body: JSON.stringify({ status: b.getAttribute('data-st'), note: '' }) });
-            toast('Updated');
-            refreshFeedback();
-        });
-    }
-    catch (e) { }
-}
-$('fbSubmitBtn').onclick = async () => {
-    const title = $('fb-title').value.trim(), body = $('fb-body').value.trim();
-    if (!title || !body) {
-        toast('Title & details required');
-        return;
-    }
-    $('fbSubmitBtn').disabled = true;
-    try {
-        await api('/feedback', { method: 'POST', body: JSON.stringify({ from: 'lead', category: $('fb-cat').value, severity: $('fb-sev').value, title, body }) });
-        $('fb-title').value = '';
-        $('fb-body').value = '';
-        toast('Feedback submitted');
-        refreshFeedback();
-    }
-    catch (e) {
-        toast(e.message);
-    }
-    finally {
-        $('fbSubmitBtn').disabled = false;
-    }
-};
 async function refreshServerMetrics() {
     try {
         serverMetrics = await api('/metrics');
@@ -2532,7 +2468,7 @@ async function refreshServerMetrics() {
     if (serverMetrics && serverMetrics.mailbox) {
         const mb = serverMetrics.mailbox;
         $('mMsgs').textContent = `${mb.messages_total} · ${(mb.message_body_bytes / 1024).toFixed(1)} KB`;
-        $('mConns').textContent = `${mb.active_conns} · ${mb.feedback_open}/${mb.feedback_total}`;
+        $('mConns').textContent = String(mb.active_conns);
         const ops = serverMetrics.ops || {};
         $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index'].filter(k => ops[k])
             .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
@@ -2555,19 +2491,6 @@ $('copyMetrics').onclick = async () => {
         toast('Metrics copied');
     }
     catch (e) { }
-};
-$('reportMetrics').onclick = async () => {
-    try {
-        await api('/feedback', { method: 'POST', body: JSON.stringify({
-                from: 'lead', category: 'perf', severity: 'low',
-                title: `client metrics ${new Date().toISOString().slice(0, 16)}`,
-                body: JSON.stringify(metricsSnapshot()).slice(0, 4000)
-            }) });
-        toast('Metrics sent as feedback');
-    }
-    catch (e) {
-        toast(e.message);
-    }
 };
 /* ---------- sheets ---------- */
 $('openGroupBtn').onclick = () => {
