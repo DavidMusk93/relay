@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = path.resolve(__dirname, '..');
+const css = fs.readFileSync(path.join(webRoot, 'style.css'), 'utf8');
+const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+
+test('all var(--token) references without fallback are defined in :root', () => {
+  const defined = new Set();
+  for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+    defined.add(m[1]);
+  }
+  const missing = [];
+  for (const m of css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+    const name = m[1];
+    if (!defined.has(name)) missing.push(name);
+  }
+  assert.deepEqual([...new Set(missing)], [], `Undefined CSS custom properties: ${[...new Set(missing)].join(', ')}`);
+});
+
+test('.tabs grid column count matches buttons in index.html', () => {
+  const tabsBlock = html.match(/<div class="tabs"[^>]*>([\s\S]*?)<\/div>/);
+  assert.ok(tabsBlock, 'missing .tabs block in index.html');
+  const htmlCount = (tabsBlock[1].match(/<button\b/g) || []).length;
+  const cssMatch = css.match(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\((\d+),\s*1fr\)/);
+  assert.ok(cssMatch, 'missing .tabs repeat(N, 1fr) in style.css');
+  assert.equal(Number(cssMatch[1]), htmlCount, `.tabs has repeat(${cssMatch[1]}, 1fr) but index.html has ${htmlCount} buttons`);
+});
+
+test('.mobile-nav grid column count matches buttons in index.html', () => {
+  const navBlock = html.match(/<nav class="mobile-nav"[^>]*>([\s\S]*?)<\/nav>/);
+  assert.ok(navBlock, 'missing .mobile-nav block in index.html');
+  const htmlCount = (navBlock[1].match(/<button\b/g) || []).length;
+  const cssMatch = css.match(/\.mobile-nav\s*\{[^}]*grid-template-columns:\s*repeat\((\d+),\s*1fr\)/);
+  assert.ok(cssMatch, 'missing .mobile-nav repeat(N, 1fr) in style.css');
+  assert.equal(Number(cssMatch[1]), htmlCount, `.mobile-nav has repeat(${cssMatch[1]}, 1fr) but index.html has ${htmlCount} buttons`);
+});
+
+test('--feed is never silently clamped back to a narrow fixed pixel width', () => {
+  const overrides = [...css.matchAll(/--feed\s*:\s*([^;}\n]+)/g)].map(m => m[1].trim());
+  assert.ok(overrides.length >= 1, 'missing --feed definition');
+  for (const val of overrides) {
+    assert.ok(!/^\d+px$/.test(val), `--feed should not be clamped to fixed narrow px value: ${val}`);
+  }
+});
+
+test('no retired feedback UI selectors remain in HTML or CSS', () => {
+  assert.ok(!/tabFeedback|panelFeedback|data-mtab="feedback"/.test(html), 'retired feedback element left in index.html');
+  assert.ok(!/data-mtab="feedback"/.test(css), 'retired feedback selector left in style.css');
+});
