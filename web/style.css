@@ -51,7 +51,7 @@
     --ease: cubic-bezier(.32, .72, 0, 1);
     --safe-b: env(safe-area-inset-bottom, 0px);
     --safe-t: env(safe-area-inset-top, 0px);
-    --feed: 1360px;
+    --feed: 100%;
     --insp: 332px;
   }
   @media (prefers-color-scheme: dark) {
@@ -330,7 +330,7 @@
   .kind.shutdown { color: var(--danger); background: var(--danger-soft); }
   .id { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 
-  .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 110ch; }
+  .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; }
   .body.clamp { max-height: 320px; overflow: hidden; position: relative; }
   .body.clamp::after, .reply-body.clamp::after {
     content: ""; position: absolute; inset: auto 0 0; height: 64px; pointer-events: none;
@@ -572,7 +572,7 @@
   .replies { margin-top: 8px; padding-left: 14px; border-left: 1.5px solid var(--line-2); display: flex; flex-direction: column; gap: 10px; }
   .replies.collapsed { display: none; }
   .reply { display: flex; flex-direction: column; gap: 4px; }
-  .reply-body { font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; max-width: 110ch; }
+  .reply-body { font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; }
   /* A report is narrative + the execution trace it came with. Render the trace
      as a structured, collapsible block instead of letting raw trace lines fall
      through markdown as paragraphs. */
@@ -853,7 +853,7 @@
   .sheet-head h3 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
   .only-sm { display: none !important; }
 
-  @media (min-width: 1500px) { :root { --insp: 372px; --feed: 1040px; } }
+  @media (min-width: 1500px) { :root { --feed: 100%; } }
   @media (max-width: 1080px) {
     :root { --insp: 300px; }
     .feed-scroll { padding: 14px 14px 6px; }
