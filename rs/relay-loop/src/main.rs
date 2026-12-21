@@ -564,6 +564,15 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
         } else {
             ("timeout", format!("agent {} timed out before producing output", name), String::new())
         }
+    } else if !result.succeeded && !output.is_empty() {
+        let why = if !result.error_detail.trim().is_empty() {
+            one_line(result.error_detail.trim(), 140)
+        } else if !result.stderr_tail.trim().is_empty() {
+            one_line(result.stderr_tail.trim(), 140)
+        } else {
+            "runner exited non-zero".into()
+        };
+        ("error", format!("failed (partial output): {}", why), truncate_reply(output, 64000))
     } else if !output.is_empty() {
         ("ok", String::new(), truncate_reply(output, 64000))
     } else if !result.error_detail.trim().is_empty() {
@@ -723,15 +732,22 @@ fn is_transient_or_auth_error(detail: &str) -> bool {
 fn is_rate_limit_error(detail: &str) -> bool {
     let low = detail.to_ascii_lowercase();
     low.contains("429")
+        || low.contains("code=4070")
         || low.contains("rate limit")
         || low.contains("rate_limit")
         || low.contains("ratelimit")
         || low.contains("too many requests")
+        || low.contains("request limit")
+        || low.contains("token limit")
+        || low.contains("limit exceeded")
+        || low.contains("limit reached")
+        || low.contains("per-minute")
+        || low.contains("reduce your request rate")
+        || low.contains("try again later")
         || low.contains("quota")
         || low.contains("throttl")
         || low.contains("overloaded")
         || low.contains("capacity")
-        || low.contains("limit reached")
 }
 
 /// Extract a retry delay in seconds from messages like `retry after 42s`,
@@ -2597,8 +2613,21 @@ mod tests {
         assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
         assert!(is_rate_limit_error("API rate_limit_exceeded, please retry after 42s"));
         assert!(is_rate_limit_error("Model capacity overloaded"));
+        assert!(is_rate_limit_error("stream disconnected before completion: Per-minute request or token limit exceeded. Please reduce your request rate or token usage and try again later."));
+        assert!(is_rate_limit_error("Trae chat error: stream error: code=4070"));
         assert!(!is_rate_limit_error("syntax error: unexpected token"));
         assert!(!is_rate_limit_error("Your access token has expired"));
+
+        let partial_fail = RunResult {
+            output: "I checked MR 3041".into(),
+            succeeded: false, timed_out: false, cancelled: false, spawn_error: None,
+            error_detail: "Per-minute request or token limit exceeded".into(),
+            stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let rjson = report_json("flowkit", &partial_fail, &[]);
+        assert!(rjson.contains("\"status\":\"error\""), "must not report ok on failed run: {}", rjson);
+        assert!(rjson.contains("failed (partial output)"), "{}", rjson);
+        assert!(rjson.contains("I checked MR 3041"), "{}", rjson);
 
         assert_eq!(parse_retry_after_secs("Retry-After: 45"), Some(45));
         assert_eq!(parse_retry_after_secs("please retry after 12s"), Some(12));
