@@ -65,6 +65,7 @@
       <button class="status-pill probe-toggle" id="alertsToggle" type="button" title="Desktop notification when an agent reports while this tab is in the background">Alerts</button>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
+      <button class="ghost sm hide-sm" id="inspToggle" type="button" title="Toggle Agents & Metrics drawer">Inspector</button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
       <button class="ghost sm only-sm" id="searchBtnSm" type="button" aria-label="Search tasks and agents" title="Search">⌕</button>
@@ -127,10 +128,14 @@
       </div>
     </main>
 
-    <aside class="insp">
-      <div class="tabs" role="tablist">
-        <button type="button" class="on" id="tabAgents">Agents</button>
-        <button type="button" id="tabMetrics">Metrics</button>
+    <div class="insp-backdrop" id="inspBackdrop"></div>
+    <aside class="insp" aria-label="Inspector">
+      <div class="insp-hd">
+        <div class="tabs" role="tablist">
+          <button type="button" class="on" id="tabAgents">Agents</button>
+          <button type="button" id="tabMetrics">Metrics</button>
+        </div>
+        <button type="button" class="ghost sm" id="inspClose" aria-label="Close inspector">×</button>
       </div>
 
       <div class="panel show" id="panelAgents"></div>
@@ -152,6 +157,10 @@
         <div class="card">
           <h4>Server latency</h4>
           <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
+        </div>
+        <div class="card">
+          <h4>User actions</h4>
+          <div id="mUxOps" class="muted" style="font-size:12px">No actions yet</div>
         </div>
         <div class="card">
           <h4>Cluster</h4>

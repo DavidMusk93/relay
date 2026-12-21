@@ -180,6 +180,7 @@ function closeDiffDrawer() {
         el.remove();
 }
 function openDiffDrawer(msgId) {
+    trackUx('diff_open');
     closeDiffDrawer();
     const msg = (state.messages || []).find((m) => m.id === msgId);
     if (!msg) {
@@ -256,6 +257,7 @@ function openDiffDrawer(msgId) {
     document.body.appendChild(overlay);
 }
 async function requestCodeReview(msgId, reviewerHint) {
+    trackUx('review_req');
     const msg = (state.messages || []).find((m) => m.id === msgId);
     if (!msg) {
         toast('Report not loaded');
@@ -297,6 +299,9 @@ document.addEventListener('click', (ev) => {
 document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
         closeDiffDrawer();
+    }
+    else if (ev.key === 'Escape' && document.body.classList.contains('insp-open')) {
+        setInspOpen(false);
     }
 });
 function fmtReport(raw, id) {
@@ -565,6 +570,19 @@ $('logout').onclick = async () => { try {
 }
 catch (e) { } showLogin(''); };
 /* ---------- panels ---------- */
+const uxCounts = { ...(store.get('uxMetrics', {}) || {}) };
+function trackUx(action) {
+    uxCounts[action] = (uxCounts[action] || 0) + 1;
+    store.set('uxMetrics', uxCounts);
+}
+function setInspOpen(open) {
+    document.body.classList.toggle('insp-open', open);
+    if (open) {
+        trackUx('inspector_open');
+        if ($('panelMetrics').classList.contains('show'))
+            refreshServerMetrics();
+    }
+}
 function setTab(tab) {
     ['agents', 'metrics'].forEach(t => {
         const cap = t[0].toUpperCase() + t.slice(1);
@@ -595,6 +613,9 @@ $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => s
 paintView();
 $('tabAgents').onclick = () => setTab('agents');
 $('tabMetrics').onclick = () => setTab('metrics');
+$('inspToggle')?.addEventListener('click', () => setInspOpen(!document.body.classList.contains('insp-open')));
+$('inspClose')?.addEventListener('click', () => setInspOpen(false));
+$('inspBackdrop')?.addEventListener('click', () => setInspOpen(false));
 function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
     document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === tab));
@@ -679,6 +700,7 @@ function channelScope() {
     return { group, members, others: agents.filter(a => !seen.has(a.name)) };
 }
 function selectRoom(room) {
+    trackUx('room_switch');
     activeRoom = room;
     lastStructKey = '';
     threadWindow = THREAD_WINDOW;
@@ -920,6 +942,7 @@ async function send() {
     $('err').textContent = '';
     try {
         await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
+        trackUx('send');
         bodyEl.value = '';
         // Never re-open a redundant replyBar after sending; focusRoot already anchors the thread.
         setReply(null, false);
@@ -1197,6 +1220,7 @@ function openTask(id) {
         focusTask(0);
         return;
     }
+    trackUx('open_task');
     if (view === 'board')
         setView('feed');
     if (activeRoom !== 'all') {
@@ -1857,6 +1881,7 @@ function renderQueueRail(unreadNow) {
         const latest = Number(x.getAttribute('data-qr-latest')) || id;
         dismissedNeeds.set(id, latest);
         saveDismissedNeeds();
+        trackUx('dismiss_needs');
         lastQueueKey = '';
         renderQueueRail(refreshUnread(collectThreads()));
         toast(`Dismissed #${id} from Needs you`);
@@ -2473,8 +2498,16 @@ async function refreshServerMetrics() {
         $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index'].filter(k => ops[k])
             .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
     }
+    const uxEl = $('mUxOps');
+    if (uxEl) {
+        const rows = Object.entries(uxCounts).sort((a, b) => b[1] - a[1]).slice(0, 10);
+        uxEl.innerHTML = rows.length
+            ? rows.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`).join('')
+            : 'No actions yet';
+    }
 }
 const metricsSnapshot = () => ({
+    ux: { ...uxCounts },
     client: { ...metrics, rtts: [...metrics.rtts].slice(-20) },
     render: { p50: perf.p(perf.renderMs, 0.5), p95: perf.p(perf.renderMs, 0.95), samples: perf.renderMs.slice(-20) },
     scroll: { p50: perf.lastScrollP50, p95: perf.lastScrollP95, frames: perf.frames.slice(-30) },

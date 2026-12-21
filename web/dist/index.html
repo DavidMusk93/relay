@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=e995bdbf">
+<link rel="stylesheet" href="style.css?v=8b9ee79b">
 </head>
 <body data-mtab="chat">
 
@@ -65,6 +65,7 @@
       <button class="status-pill probe-toggle" id="alertsToggle" type="button" title="Desktop notification when an agent reports while this tab is in the background">Alerts</button>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
+      <button class="ghost sm hide-sm" id="inspToggle" type="button" title="Toggle Agents & Metrics drawer">Inspector</button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
       <button class="ghost sm only-sm" id="searchBtnSm" type="button" aria-label="Search tasks and agents" title="Search">⌕</button>
@@ -127,10 +128,14 @@
       </div>
     </main>
 
-    <aside class="insp">
-      <div class="tabs" role="tablist">
-        <button type="button" class="on" id="tabAgents">Agents</button>
-        <button type="button" id="tabMetrics">Metrics</button>
+    <div class="insp-backdrop" id="inspBackdrop"></div>
+    <aside class="insp" aria-label="Inspector">
+      <div class="insp-hd">
+        <div class="tabs" role="tablist">
+          <button type="button" class="on" id="tabAgents">Agents</button>
+          <button type="button" id="tabMetrics">Metrics</button>
+        </div>
+        <button type="button" class="ghost sm" id="inspClose" aria-label="Close inspector">×</button>
       </div>
 
       <div class="panel show" id="panelAgents"></div>
@@ -152,6 +157,10 @@
         <div class="card">
           <h4>Server latency</h4>
           <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
+        </div>
+        <div class="card">
+          <h4>User actions</h4>
+          <div id="mUxOps" class="muted" style="font-size:12px">No actions yet</div>
         </div>
         <div class="card">
           <h4>Cluster</h4>
@@ -205,6 +214,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=f8ae1de0"></script>
+<script type="module" src="app.js?v=e6236da1"></script>
 </body>
 </html>
