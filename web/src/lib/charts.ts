@@ -6,6 +6,7 @@ import { esc } from './text.js';
 export type ChartSeries = {
   name: string;
   values: number[];
+  unit?: string;
   color?: string;
 };
 
@@ -112,7 +113,7 @@ export function renderBarSvg(spec: ChartSpec, hidden: Set<number> = new Set()): 
       const x = gx + si * (barW + barGap);
       const y = padT + plotH - h;
       const color = s.color || PALETTE[idx % PALETTE.length];
-      const tip = `${labels[i]} · ${s.name}: ${fmtVal(v, spec.unit)}`;
+      const tip = `${labels[i]} · ${s.name}: ${fmtVal(v, s.unit || spec.unit)}`;
       bars.push(
         `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></rect>`
       );
@@ -131,8 +132,12 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   const labels = spec.labels || [];
   const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
   const allVals = active.flatMap(x => x.s.values);
-  const maxV = Math.max(1e-9, ...allVals, 0);
-  const minV = Math.min(0, ...allVals);
+  const rawMax = allVals.length ? Math.max(...allVals) : 1;
+  const rawMin = allVals.length ? Math.min(...allVals) : 0;
+  const rawSpan = Math.max(1e-9, rawMax - rawMin);
+  // Fit trend lines to the actual data range so small variations remain legible.
+  const minV = rawMin - rawSpan * 0.12;
+  const maxV = rawMax + rawSpan * 0.12;
   const span = Math.max(1e-9, maxV - minV);
   const n = Math.max(2, labels.length);
 
@@ -154,7 +159,7 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
     const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
     paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`);
     for (const p of pts) {
-      const tip = `${p.lbl} · ${s.name}: ${fmtVal(p.v, spec.unit)}`;
+      const tip = `${p.lbl} · ${s.name}: ${fmtVal(p.v, s.unit || spec.unit)}`;
       paths.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.6" fill="${color}" class="rc-pt" data-rc-tip="${esc(tip)}"><title>${esc(tip)}</title></circle>`);
     }
   });
@@ -174,10 +179,12 @@ export function renderStatCards(spec: ChartSpec): string {
     const base = s.values.length > 1 ? s.values[1] : null;
     const delta = base && base !== 0 ? ((v - base) / Math.abs(base)) * 100 : null;
     const color = s.color || PALETTE[idx % PALETTE.length];
+    const unit = s.unit || spec.unit;
+    const dCls = delta !== null ? (delta <= 0 ? 'rc-stat-delta down' : 'rc-stat-delta up') : '';
     return `<div class="rc-stat">
       <div class="rc-stat-lbl"><span class="rc-swatch" style="background:${color}"></span>${esc(s.name)}</div>
-      <div class="rc-stat-val">${esc(fmtVal(v, spec.unit))}</div>
-      ${delta !== null ? `<div class="rc-stat-delta">${delta >= 0 ? '+' : ''}${delta.toFixed(1)}% vs ${esc(labels[1] || 'base')}</div>` : ''}
+      <div class="rc-stat-val">${esc(fmtVal(v, unit))}</div>
+      ${delta !== null ? `<div class="${dCls}">${delta >= 0 ? '+' : ''}${delta.toFixed(1)}% vs ${esc(labels[1] || 'base')}</div>` : ''}
     </div>`;
   }).join('');
   return `<div class="rc-stats">${cards}</div>`;
@@ -187,7 +194,7 @@ export function renderDataTable(spec: ChartSpec): string {
   const labels = spec.labels || [];
   const head = `<tr><th>Metric</th>${spec.series.map(s => `<th>${esc(s.name)}</th>`).join('')}</tr>`;
   const body = labels.map((l, i) =>
-    `<tr><td>${esc(l)}</td>${spec.series.map(s => `<td>${esc(fmtVal(s.values[i] ?? 0, spec.unit))}</td>`).join('')}</tr>`
+    `<tr><td>${esc(l)}</td>${spec.series.map(s => `<td>${esc(fmtVal(s.values[i] ?? 0, s.unit || spec.unit))}</td>`).join('')}</tr>`
   ).join('');
   return `<div class="md-table"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
 }
@@ -260,13 +267,15 @@ export function tableToChartSpec(header: string[], rows: string[][]): ChartSpec 
     series.push({
       name: stripMdCell(header[col] || `Col ${col}`),
       values: parsed.map(p => p ? p.value : 0),
+      unit,
     });
   }
   if (!series.length) return null;
+  const distinctUnits = new Set(series.map(s => s.unit).filter(Boolean));
   return {
     type: 'bar',
     title: 'Comparison',
-    unit: detectedUnit,
+    unit: distinctUnits.size === 1 ? detectedUnit : '',
     labels,
     series,
   };

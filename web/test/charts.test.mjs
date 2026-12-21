@@ -59,7 +59,9 @@ test('tableToChartSpec auto-detects numeric comparison tables and skips text tab
     ],
   );
   assert.ok(spec);
-  assert.equal(spec.unit, 'ms');
+  assert.equal(spec.unit, '', 'mixed units must not collapse into one global unit');
+  assert.equal(spec.series[0].unit, 'ms');
+  assert.equal(spec.series[1].unit, 'ns/row');
   assert.equal(spec.series.length, 2);
   assert.deepEqual(spec.series[0].values, [7.35, 45.62]);
   const btn = autoChartButtonForTable(['Name', 'Latency'], [['A', '10 ms'], ['B', '25 ms']]);
