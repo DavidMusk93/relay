@@ -374,11 +374,17 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   /* ---------- rooms ---------- */
   const defaultTarget = () => activeRoom !== 'all' ? activeRoom
     : ((state.groups && state.groups[0]) ? '#' + state.groups[0].name : '*');
+  function focusedThreadAgent(rootId: number): string {
+    if (!rootId) return '';
+    const th = collectThreads().find(x => x.root.id === rootId);
+    if (!th) return '';
+    return [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
+  }
   function updateHint() {
     const t = defaultTarget();
     if (focusRoot) {
       const th = collectThreads().find(x => x.root.id === focusRoot);
-      const ag = th ? ([...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '') : '';
+      const ag = focusedThreadAgent(focusRoot);
       const isLive = !!(th && th.progress.size);
       const target = ag ? `@${ag}` : t;
       $('targetHint').textContent = `→ ${target} · #${focusRoot} · session bound${isLive ? ' · running' : ''}`;
@@ -546,12 +552,14 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         return;
       }
     }
-    let to;
+    let to: string[];
     const known = new Set((state.agents || []).map(a => a.name));
     const ms = [...body.matchAll(/(^|[\s(])@([A-Za-z0-9._-]+)/g)].map(x => x[2]).filter(n => known.has(n));
-    if (activeRoom.startsWith('#')) to = [activeRoom];
-    else if (activeRoom.startsWith('@')) to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [activeRoom];
-    else to = ms.length ? [...new Set(ms)].map(n => '@' + n) : [defaultTarget()];
+    const boundAgent = focusRoot ? focusedThreadAgent(focusRoot) : '';
+    if (ms.length) to = [...new Set(ms)].map(n => '@' + n);
+    else if (boundAgent) to = ['@' + boundAgent];
+    else if (activeRoom.startsWith('@')) to = [activeRoom];
+    else to = [defaultTarget()];
     $('c-send').disabled = true; $('err').textContent = '';
     try {
       await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to, kind, body, reply_to: replyTo ? replyTo.id : (focusRoot || 0) }) });
