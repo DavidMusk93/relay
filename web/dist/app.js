@@ -518,6 +518,8 @@ function selectRoom(room) {
     lastStructKey = '';
     threadWindow = THREAD_WINDOW;
     store.set('room', room);
+    if (focusRoot)
+        focusTask(0);
     setMobileTab('chat');
     updateClusterText();
     updateHint();
@@ -654,9 +656,20 @@ function updateMention() {
     }
     showMention();
 }
+function threadOfMessage(msgId) {
+    if (!msgId)
+        return null;
+    const threads = collectThreads();
+    return threads.find(t => t.root.id === msgId || t.replies.some((r) => r.id === msgId)) || null;
+}
 function setReply(m, autoMention = true) {
-    replyTo = m || null;
     if (m) {
+        if (focusRoot) {
+            const th = threadOfMessage(m.id);
+            if (th && th.root.id !== focusRoot)
+                focusTask(th.root.id);
+        }
+        replyTo = m;
         $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
         $('replyBar').classList.add('show');
         if (autoMention && m.from && m.from !== 'lead' && m.from !== 'system' && !bodyEl.value.includes('@' + m.from))
@@ -664,8 +677,10 @@ function setReply(m, autoMention = true) {
         else if (autoMention)
             bodyEl.focus();
     }
-    else
+    else {
+        replyTo = null;
         $('replyBar').classList.remove('show');
+    }
 }
 $('clearReply').onclick = () => setReply(null);
 function insertMention(name) {
@@ -688,8 +703,10 @@ async function send() {
         const sp = trimmed.indexOf(' ');
         const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
         const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
-        const tid = focusRoot || (replyTo ? replyTo.id : 0);
-        const th = tid ? collectThreads().find(t => t.root.id === tid) : null;
+        const th = focusRoot
+            ? collectThreads().find(t => t.root.id === focusRoot)
+            : (replyTo ? threadOfMessage(replyTo.id) : null);
+        const tid = th ? th.root.id : 0;
         const agent = th ? ([...th.progress.keys()][0] || (th.replies.find((x) => x.kind === 'report') || {}).from || '') : '';
         if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
             if (!tid) {
@@ -953,11 +970,11 @@ async function rerunTask(rootId, agent) {
     const body = built.body;
     try {
         await api('/messages', { method: 'POST', body: JSON.stringify({
-                from: 'lead', to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
+                from: 'lead', to: [agent ? '@' + agent : defaultTarget()],
                 kind: 'task', body, reply_to: rootId
             }) });
         await api('/messages', { method: 'POST', body: JSON.stringify({
-                from: 'lead', to: [agent ? '@' + agent : '#chatroom'], kind: 'status', body: 'open', reply_to: rootId
+                from: 'lead', to: [agent ? '@' + agent : defaultTarget()], kind: 'status', body: 'open', reply_to: rootId
             }) });
         toast(`Rerun dispatched for #${rootId}`);
         lastStructKey = '';
@@ -1003,7 +1020,7 @@ async function postStatus(taskId, status, agent) {
     try {
         await api('/messages', { method: 'POST', body: JSON.stringify({
                 from: 'lead',
-                to: [agent ? '@' + agent : (activeRoom.startsWith('#') ? activeRoom : '#chatroom')],
+                to: [agent ? '@' + agent : defaultTarget()],
                 kind: 'status', body: status, reply_to: taskId
             }) });
         toast(`Marked #${taskId} ${status}`);
@@ -1033,10 +1050,15 @@ function focusTask(id) {
         const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
         if (rootMsg)
             setReply(rootMsg, false);
-        updateHint();
-        lastStructKey = '';
-        renderTimeline(false);
     }
+    else {
+        if (location.hash.startsWith('#task-'))
+            history.replaceState(null, '', location.pathname + location.search);
+        setReply(null);
+    }
+    updateHint();
+    lastStructKey = '';
+    renderTimeline(false);
     updateFocusBar();
 }
 async function compactSession(agent, taskId) {
