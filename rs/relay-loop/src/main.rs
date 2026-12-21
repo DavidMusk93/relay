@@ -1432,6 +1432,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
             Err(_) => { cancel.kill_group(SIGKILL); let _ = child.kill(); break None; }
         }
     };
+    // Reap any leftover grandchild processes in this turn's process group even
+    // when the runner exited normally, preventing PPID=1 orphan leaks.
+    cancel.kill_group(SIGTERM);
+    thread::sleep(Duration::from_millis(50));
+    cancel.kill_group(SIGKILL);
     cancel.clear_pgid();
     out_thread.join().ok();
     let err = err_thread.join().unwrap_or_default();

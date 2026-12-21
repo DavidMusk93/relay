@@ -10,4 +10,5 @@ Inspired by `ai-gen/feedback/`, every operator correction or architectural defec
 | [0004](0004-traex-4070-backoff-and-terminal-status.md) | `traex code=4070` rate-limit backoff and truthful partial-output error status | done | `web/spec/loop_retry.ts` + `cargo test` (`46/46`) | `c2f2678`, `63c9643`, `d21d6df` |
 | [0005](0005-worktree-toolchains-diff-and-token-efficiency.md) | Warm shared worktrees, Orca-style diff drawer, 60s trace resync, and `omp` token rules | done | `cargo test` (`46/46`) + `npm test` (`32/32`) | `97d73fa`, `2acf021`, `7d2482b`, `be4e952` |
 | [0006](0006-audit-gaps-and-feedback-removal.md) | Audit close-out: remove FE/BE feedback leftovers and register `layerfs-mcp` | done | `make release` + `npm test` (`32/32`) + 3/3 deploy | `b96e348` |
-| [0007](0007-css-integrity-gate.md) | Mechanical CSS/HTML integrity gate in `npm test` | done | `web/test/css-integrity.test.mjs` (`37/37`) | pending |
+| [0007](0007-css-integrity-gate.md) | Mechanical CSS/HTML integrity gate in `npm test` | done | `web/test/css-integrity.test.mjs` (`37/37`) | `3bf989d` |
+| [0008](0008-process-group-reap-and-grep-guard.md) | First-principles fix for orphan grep storms (PGID reap + fail-fast guard) | done | `cargo test` (`46/46`) + wrapper probe | pending |
