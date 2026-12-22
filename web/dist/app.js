@@ -106,7 +106,7 @@ function traceNotesPreview(events, narrative) {
         return '';
     const renderNote = (e) => {
         const t = e.t !== null ? `<span class="trace-note-t">+${esc(e.t)}s</span>` : '';
-        return `<div class="trace-note">${t}<div class="trace-note-body">${esc(e.lines.join('\n'))}</div></div>`;
+        return `<div class="trace-note">${t}<div class="trace-note-body md-mini">${fmtBody(e.lines.join('\n'))}</div></div>`;
     };
     const MAX_VISIBLE = 5;
     const recent = notes.slice(-MAX_VISIBLE);

@@ -1067,6 +1067,9 @@
 .rc-auto-btn:hover{background:var(--surface)}
 .id-copy{cursor:pointer;border-radius:4px;padding:0 3px;margin:0 -2px;transition:background .12s var(--ease),color .12s var(--ease)}
 .id-copy:hover{background:var(--surface-2);color:var(--accent)}
+.trace-note-body.md-mini{overflow:auto;max-height:360px;scrollbar-width:thin;white-space:normal;font-family:var(--sans);font-size:13px;line-height:1.55}
+.trace-note-body.md-mini p{margin:0 0 6px}
+.trace-note-body.md-mini p:last-child{margin-bottom:0}
 .id-copy.copied{background:var(--surface-2);color:var(--ok);font-weight:600}
 
 /* ---------- Enhanced Markdown / HTML rendering ---------- */
