@@ -922,6 +922,27 @@ fn session_id_path(cfg: &Config, key: &str) -> String {
 }
 
 fn supports_resume(f: Flavor) -> bool { matches!(f, Flavor::ClaudeJson | Flavor::CodexJson) }
+/// Detect unfinished handoffs such as `successor_id: velox-new-clang1606-migration`
+/// in either the final narrative or the trace tail so incomplete work is never
+/// silently indistinguishable from a fully completed task.
+fn extract_successor_id(text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim().replace('`', "");
+        let low = line.to_ascii_lowercase();
+        let Some(pos) = low.find("successor_id:") else { continue };
+        let val = line[pos + "successor_id:".len()..].trim().trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')'));
+        if val.is_empty() { continue; }
+        let vlow = val.to_ascii_lowercase();
+        if matches!(vlow.as_str(), "none" | "null" | "n/a" | "na" | "-") {
+            found = None;
+        } else {
+            found = Some(val.chars().take(80).collect());
+        }
+    }
+    found
+}
+
 fn should_retry_rate_limit(res: &RunResult) -> bool {
     if res.succeeded || res.cancelled || res.spawn_error.is_some() {
         return false;
@@ -1921,6 +1942,13 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     } else if f == Flavor::PiJson {
         notes.push(format!("session: {} (pi)", session_key));
     }
+    if result.succeeded && !result.cancelled {
+        if let Some(succ) = extract_successor_id(&result.output)
+            .or_else(|| extract_successor_id(&result.trace_tail))
+        {
+            notes.push(format!("followup: incomplete (successor={})", succ));
+        }
+    }
     let diff_summary = task_wt.as_ref().and_then(|wt| worktree::collect_diff(wt, 24 * 1024));
     if let Some(d) = diff_summary.as_ref() {
         notes.push(format!("diff: {} file(s) (+{} -{})", d.files.len(), d.adds, d.dels));
@@ -2472,6 +2500,14 @@ mod tests {
         assert!(should_retry_rate_limit(&res));
         let cancelled = RunResult { cancelled: true, ..res };
         assert!(!should_retry_rate_limit(&cancelled));
+    }
+
+    #[test]
+    fn extract_successor_id_flags_unfinished_handoffs() {
+        assert_eq!(extract_successor_id("`successor_id`: velox-new-clang1606-migration"), Some("velox-new-clang1606-migration".into()));
+        assert_eq!(extract_successor_id("+6007s >> successor_id: phase-2-rss\n"), Some("phase-2-rss".into()));
+        assert_eq!(extract_successor_id("successor_id: none"), None);
+        assert_eq!(extract_successor_id("successor_id: pending\nsuccessor_id: none"), None);
     }
 
     #[test]
