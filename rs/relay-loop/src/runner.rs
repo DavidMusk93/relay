@@ -28,6 +28,9 @@ pub enum Flavor {
     ClaudeJson,
     /// `codex exec --json` (thread/turn/item JSONL, also emitted by its forks).
     CodexJson,
+    /// `agy -p --output-format json` (Gemini desktop CLI / Antigravity CLI: one
+    /// object per print-mode turn, carrying conversation_id, status and usage).
+    AgyJson,
     /// Any process that prints plain lines; each line becomes output text.
     Lines,
 }
@@ -39,6 +42,7 @@ impl Flavor {
             "claude" | "claude-json" | "claude_json" | "claude-code" => Some(Flavor::ClaudeJson),
             "codex" | "codex-json" | "codex_json" | "codex-cli" => Some(Flavor::CodexJson),
             "traex" | "traex-json" | "traecli" => Some(Flavor::CodexJson),
+            "agy" | "agy-json" | "agy_json" | "gemini" | "gemini-cli" => Some(Flavor::AgyJson),
             "lines" | "text" | "plain" => Some(Flavor::Lines),
             _ => None,
         }
@@ -49,6 +53,7 @@ impl Flavor {
             Flavor::PiJson => "pi-json",
             Flavor::ClaudeJson => "claude-json",
             Flavor::CodexJson => "codex-json",
+            Flavor::AgyJson => "agy-json",
             Flavor::Lines => "lines",
         }
     }
@@ -59,6 +64,7 @@ impl Flavor {
             Flavor::PiJson => pi_line(line, st),
             Flavor::ClaudeJson => claude_line(line, st),
             Flavor::CodexJson => codex_line(line, st),
+            Flavor::AgyJson => agy_line(line, st),
             Flavor::Lines => line_output(line, st),
         }
     }
@@ -865,6 +871,61 @@ fn codex_mcp_name(line: &str) -> String {
 }
 
 /* ------------------------------------------------------------------ */
+/* agy -p --output-format json (Gemini desktop CLI / Antigravity CLI)  */
+/* ------------------------------------------------------------------ */
+
+/// One print-mode turn prints exactly one JSON object::
+///
+/// ```text
+/// {"conversation_id":"<uuid>","status":"SUCCESS","response":"…",
+///  "duration_seconds":8.17,"num_turns":1,
+///  "usage":{"input_tokens":10684,"output_tokens":23,
+///           "thinking_tokens":21,"cache_read_tokens":0,"total_tokens":10707}}
+/// ```
+///
+/// There is no per-tool event stream (print mode buffers the whole turn), so the
+/// trace carries the final text, the session id and one usage line. Anything that
+/// is not the result envelope (warnings, partial progress lines) is kept as text
+/// so a CLI change never silently swallows output.
+fn agy_line(line: &str, st: &mut StreamState) {
+    let l = line.trim();
+    if l.is_empty() { return; }
+    if !l.starts_with('{') { line_output(line, st); return; }
+    st.touch();
+    if let Some(sid) = json_str_field(l, "conversation_id") { note_session(st, Some(sid), None); }
+    let status = json_str_field(l, "status").unwrap_or_default();
+    if !status.is_empty() && !status.eq_ignore_ascii_case("success") {
+        st.last_error = format!("agy status {}", one_line(&status, 40));
+        push_raw_trace(st, "!!", &format!("turn ended with status {}", one_line(&status, 40)));
+        st.status = one_line(&status, 60);
+    }
+    // agy reports input_tokens/output_tokens/cache_read_tokens per turn; the input
+    // side already contains the replayed conversation, which is exactly what the
+    // session-token budget needs to compare.
+    let inp = json_number_field(l, "input_tokens").unwrap_or(0).max(0) as u64;
+    let out = json_number_field(l, "output_tokens").unwrap_or(0).max(0) as u64;
+    let cached = json_number_field(l, "cache_read_tokens").unwrap_or(0).max(0) as u64;
+    if inp > 0 || out > 0 {
+        st.usage_in = inp;
+        st.usage_out = out;
+        st.usage_cached_in = cached;
+    }
+    if let Some(turns) = json_number_field(l, "num_turns") {
+        if turns > 0 { st.turns = turns as u32; }
+    }
+    if let Some(resp) = json_str_field(l, "response") {
+        if !resp.trim().is_empty() {
+            push_text_lines(st, &resp);
+            st.text = resp;
+        }
+    }
+    if let Some(secs) = json_float_field(l, "duration_seconds") {
+        if secs > 0.0 { st.status = format!("turn finished in {:.1}s", secs); }
+    }
+    report_usage(st);
+}
+
+/* ------------------------------------------------------------------ */
 /* plain lines                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1064,6 +1125,46 @@ mod tests {
         st.turns = 1;
         report_usage(&mut st);
         assert!(format_progress(20, &st).contains(":: usage in 18.0k out 412"));
+    }
+
+    #[test]
+    fn agy_json_envelope_yields_text_session_and_usage() {
+        let mut st = StreamState::new();
+        Flavor::AgyJson.parse_line(
+            r#"{"conversation_id":"64707c57-fd48-4609-8109-651aca9dd67e","status":"SUCCESS","response":"1) arm64\n2) 1.6.2\n","duration_seconds":8.168851,"num_turns":3,"usage":{"input_tokens":23773,"output_tokens":77,"thinking_tokens":64,"cache_read_tokens":20265,"total_tokens":23850}}"#,
+            &mut st);
+        assert_eq!(st.session_id.as_deref(), Some("64707c57-fd48-4609-8109-651aca9dd67e"));
+        assert_eq!(st.text, "1) arm64\n2) 1.6.2\n");
+        assert_eq!(st.usage_in, 23773);
+        assert_eq!(st.usage_out, 77);
+        assert_eq!(st.usage_cached_in, 20265);
+        assert_eq!(st.turns, 3);
+        assert_eq!(st.status, "turn finished in 8.2s");
+        let body = format_progress(9, &st);
+        assert!(body.contains(">> 1) arm64"), "{}", body);
+        assert!(body.contains("usage in 23.8k (85% cached) out 77"), "{}", body);
+        assert!(body.contains("session 64707c57-fd48-4609-8109-651aca9dd67e"), "{}", body);
+    }
+
+    #[test]
+    fn agy_json_failure_marks_error_and_keeps_plain_lines() {
+        let mut st = StreamState::new();
+        Flavor::AgyJson.parse_line(
+            r#"{"conversation_id":"a-b-c","status":"ERROR","response":"","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":0}}"#,
+            &mut st);
+        assert!(st.last_error.contains("agy status ERROR"), "{}", st.last_error);
+        assert!(st.trace.iter().any(|l| l.contains("!! turn ended with status ERROR")), "{:?}", st.trace);
+        // A CLI that prints a warning before/without the envelope must not be swallowed.
+        Flavor::AgyJson.parse_line("warning: proxy unreachable", &mut st);
+        assert!(st.text.contains("warning: proxy unreachable"), "{}", st.text);
+    }
+
+    #[test]
+    fn agy_is_classified_as_json_flavour_and_lines_stays_available() {
+        assert_eq!(Flavor::parse_name("agy"), Some(Flavor::AgyJson));
+        assert_eq!(Flavor::parse_name("agy-json"), Some(Flavor::AgyJson));
+        assert_eq!(Flavor::parse_name("lines"), Some(Flavor::Lines));
+        assert_eq!(Flavor::AgyJson.name(), "agy-json");
     }
 
     #[test]

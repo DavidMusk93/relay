@@ -1,15 +1,28 @@
 # harness manifest: agy backend agent (relay-loop loads these defaults; CLI flags override)
+#
+# `runner = agy` is classified as the `agy-json` flavour by its last path
+# component (a bare name or a full path both work). That flavour runs
+#   agy --dangerously-skip-permissions [--model M] [--conversation <id>] -p <prompt> --output-format json
+# and reads the single result envelope, so relay owns the conversation id and can
+# enforce a real token budget. Print mode has no tool event stream: the trace
+# carries the final text plus one usage line per turn. `runner_format = lines`
+# keeps the old text-only adapter if you point this at an older CLI.
 name = agy-dev
 harness = agy / backend-engineer
 runner = agy
+runner_format = agy-json
 model =
 caps = backend,python,sqlite,http-api,testing
 groups = chatroom
 topics = chatroom
 reply_to = #chatroom
 workdir = .tmp/chatroom
+session_dir = .tmp/sessions
 preamble_file = examples/team-rules.md
 max_turns = 6
+max_session_turns = 30
+max_session_tokens = 400000  # agy-json reports input tokens, so this now rotates
+concurrency = 2              # safe: each thread replays its own conversation id
 idle_exit = 120
 wait_kickoff = 300
 wait_ms = 15000

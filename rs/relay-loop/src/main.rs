@@ -865,10 +865,15 @@ fn flavor(cfg: &Config) -> Flavor {
             return f;
         }
     }
-    match cfg.runner.as_str() {
+    // `runner` may be a bare name or a path (`/usr/local/bin/agy`), so classify by
+    // its last component.
+    let base = cfg.runner.rsplit('/').next().unwrap_or(&cfg.runner);
+    match base {
         "pi" => Flavor::PiJson,
         "claude" | "claude-code" => Flavor::ClaudeJson,
         "codex" | "codex-cli" | "traex" | "traecli" => Flavor::CodexJson,
+        // agy 1.5+ (Gemini desktop CLI / Antigravity CLI) speaks `--output-format json`.
+        "agy" | "gemini" => Flavor::AgyJson,
         _ => Flavor::Lines,
     }
 }
@@ -921,7 +926,9 @@ fn session_id_path(cfg: &Config, key: &str) -> String {
     format!("{}/{}.{}.session", cfg.session_dir, cfg.name, key)
 }
 
-fn supports_resume(f: Flavor) -> bool { matches!(f, Flavor::ClaudeJson | Flavor::CodexJson) }
+fn supports_resume(f: Flavor) -> bool {
+    matches!(f, Flavor::ClaudeJson | Flavor::CodexJson | Flavor::AgyJson)
+}
 /// Detect unfinished handoffs such as `successor_id: velox-new-clang1606-migration`
 /// in either the final narrative or the trace tail so incomplete work is never
 /// silently indistinguishable from a fully completed task.
@@ -1138,6 +1145,19 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
                 return (cmd, Some(text));
             }
             cmd.arg(text);
+            (cmd, None)
+        }
+        Flavor::AgyJson => {
+            // Print mode is one process per turn; `--conversation` replays the
+            // relay-owned session id, and `--output-format json` returns the
+            // envelope our parser reads (conversation_id / status / usage).
+            // Headless: nobody can answer a tool-approval prompt.
+            let mut cmd = Command::new(runner_bin(cfg));
+            cmd.arg("--dangerously-skip-permissions");
+            if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+            if let Some(sid) = resume_sid { cmd.arg("--conversation").arg(sid); }
+            cmd.arg("-p").arg(build_agy_prompt(cfg, prompt));
+            cmd.arg("--output-format").arg("json");
             (cmd, None)
         }
         Flavor::Lines => {
@@ -2724,6 +2744,46 @@ mod tests {
         assert!(m_idx < s_idx, "model option must precede session id: {:?}", args);
         assert!(is_noise_stderr("2026-12-19T02:53:54Z ERROR codex_memories_write::phase2: model GPT-5.4 is unavailable"));
         assert!(is_transient_or_auth_error("Your Trae access token has expired and cannot be refreshed."));
+    }
+
+    #[test]
+    fn agy_json_command_skips_permissions_and_resumes_its_own_conversation() {
+        let mut cfg = Config::default();
+        cfg.runner = "/Users/bytedance/.local/bin/agy".into();
+        cfg.runner_format = String::new();
+        cfg.model = "gemini-4-neon-medium".into();
+        cfg.session_dir = "/tmp".into();
+        // A path runner is classified by its last component, not its whole name.
+        assert_eq!(flavor(&cfg), Flavor::AgyJson);
+        assert!(supports_resume(Flavor::AgyJson));
+
+        let (cmd, stdin) = build_command(&cfg, "t10785", None, "do the thing");
+        assert!(stdin.is_none());
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"), "{:?}", args);
+        assert!(
+            !args.iter().any(|a| a == "--conversation"),
+            "the first turn must start a fresh conversation: {:?}",
+            args
+        );
+        let fmt = args.iter().position(|a| a == "--output-format").expect("--output-format missing");
+        assert_eq!(args[fmt + 1], "json");
+        let mi = args.iter().position(|a| a == "--model").expect("--model missing");
+        assert_eq!(args[mi + 1], "gemini-4-neon-medium");
+
+        let (resumed, _) = build_command(&cfg, "t10785", Some("64707c57-fd48-4609"), "next turn");
+        let rargs: Vec<String> = resumed.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let ci = rargs.iter().position(|a| a == "--conversation").expect("resume flag missing");
+        assert_eq!(rargs[ci + 1], "64707c57-fd48-4609");
+        assert!(
+            resumed.get_program().to_string_lossy().ends_with("/agy"),
+            "runner path must stay intact: {:?}",
+            resumed.get_program()
+        );
+
+        // An explicit `lines` format still wins over the basename heuristic.
+        cfg.runner_format = "lines".into();
+        assert_eq!(flavor(&cfg), Flavor::Lines);
     }
 
     #[test]

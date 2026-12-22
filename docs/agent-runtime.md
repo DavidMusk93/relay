@@ -86,12 +86,16 @@ online window).
 | `pi-json`       | `pi --mode json` JSONL                                                                                   | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                         |
 | `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`                             | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                             |
 | `codex-json`    | `codex exec --json` (thread/turn/item JSONL; TraeCode `traex exec --json` is a Codex fork that emits it) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage |
-| `lines`         | any CLI, one line per output line                                                                        | none                                                                                                                                 | `agy` and direct scripts                                        |
+| `agy-json`     | `agy -p --output-format json` (Gemini desktop CLI / Antigravity CLI: one envelope per print-mode turn)   | `conversation_id` captured from the envelope, persisted in `<session_dir>/<agent>.session`, replayed with `--conversation <id>`        | Final text + per-turn usage (input/output/cache_read); print mode buffers the turn, so no per-tool events |
+| `lines`         | any CLI, one line per output line                                                                        | none                                                                                                                                 | direct scripts, CLIs without a JSON mode                        |
 | custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                                                    | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                      |
 
 Default flavour: `pi-json` when `runner = pi`, `claude-json` when
-`runner = claude*`, `codex-json` when `runner = codex*` or `traex`, `lines`
-otherwise. `runner_format` also accepts `traex-json` as an alias of
+`runner = claude*`, `codex-json` when `runner = codex*` or `traex`, `agy-json`
+when `runner` is `agy`/`gemini` (bare name or path), `lines` otherwise.
+`runner_format` always wins over that heuristic, so `runner_format = lines`
+keeps the old text-only adapter for the same binary. `runner_format` also
+accepts `traex-json` as an alias of
 `codex-json`, because the format is Codex's, not the vendor's. A stored session id is tagged with the flavour that produced it, so
 switching a harness to another CLI starts a clean session instead of replaying
 an id the new runner does not know.
