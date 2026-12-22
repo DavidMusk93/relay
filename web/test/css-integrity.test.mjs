@@ -62,3 +62,10 @@ test('wide markdown tables/code/diff scroll horizontally without nested vertical
   assert.ok(!/\.md-details-body\s*\{[^}]*max-height:/.test(css), 'expanded details must not trap vertical scroll');
   assert.ok(!/\.md-table-scroll\s*\{[^}]*max-height:/.test(css), 'tables must not trap vertical scroll');
 });
+
+test('selected active/needs queue items override live/needs styling unmistakably', () => {
+  assert.match(css, /\.qr-item\.live\.sel/, 'must explicitly style .qr-item.live.sel above .live');
+  assert.match(css, /\.qr-item\.needs\.sel/, 'must explicitly style .qr-item.needs.sel above .needs');
+  assert.match(css, /\.qr-chip\.time\.tone-fresh/, 'must define ClipVault honey warmth recency chip');
+  assert.match(css, /\.qr-chip\.vol\.vol-l/, 'must define ClipVault tool-blue volume chip');
+});

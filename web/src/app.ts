@@ -1885,37 +1885,58 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if (qKey === lastQueueKey) return;
     lastQueueKey = qKey;
 
+    const recencyTone = (ts: number): string => {
+      const age = Math.max(0, Date.now() - Number(ts || 0));
+      if (age < 5 * 60_000) return 'tone-fresh';
+      if (age < 24 * 3600_000) return 'tone-today';
+      if (age < 7 * 24 * 3600_000) return 'tone-week';
+      return 'tone-old';
+    };
+    const volumeBand = (count: number): string => {
+      if (count > 20) return 'vol-l';
+      if (count > 8) return 'vol-m';
+      if (count > 2) return 'vol-s';
+      return 'vol-xs';
+    };
     const item = (th, bucket) => {
       const r = th.root;
       const agent = [...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
       const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
+      const msgCount = 1 + th.replies.length;
+      const rTone = recencyTone(last.ts);
+      const vBand = volumeBand(msgCount);
       let sub = statusOf(th);
+      let stageChip = '';
       if (bucket === 'live') {
         const tr = traces.get(workId + ':' + agent) || traces.get(r.id + ':' + agent);
         const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
         const dur = tr && tr.secs
           ? (tr.secs >= 3600 ? `${Math.floor(tr.secs / 3600)}h${Math.floor((tr.secs % 3600) / 60)}m` : tr.secs >= 60 ? `${Math.floor(tr.secs / 60)}m` : `${tr.secs}s`)
           : '';
-        const act = s && s.currentAction ? ' · ' + oneLine(s.currentAction, 38) : '';
-        sub = `${s ? s.stage : 'Running'}${dur ? ' · ' + dur : ''}${act}`;
+        const stg = s ? s.stage : 'Running';
+        stageChip = `<span class="qr-stage">${esc(stg)}${dur ? ' · ' + esc(dur) : ''}</span>`;
+        const act = s && s.currentAction ? oneLine(s.currentAction, 42) : '';
+        sub = act || (dur ? `running ${dur}` : 'running…');
       }
-      const cls = `qr-item ${focusRoot === r.id ? 'sel' : ''} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''}`;
+      const isSel = focusRoot === r.id;
+      const cls = `qr-item ${rTone} ${vBand} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''} ${isSel ? 'sel' : ''}`;
       const dismissBtn = bucket === 'needs'
         ? `<span class="qr-dismiss" role="button" tabindex="0" data-qr-dismiss="${esc(r.id)}" data-qr-latest="${esc(latestReplyId(th))}" title="Dismiss from Needs you">×</span>`
         : '';
       const idTip = (bucket === 'live' && workId !== r.id) ? `Working #${workId} (thread #${r.id}) — click to copy` : `Click to copy #${workId}`;
-      return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}">
+      return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}" aria-current="${isSel ? 'true' : 'false'}">
         <div class="qr-row">
           <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
-          <span class="mono" style="font-weight:600">${agent ? '@' + esc(agent) : '#' + esc(workId)}</span>
+          <span class="mono qr-agent">${agent ? '@' + esc(agent) : '#' + esc(workId)}</span>
           ${idBadge(workId, idTip)}
           <div class="spacer"></div>
-          <span class="id">${esc(relTime(last.ts))}</span>
+          <span class="qr-chip time ${rTone}">${esc(relTime(last.ts))}</span>
+          <span class="qr-chip vol ${vBand}" title="${msgCount} messages in thread">${msgCount}</span>
           ${dismissBtn}
         </div>
         <div class="qr-text">${esc(plainTitle(r.body, 72))}</div>
-        <div class="qr-sub">${esc(sub)}</div>
+        <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
 

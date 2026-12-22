@@ -224,16 +224,51 @@
   .qr-tabs button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
   .qr-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px; }
   .qr-sec { font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding: 8px 6px 2px; display: flex; align-items: center; justify-content: space-between; }
+  /* ClipVault two-channel semantic palette: honey warmth (recency) + tool blue (volume) */
   .qr-item {
-    display: flex; flex-direction: column; gap: 3px; width: 100%; text-align: left;
-    padding: 7px 8px; border-radius: 9px; background: transparent; color: var(--ink);
-    transition: background .12s var(--ease);
+    display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
+    padding: 8px 9px; border-radius: 10px; background: transparent; color: var(--ink);
+    border: 1px solid transparent;
+    transition: background .14s var(--ease), border-color .14s var(--ease), box-shadow .14s var(--ease);
   }
-  .qr-item:hover { background: var(--surface-2); }
-  .qr-item.sel { background: var(--surface); box-shadow: var(--shadow-1), inset 2px 0 0 var(--accent); }
-  .qr-item.live { background: var(--surface); box-shadow: inset 2px 0 0 var(--signal); }
-  .qr-item.needs { box-shadow: inset 2px 0 0 var(--warn); }
-  .qr-row { display: flex; align-items: center; gap: 5px; font-size: 11px; }
+  .qr-item:hover { background: var(--surface-2); border-color: var(--line); }
+  .qr-item.tone-fresh { background: rgba(196, 122, 44, .06); }
+  .qr-item.tone-today { background: rgba(196, 122, 44, .03); }
+  .qr-item.live { background: rgba(15, 157, 110, .07); border-color: rgba(15, 157, 110, .24); box-shadow: inset 3px 0 0 var(--signal); }
+  .qr-item.needs { background: rgba(196, 122, 44, .08); border-color: rgba(196, 122, 44, .28); box-shadow: inset 3px 0 0 var(--warn); }
+  /* Selected state ALWAYS wins over .live / .needs / .tone-* for unmistakable active focus */
+  .qr-item.sel, .qr-item.live.sel, .qr-item.needs.sel {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    box-shadow: var(--shadow-1), inset 4px 0 0 var(--accent);
+  }
+  .qr-item.sel .qr-text, .qr-item.live.sel .qr-text { font-weight: 600; color: var(--ink); }
+  .qr-row { display: flex; align-items: center; gap: 5px; font-size: 11px; min-width: 0; }
+  .qr-agent { font-weight: 650; color: var(--ink); }
+  .qr-chip {
+    display: inline-flex; align-items: center; padding: 1px 5px; border-radius: 999px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 600; line-height: 1.35; white-space: nowrap;
+  }
+  .qr-chip.time.tone-fresh { background: rgba(196, 122, 44, .18); color: #9a5b14; }
+  .qr-chip.time.tone-today { background: rgba(196, 122, 44, .11); color: #8c5a22; }
+  .qr-chip.time.tone-week { background: var(--surface-2); color: var(--muted); }
+  .qr-chip.time.tone-old { background: transparent; color: var(--faint); }
+  .qr-chip.vol.vol-xs { background: rgba(21, 101, 192, .08); color: #1565c0; }
+  .qr-chip.vol.vol-s { background: rgba(21, 101, 192, .14); color: #1256a3; }
+  .qr-chip.vol.vol-m { background: rgba(21, 101, 192, .22); color: #0d47a1; }
+  .qr-chip.vol.vol-l { background: rgba(21, 101, 192, .32); color: #0a3578; font-weight: 700; }
+  @media (prefers-color-scheme: dark) {
+    .qr-chip.time.tone-fresh { background: rgba(196, 122, 44, .28); color: #f4b76e; }
+    .qr-chip.time.tone-today { background: rgba(196, 122, 44, .18); color: #dfb07a; }
+    .qr-chip.vol.vol-xs { background: rgba(100, 165, 255, .14); color: #93c5fd; }
+    .qr-chip.vol.vol-s { background: rgba(100, 165, 255, .22); color: #a8d0ff; }
+    .qr-chip.vol.vol-m { background: rgba(100, 165, 255, .32); color: #c7e1ff; }
+    .qr-chip.vol.vol-l { background: rgba(100, 165, 255, .44); color: #e2efff; }
+  }
+  .qr-stage {
+    display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 4px;
+    background: var(--ok-soft); color: var(--ok); font-weight: 600; font-size: 10px;
+  }
   .qr-text { font-size: 12.5px; line-height: 1.35; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qr-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qr-dismiss {
