@@ -297,6 +297,53 @@ document.addEventListener('click', (ev) => {
         void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
         return;
     }
+    const copyIdEl = t.closest('[data-copy-id]');
+    if (copyIdEl) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const cid = copyIdEl.getAttribute('data-copy-id') || '';
+        if (!cid)
+            return;
+        const text = '#' + cid;
+        const done = () => {
+            const orig = copyIdEl.getAttribute('data-orig-text') || copyIdEl.textContent || text;
+            copyIdEl.setAttribute('data-orig-text', orig);
+            copyIdEl.textContent = 'Copied';
+            copyIdEl.classList.add('copied');
+            window.setTimeout(() => {
+                copyIdEl.textContent = orig;
+                copyIdEl.classList.remove('copied');
+            }, 900);
+            trackUx('copy_id');
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(() => {
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = text;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                    done();
+                }
+                catch { }
+            });
+        }
+        else {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+                done();
+            }
+            catch { }
+        }
+        return;
+    }
     const expandChart = t.closest('[data-rc-expand]');
     if (expandChart) {
         const id = expandChart.getAttribute('data-rc-expand') || '';
@@ -1912,7 +1959,7 @@ function renderBoard(unreadNow, force) {
         const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
         const unread = unreadNow.has(r.id);
         return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
-        <div class="bc-top"><span class="id">#${esc(r.id)}</span>${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
+        <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
         <div class="bc-title">${esc(plainTitle(r.body, 130))}</div>
         <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${statusChip(status)}</div>
       </button>`;
@@ -1952,6 +1999,12 @@ function setView(next) {
     const sc = $('feedScroll');
     if (sc)
         sc.scrollTop = 0;
+}
+function idBadge(id, title = '') {
+    const s = String(id ?? '');
+    if (!s)
+        return '';
+    return `<span class="id id-copy" role="button" tabindex="0" data-copy-id="${esc(s)}" title="${esc(title || `Click to copy #${s}`)}">#${esc(s)}</span>`;
 }
 function renderQueueRail(unreadNow) {
     const listEl = $('qrList');
@@ -1993,9 +2046,16 @@ function renderQueueRail(unreadNow) {
     }
     const ordered = queueTab === 'active' ? active : queueTab === 'needs' ? needs : [...active, ...needs, ...recent.slice(0, 30)];
     queueIds = ordered.map(th => th.root.id);
+    const activeWorkingId = (th) => {
+        if (!th.progress.size)
+            return th.root.id;
+        const ag = [...th.progress.keys()][0];
+        const pm = th.progress.get(ag);
+        return (pm && pm.reply_to) ? pm.reply_to : th.root.id;
+    };
     const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => {
         const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
-        return `${th.root.id}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
+        return `${th.root.id}:${activeWorkingId(th)}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
     }).join(',');
     if (qKey === lastQueueKey)
         return;
@@ -2004,11 +2064,10 @@ function renderQueueRail(unreadNow) {
         const r = th.root;
         const agent = [...th.progress.keys()][0] || (th.replies.find((x) => x.kind === 'report') || {}).from || r.from || '';
         const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
+        const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
         let sub = statusOf(th);
         if (bucket === 'live') {
-            const pm = th.progress.get(agent);
-            const tid = (pm && pm.reply_to) ? pm.reply_to : r.id;
-            const tr = traces.get(tid + ':' + agent) || traces.get(r.id + ':' + agent);
+            const tr = traces.get(workId + ':' + agent) || traces.get(r.id + ':' + agent);
             const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
             const dur = tr && tr.secs
                 ? (tr.secs >= 3600 ? `${Math.floor(tr.secs / 3600)}h${Math.floor((tr.secs % 3600) / 60)}m` : tr.secs >= 60 ? `${Math.floor(tr.secs / 60)}m` : `${tr.secs}s`)
@@ -2020,11 +2079,12 @@ function renderQueueRail(unreadNow) {
         const dismissBtn = bucket === 'needs'
             ? `<span class="qr-dismiss" role="button" tabindex="0" data-qr-dismiss="${esc(r.id)}" data-qr-latest="${esc(latestReplyId(th))}" title="Dismiss from Needs you">×</span>`
             : '';
+        const idTip = (bucket === 'live' && workId !== r.id) ? `Working #${workId} (thread #${r.id}) — click to copy` : `Click to copy #${workId}`;
         return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}">
         <div class="qr-row">
           <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
-          <span class="mono" style="font-weight:600">${agent ? '@' + esc(agent) : '#' + esc(r.id)}</span>
-          <span class="id">#${esc(r.id)}</span>
+          <span class="mono" style="font-weight:600">${agent ? '@' + esc(agent) : '#' + esc(workId)}</span>
+          ${idBadge(workId, idTip)}
           <div class="spacer"></div>
           <span class="id">${esc(relTime(last.ts))}</span>
           ${dismissBtn}
@@ -2184,7 +2244,7 @@ function renderTimeline(force) {
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
             ${chainBadge(c)}
-            <span class="id">${esc(relTime(c.ts))} · #${esc(c.id)}</span>
+            <span class="id">${esc(relTime(c.ts))} · </span>${idBadge(c.id)}
           </div>
           ${replyHtml(c)}
           ${replyRuns}
@@ -2208,7 +2268,7 @@ function renderTimeline(force) {
             <span class="probe-verdict ${verdict === 'answered' ? 'ok' : ''}">${esc(verdict)}</span>
             <span class="probe-text">${esc(oneLine(r.body, 110))}</span>
             <div class="spacer"></div>
-            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
             <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
             <button type="button" class="act" data-probe-open="${esc(r.id)}">show</button>
@@ -2227,7 +2287,7 @@ function renderTimeline(force) {
             ${statusChip(status)}
             ${isUnread ? `<span class="kind new">new</span>` : ''}
             ${chainBadge(r)}
-            <span class="id">${esc(relTime(r.ts))} · #${esc(r.id)}</span>
+            <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
           ${rootRuns}

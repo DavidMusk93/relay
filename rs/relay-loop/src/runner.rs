@@ -788,8 +788,10 @@ fn codex_line(line: &str, st: &mut StreamState) {
                     if done {
                         if let Some(text) = json_str_field(line, "text") {
                             if !text.trim().is_empty() {
-                                st.text.push_str(&text);
-                                st.text.push('\n');
+                                // Keep only the final conclusion in `st.text` (narrative);
+                                // intermediate messages stay in `st.trace` so reports don't
+                                // duplicate the entire execution log in memory and UI.
+                                st.text = text.clone();
                                 push_text_lines(st, &text);
                                 st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
                             }
@@ -1145,6 +1147,19 @@ mod tests {
         assert!(body.contains("| 64/64 seeds passed"), "{}", body);
         assert!(body.contains(">> Tests pass."), "{}", body);
         assert!(body.contains("usage in 91.8k (52% cached) out 100"), "{}", body);
+    }
+
+    #[test]
+    fn codex_keeps_only_final_agent_message_in_narrative_and_preserves_trace() {
+        let mut st = StreamState::default();
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Checking logs first..."}}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"Final conclusion: fixed and verified."}}"#, &mut st);
+        assert_eq!(st.text.trim(), "Final conclusion: fixed and verified.");
+        let joined = st.trace.join("\n");
+        assert!(joined.contains("Checking logs first..."));
+        assert!(joined.contains("Final conclusion: fixed and verified."));
     }
 
     #[test]
