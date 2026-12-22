@@ -94,6 +94,22 @@ export function finishTimeoutPartial() {
   finalizeReport();
 }
 
+export function finishSilenceKillWithRateLimit() {
+  if (phase !== "running") return;
+  succeeded = false;
+  cancelled = false;
+  timedOut = true;
+  rateLimited = true;
+  hasOutput = true;
+  if (retries < maxRetries) {
+    retries = retries + 1;
+    sharedCooldown = true;
+    phase = "backoff";
+  } else {
+    finalizeReport();
+  }
+}
+
 export function cancelDuringRunOrBackoff() {
   if (phase !== "running" && phase !== "backoff") return;
   succeeded = false;
@@ -143,9 +159,9 @@ export function invSucceededReportsOk(): boolean {
   return true;
 }
 
-/** A rate-limited run must never terminate before exhausting maxRetries. */
+/** A rate-limited run (even after silence kill) must never terminate before exhausting maxRetries. */
 export function invRateLimitRetriesBeforeFailing(): boolean {
-  if (phase === "reported" && rateLimited && !cancelled && !timedOut) {
+  if (phase === "reported" && rateLimited && !cancelled) {
     return retries === maxRetries;
   }
   return true;

@@ -13,3 +13,4 @@ Inspired by `ai-gen/feedback/`, every operator correction or architectural defec
 | [0007](0007-css-integrity-gate.md) | Mechanical CSS/HTML integrity gate in `npm test` | done | `web/test/css-integrity.test.mjs` (`37/37`) | `3bf989d` |
 | [0008](0008-process-group-reap-and-grep-guard.md) | First-principles fix for orphan grep storms (PGID reap + fail-fast guard) | done | `cargo test` (`46/46`) + wrapper probe | `5072c32` |
 | [0009](0009-intelligent-ui-charts.md) | Intelligent UI charts: compact layout, subplots, shared crosshair hover | done | `web/test/charts.test.mjs` (`42/42`) + 3/3 deploy | `73caa68`, `f88a849`, `a4c8e30`, `c4caa46`, `83787f3`, `050656f`, `4e20e5c` |
+| [0010](0010-session-budget-and-silence-kill-retry.md) | Shift-left TLA+ for `#10693`: hard token rotation & silence-kill rate-limit retry | done | `loop_retry.ts` (`62` states) + `session_budget.ts` (`173` states) + `cargo test` (`48/48`) | `24db0ba` |
