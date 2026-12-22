@@ -448,32 +448,73 @@ pub fn run_post_lint(wt: &TaskWorktree) -> Vec<String> {
 }
 
 fn run_linter(dir: &str, bin: &str, files: &[String]) -> Option<String> {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(dir).arg("check");
-    for f in files {
-        cmd.arg(f);
+    // md-lint takes positional paths; code-lint accepts exactly one `--file` per
+    // process (`--file` cannot be repeated), so every file gets its own run.
+    if bin == "code-lint" {
+        let mut ok = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for f in files {
+            match lint_invocation(dir, bin, &["check", "--file", f.as_str()]) {
+                LintOutcome::Missing => return None,
+                LintOutcome::Ok => ok += 1,
+                LintOutcome::Fail(brief) => failures.push(format!("{}: {}", f, brief)),
+            }
+        }
+        if ok + failures.len() == 0 { return None; }
+        return Some(if failures.is_empty() {
+            format!("lint: {} ok ({} file{})", bin, ok, if ok == 1 { "" } else { "s" })
+        } else {
+            format!("lint: {} fail ({}/{} files · {})", bin, failures.len(), ok + failures.len(), failures[0])
+        });
     }
+    let mut args: Vec<&str> = vec!["check"];
+    args.extend(files.iter().map(|f| f.as_str()));
+    match lint_invocation(dir, bin, &args) {
+        LintOutcome::Missing => None,
+        LintOutcome::Ok => Some(format!("lint: {} ok ({} file{})", bin, files.len(), if files.len() == 1 { "" } else { "s" })),
+        LintOutcome::Fail(brief) => Some(format!("lint: {} fail ({})", bin, brief)),
+    }
+}
+
+enum LintOutcome {
+    Missing,
+    Ok,
+    Fail(String),
+}
+
+fn lint_invocation(dir: &str, bin: &str, args: &[&str]) -> LintOutcome {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir).args(args);
     let out = match cmd.output() {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(format!("lint: {} error ({})", bin, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LintOutcome::Missing,
+        Err(e) => return LintOutcome::Fail(format!("error ({})", e)),
     };
-    if out.status.success() {
-        Some(format!("lint: {} ok ({} file{})", bin, files.len(), if files.len() == 1 { "" } else { "s" }))
-    } else {
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let first = combined
+    if out.status.success() { return LintOutcome::Ok; }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    LintOutcome::Fail(lint_brief(&combined))
+}
+
+/// Linters print either plain text or a JSON schema; prefer the first finding's
+/// `rule_id`/`message` and fall back to the first non-empty line.
+fn lint_brief(output: &str) -> String {
+    let rule = crate::runner::json_str_field(output, "rule_id");
+    let message = crate::runner::json_str_field(output, "message");
+    let text = match (rule, message) {
+        (Some(r), Some(m)) => format!("{}: {}", r, m),
+        (None, Some(m)) => m,
+        _ => output
             .lines()
             .map(|l| l.trim())
             .find(|l| !l.is_empty())
-            .unwrap_or("failed");
-        let brief: String = first.chars().take(120).collect();
-        Some(format!("lint: {} fail ({})", bin, brief))
-    }
+            .unwrap_or("failed")
+            .to_string(),
+    };
+    text.chars().take(140).collect()
 }
 
 #[cfg(test)]
@@ -699,6 +740,22 @@ mod tests {
         let notes = run_post_lint(&wt);
         if Command::new("md-lint").arg("--version").output().is_ok() {
             assert!(notes.iter().any(|n| n.starts_with("lint: md-lint ")), "{:?}", notes);
+        }
+
+        // code-lint takes `--file` (positional paths are rejected), and `--file`
+        // cannot repeat, so a regression in the arg style surfaces here as a
+        // clap "unexpected argument" note instead of a real lint verdict.
+        fs::write(Path::new(&wt.path).join("tool.py"), "def f():\n    return 1   \n").unwrap();
+        git_output(&wt.path, &["add", "tool.py"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "add tool"]).unwrap();
+        let notes2 = run_post_lint(&wt);
+        if Command::new("code-lint").arg("check").output().is_ok() {
+            let note = notes2
+                .iter()
+                .find(|n| n.starts_with("lint: code-lint"))
+                .unwrap_or_else(|| panic!("code-lint note missing: {:?}", notes2));
+            assert!(!note.contains("unexpected argument"), "arg style regressed: {}", note);
+            assert!(note.contains("whitespace.trailing"), "real finding expected: {}", note);
         }
         let _ = fs::remove_dir_all(&base);
     }
