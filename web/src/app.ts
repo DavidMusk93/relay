@@ -1072,6 +1072,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 
 
 
+  function continuePrompt(agent: string, id: number, timedOut: boolean): string {
+    const mention = agent ? `@${agent} ` : '';
+    return timedOut
+      ? `${mention}从 #${id} 中断处继续，直接处理未完成部分。`
+      : `${mention}基于 #${id} 继续：`;
+  }
+
   /* A rerun is only useful if the agent inherits what went wrong last time:
      the previous report, its status, and the tail of the execution trace. */
   function rerunBody(rootId, agent) {
@@ -1082,15 +1089,15 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const last = reports[reports.length - 1];
     const tr = traces.get(rootId + ':' + (agent || (last && last.from) || ''));
     const trace = tr ? tr.lines.slice(-15).join('\n') : '';
-    const parts = [`[rerun of #${rootId}]`, '', 'Original task:', clip(root.body, 4000)];
+    const parts = [`[rerun #${rootId}]`, '', '任务:', clip(root.body, 4000)];
     if (last) {
       const rep = parseReport(last.body);
       const stopped = !!rep && rep.status === 'stopped';
       const prev = rep ? (rep.narrative || rep.chip || '') : String(last.body || '');
-      parts.push('', `Previous attempt (#${last.id}${stopped ? ', stopped by operator' : ''}):`, clip(prev, 2500));
+      parts.push('', `上次结果 (#${last.id}${stopped ? ', stopped' : ''}):`, clip(prev, 2500));
     }
-    if (trace) parts.push('', 'Last execution trace:', '```', clip(trace, 1800), '```');
-    parts.push('', 'Continue from the evidence above: do not repeat work that already succeeded.');
+    if (trace) parts.push('', 'Trace:', '```', clip(trace, 1800), '```');
+    parts.push('', '跳过已完成项，直接处理未完成或失败部分。');
     const body = parts.join('\n');
     return { body: body.length > 15000 ? body.slice(0, 15000) : body, previousReport: last ? last.id : 0 };
   }
@@ -1230,12 +1237,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const hasReport = th && th.replies.some(x => x.kind === 'report');
     const older = threadMore.get(focusRoot)
       ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
-    const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1">Rerun</button>` : '';
+    const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : '';
     const isLive = th && th.progress.size > 0;
     const timedOut = th && th.replies.some(x => x.kind === 'report' && isTimeout(x.body));
-    const steer = isLive ? `<button type="button" class="ghost sm" data-steer-focus="1" title="Stop current run and continue with a new instruction in the same bound session">Steer</button>` : '';
-    const cont = (!isLive && agent) ? `<button type="button" class="ghost sm ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="Continue this thread in its bound session">Continue</button>` : '';
-    const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compact this thread's bound session context">Compact</button>` : '';
+    const steer = isLive ? `<button type="button" class="ghost sm" data-steer-focus="1" title="Stop current run and redirect in the same bound session">Steer</button>` : '';
+    const contLabel = timedOut ? 'Resume' : 'Continue';
+    const cont = (!isLive && agent) ? `<button type="button" class="ghost sm ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${contLabel}</button>` : '';
+    const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compress @${esc(agent)}'s bound session context">Compact</button>` : '';
     const actions = status === 'done'
       ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
          <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
@@ -1256,7 +1264,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     };
     const contBtn = $('focusActions').querySelector('[data-continue-focus]');
     if (contBtn) contBtn.onclick = () => {
-      bodyEl.value = `@${agent} 继续完成剩余工作`;
+      const lastRep = th && [...th.replies].reverse().find(x => x.kind === 'report');
+      const refId = lastRep ? lastRep.id : focusRoot;
+      bodyEl.value = continuePrompt(agent, refId, !!timedOut);
       bodyEl.focus();
       bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
       syncInput();
@@ -1899,11 +1909,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           ${replyHtml(c)}
           ${replyRuns}
           <div class="foot reply-foot">
-            ${(replyAgent && !th.progress.size) ? `<button type="button" class="act ${bad ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(replyAgent)}">Continue</button>` : ''}
-            ${replyAgent ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(replyAgent)}">Rerun</button>` : ''}
-            ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report and send to another agent">Forward</button>` : ''}
-            <button type="button" class="act" data-reply="${esc(c.id)}">Reply</button>
-            <button type="button" class="act" data-copy="${esc(c.id)}">Copy</button>
+            ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
+            <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(c.id)}" title="Copy message text">Copy</button>
             ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
           </div>
         </div>`;
@@ -1944,10 +1952,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
             <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
-            ${(hasReport && agent && !th.progress.size) ? `<button type="button" class="act ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}">Continue</button>` : ''}
-            ${hasReport ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}">Rerun</button>` : ''}
-            <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
-            <button type="button" class="act" data-copy="${esc(r.id)}">Copy</button>
+            ${(!focusRoot && hasReport && agent && !th.progress.size) ? `<button type="button" class="act ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}" data-timed-out="${timedOut ? '1' : '0'}" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${timedOut ? 'Resume' : 'Continue'}</button>` : ''}
+            ${(!focusRoot && hasReport) ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : ''}
+            <button type="button" class="act" data-reply="${esc(r.id)}" title="Reply to #${esc(r.id)}">Reply</button>
+            <button type="button" class="act" data-copy="${esc(r.id)}" title="Copy message text">Copy</button>
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
           </div>
           ${replies}
@@ -1990,8 +1998,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-open'))));
     tl.querySelectorAll('[data-continue]').forEach(b => b.onclick = () => {
       const id = Number(b.getAttribute('data-continue'));
+      const ag = b.getAttribute('data-agent') || '';
+      const to = b.getAttribute('data-timed-out') === '1';
       openTask(id);
-      bodyEl.value = '继续完成剩余工作';
+      const msgs = state.messages || [];
+      const lastRep = [...msgs].reverse().find(m => m.reply_to === id && m.kind === 'report' && (!ag || m.from === ag));
+      const refId = lastRep ? lastRep.id : id;
+      bodyEl.value = continuePrompt(ag, refId, to);
       bodyEl.focus();
       bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
       syncInput();
@@ -2024,7 +2037,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       if (!m) return;
       const f = m.kind === 'report' ? reportFields(m.body) : { narrative: String(m.body || '') };
       const snippet = clip(String(f.narrative || m.body || '').trim(), 2000);
-      bodyEl.value = `@ [from @${m.from} · #${m.id}]\n${snippet}\n\nPlease review and incorporate these findings.`;
+      bodyEl.value = `@ [ref @${m.from} #${m.id}]\n${snippet}\n\n请审阅并给出结论。`;
       bodyEl.focus();
       bodyEl.setSelectionRange(1, 1);
       syncInput();
