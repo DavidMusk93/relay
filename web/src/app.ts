@@ -146,12 +146,28 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     }).join('');
     return `<div class="outcome-bar">${checks}${files}${moreFiles}</div>`;
   }
+  function diffStatBar(adds: number, dels: number): string {
+    const total = Math.max(1, adds + dels);
+    const aPct = adds > 0 ? Math.max(10, Math.round((adds / total) * 100)) : 0;
+    const dPct = dels > 0 ? Math.max(10, 100 - aPct) : 0;
+    return `<span class="diff-stat-bar" aria-hidden="true">${aPct ? `<i class="a" style="width:${aPct}%"></i>` : ''}${dPct ? `<i class="d" style="width:${dPct}%"></i>` : ''}</span>`;
+  }
   function diffCard(diff: any, id: any, author = '') {
     if (!diff || !Array.isArray(diff.files) || !diff.files.length) return '';
     const reviewer = suggestReviewer(diff.files.map((x: any) => x.path), author);
-    const trunc = diff.truncated ? ' · truncated' : '';
+    const byFile = splitPatchByFile(diff.patch || '');
+    const capCount = diff.files.length === 1 && diff.patch ? 1 : diff.files.filter((x: any) => byFile.has(x.path)).length;
+    const truncBadge = diff.truncated
+      ? `<span class="diff-trunc-pill" title="Patch preview is capped at 24 KB">${capCount}/${diff.files.length} hunks</span>`
+      : '';
     return `<div class="diff-card">
-      <span class="diff-card-stat"><strong>${diff.files.length} file${diff.files.length === 1 ? '' : 's'}</strong><span class="add">+${diff.adds || 0}</span><span class="del">−${diff.dels || 0}</span>${esc(trunc)}</span>
+      <span class="diff-card-stat">
+        <strong>${diff.files.length} file${diff.files.length === 1 ? '' : 's'}</strong>
+        <span class="add">+${diff.adds || 0}</span>
+        <span class="del">−${diff.dels || 0}</span>
+        ${diffStatBar(diff.adds || 0, diff.dels || 0)}
+        ${truncBadge}
+      </span>
       <span class="diff-card-actions">
         <button type="button" class="ghost sm" data-open-diff="${esc(id)}">View Diff</button>
         <button type="button" class="ghost sm" data-request-review="${esc(id)}" data-reviewer="${esc(reviewer)}">Review @${esc(reviewer)}</button>
@@ -160,7 +176,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   }
   function closeDiffDrawer() {
     const el = document.getElementById('diffOverlay');
-    if (el) el.remove();
+    if (el) {
+      if ((el as any)._onKey) document.removeEventListener('keydown', (el as any)._onKey);
+      el.remove();
+    }
   }
   function openDiffDrawer(msgId: number) {
     trackUx('diff_open');
@@ -172,66 +191,156 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if (!diff || !diff.files || !diff.files.length) { toast('No diff attached to #' + msgId); return; }
     const notes = parseRelayNotes(f.narrative || '');
     const byFile = splitPatchByFile(diff.patch || '');
+    const hasHunk = (path: string) => byFile.has(path) || (diff.files.length === 1 && !!diff.patch);
+    const capturedFiles = diff.files.filter((df: any) => hasHunk(df.path));
     const reviewer = suggestReviewer(diff.files.map((x: any) => x.path), msg.from || '');
-    let activeFile = diff.files[0].path;
+    let activeFile = (capturedFiles[0] || diff.files[0]).path;
+    let onlyCaptured = false;
+    let query = '';
 
     const overlay = document.createElement('div');
     overlay.id = 'diffOverlay';
     overlay.className = 'diff-overlay';
     overlay.onclick = (e) => { if (e.target === overlay) closeDiffDrawer(); };
 
-    const renderDrawer = () => {
-      const fileBtns = diff.files.map((df: any) => {
-        const base = df.path.split('/').pop() || df.path;
+    const truncBadge = diff.truncated
+      ? `<span class="diff-trunc-pill" title="Patch preview is capped at 24 KB">${capturedFiles.length}/${diff.files.length} hunks</span>`
+      : '';
+    overlay.innerHTML = `<div class="diff-drawer" role="dialog" aria-label="Code Diff #${esc(msgId)}">
+      <div class="diff-drawer-hd">
+        <span class="title">Diff #${esc(msgId)}</span>
+        ${msg.from ? `<span class="diff-author">@${esc(msg.from)}</span>` : ''}
+        <span class="diff-card-stat">
+          <span>${diff.files.length} file${diff.files.length === 1 ? '' : 's'}</span>
+          <span class="add">+${diff.adds || 0}</span>
+          <span class="del">−${diff.dels || 0}</span>
+          ${diffStatBar(diff.adds || 0, diff.dels || 0)}
+          ${truncBadge}
+        </span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost sm" id="diffPrevBtn" title="Previous file (k)">↑</button>
+        <button type="button" class="ghost sm" id="diffNextBtn" title="Next file (j)">↓</button>
+        <button type="button" class="ghost sm" id="diffReqRev">Review @${esc(reviewer)}</button>
+        <button type="button" class="ghost sm" id="diffCloseBtn">Close</button>
+      </div>
+      <div class="diff-drawer-body">
+        <aside class="diff-sidebar">
+          <div class="diff-side-ctrl">
+            <input type="search" id="diffSearch" class="diff-search" placeholder="Filter files…" autocomplete="off"/>
+            <div class="diff-filter-pills">
+              <button type="button" class="diff-fp on" data-diff-filter="all">All (${diff.files.length})</button>
+              <button type="button" class="diff-fp" data-diff-filter="hunk">Diff (${capturedFiles.length})</button>
+            </div>
+          </div>
+          <div class="diff-files" id="diffFiles"></div>
+        </aside>
+        <section class="diff-main" id="diffMain"></section>
+      </div>
+    </div>`;
+
+    const filesEl = overlay.querySelector('#diffFiles') as HTMLElement;
+    const mainEl = overlay.querySelector('#diffMain') as HTMLElement;
+    const searchEl = overlay.querySelector('#diffSearch') as HTMLInputElement;
+
+    const visibleFiles = () => diff.files.filter((df: any) => {
+      if (onlyCaptured && !hasHunk(df.path)) return false;
+      if (query && !String(df.path).toLowerCase().includes(query)) return false;
+      return true;
+    });
+
+    const renderFiles = () => {
+      const list = visibleFiles();
+      if (!list.length) {
+        filesEl.innerHTML = '<div class="diff-empty-side">No matching files.</div>';
+        return;
+      }
+      filesEl.innerHTML = list.map((df: any) => {
+        const parts = String(df.path).split('/');
+        const base = parts.pop() || df.path;
+        const dir = parts.join('/');
         const hasNote = notes.has(df.path) || notes.has(base);
-        return `<button type="button" class="diff-file-btn ${df.path === activeFile ? 'on' : ''}" data-df="${esc(df.path)}" title="${esc(df.path)}">
-          ${hasNote ? '<span class="note-dot" title="Agent annotation"></span>' : ''}
-          <span class="nm">${esc(base)}</span>
-          <span class="st"><span style="color:var(--ok,#22c55e)">+${df.adds || 0}</span> <span style="color:var(--bad,#ef4444)">−${df.dels || 0}</span></span>
+        const cap = hasHunk(df.path);
+        return `<button type="button" class="diff-file-btn ${df.path === activeFile ? 'on' : ''} ${cap ? '' : 'dim'}" data-df="${esc(df.path)}" title="${esc(df.path)}">
+          <span class="diff-file-meta">
+            <span class="diff-file-top">${hasNote ? '<span class="note-dot" title="Agent note"></span>' : ''}<span class="nm">${esc(base)}</span></span>
+            ${dir ? `<span class="dir">${esc(dir)}</span>` : ''}
+          </span>
+          <span class="st">${cap ? `<span class="add">+${df.adds || 0}</span> <span class="del">−${df.dels || 0}</span>` : '<span class="trunc">truncated</span>'}</span>
         </button>`;
       }).join('');
-      const base = activeFile.split('/').pop() || activeFile;
-      const noteText = notes.get(activeFile) || notes.get(base) || '';
-      const rawChunk = byFile.get(activeFile) || (diff.files.length === 1 ? (diff.patch || '') : '');
-      const rendered = rawChunk ? renderDiff(rawChunk).html : '<div class="muted">No hunk captured (patch truncated or binary file).</div>';
-      overlay.innerHTML = `<div class="diff-drawer" role="dialog" aria-label="Code Diff #${esc(msgId)}">
-        <div class="diff-drawer-hd">
-          <span class="title">Diff #${esc(msgId)}</span>
-          <span class="diff-card-stat"><span>${diff.files.length} files</span><span class="add">+${diff.adds || 0}</span><span class="del">−${diff.dels || 0}</span></span>
-          <span class="spacer"></span>
-          <button type="button" class="ghost sm" id="diffReqRev">Request Review @${esc(reviewer)}</button>
-          <button type="button" class="ghost sm" id="diffCloseBtn">Close</button>
-        </div>
-        <div class="diff-drawer-body">
-          <div class="diff-files">${fileBtns}</div>
-          <div class="diff-main">
-            <div class="diff-note-hd">
-              <span>${esc(activeFile)}</span>
-              <span class="spacer"></span>
-              <button type="button" class="ghost sm" id="diffAskFile">Ask about file</button>
-            </div>
-            ${noteText ? `<div class="diff-note-box"><strong>Agent note:</strong> ${esc(noteText)}</div>` : ''}
-            <div class="diff-block">${rendered}</div>
-          </div>
-        </div>
-      </div>`;
-      overlay.querySelector('#diffCloseBtn')?.addEventListener('click', closeDiffDrawer);
-      overlay.querySelector('#diffReqRev')?.addEventListener('click', () => { closeDiffDrawer(); void requestCodeReview(msgId, reviewer); });
-      overlay.querySelector('#diffAskFile')?.addEventListener('click', () => {
-        closeDiffDrawer();
-        openTask(threadOfMessage(msgId)?.root.id || msgId);
-        bodyEl.value = `Regarding \`${activeFile}\` in #${msgId}: `;
-        bodyEl.focus();
-        syncInput();
-      });
-      overlay.querySelectorAll('[data-df]').forEach(btn => {
+      filesEl.querySelectorAll('[data-df]').forEach(btn => {
         btn.addEventListener('click', () => {
           activeFile = btn.getAttribute('data-df') || activeFile;
-          renderDrawer();
+          filesEl.querySelectorAll('[data-df]').forEach(b => b.classList.toggle('on', b.getAttribute('data-df') === activeFile));
+          renderMain();
         });
       });
     };
-    renderDrawer();
+
+    const renderMain = () => {
+      const df = diff.files.find((x: any) => x.path === activeFile) || diff.files[0];
+      const base = df.path.split('/').pop() || df.path;
+      const noteText = notes.get(df.path) || notes.get(base) || '';
+      const rawChunk = byFile.get(df.path) || (diff.files.length === 1 ? (diff.patch || '') : '');
+      const rendered = rawChunk
+        ? `<div class="diff-frame">${renderDiff(rawChunk).html}</div>`
+        : `<div class="diff-empty-main"><strong>Patch truncated for this file</strong><span>${esc(df.path)} (+${df.adds || 0} −${df.dels || 0}) exceeded the 24 KB inline preview cap.</span></div>`;
+      const askTarget = msg.from && msg.from !== 'lead' && msg.from !== 'system' ? `@${msg.from}` : '';
+      mainEl.innerHTML = `
+        <div class="diff-file-hd">
+          <span class="diff-file-path" data-copy-path="${esc(df.path)}" title="Click to copy path">${esc(df.path)}</span>
+          <span class="diff-card-stat"><span class="add">+${df.adds || 0}</span><span class="del">−${df.dels || 0}</span>${diffStatBar(df.adds || 0, df.dels || 0)}</span>
+          <span class="spacer"></span>
+          <button type="button" class="ghost sm" id="diffAskFile">Ask${askTarget ? ' ' + esc(askTarget) : ''}</button>
+        </div>
+        ${noteText ? `<div class="diff-note-box"><strong>Agent note:</strong> ${esc(noteText)}</div>` : ''}
+        ${rendered}`;
+      mainEl.scrollTop = 0;
+      mainEl.querySelector('#diffAskFile')?.addEventListener('click', () => {
+        closeDiffDrawer();
+        openTask(threadOfMessage(msgId)?.root.id || msgId);
+        bodyEl.value = `${askTarget ? askTarget + ' ' : ''}关于 \`${df.path}\` (#${msgId})：`;
+        bodyEl.focus();
+        bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
+        syncInput();
+      });
+    };
+
+    const stepFile = (delta: number) => {
+      const list = visibleFiles();
+      if (!list.length) return;
+      const idx = Math.max(0, list.findIndex((x: any) => x.path === activeFile));
+      const next = list[(idx + delta + list.length) % list.length];
+      activeFile = next.path;
+      filesEl.querySelectorAll('[data-df]').forEach(b => b.classList.toggle('on', b.getAttribute('data-df') === activeFile));
+      const activeBtn = filesEl.querySelector('.diff-file-btn.on') as HTMLElement | null;
+      activeBtn?.scrollIntoView({ block: 'nearest' });
+      renderMain();
+    };
+
+    overlay.querySelector('#diffCloseBtn')?.addEventListener('click', closeDiffDrawer);
+    overlay.querySelector('#diffPrevBtn')?.addEventListener('click', () => stepFile(-1));
+    overlay.querySelector('#diffNextBtn')?.addEventListener('click', () => stepFile(1));
+    overlay.querySelector('#diffReqRev')?.addEventListener('click', () => { closeDiffDrawer(); void requestCodeReview(msgId, reviewer); });
+    searchEl.addEventListener('input', () => { query = searchEl.value.trim().toLowerCase(); renderFiles(); });
+    overlay.querySelectorAll('[data-diff-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        onlyCaptured = btn.getAttribute('data-diff-filter') === 'hunk';
+        overlay.querySelectorAll('[data-diff-filter]').forEach(b => b.classList.toggle('on', b === btn));
+        renderFiles();
+      });
+    });
+
+    const onKey = (ev: KeyboardEvent) => {
+      if (document.activeElement === searchEl) return;
+      if (ev.key === 'j' || ev.key === 'ArrowDown') { ev.preventDefault(); stepFile(1); }
+      else if (ev.key === 'k' || ev.key === 'ArrowUp') { ev.preventDefault(); stepFile(-1); }
+    };
+    (overlay as any)._onKey = onKey;
+    document.addEventListener('keydown', onKey);
+
+    renderFiles();
+    renderMain();
     document.body.appendChild(overlay);
   }
   async function requestCodeReview(msgId: number, reviewerHint?: string) {
