@@ -17,7 +17,7 @@ const toast = msg => {
 function reportChip(text) {
     return text ? `<div class="report-status">${esc(text)}</div>` : '';
 }
-function reportNotes(notes) {
+function reportNotes(notes, id = 0, hasDiff = false) {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
     if (!lines.length)
         return '';
@@ -28,6 +28,17 @@ function reportNotes(notes) {
         const sm = s.match(/^session:\s*(.+)$/i);
         if (sm) {
             pills.push(`<span class="meta-pill session-pill" title="Thread-bound persistent session">session · ${esc(sm[1])}</span>`);
+            continue;
+        }
+        const dm = s.match(/^diff:\s*(\d+)\s*file\(s\)\s*\(\+(\d+)\s*-(\d+)\)$/i);
+        if (dm) {
+            const [, fc, adds, dels] = dm;
+            if (hasDiff && id) {
+                pills.push(`<button type="button" class="meta-pill diff-pill" data-open-diff="${esc(id)}" title="Open interactive Code Diff drawer">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></button>`);
+            }
+            else {
+                pills.push(`<span class="meta-pill diff-pill-static" title="Diff stats">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></span>`);
+            }
             continue;
         }
         const wr = s.match(/^worktree retained \(([^)]+)\):\s*(.+)$/i);
@@ -41,8 +52,13 @@ function reportNotes(notes) {
         }
         const lm = s.match(/^lint:\s*(.+)$/i);
         if (lm) {
-            const fail = /\b(fail|error)\b/i.test(lm[1]);
-            pills.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Automated post-commit lint gate">lint · ${esc(lm[1])}</span>`);
+            const rawLint = lm[1].trim();
+            const fail = /\b(fail|error)\b/i.test(rawLint);
+            // Compact noisy raw JSON error payloads inside lint notes.
+            const cleanLint = rawLint.includes('{"schema_version"')
+                ? rawLint.replace(/\s*\(\{.*$/, ' (error)')
+                : rawLint;
+            pills.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="${esc(rawLint)}">lint · ${esc(cleanLint)}</span>`);
             continue;
         }
         const tm = s.match(/^tools:\s*nmem=(\d+)\s+cbm=(\d+)\s+grep=(\d+)\s+total=(\d+)/i);
@@ -640,7 +656,7 @@ function fmtReport(raw, id) {
     if (f.narrative)
         html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id, f.narrative);
-    html += reportNotes(f.notes);
+    html += reportNotes(f.notes, id, !!f.diff);
     return html;
 }
 /* A reply: the "Full report" clamp applies to the narrative only, so the
@@ -665,7 +681,7 @@ function replyHtml(c) {
         if (f.narrative)
             html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
         html += reportTrace(f.trace, c.id, f.narrative);
-        html += reportNotes(f.notes);
+        html += reportNotes(f.notes, c.id, !!f.diff);
     }
     if (replyHtmlCache.size > 400)
         replyHtmlCache.clear();
