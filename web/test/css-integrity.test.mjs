@@ -68,4 +68,5 @@ test('selected active/needs queue items override live/needs styling unmistakably
   assert.match(css, /\.qr-item\.needs\.sel/, 'must explicitly style .qr-item.needs.sel above .needs');
   assert.match(css, /\.qr-chip\.time\.tone-fresh/, 'must define ClipVault honey warmth recency chip');
   assert.match(css, /\.qr-chip\.vol\.vol-l/, 'must define ClipVault tool-blue volume chip');
+  assert.match(css, /\.qr-chip\.freq\.heat-3/, 'must define interaction-frequency heat intensity chips');
 });

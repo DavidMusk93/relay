@@ -1302,6 +1302,32 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       await load();
     } catch (e) { toast(e.message); }
   }
+  const HEAT_KEY = 'relay.threadHeat.v1';
+  const loadHeat = (): Map<number, { c: number; ts: number }> => {
+    try {
+      const obj = JSON.parse(localStorage.getItem(HEAT_KEY) || '{}');
+      const m = new Map<number, { c: number; ts: number }>();
+      const cutoff = Date.now() - 48 * 3600_000;
+      for (const [k, v] of Object.entries(obj)) {
+        const vv = v as any;
+        if (vv && Number(vv.ts) >= cutoff && Number(vv.c) > 0) m.set(Number(k), { c: Number(vv.c), ts: Number(vv.ts) });
+      }
+      return m;
+    } catch { return new Map(); }
+  };
+  const threadHeat = loadHeat();
+  const bumpThreadHeat = (id: number) => {
+    if (!id) return;
+    const now = Date.now();
+    const prev = threadHeat.get(id);
+    const decayed = prev ? Math.max(0, prev.c * Math.pow(0.5, Math.max(0, now - prev.ts) / (12 * 3600_000))) : 0;
+    threadHeat.set(id, { c: Math.min(20, decayed + 1), ts: now });
+    try {
+      const obj: Record<string, { c: number; ts: number }> = {};
+      for (const [k, v] of threadHeat.entries()) obj[String(k)] = v;
+      localStorage.setItem(HEAT_KEY, JSON.stringify(obj));
+    } catch {}
+  };
   let focusRoot = 0;
   const THREAD_WINDOW = 25;
   const TRACE_ROWS = 60;
@@ -1310,6 +1336,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   function openTask(id) {
     const numId = Number(id) || 0;
     if (!numId) { focusTask(0); return; }
+    bumpThreadHeat(numId);
     trackUx('open_task');
     if (view === 'board') setView('feed');
     if (activeRoom !== 'all') {
@@ -1898,6 +1925,23 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       if (count > 2) return 'vol-s';
       return 'vol-xs';
     };
+    const nowMs = Date.now();
+    const recent1hOf = (th): number => {
+      const cutoff = nowMs - 3600_000;
+      let n = Number(th.root.ts) >= cutoff ? 1 : 0;
+      for (const m of th.replies) if (Number(m.ts) >= cutoff) n++;
+      return n;
+    };
+    const heatBandOf = (th): { band: string; rate1h: number } => {
+      const rate1h = recent1hOf(th);
+      const hv = threadHeat.get(th.root.id);
+      const opBoost = hv ? Math.min(4, Math.floor(hv.c * Math.pow(0.5, Math.max(0, nowMs - hv.ts) / (12 * 3600_000)))) : 0;
+      const score = rate1h + opBoost;
+      if (score >= 6) return { band: 'heat-3', rate1h };
+      if (score >= 3) return { band: 'heat-2', rate1h };
+      if (score >= 1) return { band: 'heat-1', rate1h };
+      return { band: 'heat-0', rate1h };
+    };
     const item = (th, bucket) => {
       const r = th.root;
       const agent = [...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
@@ -1906,6 +1950,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const msgCount = 1 + th.replies.length;
       const rTone = recencyTone(last.ts);
       const vBand = volumeBand(msgCount);
+      const { band: hBand, rate1h } = heatBandOf(th);
       let sub = statusOf(th);
       let stageChip = '';
       if (bucket === 'live') {
@@ -1920,11 +1965,14 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         sub = act || (dur ? `running ${dur}` : 'running…');
       }
       const isSel = focusRoot === r.id;
-      const cls = `qr-item ${rTone} ${vBand} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''} ${isSel ? 'sel' : ''}`;
+      const cls = `qr-item ${rTone} ${vBand} ${hBand} ${bucket === 'live' ? 'live' : bucket === 'needs' ? 'needs' : ''} ${isSel ? 'sel' : ''}`;
       const dismissBtn = bucket === 'needs'
         ? `<span class="qr-dismiss" role="button" tabindex="0" data-qr-dismiss="${esc(r.id)}" data-qr-latest="${esc(latestReplyId(th))}" title="Dismiss from Needs you">×</span>`
         : '';
       const idTip = (bucket === 'live' && workId !== r.id) ? `Working #${workId} (thread #${r.id}) — click to copy` : `Click to copy #${workId}`;
+      const freqChip = rate1h > 0
+        ? `<span class="qr-chip freq ${hBand}" title="${rate1h} messages in last 1h · ${msgCount} total">${rate1h}/h</span>`
+        : `<span class="qr-chip vol ${vBand}" title="${msgCount} messages in thread">${msgCount}</span>`;
       return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}" aria-current="${isSel ? 'true' : 'false'}">
         <div class="qr-row">
           <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
@@ -1932,7 +1980,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           ${idBadge(workId, idTip)}
           <div class="spacer"></div>
           <span class="qr-chip time ${rTone}">${esc(relTime(last.ts))}</span>
-          <span class="qr-chip vol ${vBand}" title="${msgCount} messages in thread">${msgCount}</span>
+          ${freqChip}
           ${dismissBtn}
         </div>
         <div class="qr-text">${esc(plainTitle(r.body, 72))}</div>

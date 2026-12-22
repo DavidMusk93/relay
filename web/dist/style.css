@@ -234,6 +234,21 @@
   .qr-item:hover { background: var(--surface-2); border-color: var(--line); }
   .qr-item.tone-fresh { background: rgba(196, 122, 44, .06); }
   .qr-item.tone-today { background: rgba(196, 122, 44, .03); }
+  /* Frequency heat channel: intensity scales with recent 1h velocity + operator focus */
+  .qr-item.heat-1:not(.live):not(.needs):not(.sel) { background: rgba(21, 101, 192, .04); }
+  .qr-item.heat-2:not(.live):not(.needs):not(.sel) { background: rgba(21, 101, 192, .085); }
+  .qr-item.heat-3:not(.live):not(.needs):not(.sel) { background: rgba(21, 101, 192, .13); border-color: rgba(21, 101, 192, .2); }
+  .qr-chip.freq.heat-1 { background: rgba(21, 101, 192, .12); color: #1565c0; }
+  .qr-chip.freq.heat-2 { background: rgba(21, 101, 192, .24); color: #0d47a1; }
+  .qr-chip.freq.heat-3 { background: rgba(21, 101, 192, .38); color: #082d6b; font-weight: 700; }
+  @media (prefers-color-scheme: dark) {
+    .qr-item.heat-1:not(.live):not(.needs):not(.sel) { background: rgba(100, 165, 255, .06); }
+    .qr-item.heat-2:not(.live):not(.needs):not(.sel) { background: rgba(100, 165, 255, .11); }
+    .qr-item.heat-3:not(.live):not(.needs):not(.sel) { background: rgba(100, 165, 255, .17); border-color: rgba(100, 165, 255, .28); }
+    .qr-chip.freq.heat-1 { background: rgba(100, 165, 255, .18); color: #a8d0ff; }
+    .qr-chip.freq.heat-2 { background: rgba(100, 165, 255, .32); color: #cce4ff; }
+    .qr-chip.freq.heat-3 { background: rgba(100, 165, 255, .48); color: #f0f7ff; }
+  }
   .qr-item.live { background: rgba(15, 157, 110, .07); border-color: rgba(15, 157, 110, .24); box-shadow: inset 3px 0 0 var(--signal); }
   .qr-item.needs { background: rgba(196, 122, 44, .08); border-color: rgba(196, 122, 44, .28); box-shadow: inset 3px 0 0 var(--warn); }
   /* Selected state ALWAYS wins over .live / .needs / .tone-* for unmistakable active focus */
