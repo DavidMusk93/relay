@@ -23,13 +23,23 @@ export const mdInline = (seg: unknown): string => {
     return '\u0000' + (codes.length - 1) + '\u0000';
   });
 
-  // 2. Protect explicit markdown links [label](url) so bare-URL matcher does not double-wrap.
+  // 2. Protect safe images ![alt](https?://...) and explicit markdown links [label](url).
   const links: string[] = [];
+  out = out.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt, url) => {
+    const cleanUrl = url.replace(/&amp;/g, '&');
+    links.push(
+      `<figure class="md-img-wrap"><img class="md-img" src="${esc(cleanUrl)}" alt="${alt}" loading="lazy" data-lightbox="${esc(cleanUrl)}" data-lightbox-alt="${alt}"/>${alt ? `<figcaption class="md-img-cap">${alt}</figcaption>` : ''}</figure>`
+    );
+    return '\u0001' + (links.length - 1) + '\u0001';
+  });
   out = out.replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g, (_m, label, url) => {
     const cleanUrl = url.replace(/&amp;/g, '&');
     links.push(`<a class="md-link" href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     return '\u0001' + (links.length - 1) + '\u0001';
   });
+
+  // 2b. Safe allowlist for inline <kbd>...</kbd> keycaps.
+  out = out.replace(/&lt;kbd&gt;([^<&\n]{1,24})&lt;\/kbd&gt;/gi, '<kbd class="md-kbd">$1</kbd>');
 
   // 3. Emphasis: bold+italic, bold, italic, strikethrough.
   out = out.replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>');
@@ -85,7 +95,8 @@ export function mdTableHtml(header: string[], rows: string[][], aligns: string[]
   const th = header.map((c, i) => `<th${attr(i)}>${mdInline(c)}</th>`).join('');
   const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
   const chartBtn = autoChartButtonForTable(header, rows);
-  const bar = chartBtn ? `<div class="rc-auto-bar">${chartBtn}</div>` : '';
+  const meta = `<span class="md-table-meta">${rows.length} ${rows.length === 1 ? 'row' : 'rows'}</span>`;
+  const bar = chartBtn ? `<div class="rc-auto-bar">${meta}${chartBtn}</div>` : '';
   return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div></div>`;
 }
 
@@ -142,6 +153,34 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
       }
     }
 
+    // Safe allowlist for collapsible <details><summary>...</summary>...</details> blocks.
+    const detOpen = line.trim().match(/^&lt;details(\s+open)?&gt;$/i);
+    if (detOpen) {
+      flush(); closeAllLists();
+      const isOpen = !!detOpen[1];
+      let summary = 'Details';
+      const inner: string[] = [];
+      let k = li + 1;
+      let closed = false;
+      while (k < lines.length) {
+        const cur = lines[k].trim();
+        if (/^&lt;\/details&gt;$/i.test(cur)) { closed = true; break; }
+        const sm = cur.match(/^&lt;summary&gt;([\s\S]*?)&lt;\/summary&gt;$/i);
+        if (sm && inner.length === 0) {
+          summary = sm[1].trim() || 'Details';
+        } else {
+          inner.push(lines[k]);
+        }
+        k++;
+      }
+      if (closed) {
+        const bodyHtml = inner.join('\n').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+        out.push(`<details class="md-details"${isOpen ? ' open' : ''}><summary>${mdInline(summary)}</summary><div class="md-details-body">${mdBlock(bodyHtml)}</div></details>`);
+        li = k;
+        continue;
+      }
+    }
+
     // Blockquote / GitHub-style Callout (> [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]).
     const bq = line.match(/^&gt;\s?(.*)$/);
     if (bq) {
@@ -177,7 +216,7 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
       if (headings && level <= 3) {
         const id = 'sec-' + (++secSeq);
         headings.push({ id, level, text: text.replace(/[*`~]/g, '') });
-        out.push(`<h${level} id="${id}" class="md-h">${mdInline(text)}</h${level}>`);
+        out.push(`<h${level} id="${id}" class="md-h">${mdInline(text)}<button type="button" class="md-h-anchor" data-jump-sec="${id}" title="Jump to section" aria-label="Jump to section">#</button></h${level}>`);
       } else {
         out.push(`<h${level}>${mdInline(text)}</h${level}>`);
       }
@@ -414,13 +453,14 @@ export function fmtBody(raw: unknown): string {
       if (/^(diff|patch)$/i.test(lang)) {
         const { html: diffHtml, adds, dels } = renderDiff(code);
         const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-        html += `<figure class="code diff${longCode ? ' code-fold' : ''}"><figcaption><span>${esc(lang)}</span>${stats}<div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+        html += `<figure class="code diff${longCode ? ' code-fold' : ''}"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
       } else {
         const diagram = isAsciiDiagram(lang, code);
         const cls = `code${diagram ? ' diagram' : ''}${longCode && !diagram ? ' code-fold' : ''}`;
         const label = diagram ? 'diagram' : (lang || 'code');
         const body = diagram ? esc(code) : highlightCode(code, lang);
-        html += `<figure class="${cls}"><figcaption><span>${esc(label)}</span><div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+        const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
+        html += `<figure class="${cls}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
       }
     } else if (seg.trim()) {
       html += mdBlock(seg, headings);

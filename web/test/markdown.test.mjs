@@ -113,6 +113,32 @@ test('fenced code blocks get zero-dependency syntax highlight tokens', () => {
   assert.match(js, /<span class="tok-num">3<\/span>/);
 });
 
+test('markdown renders safe details/summary, kbd, images with lightbox, and blocks javascript URLs', () => {
+  const html = fmtBody([
+    '## Section One',
+    'Press <kbd>Ctrl+K</kbd> to search.',
+    '![bench](https://example.com/chart.png)',
+    '![bad](javascript:alert(1))',
+    '<details open>',
+    '<summary>Logs</summary>',
+    '<script>alert(1)</script>',
+    'line 1',
+    '</details>',
+    '```js',
+    'const x = 1;',
+    'const y = 2;',
+    '```',
+  ].join('\n'));
+  assert.ok(html.includes('<details class="md-details" open><summary>Logs</summary>'));
+  assert.ok(!html.includes('<script>'), 'script inside details must stay escaped');
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('<kbd class="md-kbd">Ctrl+K</kbd>'));
+  assert.ok(html.includes('data-lightbox="https://example.com/chart.png"'));
+  assert.ok(!html.includes('data-lightbox="javascript:'), 'javascript image URL must not render as img');
+  assert.ok(html.includes('md-h-anchor'), 'headings should carry jump anchors');
+  assert.ok(html.includes('<span class="code-lines">2L</span>'), 'code blocks should show line count badge');
+});
+
 test('relay-ask blocks render interactive decision cards', () => {
   const html = fmtBody('```relay-ask\nquestion: Merge MR !42?\n- Approve and merge\n- Hold for review\n```');
   assert.match(html, /class="ask-card"/);

@@ -266,6 +266,24 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
       return;
     }
+    const lbImg = t.closest('[data-lightbox]') as HTMLElement | null;
+    if (lbImg) {
+      ev.preventDefault();
+      const src = lbImg.getAttribute('data-lightbox') || '';
+      const alt = lbImg.getAttribute('data-lightbox-alt') || '';
+      if (!src) return;
+      document.getElementById('imgLightbox')?.remove();
+      const ov = document.createElement('div');
+      ov.id = 'imgLightbox';
+      ov.className = 'img-lightbox';
+      ov.setAttribute('role', 'dialog');
+      ov.setAttribute('aria-modal', 'true');
+      ov.innerHTML = `<figure class="img-lightbox-fig"><img src="${esc(src)}" alt="${esc(alt)}"/>${alt ? `<figcaption>${esc(alt)}</figcaption>` : ''}</figure>`;
+      ov.onclick = () => ov.remove();
+      document.body.appendChild(ov);
+      trackUx('md_img_zoom');
+      return;
+    }
     const copyIdEl = t.closest('[data-copy-id]') as HTMLElement | null;
     if (copyIdEl) {
       ev.stopPropagation();
@@ -435,7 +453,9 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     }
   });
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
+    if (ev.key === 'Escape' && document.getElementById('imgLightbox')) {
+      document.getElementById('imgLightbox')?.remove();
+    } else if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
       closeDiffDrawer();
     } else if (ev.key === 'Escape' && document.body.classList.contains('insp-open')) {
       setInspOpen(false);
