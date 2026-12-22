@@ -787,11 +787,20 @@ fn codex_line(line: &str, st: &mut StreamState) {
                 "agent_message" => {
                     if done {
                         if let Some(text) = json_str_field(line, "text") {
-                            if !text.trim().is_empty() {
-                                // Keep only the final conclusion in `st.text` (narrative);
-                                // intermediate messages stay in `st.trace` so reports don't
-                                // duplicate the entire execution log in memory and UI.
-                                st.text = text.clone();
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                // Keep the final substantive conclusion in `st.text` without
+                                // concatenating intermediate narration; if a short trailing
+                                // wakeup message arrives after a substantial report (like #10723),
+                                // preserve the report and append the trailing note cleanly.
+                                let prev_len = st.text.trim().chars().count();
+                                let cur_len = trimmed.chars().count();
+                                if prev_len >= 400 && cur_len < 240 {
+                                    st.text.push_str("\n\n---\n");
+                                    st.text.push_str(trimmed);
+                                } else {
+                                    st.text = trimmed.to_string();
+                                }
                                 push_text_lines(st, &text);
                                 st.status = format!("{} · writing ({} chars)", st.turn_label(), st.text.chars().count());
                             }
@@ -1160,6 +1169,19 @@ mod tests {
         let joined = st.trace.join("\n");
         assert!(joined.contains("Checking logs first..."));
         assert!(joined.contains("Final conclusion: fixed and verified."));
+    }
+
+    #[test]
+    fn codex_preserves_substantive_report_when_short_wakeup_note_follows() {
+        let mut st = StreamState::default();
+        let report = "Final report: ".to_string() + &"verified detail. ".repeat(35);
+        let msg1 = format!(r#"{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{}"}}}}"#, report);
+        Flavor::CodexJson.parse_line(&msg1, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"Background probe exited; status unchanged."}}"#, &mut st);
+        assert!(st.text.contains("Final report:"));
+        assert!(st.text.contains("Background probe exited; status unchanged."));
+        assert!(st.text.contains("\n\n---\n"));
     }
 
     #[test]
