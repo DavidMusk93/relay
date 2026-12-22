@@ -52,3 +52,11 @@ test('no retired feedback UI selectors remain in HTML or CSS', () => {
   assert.ok(!/tabFeedback|panelFeedback|data-mtab="feedback"/.test(html), 'retired feedback element left in index.html');
   assert.ok(!/data-mtab="feedback"/.test(css), 'retired feedback selector left in style.css');
 });
+
+test('markdown clamps, folded code, tables, and diff blocks stay scrollable', () => {
+  assert.match(css, /\.body\.clamp,\s*\.reply-body\.clamp\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /\.code\.code-fold pre\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /figure\.code\.diff\.code-fold \.diff-scroll\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /\.md-table-scroll\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /\.md-table th\s*\{[^}]*position:\s*sticky/);
+});

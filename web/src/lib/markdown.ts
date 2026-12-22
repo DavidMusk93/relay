@@ -86,7 +86,7 @@ export function mdTableHtml(header: string[], rows: string[][], aligns: string[]
   const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
   const chartBtn = autoChartButtonForTable(header, rows);
   const bar = chartBtn ? `<div class="rc-auto-bar">${chartBtn}</div>` : '';
-  return `<div class="md-table">${bar}<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
+  return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div></div>`;
 }
 
 type HeadingRef = { id: string; level: number; text: string };

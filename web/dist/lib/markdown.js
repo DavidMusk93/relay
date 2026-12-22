@@ -75,7 +75,7 @@ export function mdTableHtml(header, rows, aligns = []) {
     const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
     const chartBtn = autoChartButtonForTable(header, rows);
     const bar = chartBtn ? `<div class="rc-auto-bar">${chartBtn}</div>` : '';
-    return `<div class="md-table">${bar}<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
+    return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div></div>`;
 }
 function renderListItem(text) {
     const task = text.match(/^\[([ xX])\]\s+(.*)$/);

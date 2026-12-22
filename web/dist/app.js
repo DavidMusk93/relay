@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=f30ba1b7';
+import { fmtBody, mdBlock, codeStore, renderDiff } from './lib/markdown.js?v=12dccbfd';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b4a5bc86';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';

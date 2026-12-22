@@ -331,11 +331,7 @@
   .id { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 
   .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; }
-  .body.clamp { max-height: 320px; overflow: hidden; position: relative; }
-  .body.clamp::after, .reply-body.clamp::after {
-    content: ""; position: absolute; inset: auto 0 0; height: 64px; pointer-events: none;
-    background: linear-gradient(transparent, var(--surface));
-  }
+  .body.clamp, .reply-body.clamp { max-height: 460px; overflow: auto; overscroll-behavior: contain; padding-right: 6px; scrollbar-width: thin; position: relative; }
   .body p, .reply-body p { margin: 0 0 9px; }
   .body p:last-child, .reply-body p:last-child { margin-bottom: 0; }
   .body h1, .body h2, .body h3, .body h4, .body h5, .body h6,
@@ -393,8 +389,8 @@
   .code figcaption button { background: transparent; color: var(--muted); padding: 2px 6px; font-size: 10.5px; text-transform: none; letter-spacing: 0; border-radius: 5px; }
   .code figcaption button:hover { color: var(--ink); background: var(--code-bg); }
   .code-stats { font-size: 10.5px; display: inline-flex; gap: 6px; text-transform: none; letter-spacing: 0; }
-  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; }
-  .code.code-fold pre { max-height: 290px; overflow: hidden; position: relative; }
+  .code pre { margin: 0; padding: 10px 12px; overflow: auto; max-height: 600px; scrollbar-width: thin; overscroll-behavior: contain; }
+  .code.code-fold pre { max-height: 290px; overflow: auto; position: relative; }
   .code.diagram pre { line-height: 1.28; font-size: 12px; }
   .code code { background: none; padding: 0; font-size: 12.3px; line-height: 1.5; }
   /* Zero-dependency syntax highlight tokens (light & dark tuned) */
@@ -617,8 +613,8 @@
   .md-link:hover { border-bottom: 1px solid currentColor; }
   code.path { cursor: copy; border-bottom: 1px dashed var(--line-2); }
   code.path:hover { background: var(--signal-soft, rgba(255, 74, 0, .08)); }
-  figure.code.diff .diff-scroll { overflow-x: auto; }
-  figure.code.diff.code-fold .diff-scroll { max-height: 320px; overflow: hidden; }
+  figure.code.diff .diff-scroll { overflow: auto; max-height: 560px; scrollbar-width: thin; overscroll-behavior: contain; }
+  figure.code.diff.code-fold .diff-scroll { max-height: 320px; overflow: auto; }
   .diff-table { display: flex; flex-direction: column; min-width: max-content; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 4px 0; }
   .diff-row { display: grid; grid-template-columns: 3.4em 3.4em minmax(0, 1fr); align-items: baseline; padding-right: 14px; }
   .diff-ln { text-align: right; padding: 0 7px 0 6px; color: var(--faint); font-size: 10.5px; user-select: none; -webkit-user-select: none; opacity: .75; }
@@ -633,10 +629,11 @@
   .diff-word.del { background: rgba(196, 43, 28, .25); }
   .diff-stat-add { color: var(--ok); font-weight: 600; }
   .diff-stat-del { color: var(--danger); font-weight: 600; }
-  .md-table { margin: 8px 0; overflow-x: auto; }
-  .md-table table { border-collapse: collapse; font-size: 13px; line-height: 1.45; }
-  .md-table th, .md-table td { padding: 4px 10px; text-align: left; border-bottom: 1px solid var(--line-2); vertical-align: top; }
-  .md-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .md-table { margin: 10px 0; }
+  .md-table-scroll { overflow: auto; max-height: 420px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); scrollbar-width: thin; overscroll-behavior: contain; }
+  .md-table table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.48; font-variant-numeric: tabular-nums; }
+  .md-table th, .md-table td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--line-2); vertical-align: top; }
+  .md-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--muted); font-weight: 650; border-bottom: 1px solid var(--line); white-space: nowrap; }
   .md-table tr:last-child td { border-bottom: 0; }
   .foot { display: flex; align-items: center; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
   .reply-foot { margin-top: 2px; }

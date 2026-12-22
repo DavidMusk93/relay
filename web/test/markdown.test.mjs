@@ -18,7 +18,7 @@ test('a bold-only line is a heading', () => {
 
 test('pipe tables render as tables with inline markdown and alignment in cells', () => {
   const html = mdBlock('| case | result |\n| --- | :---: |\n| **model** | `pass` |\n| mTLS | fail |');
-  assert.match(html, /<div class="md-table"><table><thead><tr><th>case<\/th><th style="text-align:center">result<\/th><\/tr><\/thead>/);
+  assert.match(html, /<div class="md-table"><div class="md-table-scroll"><table><thead><tr><th>case<\/th><th style="text-align:center">result<\/th><\/tr><\/thead>/);
   assert.match(html, /<td><strong>model<\/strong><\/td><td style="text-align:center"><code>pass<\/code><\/td>/);
   assert.match(html, /<td>mTLS<\/td><td style="text-align:center">fail<\/td>/);
 });
