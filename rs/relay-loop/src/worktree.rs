@@ -355,13 +355,31 @@ pub struct DiffSummary {
     pub truncated: bool,
 }
 
-/// Capture `git diff <base_oid>` (covers committed AND uncommitted changes in the
+/// Resolve the cleanest diff anchor for a task worktree: prefer
+/// `merge-base(base_ref, HEAD)` so warm/rebased worktrees only show this task's
+/// changes instead of upstream drift (`-52,013` / `+299,210`).
+fn diff_anchor(wt: &TaskWorktree) -> String {
+    if !wt.target_ref.trim().is_empty() {
+        if let Ok(mb) = git_output(&wt.path, &["merge-base", &wt.target_ref, "HEAD"]) {
+            let s = mb.trim();
+            if !s.is_empty() { return s.to_string(); }
+        }
+    }
+    if let Ok(mb) = git_output(&wt.path, &["merge-base", &wt.base_oid, "HEAD"]) {
+        let s = mb.trim();
+        if !s.is_empty() { return s.to_string(); }
+    }
+    wt.base_oid.clone()
+}
+
+/// Capture `git diff <anchor>` (covers committed AND uncommitted changes in the
 /// task worktree) as per-file line stats plus a bounded unified diff patch.
 pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> {
     if !Path::new(&wt.path).exists() || wt.base_oid.trim().is_empty() {
         return None;
     }
-    let numstat = git_output(&wt.path, &["diff", "--numstat", &wt.base_oid]).ok()?;
+    let anchor = diff_anchor(wt);
+    let numstat = git_output(&wt.path, &["diff", "--numstat", &anchor]).ok()?;
     let mut files: Vec<DiffFile> = Vec::new();
     let mut total_adds: u32 = 0;
     let mut total_dels: u32 = 0;
@@ -379,7 +397,7 @@ pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> 
     if files.is_empty() {
         return None;
     }
-    let raw_patch = git_output(&wt.path, &["diff", "--no-color", "-U3", &wt.base_oid]).unwrap_or_default();
+    let raw_patch = git_output(&wt.path, &["diff", "--no-color", "-U3", &anchor]).unwrap_or_default();
     let (patch, truncated) = if raw_patch.len() > max_bytes {
         let mut end = max_bytes;
         while end > 0 && !raw_patch.is_char_boundary(end) { end -= 1; }
