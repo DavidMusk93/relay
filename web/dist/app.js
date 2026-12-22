@@ -50,6 +50,11 @@ function reportNotes(notes, id = 0, hasDiff = false) {
             pills.push(`<span class="meta-pill wt-clean">worktree · clean (reclaimed)</span>`);
             continue;
         }
+        const fm = s.match(/^followup:\s*(.+)$/i);
+        if (fm) {
+            pills.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(fm[1])}</span>`);
+            continue;
+        }
         const lm = s.match(/^lint:\s*(.+)$/i);
         if (lm) {
             const rawLint = lm[1].trim();

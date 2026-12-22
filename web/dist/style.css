@@ -1003,6 +1003,7 @@
 .meta-pill.diff-pill:hover{border-color:var(--accent);background:var(--accent-soft)}
 .meta-pill.diff-pill .add,.meta-pill.diff-pill-static .add{color:var(--ok);font-weight:600}
 .meta-pill.diff-pill .del,.meta-pill.diff-pill-static .del{color:var(--danger);font-weight:600}
+.meta-pill.followup-pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--warn);background:var(--surface-2);color:var(--warn);border-radius:999px;padding:2px 9px;font-family:var(--mono);font-size:11px;font-weight:600}
 @media (max-width:760px){
   .diff-card{flex-direction:column;align-items:flex-start;gap:8px;padding:9px 11px}
   .diff-card-actions{margin-left:0;width:100%;justify-content:flex-start}
