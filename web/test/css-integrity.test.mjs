@@ -53,10 +53,12 @@ test('no retired feedback UI selectors remain in HTML or CSS', () => {
   assert.ok(!/data-mtab="feedback"/.test(css), 'retired feedback selector left in style.css');
 });
 
-test('markdown clamps, folded code, tables, and diff blocks stay scrollable', () => {
-  assert.match(css, /\.body\.clamp,\s*\.reply-body\.clamp\s*\{[^}]*overflow:\s*auto/);
-  assert.match(css, /\.code\.code-fold pre\s*\{[^}]*overflow:\s*auto/);
-  assert.match(css, /figure\.code\.diff\.code-fold \.diff-scroll\s*\{[^}]*overflow:\s*auto/);
-  assert.match(css, /\.md-table-scroll\s*\{[^}]*overflow:\s*auto/);
+test('wide markdown tables/code/diff scroll horizontally without nested vertical scroll traps', () => {
+  assert.match(css, /\.md-table-scroll\s*\{[^}]*overflow-x:\s*auto/);
+  assert.match(css, /\.code pre\s*\{[^}]*overflow-x:\s*auto/);
+  assert.match(css, /figure\.code\.diff \.diff-scroll\s*\{[^}]*overflow-x:\s*auto/);
   assert.match(css, /\.md-table th\s*\{[^}]*position:\s*sticky/);
+  assert.ok(!/\.trace-note-body\.md-mini\s*\{[^}]*max-height:/.test(css), 'trace notes must not trap vertical scroll');
+  assert.ok(!/\.md-details-body\s*\{[^}]*max-height:/.test(css), 'expanded details must not trap vertical scroll');
+  assert.ok(!/\.md-table-scroll\s*\{[^}]*max-height:/.test(css), 'tables must not trap vertical scroll');
 });

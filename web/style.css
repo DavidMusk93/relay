@@ -331,7 +331,11 @@
   .id { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 
   .body { margin-top: 8px; font-size: 14.5px; line-height: 1.66; color: var(--ink); overflow-wrap: anywhere; }
-  .body.clamp, .reply-body.clamp { max-height: 460px; overflow: auto; overscroll-behavior: contain; padding-right: 6px; scrollbar-width: thin; position: relative; }
+  .body.clamp, .reply-body.clamp { max-height: 460px; overflow: hidden; position: relative; }
+  .body.clamp::after, .reply-body.clamp::after {
+    content: ""; position: absolute; inset: auto 0 0; height: 56px; pointer-events: none;
+    background: linear-gradient(transparent, var(--surface));
+  }
   .body p, .reply-body p { margin: 0 0 9px; }
   .body p:last-child, .reply-body p:last-child { margin-bottom: 0; }
   .body h1, .body h2, .body h3, .body h4, .body h5, .body h6,
@@ -392,8 +396,8 @@
   .code figcaption button { background: transparent; color: var(--muted); padding: 2px 6px; font-size: 10.5px; text-transform: none; letter-spacing: 0; border-radius: 5px; }
   .code figcaption button:hover { color: var(--ink); background: var(--code-bg); }
   .code-stats { font-size: 10.5px; display: inline-flex; gap: 6px; text-transform: none; letter-spacing: 0; }
-  .code pre { margin: 0; padding: 10px 12px; overflow: auto; max-height: 600px; scrollbar-width: thin; overscroll-behavior: contain; }
-  .code.code-fold pre { max-height: 290px; overflow: auto; position: relative; }
+  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; overflow-y: visible; scrollbar-width: thin; }
+  .code.code-fold pre { max-height: 290px; overflow-x: auto; overflow-y: hidden; position: relative; }
   .code.diagram pre { line-height: 1.28; font-size: 12px; }
   .code code { background: none; padding: 0; font-size: 12.3px; line-height: 1.5; }
   /* Zero-dependency syntax highlight tokens (light & dark tuned) */
@@ -616,8 +620,8 @@
   .md-link:hover { border-bottom: 1px solid currentColor; }
   code.path { cursor: copy; border-bottom: 1px dashed var(--line-2); }
   code.path:hover { background: var(--signal-soft, rgba(255, 74, 0, .08)); }
-  figure.code.diff .diff-scroll { overflow: auto; max-height: 560px; scrollbar-width: thin; overscroll-behavior: contain; }
-  figure.code.diff.code-fold .diff-scroll { max-height: 320px; overflow: auto; }
+  figure.code.diff .diff-scroll { overflow-x: auto; overflow-y: visible; scrollbar-width: thin; }
+  figure.code.diff.code-fold .diff-scroll { max-height: 320px; overflow-x: auto; overflow-y: hidden; }
   .diff-table { display: flex; flex-direction: column; min-width: max-content; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 4px 0; }
   .diff-row { display: grid; grid-template-columns: 3.4em 3.4em minmax(0, 1fr); align-items: baseline; padding-right: 14px; }
   .diff-ln { text-align: right; padding: 0 7px 0 6px; color: var(--faint); font-size: 10.5px; user-select: none; -webkit-user-select: none; opacity: .75; }
@@ -633,7 +637,7 @@
   .diff-stat-add { color: var(--ok); font-weight: 600; }
   .diff-stat-del { color: var(--danger); font-weight: 600; }
   .md-table { margin: 10px 0; }
-  .md-table-scroll { overflow: auto; max-height: 420px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); scrollbar-width: thin; overscroll-behavior: contain; }
+  .md-table-scroll { overflow-x: auto; overflow-y: visible; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); scrollbar-width: thin; }
   .md-table table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.48; font-variant-numeric: tabular-nums; }
   .md-table th, .md-table td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--line-2); vertical-align: top; }
   .md-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--muted); font-weight: 650; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -1067,7 +1071,7 @@
 .rc-auto-btn:hover{background:var(--surface)}
 .id-copy{cursor:pointer;border-radius:4px;padding:0 3px;margin:0 -2px;transition:background .12s var(--ease),color .12s var(--ease)}
 .id-copy:hover{background:var(--surface-2);color:var(--accent)}
-.trace-note-body.md-mini{overflow:auto;max-height:360px;scrollbar-width:thin;white-space:normal;font-family:var(--sans);font-size:13px;line-height:1.55}
+.trace-note-body.md-mini{overflow-x:auto;overflow-y:visible;white-space:normal;font-family:var(--sans);font-size:13.5px;line-height:1.58}
 .trace-note-body.md-mini p{margin:0 0 6px}
 .trace-note-body.md-mini p:last-child{margin-bottom:0}
 .id-copy.copied{background:var(--surface-2);color:var(--ok);font-weight:600}
@@ -1082,7 +1086,7 @@
 .md-details>summary::before{content:"▸";font-size:11px;color:var(--muted);transition:transform .14s var(--ease)}
 .md-details[open]>summary::before{transform:rotate(90deg)}
 .md-details>summary:hover{background:var(--surface-3)}
-.md-details-body{padding:8px 12px 10px;border-top:1px solid var(--line);background:var(--surface);overflow:auto;max-height:420px;scrollbar-width:thin}
+.md-details-body{padding:8px 12px 10px;border-top:1px solid var(--line);background:var(--surface);overflow-x:auto;overflow-y:visible;scrollbar-width:thin}
 .md-kbd{display:inline-block;padding:1px 5px;font-family:var(--mono);font-size:11px;line-height:1.35;color:var(--ink);background:var(--surface-2);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;vertical-align:baseline}
 .md-table-meta{font-family:var(--mono);font-size:10.5px;color:var(--faint);margin-right:auto;align-self:center}
 .md-img-wrap{margin:10px 0;display:inline-flex;flex-direction:column;gap:4px;max-width:100%}
