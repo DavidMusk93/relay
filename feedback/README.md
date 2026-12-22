@@ -17,4 +17,5 @@ Inspired by `ai-gen/feedback/`, every operator correction or architectural defec
 | [0011](0011-long-horizon-done-gate-and-team-rules.md) | Long-horizon done gate, anti-passive-wait, and background probe drain | done | `nmem_hint` + `d2-ts:/etc/relay-agents/team-rules.md` | `17591c7` |
 | [0012](0012-followup-successor-note.md) | Surface incomplete `successor_id` handoffs as `followup` notes | done | `cargo test` (`extract_successor_id_flags_unfinished_handoffs`) | `c801f3c` |
 | [0013](0013-diff-anchor-merge-base.md) | Anchor `collect_diff()` to `merge-base(base_ref, HEAD)` | done | `cargo test` (`50/50`) | `daa5656` |
-| [0014](0014-fe-followup-warning-pill.md) | Render `followup: incomplete` notes as warning pills in Relay FE | done | `web` `npm test` (`44/44`) | pending |
+| [0014](0014-fe-followup-warning-pill.md) | Render `followup: incomplete` notes as warning pills in Relay FE | done | `web` `npm test` (`44/44`) | `b98dcb4` |
+| [0015](0015-code-lint-per-file-and-narrative-guard.md) | Protect `relay-dispatch` from wakeup overwrite & skip `HEAD` in `diff_anchor` | done | `cargo test` (`55/55`) + `d2-ts` rebuild | pending |

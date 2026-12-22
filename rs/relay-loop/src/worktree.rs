@@ -359,8 +359,9 @@ pub struct DiffSummary {
 /// `merge-base(base_ref, HEAD)` so warm/rebased worktrees only show this task's
 /// changes instead of upstream drift (`-52,013` / `+299,210`).
 fn diff_anchor(wt: &TaskWorktree) -> String {
-    if !wt.target_ref.trim().is_empty() {
-        if let Ok(mb) = git_output(&wt.path, &["merge-base", &wt.target_ref, "HEAD"]) {
+    let tref = wt.target_ref.trim();
+    if !tref.is_empty() && tref != "HEAD" {
+        if let Ok(mb) = git_output(&wt.path, &["merge-base", tref, "HEAD"]) {
             let s = mb.trim();
             if !s.is_empty() { return s.to_string(); }
         }
@@ -416,7 +417,8 @@ pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> 
 /// files changed.
 pub fn run_post_lint(wt: &TaskWorktree) -> Vec<String> {
     let mut notes = Vec::new();
-    let Ok(diff) = git_output(&wt.path, &["diff", "--name-only", &format!("{}..HEAD", wt.base_oid)]) else {
+    let anchor = diff_anchor(wt);
+    let Ok(diff) = git_output(&wt.path, &["diff", "--name-only", &format!("{}..HEAD", anchor)]) else {
         return notes;
     };
     let mut md_files: Vec<String> = Vec::new();

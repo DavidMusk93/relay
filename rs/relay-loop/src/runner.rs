@@ -801,7 +801,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
                                 // preserve the report and append the trailing note cleanly.
                                 let prev_len = st.text.trim().chars().count();
                                 let cur_len = trimmed.chars().count();
-                                if prev_len >= 400 && cur_len < 240 {
+                                let prev_has_dispatch = st.text.contains("```relay-dispatch");
+                                let cur_has_dispatch = trimmed.contains("```relay-dispatch");
+                                if prev_len >= 400 && (cur_len < 300 || cur_len * 2 < prev_len || (prev_has_dispatch && !cur_has_dispatch)) {
                                     st.text.push_str("\n\n---\n");
                                     st.text.push_str(trimmed);
                                 } else {
@@ -1283,6 +1285,34 @@ mod tests {
         assert!(st.text.contains("Final report:"));
         assert!(st.text.contains("Background probe exited; status unchanged."));
         assert!(st.text.contains("\n\n---\n"));
+    }
+
+    #[test]
+    fn codex_never_drops_relay_dispatch_block_on_followup_wakeup() {
+        let mut st = StreamState::default();
+        let report = "Completed MR merge.\n".to_string() + &"details ".repeat(60)
+            + "\n```relay-dispatch\nto: @flowkit\nkind: task\nbody: fix code-lint\n```";
+        let msg1 = format!(r#"{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":{}}}}}"#, serde_json_str(&report));
+        Flavor::CodexJson.parse_line(&msg1, &mut st);
+        let wakeup = "Both background watcher tasks have now exited and no pending probes remain; delivery result is unchanged with MR merged, java_ut green, diff line coverage 100.00%, and diff-scoped code-lint clean across all twenty changed source files in the repository.";
+        let msg2 = format!(r#"{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":{}}}}}"#, serde_json_str(wakeup));
+        Flavor::CodexJson.parse_line(&msg2, &mut st);
+        assert!(st.text.contains("```relay-dispatch"), "dispatch block must survive trailing wakeup note");
+        assert!(st.text.contains("Both background watcher tasks"));
+    }
+
+    fn serde_json_str(s: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
     }
 
     #[test]
