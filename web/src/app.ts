@@ -233,12 +233,16 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           ${truncBadge}
         </span>
         <span class="spacer"></span>
-        <button type="button" class="ghost sm" id="diffPrevBtn" title="Previous file (k)">↑</button>
-        <button type="button" class="ghost sm" id="diffNextBtn" title="Next file (j)">↓</button>
-        <button type="button" class="ghost sm" id="diffReqRev">Review @${esc(reviewer)}</button>
+        <button type="button" class="ghost sm diff-nav-btn" id="diffPrevBtn" title="Previous file (k)">↑</button>
+        <button type="button" class="ghost sm diff-nav-btn" id="diffNextBtn" title="Next file (j)">↓</button>
+        <button type="button" class="ghost sm diff-rev-btn" id="diffReqRev">Review @${esc(reviewer)}</button>
         <button type="button" class="ghost sm" id="diffCloseBtn">Close</button>
       </div>
-      <div class="diff-drawer-body">
+      <div class="diff-mob-tabs" role="tablist">
+        <button type="button" class="diff-mob-tab on" data-diff-pane="files">Files (${diff.files.length})</button>
+        <button type="button" class="diff-mob-tab" data-diff-pane="code">Code</button>
+      </div>
+      <div class="diff-drawer-body" data-mob-pane="code">
         <aside class="diff-sidebar">
           <div class="diff-side-ctrl">
             <input type="search" id="diffSearch" class="diff-search" placeholder="Filter files…" autocomplete="off"/>
@@ -252,6 +256,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <section class="diff-main" id="diffMain"></section>
       </div>
     </div>`;
+
+    const bodyGrid = overlay.querySelector('.diff-drawer-body') as HTMLElement;
+    const setMobPane = (pane: 'files' | 'code') => {
+      bodyGrid.setAttribute('data-mob-pane', pane);
+      overlay.querySelectorAll('[data-diff-pane]').forEach(b => b.classList.toggle('on', b.getAttribute('data-diff-pane') === pane));
+    };
+    setMobPane('code');
 
     const filesEl = overlay.querySelector('#diffFiles') as HTMLElement;
     const mainEl = overlay.querySelector('#diffMain') as HTMLElement;
@@ -288,6 +299,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           activeFile = btn.getAttribute('data-df') || activeFile;
           filesEl.querySelectorAll('[data-df]').forEach(b => b.classList.toggle('on', b.getAttribute('data-df') === activeFile));
           renderMain();
+          setMobPane('code');
         });
       });
     };
@@ -333,6 +345,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       renderMain();
     };
 
+    overlay.querySelectorAll('[data-diff-pane]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setMobPane(btn.getAttribute('data-diff-pane') === 'files' ? 'files' : 'code');
+      });
+    });
     overlay.querySelector('#diffCloseBtn')?.addEventListener('click', closeDiffDrawer);
     overlay.querySelector('#diffPrevBtn')?.addEventListener('click', () => stepFile(-1));
     overlay.querySelector('#diffNextBtn')?.addEventListener('click', () => stepFile(1));
