@@ -132,7 +132,7 @@ impl Default for Config {
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
-            turn_timeout_secs: 1800, turn_silence_kill_secs: 3600, turn_cap_secs: 28800,
+            turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
             rate_limit_retries: 6, rate_limit_max_wait_secs: 300,
             progress_secs: 15, log_file: None,
         }
@@ -921,7 +921,12 @@ fn session_id_path(cfg: &Config, key: &str) -> String {
 }
 
 fn supports_resume(f: Flavor) -> bool { matches!(f, Flavor::ClaudeJson | Flavor::CodexJson) }
-fn auto_compacts(f: Flavor) -> bool { matches!(f, Flavor::CodexJson) }
+fn should_retry_rate_limit(res: &RunResult) -> bool {
+    if res.succeeded || res.cancelled || res.spawn_error.is_some() {
+        return false;
+    }
+    is_rate_limit_error(&res.error_detail) || is_rate_limit_error(&res.stderr_tail)
+}
 
 fn read_session_id(cfg: &Config, key: &str) -> Option<String> {
     let f = flavor(cfg);
@@ -1192,16 +1197,17 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let (budget_turns, budget_tokens) = read_budget(cfg, session_key);
     let mut compacted = false;
     let mut rotated = false;
+    let token_overflow = cfg.max_session_tokens > 0 && budget_tokens >= cfg.max_session_tokens;
     if rotation_due(budget_turns, budget_tokens, cfg.max_session_turns, cfg.max_session_tokens) {
         if f == Flavor::PiJson {
             // Pi supports /compact natively: compress context in-place instead
             // of discarding the thread's bound session.
             compacted = compact_pi_session(cfg, session_key, &cfg.workdir, log);
-        } else if supports_resume(f) && !auto_compacts(f) {
-            // Codex/traex auto-compact context natively; only non-compacting
-            // resumable runners rotate on budget.
-            log.log(&format!("session {}: rotating after {} turns (last input {} tokens)",
-                             session_key, budget_turns, budget_tokens));
+        } else if supports_resume(f) && (f != Flavor::CodexJson || token_overflow) {
+            // Even for auto-compacting runners (codex/traex), enforce a hard token
+            // ceiling so runaway 50MB/886K-token sessions cannot keep triggering 4070.
+            log.log(&format!("session {}: rotating after {} turns (last input {} tokens, limit {})",
+                             session_key, budget_turns, budget_tokens, cfg.max_session_tokens));
             rotate_session(cfg, session_key);
             rotated = true;
         }
@@ -1864,11 +1870,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
             }
         }
         let res = run_cli(&task_cfg, c, t.id, &active_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
-        let rate_limited = !res.succeeded
-            && !res.timed_out
-            && !res.cancelled
-            && res.spawn_error.is_none()
-            && (is_rate_limit_error(&res.error_detail) || is_rate_limit_error(&res.stderr_tail));
+        let rate_limited = should_retry_rate_limit(&res);
         if rate_limited && rl_attempts < task_cfg.rate_limit_retries {
             let detail = if !res.error_detail.is_empty() { res.error_detail.as_str() } else { res.stderr_tail.as_str() };
             let wait_secs = rate_limit_backoff_secs(rl_attempts, detail, task_cfg.rate_limit_max_wait_secs, (t.id as u64).wrapping_add(slot as u64));
@@ -2447,11 +2449,28 @@ mod tests {
         assert_eq!(turn_state(now - Duration::from_secs(1200), now - Duration::from_secs(901), idle, Duration::ZERO, cap), TurnState::Stalled);
         // past the hard cap -> stop even if it just emitted
         assert_eq!(turn_state(now - Duration::from_secs(3601), now - Duration::from_secs(1), idle, silence_kill, cap), TurnState::CapExceeded);
-        // defaults match SOTA long-horizon settings: 30m warn, 60m silence kill, 8h cap
+        // defaults: 15m silence warn, 20m silence kill, 8h hard wall-clock cap
         let d = Config::default();
-        assert_eq!(d.turn_timeout_secs, 1800);
-        assert_eq!(d.turn_silence_kill_secs, 3600);
+        assert_eq!(d.turn_timeout_secs, 900);
+        assert_eq!(d.turn_silence_kill_secs, 1200);
         assert_eq!(d.turn_cap_secs, 28800);
+    }
+
+    #[test]
+    fn rate_limit_retry_triggers_even_after_silence_kill() {
+        let res = RunResult {
+            output: "partial".into(),
+            succeeded: false,
+            timed_out: true,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: "Trae chat error: Per-minute request or token limit exceeded. code=4070".into(),
+            trace_tail: String::new(),
+        };
+        assert!(should_retry_rate_limit(&res));
+        let cancelled = RunResult { cancelled: true, ..res };
+        assert!(!should_retry_rate_limit(&cancelled));
     }
 
     #[test]
