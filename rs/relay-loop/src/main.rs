@@ -1568,42 +1568,69 @@ fn dispatch_target_ok(target: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Split a `to:` field like `@se, @fd` or `` `@gw` `` into deduplicated `@name` targets.
+fn parse_dispatch_targets(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let cleaned = part.trim().trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')'));
+        if cleaned.is_empty() { continue; }
+        let norm = if cleaned.starts_with('@') { cleaned.to_string() } else { format!("@{}", cleaned) };
+        if dispatch_target_ok(&norm) && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 /// Parse every `relay-dispatch` fenced block in the agent's final text.
+/// Supports multi-target `to: @a, @b`, strips markdown backticks around targets,
+/// and strictly excludes `to:`/`kind:` header lines from `d.body`.
 fn parse_dispatches(output: &str) -> Vec<Dispatch> {
     let mut out = Vec::new();
-    let mut cur: Option<Dispatch> = None;
+    let mut cur: Option<(Vec<String>, String, String)> = None;
+    let flush = |cur: Option<(Vec<String>, String, String)>, out: &mut Vec<Dispatch>| {
+        if let Some((targets, kind, body)) = cur {
+            let trimmed = body.trim().to_string();
+            if trimmed.is_empty() { return; }
+            let k = if kind.trim().is_empty() { "task".to_string() } else { kind.trim().to_string() };
+            for to in targets {
+                out.push(Dispatch { to, kind: k.clone(), body: trimmed.clone() });
+            }
+        }
+    };
     for line in output.lines() {
         let t = line.trim();
         if cur.is_none() {
             if t == "```relay-dispatch" || t == "``` relay-dispatch" {
-                cur = Some(Dispatch { to: String::new(), kind: "task".into(), body: String::new() });
+                cur = Some((Vec::new(), "task".into(), String::new()));
             }
             continue;
         }
         if t == "```" {
-            if let Some(d) = cur.take() {
-                if !d.to.trim().is_empty() { out.push(d); }
+            flush(cur.take(), &mut out);
+            continue;
+        }
+        let (targets, kind, body) = cur.as_mut().unwrap();
+        if let Some(rest) = t.strip_prefix("to:") {
+            for tgt in parse_dispatch_targets(rest) {
+                if !targets.iter().any(|x| x == &tgt) { targets.push(tgt); }
             }
             continue;
         }
-        let d = cur.as_mut().unwrap();
-        for (key, field) in [("to:", 0usize), ("kind:", 1)] {
-            if let Some(rest) = t.strip_prefix(key) {
-                let v = rest.trim().to_string();
-                if field == 0 { d.to = v; } else { d.kind = v; }
-                continue;
-            }
+        if let Some(rest) = t.strip_prefix("kind:") {
+            let v = rest.trim().trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+            if !v.is_empty() { *kind = v.to_string(); }
+            continue;
         }
         if let Some(rest) = t.strip_prefix("body:") {
-            d.body = rest.trim().to_string();
-        } else if !d.body.is_empty() || !t.is_empty() {
-            if !d.body.is_empty() { d.body.push('\n'); }
-            d.body.push_str(line);
+            *body = rest.trim().to_string();
+        } else if !body.is_empty() || !t.is_empty() {
+            if !body.is_empty() { body.push('\n'); }
+            body.push_str(line);
         }
     }
-    // an unclosed block is still useful if it has a target
-    if let Some(d) = cur { if !d.to.trim().is_empty() { out.push(d); } }
-    out.retain(|d| !d.body.trim().is_empty());
+    // an unclosed block is still useful if it has a target and body
+    flush(cur, &mut out);
     out
 }
 
@@ -1635,8 +1662,10 @@ fn check_dispatch(
     if chain.len() >= 16 {
         return Err("chain too long (16)".into());
     }
-    if chain.iter().any(|c| c == name) {
-        return Err(format!("cycle: {} already in the chain", name));
+    // Allow one round-trip return (e.g. A -> B -> A review handoff) while
+    // strictly blocking unbounded ping-pong loops.
+    if chain.iter().filter(|c| c.as_str() == name).count() >= 2 {
+        return Err(format!("cycle: {} already visited twice in the chain", name));
     }
     if d.body.len() > 15000 {
         return Err("dispatch body too large".into());
@@ -2600,9 +2629,28 @@ mod tests {
 
     #[test]
     fn dispatch_body_keeps_following_lines() {
-        let out = "```relay-dispatch\nto: @agy-dev\nbody: first line\nsecond line\n```";
+        let out = "```relay-dispatch\nto: @agy-dev\nkind: task\nbody: first line\nsecond line\n```";
         let d = parse_dispatches(out);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].to, "@agy-dev");
+        assert_eq!(d[0].kind, "task");
         assert_eq!(d[0].body, "first line\nsecond line");
+        assert!(!d[0].body.contains("to:"));
+        assert!(!d[0].body.contains("kind:"));
+    }
+
+    #[test]
+    fn dispatch_supports_multi_target_backticks_and_deduplicates() {
+        let out = "```relay-dispatch\nto: `@se`, @fd, @se\nkind: review\nbody: check ABI contract\n```";
+        let d = parse_dispatches(out);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].to, "@se");
+        assert_eq!(d[1].to, "@fd");
+        assert_eq!(d[0].kind, "review");
+        assert_eq!(d[0].body, "check ABI contract");
+        // Header-only block with empty body must NOT emit a ghost dispatch.
+        let empty = "```relay-dispatch\nto: @gw\nkind: task\n```";
+        assert!(parse_dispatches(empty).is_empty());
     }
 
     #[test]
@@ -2615,8 +2663,11 @@ mod tests {
         assert!(check_dispatch(&d("@pi-od"), "pi-od", 0, &chain, 0, &cfg).unwrap_err().contains("self"));
         // malformed target
         assert!(check_dispatch(&d("pi-go"), "pi-od", 0, &chain, 0, &cfg).is_err());
-        // cycle: target already in the chain
-        assert!(check_dispatch(&d("@lead"), "pi-od", 0, &chain, 0, &cfg).unwrap_err().contains("cycle"));
+        // single round-trip handoff back to delegator is allowed
+        assert!(check_dispatch(&d("@lead"), "pi-od", 0, &chain, 0, &cfg).is_ok());
+        // infinite ping-pong (>= 2 prior visits) is blocked
+        let loop_chain = vec!["lead".to_string(), "pi-od".to_string(), "lead".to_string()];
+        assert!(check_dispatch(&d("@lead"), "pi-od", 0, &loop_chain, 0, &cfg).unwrap_err().contains("cycle"));
         // depth budget
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 3, &chain, 0, &cfg).unwrap_err().contains("depth"));
         // per-turn cap
