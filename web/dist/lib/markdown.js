@@ -696,11 +696,10 @@ export function fmtBody(raw) {
                 }
             }
             const lines = code.split('\n');
-            const longCode = lines.length > 22;
             if (/^(diff|patch)$/i.test(lang)) {
                 const { html: diffHtml, adds, dels } = renderDiff(code);
                 const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-                html += `<figure class="code diff${longCode ? ' code-fold' : ''}" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+                html += `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
             }
             else if (!isAsciiDiagram(lang, code) && isLintOrLogBlock(lang, code)) {
                 const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
@@ -713,16 +712,16 @@ export function fmtBody(raw) {
                     pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
                 const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
                 const label = lang || 'lint';
-                html += `<figure class="code log${longCode ? ' code-fold' : ''}" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+                html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
             }
             else {
                 const diagram = isAsciiDiagram(lang, code);
-                const cls = `code${diagram ? ' diagram' : ''}${longCode && !diagram ? ' code-fold' : ''}`;
+                const cls = `code${diagram ? ' diagram' : ''}`;
                 const label = diagram ? 'diagram' : (lang || 'code');
                 const langKind = diagram ? 'diagram' : (normLang(lang) || 'plain');
                 const body = diagram ? esc(code) : highlightCode(code, lang);
                 const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-                html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+                html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
             }
         }
         else if (seg.trim()) {

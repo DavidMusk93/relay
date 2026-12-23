@@ -1,9 +1,10 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=4599c364';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=8357f642';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph } from './lib/view.js?v=f3f861a2';
+import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=29ace0df';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -739,12 +740,19 @@ function closeDocReader() {
     }
     document.body.classList.remove('doc-open');
 }
+const browserCache = new RelayBrowserCache();
 const docFetchCache = new Map();
 async function fetchRemoteDoc(path, agent, rootId) {
     const cacheKey = `${rootId || 0}:${agent || ''}:${path}`;
     const hit = docFetchCache.get(cacheKey);
     if (hit)
         return hit;
+    const persisted = browserCache.getDoc(cacheKey);
+    if (persisted) {
+        const val = { content: persisted.content, source: persisted.source };
+        docFetchCache.set(cacheKey, val);
+        return val;
+    }
     const qs = new URLSearchParams({ path });
     if (agent)
         qs.set('agent', agent);
@@ -764,6 +772,7 @@ async function fetchRemoteDoc(path, agent, rootId) {
     const data = await resp.json();
     const out = { content: String(data.content || ''), source: String(data.source || '') };
     docFetchCache.set(cacheKey, out);
+    browserCache.putDoc(cacheKey, out.content, out.source);
     return out;
 }
 function openStandaloneDoc(path) {
@@ -3175,7 +3184,7 @@ function renderTimeline(force) {
             return liveHtml + doneHtml;
         };
         const rootRuns = renderRunsFor(r.id);
-        const long = r.kind !== 'report' && String(r.body || '').length > 6000;
+        const long = false;
         const status = statusOf(th);
         const agent = [...th.progress.keys()][0] || cleanTargets(r)[0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
         const hasReport = th.replies.some(x => x.kind === 'report');
@@ -3201,7 +3210,7 @@ function renderTimeline(force) {
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
             const bad = c.kind === 'report' && isTimeout(c.body);
-            const longC = c.kind !== 'report' && String(c.body || '').length > 8000;
+            const longC = false;
             const replyRuns = renderRunsFor(c.id);
             const replyLive = isReplyLive(c.id);
             const canFocusJob = replyLive || c.kind === 'task' || c.kind === 'review';
@@ -4077,12 +4086,11 @@ function updateClusterText() {
     $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
 }
 function renderState(s) {
-    if (pinned.size) {
-        const known = new Set((s.messages || []).map(m => m.id));
-        const extra = [...pinned.values()].filter(m => !known.has(m.id));
-        if (extra.length)
-            s.messages = [...(s.messages || []), ...extra].sort((a, b) => a.id - b.id);
-    }
+    browserCache.putMessages(s.messages || []);
+    const mergedMap = new Map(browserCache.msgMem);
+    for (const [id, pm] of pinned.entries())
+        mergedMap.set(id, pm);
+    s.messages = mergeMessagesWithCache(s.messages || [], mergedMap);
     state = s;
     const c = s.cluster || {};
     updateClusterText();
@@ -4158,6 +4166,7 @@ async function openDeepLink() {
         const known = new Set((state.messages || []).map(m => m.id));
         const extra = (d.messages || []).filter(m => !known.has(m.id));
         extra.forEach(m => pinned.set(m.id, m));
+        browserCache.putMessages(d.messages || []);
         if (extra.length)
             state.messages = [...(state.messages || []), ...extra].sort((a, b) => a.id - b.id);
         if (d.root)
@@ -4231,7 +4240,13 @@ fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(st => {
     if (st.authenticated) {
         showApp();
-        load().then(() => openDeepLink());
+        browserCache.hydrate().then(({ messages }) => {
+            if (messages.length && !(state.messages || []).length) {
+                state = { ...state, messages };
+                renderTimeline(true);
+            }
+            load().then(() => openDeepLink());
+        });
     }
     else
         showLogin(st.otp_configured ? '' : 'OTP not configured.');
