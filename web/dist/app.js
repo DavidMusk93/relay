@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/m
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=ae5a5172';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey } from './lib/view.js?v=f1646e3e';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs } from './lib/view.js?v=0575792e';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1766,6 +1766,11 @@ function threadLastActivity(th) {
     return last;
 }
 function buildThreads() {
+    if (focusRoot) {
+        const sub = extractSubJobThread(state.messages || [], state.live_progress || [], focusRoot);
+        if (sub)
+            return [sub];
+    }
     return collectThreads()
         .filter(th => (!focusRoot || th.root.id === focusRoot) &&
         (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))))
@@ -2012,7 +2017,8 @@ function openTask(id) {
     if (view === 'board')
         setView('feed');
     if (activeRoom !== 'all') {
-        const th = collectThreads().find(t => t.root.id === numId);
+        const all = collectThreads();
+        const th = all.find(t => t.root.id === numId || t.replies.some((r) => r.id === numId));
         const visible = th && (matches(th.root, activeRoom) || th.replies.some((r) => matches(r, activeRoom)));
         if (!visible) {
             activeRoom = 'all';
@@ -2032,8 +2038,18 @@ function focusTask(id) {
     $('focusBar').hidden = !focusRoot;
     if (focusRoot) {
         location.hash = `task-${focusRoot}`;
-        $('focusTitle').textContent = `Task #${focusRoot}`;
-        markTaskRead(focusRoot);
+        const sub = extractSubJobThread(state.messages || [], state.live_progress || [], focusRoot);
+        if (sub && sub.parentRootId) {
+            $('focusTitle').innerHTML = `<button type="button" class="crumb-parent" data-crumb-open="${esc(sub.parentRootId)}" title="Return to full parent thread #${esc(sub.parentRootId)}">Thread #${esc(sub.parentRootId)}</button><span class="crumb-sep">›</span><span>Job #${esc(focusRoot)}</span>`;
+            const cb = $('focusTitle').querySelector('[data-crumb-open]');
+            if (cb)
+                cb.onclick = () => openTask(Number(cb.getAttribute('data-crumb-open')));
+            markTaskRead(sub.parentRootId);
+        }
+        else {
+            $('focusTitle').textContent = `Task #${focusRoot}`;
+            markTaskRead(focusRoot);
+        }
         replyTo = null;
         $('replyBar').classList.remove('show');
     }
@@ -2240,8 +2256,9 @@ function renderLiveBand() {
     const band = $('liveBand');
     const rows = [];
     runningByAgent.forEach((jobs, agent) => jobs.forEach(j => {
-        const tr = traces.get((j.stopId || j.taskId) + ':' + agent) || traces.get(j.taskId + ':' + agent);
-        rows.push({ agent, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
+        const workId = j.stopId || j.taskId;
+        const tr = traces.get(workId + ':' + agent) || traces.get(j.taskId + ':' + agent);
+        rows.push({ agent, workId, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
     }));
     if (!rows.length) {
         band.hidden = true;
@@ -2252,10 +2269,10 @@ function renderLiveBand() {
     band.innerHTML = rows.map(r => `<span class="live-chip">
       <span class="dot busy"></span>
       <span class="ag">${esc(r.agent)}</span>
-      <span class="task">#${esc(r.taskId)}</span>
+      <span class="task">#${esc(r.workId)}</span>
       <span class="ph">${esc(r.phase)}${r.secs ? ` · ${esc(r.secs)}s` : ''}</span>
-      <button type="button" data-live-open="${esc(r.taskId)}">open</button>
-      <button type="button" class="stop" data-live-stop="${esc(r.taskId)}|${esc(r.agent)}">stop</button>
+      <button type="button" data-live-open="${esc(r.workId)}">open</button>
+      <button type="button" class="stop" data-live-stop="${esc(r.workId)}|${esc(r.agent)}">stop</button>
     </span>`).join('');
     band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-live-open'))));
     band.querySelectorAll('[data-live-stop]').forEach(b => b.onclick = () => {
@@ -2643,26 +2660,26 @@ function renderQueueRail(unreadNow) {
     active.sort((a, b) => a.root.id - b.root.id);
     needs.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     recent.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
+    const activeJobs = expandActiveJobs(active);
+    const byId = new Map((state.messages || []).map((m) => [m.id, m]));
     const qBadge = $('mQueueBadge');
     if (qBadge) {
-        const cnt = active.length + needs.length;
+        const cnt = activeJobs.length + needs.length;
         qBadge.hidden = cnt === 0;
         qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
     }
-    const ordered = queueTab === 'active' ? active : queueTab === 'needs' ? needs : [...active, ...needs, ...recent.slice(0, 30)];
-    queueIds = ordered.map(th => th.root.id);
-    const activeWorkingId = (th) => {
-        if (!th.progress.size)
-            return th.root.id;
-        const ag = [...th.progress.keys()][0];
-        const pm = th.progress.get(ag);
-        return (pm && pm.reply_to) ? pm.reply_to : th.root.id;
-    };
-    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => {
-        const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
-        const liveAgs = [...th.progress.keys()].sort().join('+');
-        return `${th.root.id}:${activeWorkingId(th)}:${liveAgs}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
-    }).join(',');
+    const orderedIds = queueTab === 'active'
+        ? activeJobs.map(j => j.workId)
+        : queueTab === 'needs'
+            ? needs.map(th => th.root.id)
+            : [...activeJobs.map(j => j.workId), ...needs.map(th => th.root.id), ...recent.slice(0, 30).map(th => th.root.id)];
+    queueIds = orderedIds;
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' +
+        activeJobs.map(j => `L:${j.workId}:${j.rootId}:${j.agents.join('+')}`).join(',') + '|' +
+        [...needs, ...recent.slice(0, 30)].map(th => {
+            const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
+            return `${th.root.id}:${statusOf(th)}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
+        }).join(',');
     if (qKey === lastQueueKey)
         return;
     lastQueueKey = qKey;
@@ -2709,7 +2726,7 @@ function renderQueueRail(unreadNow) {
     };
     const item = (th, bucket) => {
         const r = th.root;
-        const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
+        const workId = r.id;
         const firstRep = (th.replies.find((x) => x.kind === 'report') || {}).from || '';
         const { primary: agent, display: agentDisplay } = queueAgentDisplay([...th.progress.keys()], r, firstRep, workId);
         const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
@@ -2753,17 +2770,49 @@ function renderQueueRail(unreadNow) {
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
+    const activeItem = (job) => {
+        const { workId, rootId, agents, th } = job;
+        const workMsg = byId.get(workId) || th.root;
+        const agent = agents[0] || '';
+        const agentDisplay = agents.map(a => '@' + a).join(' · ');
+        const tr = traces.get(workId + ':' + agent) || traces.get(rootId + ':' + agent);
+        const s = tr ? summarizeActivity(parsedEvents(tr)) : null;
+        const dur = tr && tr.secs
+            ? (tr.secs >= 3600 ? `${Math.floor(tr.secs / 3600)}h${Math.floor((tr.secs % 3600) / 60)}m` : tr.secs >= 60 ? `${Math.floor(tr.secs / 60)}m` : `${tr.secs}s`)
+            : '';
+        const stg = s ? s.stage : 'Running';
+        const stageChip = `<span class="qr-stage">${esc(stg)}${dur ? ' · ' + esc(dur) : ''}</span>`;
+        const act = s && s.currentAction ? oneLine(s.currentAction, 42) : '';
+        const sub = act || (dur ? `running ${dur}` : 'running…');
+        const isSel = focusRoot === workId;
+        const isDerived = workId !== rootId;
+        const parentTag = isDerived ? `<span class="qr-parent" title="Derived from parent thread #${esc(rootId)}">← #${esc(rootId)}</span>` : '';
+        const idTip = isDerived ? `Sub-job #${workId} (parent #${rootId}) — click to copy` : `Click to copy #${workId}`;
+        const cls = `qr-item tone-fresh live ${isSel ? 'sel' : ''}`;
+        return `<button type="button" class="${cls}" data-qr-open="${esc(workId)}" aria-current="${isSel ? 'true' : 'false'}">
+        <div class="qr-row">
+          <span class="dot busy"></span>
+          <span class="mono qr-agent">${esc(agentDisplay)}</span>
+          ${idBadge(workId, idTip)}
+          ${parentTag}
+          <div class="spacer"></div>
+          <span class="qr-chip time tone-fresh">${esc(relTime(workMsg.ts))}</span>
+        </div>
+        <div class="qr-text">${esc(plainTitle(workMsg.body, 72))}</div>
+        <div class="qr-sub">${stageChip}${esc(sub)}</div>
+      </button>`;
+    };
     let html = '';
     if (queueTab === 'all') {
-        if (active.length)
-            html += `<div class="qr-sec"><span>Active</span><span>${active.length}</span></div>` + active.map(t => item(t, 'live')).join('');
+        if (activeJobs.length)
+            html += `<div class="qr-sec"><span>Active</span><span>${activeJobs.length}</span></div>` + activeJobs.map(activeItem).join('');
         if (needs.length)
             html += `<div class="qr-sec"><span>Needs you</span><span>${needs.length}</span></div>` + needs.map(t => item(t, 'needs')).join('');
         if (recent.length)
             html += `<div class="qr-sec"><span>Recent</span><span>${recent.length}</span></div>` + recent.slice(0, 30).map(t => item(t, 'recent')).join('');
     }
     else if (queueTab === 'active') {
-        html = active.length ? active.map(t => item(t, 'live')).join('') : '<div class="qr-empty">No active slots right now.</div>';
+        html = activeJobs.length ? activeJobs.map(activeItem).join('') : '<div class="qr-empty">No active slots right now.</div>';
     }
     else {
         html = needs.length ? needs.map(t => item(t, 'needs')).join('') : '<div class="qr-empty">All caught up.</div>';
@@ -2887,8 +2936,10 @@ function renderTimeline(force) {
             const bad = c.kind === 'report' && isTimeout(c.body);
             const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 8000;
             const replyRuns = renderRunsFor(c.id);
+            const replyLive = isReplyLive(c.id);
+            const canFocusJob = replyLive || c.kind === 'task' || c.kind === 'review';
             const replyAgent = (c.kind === 'report' && c.from && c.from !== 'lead' && c.from !== 'system') ? c.from : '';
-            return `<div class="reply" data-msg-id="${esc(c.id)}">
+            return `<div class="reply${replyLive ? ' is-live' : ''}" data-msg-id="${esc(c.id)}">
           <div class="entry-head">
             ${headIdentity(c)}
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
@@ -2898,6 +2949,7 @@ function renderTimeline(force) {
           ${replyHtml(c)}
           ${replyRuns}
           <div class="foot reply-foot">
+            ${canFocusJob ? `<button type="button" class="act focus-job-btn" data-open="${esc(c.id)}" title="Open #${esc(c.id)} in its own dedicated job view">Focus job</button>` : ''}
             ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
             <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
             ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
@@ -2923,6 +2975,24 @@ function renderTimeline(force) {
           </div>
         </article>`;
         }
+        const liveSubChips = [];
+        if (th.progressByTarget) {
+            th.progressByTarget.forEach((agentMap, tid) => {
+                if (Number(tid) === r.id)
+                    return;
+                const ags = [...agentMap.keys()].filter(Boolean);
+                if (!ags.length)
+                    return;
+                const tr = traces.get(`${tid}:${ags[0]}`);
+                const dur = tr && tr.secs
+                    ? (tr.secs >= 3600 ? `${Math.floor(tr.secs / 3600)}h${Math.floor((tr.secs % 3600) / 60)}m` : tr.secs >= 60 ? `${Math.floor(tr.secs / 60)}m` : `${tr.secs}s`)
+                    : '';
+                liveSubChips.push(`<button type="button" class="subjob-chip" data-open="${esc(tid)}" title="Open #${esc(tid)} in its own dedicated job page"><span class="dot busy"></span><span>@${esc(ags.join(', @'))}</span><span class="mono">#${esc(tid)}</span>${dur ? `<span class="subjob-dur">${esc(dur)}</span>` : ''}</button>`);
+            });
+        }
+        const subJobsBar = liveSubChips.length
+            ? `<div class="subjobs-bar" aria-label="Active derived jobs"><span class="subjobs-lbl">Running jobs</span>${liveSubChips.join('')}</div>`
+            : '';
         const isUnread = unreadNow.has(r.id);
         const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
         const rootSubj = subjectOf(r).name;
@@ -2939,6 +3009,7 @@ function renderTimeline(force) {
             <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
+          ${subJobsBar}
           ${rootRuns}
           <div class="foot">
             ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}

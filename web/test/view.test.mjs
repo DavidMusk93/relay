@@ -7,6 +7,8 @@ import {
   queueAgentDisplay,
   selectVisibleReplies,
   progressStructKey,
+  extractSubJobThread,
+  expandActiveJobs,
 } from '../dist/lib/view.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
@@ -65,13 +67,53 @@ test('selectVisibleReplies never hides live runs or latest report in folded thre
   ];
   const live = new Set([11044, 11076, 11080]);
 
-  // Folded feed view: must include ALL 3 live runs + latest report #11077 in chronological order.
+  // Folded feed view: includes latest report #11077 above, and anchors ALL 3 live runs at the bottom.
   const folded = selectVisibleReplies(replies, id => live.has(id), false).map(r => r.id);
-  assert.deepEqual(folded, [11044, 11076, 11077, 11080]);
+  assert.deepEqual(folded, [11077, 11044, 11076, 11080]);
 
-  // Focus view / expanded: must include every reply chronologically.
+  // Focus view / expanded: completed history chronologically above, live runs anchored at the bottom (never buried in the middle).
   const expanded = selectVisibleReplies(replies, id => live.has(id), true).map(r => r.id);
-  assert.deepEqual(expanded, [11044, 11045, 11067, 11068, 11076, 11077, 11080]);
+  assert.deepEqual(expanded, [11045, 11067, 11068, 11077, 11044, 11076, 11080]);
+});
+
+test('extractSubJobThread isolates a derived job (#11076) from sibling branches with parent breadcrumbs', () => {
+  const msgs = [
+    { id: 10777, kind: 'task', from: 'lead', reply_to: 0, body: 'root' },
+    { id: 11028, kind: 'review', from: 'agy-dev', reply_to: 10777, body: 'rev' },
+    { id: 11044, kind: 'task', from: 'gpt', reply_to: 11028, body: 'sibling live' },
+    { id: 11045, kind: 'task', from: 'gpt', reply_to: 11028, body: 'opencode task' },
+    { id: 11068, kind: 'msg', from: 'opencode', reply_to: 11045, body: 'cb' },
+    { id: 11076, kind: 'task', from: 'gpt', reply_to: 11068, body: 'fd subjob' },
+    { id: 11080, kind: 'msg', from: 'gpt', reply_to: 11068, body: 'sibling done' },
+    { id: 11099, kind: 'report', from: 'fd', reply_to: 11076, body: 'fd report' },
+  ];
+  const live = [
+    { task_id: 11044, from: 'fd', body: '#11044 · 10s', seq: 1, ts: 1 },
+    { task_id: 11076, from: 'fd', body: '#11076 · 5s', seq: 2, ts: 2 },
+  ];
+  assert.equal(extractSubJobThread(msgs, live, 10777), null, 'top-level root returns null');
+  const sub = extractSubJobThread(msgs, live, 11076);
+  assert.ok(sub);
+  assert.equal(sub.root.id, 11076);
+  assert.equal(sub.parentRootId, 10777);
+  assert.deepEqual(sub.parentChain, [10777, 11028, 11045, 11068]);
+  assert.deepEqual(sub.replies.map(r => r.id), [11099]);
+  assert.deepEqual([...sub.progressByTarget.keys()], [11076]);
+});
+
+test('expandActiveJobs splits multi-subjob threads into independent queue items', () => {
+  const th = {
+    root: { id: 10777 },
+    progressByTarget: new Map([
+      [11044, new Map([['fd', {}]])],
+      [11076, new Map([['fd', {}]])],
+    ]),
+  };
+  const items = expandActiveJobs([th]);
+  assert.deepEqual(items.map(i => ({ workId: i.workId, rootId: i.rootId, agents: i.agents })), [
+    { workId: 11076, rootId: 10777, agents: ['fd'] },
+    { workId: 11044, rootId: 10777, agents: ['fd'] },
+  ]);
 });
 
 test('progressStructKey tracks concurrent same-agent runs and detects compact -> full event transition', () => {

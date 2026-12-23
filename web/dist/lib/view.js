@@ -70,30 +70,146 @@ export function queueAgentDisplay(liveAgents, root, firstReportAuthor, workId) {
 }
 /**
  * Choose which replies to render for a thread:
- * - In Focus View or when expanded (or <= 4 replies): show all replies chronologically.
+ * - In Focus View or when expanded (or <= 4 replies): show all replies.
  * - In folded Feed View (> 4 replies): always retain ALL live replies, the latest
- *   agent `report`, and the last 2 replies, ordered chronologically so neither
- *   active runs nor the latest execution output are ever hidden behind `slice(-2)`.
+ *   agent `report`, and the last 2 replies.
+ * - Live-First Attention Locality: completed replies stay chronological above,
+ *   while actively executing replies are anchored at the bottom attention zone
+ *   so running jobs are never buried in the middle of finished sibling reports.
  */
 export function selectVisibleReplies(replies, isLive, expanded) {
     const ordered = [...replies].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
-    if (expanded || ordered.length <= 4)
-        return ordered;
-    const keep = new Set();
-    for (const r of ordered) {
-        const id = Number(r.id || 0);
-        if (id && isLive(id))
-            keep.add(id);
+    let picked;
+    if (expanded || ordered.length <= 4) {
+        picked = ordered;
     }
-    for (let i = ordered.length - 1; i >= 0; i--) {
-        if (ordered[i].kind === 'report') {
-            keep.add(Number(ordered[i].id || 0));
+    else {
+        const keep = new Set();
+        for (const r of ordered) {
+            const id = Number(r.id || 0);
+            if (id && isLive(id))
+                keep.add(id);
+        }
+        for (let i = ordered.length - 1; i >= 0; i--) {
+            if (ordered[i].kind === 'report') {
+                keep.add(Number(ordered[i].id || 0));
+                break;
+            }
+        }
+        for (const r of ordered.slice(-2))
+            keep.add(Number(r.id || 0));
+        picked = ordered.filter(r => keep.has(Number(r.id || 0)));
+    }
+    const done = [];
+    const live = [];
+    for (const r of picked) {
+        if (isLive(Number(r.id || 0)))
+            live.push(r);
+        else
+            done.push(r);
+    }
+    return [...done, ...live];
+}
+/**
+ * Build a dedicated Sub-Job thread when focusing a derived task/review node
+ * (e.g. #11076 inside parent thread #10777). Isolates the subtree rooted at
+ * `focusId` from sibling branches and attaches ancestor breadcrumbs.
+ * Returns `null` if `focusId` is already a top-level root or not found.
+ */
+export function extractSubJobThread(allMsgs, liveList, focusId) {
+    if (!focusId)
+        return null;
+    const byId = new Map();
+    for (const m of allMsgs)
+        byId.set(Number(m.id), m);
+    const focusMsg = byId.get(focusId);
+    if (!focusMsg)
+        return null;
+    const ancestors = [];
+    let cur = focusMsg;
+    let guard = 0;
+    while (cur && cur.reply_to && byId.has(Number(cur.reply_to)) && guard++ < 16) {
+        const pid = Number(cur.reply_to);
+        if (ancestors.includes(pid) || pid === focusId)
             break;
+        ancestors.unshift(pid);
+        cur = byId.get(pid);
+    }
+    if (!ancestors.length)
+        return null;
+    const inSubtree = (m) => {
+        let x = m;
+        let g = 0;
+        while (x && g++ < 16) {
+            if (Number(x.id) === focusId)
+                return true;
+            if (!x.reply_to || !byId.has(Number(x.reply_to)))
+                return false;
+            x = byId.get(Number(x.reply_to));
+        }
+        return false;
+    };
+    const replies = [];
+    let status;
+    for (const m of allMsgs) {
+        if (Number(m.id) === focusId)
+            continue;
+        if (!inSubtree(m))
+            continue;
+        if (m.kind === 'status')
+            status = String(m.body || '').trim();
+        else if (m.kind !== 'progress')
+            replies.push(m);
+    }
+    const progress = new Map();
+    const progressByTarget = new Map();
+    for (const lp of (Array.isArray(liveList) ? liveList : [])) {
+        const tid = Number(lp.task_id || 0);
+        if (!tid || !byId.has(tid))
+            continue;
+        if (!inSubtree(byId.get(tid)))
+            continue;
+        const synthetic = { id: Number(lp.seq || 0), from: lp.from, kind: 'progress', body: lp.body, ts: lp.ts, reply_to: tid };
+        progress.set(lp.from, synthetic);
+        if (!progressByTarget.has(tid))
+            progressByTarget.set(tid, new Map());
+        progressByTarget.get(tid).set(lp.from, synthetic);
+    }
+    return {
+        root: focusMsg,
+        replies,
+        status,
+        progress,
+        progressByTarget,
+        parentRootId: ancestors[0],
+        parentId: ancestors[ancestors.length - 1],
+        parentChain: ancestors,
+    };
+}
+/**
+ * Expand active threads into independent per-execution Active Job entries so
+ * parallel derived sub-jobs (e.g. #11044 & #11076 under #10777) each occupy
+ * their own Mission Queue slot and open their own dedicated Sub-Job page.
+ */
+export function expandActiveJobs(activeThreads) {
+    const out = [];
+    for (const th of activeThreads) {
+        const rootId = Number(th.root && th.root.id) || 0;
+        const byTarget = th.progressByTarget;
+        if (byTarget && byTarget.size > 0) {
+            byTarget.forEach((agentMap, tid) => {
+                const agents = [...agentMap.keys()].filter(Boolean);
+                if (agents.length)
+                    out.push({ workId: Number(tid), rootId, agents, th });
+            });
+        }
+        else if (th.progress && th.progress.size > 0) {
+            const agents = [...th.progress.keys()].filter(Boolean);
+            out.push({ workId: rootId, rootId, agents, th });
         }
     }
-    for (const r of ordered.slice(-2))
-        keep.add(Number(r.id || 0));
-    return ordered.filter(r => keep.has(Number(r.id || 0)));
+    out.sort((a, b) => b.workId - a.workId);
+    return out;
 }
 /**
  * Build a structural key for all active runs in a thread, keyed by (targetId, agent)
