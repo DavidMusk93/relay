@@ -158,14 +158,12 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     if (warns) parts.push(`${warns} ${warns === 1 ? 'warn' : 'warns'}`);
     return parts.length ? parts.join(' · ') : `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
   }
-  function reportTrace(trace, id, narrative = '') {
+  function reportTrace(trace, id) {
     const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
     const events = parseEvents(lines);
     if (!hasExecutionTrace(events)) return '';
     const open = reportTraceOpen.has(Number(id));
-    const notesHtml = traceNotesPreview(events, narrative);
-    return notesHtml +
-      `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
+    return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
       `<summary>execution trace · ${esc(traceSummaryLabel(events))}</summary>` +
       `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
   }
@@ -427,6 +425,13 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
   document.addEventListener('click', (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t) return;
+    const openTaskBtn = t.closest('[data-open]') as HTMLElement | null;
+    if (openTaskBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openTask(Number(openTaskBtn.getAttribute('data-open')));
+      return;
+    }
     const openBtn = t.closest('[data-open-diff]') as HTMLElement | null;
     if (openBtn) {
       openDiffDrawer(Number(openBtn.getAttribute('data-open-diff')));
@@ -991,12 +996,12 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     html += diffCard(f.diff, id, '');
     html += docsStrip(f.docs, id, f.narrative);
     if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
-    html += reportTrace(f.trace, id, f.narrative);
+    html += reportTrace(f.trace, id);
     html += reportNotes(f.notes, id, !!f.diff);
     return html;
   }
-  /* A reply: the "Full report" clamp applies to the narrative only, so the
-   * trace summary and the notes stay reachable without unclamping. */
+  /* A reply: reports always render their full final output without truncation
+   * or duplicate intermediate process text. */
   const replyHtmlCache = new Map<string, string>();
   function replyHtml(c) {
     const raw = String(c.body ?? '');
@@ -1008,13 +1013,12 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       html = `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
     } else {
       const f = reportFields(raw);
-      const longC = f.narrative.length > 8000;
       html = reportChip(f.chip);
       html += outcomeBar(f.trace);
       html += diffCard(f.diff, c.id, c.from || '');
       html += docsStrip(f.docs, c.id, f.narrative);
-      if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
-      html += reportTrace(f.trace, c.id, f.narrative);
+      if (f.narrative) html += `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
+      html += reportTrace(f.trace, c.id);
       html += reportNotes(f.notes, c.id, !!f.diff);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();
@@ -1741,6 +1745,11 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     if (targetMsg && targetMsg.kind === 'report' && targetMsg.reply_to) {
       const parent = msgs.find((m: any) => Number(m.id) === Number(targetMsg.reply_to));
       if (parent) numId = Number(parent.id);
+    }
+    if (!msgs.some((m: any) => Number(m.id) === numId)) {
+      location.hash = `task-${numId}`;
+      void openDeepLink();
+      return;
     }
     bumpThreadHeat(numId);
     trackUx('open_task');
@@ -2682,9 +2691,6 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       const fresh = tmp.firstElementChild;
       if (fresh && nav.parentElement) {
         nav.replaceWith(fresh);
-        fresh.querySelectorAll('[data-open]').forEach((b: any) => {
-          b.onclick = () => openTask(Number(b.getAttribute('data-open')));
-        });
         requestAnimationFrame(() => drawDepGraphEdges(fresh));
       }
     });
@@ -2747,7 +2753,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
         return liveHtml + doneHtml;
       };
       const rootRuns = renderRunsFor(r.id);
-      const long = String(r.body || '').length > 6000;
+      const long = r.kind !== 'report' && String(r.body || '').length > 6000;
       const status = statusOf(th);
       const agent = [...th.progress.keys()][0] || cleanTargets(r)[0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
       const hasReport = th.replies.some(x => x.kind === 'report');
@@ -2770,7 +2776,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
         ${visible.map(c => {
         const bad = c.kind === 'report' && isTimeout(c.body);
-        const longC = String(c.kind === 'report' ? (reportFields(c.body).narrative || '') : (c.body || '')).length > 8000;
+        const longC = c.kind !== 'report' && String(c.body || '').length > 8000;
         const replyRuns = renderRunsFor(c.id);
         const replyLive = isReplyLive(c.id);
         const canFocusJob = replyLive || c.kind === 'task' || c.kind === 'review';
@@ -2831,6 +2837,12 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       const isUnread = unreadNow.has(r.id);
       const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
       const rootSubj = subjectOf(r).name;
+      const isFocusedHere = focusRoot === r.id;
+      const foldPrompt = isFocusedHere && r.kind !== 'report' && (!!rootRuns || hasReport) && String(r.body || '').length > 220;
+      const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
+      const bodyHtml = foldPrompt
+        ? `<details class="prompt-fold"><summary><span class="pf-lbl">Prompt</span><span class="pf-preview">${esc(oneLine(r.body, 110))}</span></summary><div class="body" id="body-${esc(r.id)}">${bodyInner}</div></details>`
+        : `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
       return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(rootSubj)}">
@@ -2843,8 +2855,8 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
             ${chainBadge(r)}
             <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
           </div>
-          <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
           ${depGraphHtml}
+          ${bodyHtml}
           ${subJobsBar}
           ${rootRuns}
           <div class="foot">
@@ -2895,7 +2907,6 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
       withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     });
-    tl.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-open'))));
     tl.querySelectorAll('[data-continue]').forEach(b => b.onclick = () => {
       const id = Number(b.getAttribute('data-continue'));
       const ag = b.getAttribute('data-agent') || '';
@@ -3534,7 +3545,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       if (d.root) threadMore.set(d.root, !!d.has_more);
       lastStructKey = '';
       renderTimeline(true);
-      focusTask(d.root || id);
+      focusTask(id);
     } catch (e) { toast('Could not open that task'); }
   }
 
