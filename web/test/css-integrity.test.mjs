@@ -88,3 +88,10 @@ test('boundary-adaptive text containers do not impose narrow fixed ch/px ceiling
   assert.match(css, /\.body-shell\s*\{[^}]*clamp\(/, '.body-shell queue rail should scale fluidly with viewport');
   assert.match(css, /\.qr-text\s*\{[^}]*-webkit-line-clamp:\s*2/, '.qr-text should use adaptive 2-line clamp');
 });
+
+test('mobile task view prevents queue card vertical collapse, focus-bar squishing, and DAG misalignment', () => {
+  assert.match(css, /\.qr-item\s*\{[^}]*flex:\s*0 0 auto/, '.qr-item must not flex-shrink vertically in mobile Queue list');
+  assert.match(css, /\.reply\.is-live\s*\{\s*margin:\s*2px 0;/, '.reply.is-live must remove negative horizontal margins on mobile');
+  assert.match(css, /\.focus-bar\s*\{[^}]*flex-wrap:\s*wrap/, '.focus-bar must wrap cleanly on mobile');
+  assert.match(css, /\.dg-card,\.dg-card\.role-cur\{flex:0 0 auto;width:fit-content/, 'mobile DAG cards must stay fit-content so SVG bus edges stay aligned');
+});
