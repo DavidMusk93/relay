@@ -1808,15 +1808,17 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
     }
 }
 
-/// Decide whether a failed/degraded task should self-escalate to a configured
-/// SOTA/specialist agent (enforces invNoSelfOrSotaEscalation & invBoundedEscalationDepth).
+/// Decide whether a failed/degraded or incomplete-without-dispatch task should
+/// self-escalate to a configured SOTA/specialist agent (enforces
+/// invNoSelfOrSotaEscalation & invBoundedEscalationDepth).
 fn escalation_target(
     cfg: &Config,
     t: &Task,
     next_chain: &[String],
     res: &RunResult,
+    incomplete_without_dispatch: bool,
 ) -> Option<String> {
-    if res.succeeded || res.cancelled {
+    if res.cancelled || (res.succeeded && !incomplete_without_dispatch) {
         return None;
     }
     if cfg.agent_tier == "sota" {
@@ -2360,12 +2362,14 @@ fn process_task(
     } else if f == Flavor::PiJson {
         notes.push(format!("session: {} (pi)", session_key));
     }
-    if result.succeeded && !result.cancelled {
-        if let Some(succ) = extract_successor_id(&result.output)
+    let incomplete_successor = if result.succeeded && !result.cancelled {
+        extract_successor_id(&result.output)
             .or_else(|| extract_successor_id(&result.trace_tail))
-        {
-            notes.push(format!("followup: incomplete (successor={})", succ));
-        }
+    } else {
+        None
+    };
+    if let Some(ref succ) = incomplete_successor {
+        notes.push(format!("followup: incomplete (successor={})", succ));
     }
     let diff_summary = task_wt.as_ref().and_then(|wt| worktree::collect_diff(wt, 24 * 1024));
     if let Some(d) = diff_summary.as_ref() {
@@ -2444,9 +2448,14 @@ fn process_task(
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
     if cfg.allow_dispatch {
-        if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result) {
+        let incomplete_without_dispatch = incomplete_successor.is_some() && dispatched_ids.is_empty();
+        if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
             let esc_to = format!("@{}", sota);
-            let reason = if !result.error_detail.is_empty() {
+            let incomplete_reason;
+            let reason = if let Some(ref succ) = incomplete_successor {
+                incomplete_reason = format!("incomplete (successor={}) with no relay-dispatch", succ);
+                incomplete_reason.as_str()
+            } else if !result.error_detail.is_empty() {
                 result.error_detail.as_str()
             } else if result.timed_out {
                 "turn timed out"
@@ -3470,12 +3479,19 @@ mod tests {
             id: 500, from: "lead".into(), kind: "task".into(), body: "fix bug".into(),
             reply_to: 500, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
         };
-        assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &failed), Some("sota".into()));
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &failed, false), Some("sota".into()));
+        // Incomplete report (successor != none) with zero dispatches must also trigger SOTA review.
+        let ok_incomplete = RunResult {
+            output: "blocked\nsuccessor_id: next-step".into(), succeeded: true, timed_out: false, cancelled: false,
+            spawn_error: None, error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &ok_incomplete, true), Some("sota".into()));
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &ok_incomplete, false), None);
         // invNoSelfOrSotaEscalation: already in chain or SOTA tier never escalates again.
-        assert_eq!(escalation_target(&cfg, &task, &["fd".into(), "sota".into()], &failed), None);
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into(), "sota".into()], &failed, false), None);
         let mut sota_cfg = cfg.clone();
         sota_cfg.agent_tier = "sota".into();
-        assert_eq!(escalation_target(&sota_cfg, &task, &["fd".into()], &failed), None);
+        assert_eq!(escalation_target(&sota_cfg, &task, &["fd".into()], &failed, true), None);
 
         let primary = "## Baton E2E Acceptance Matrix\n\nAll 12 query-selection-cache cases matched TLA+ invariants.";
         let repair = "Both gate failures are fixed.";
