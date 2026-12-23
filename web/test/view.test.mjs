@@ -12,6 +12,9 @@ import {
   buildTaskGraph,
   computeBusEdges,
   computeAdaptiveRunBodyHeight,
+  RUN_LAZY_INITIAL,
+  RUN_LAZY_STEP,
+  computeRunWindowStart,
 } from '../dist/lib/view.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
@@ -236,4 +239,12 @@ test('computeAdaptiveRunBodyHeight claims empty viewport space below in focus an
     focused: false, expanded: false, isLive: true, isLastRun: true,
   });
   assert.equal(feedLast, 632);
+});
+
+test('computeRunWindowStart mounts latest window first and steps cleanly to full history', () => {
+  assert.equal(computeRunWindowStart(25, RUN_LAZY_INITIAL), 0);
+  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL), 180 - RUN_LAZY_INITIAL);
+  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP), 180 - (RUN_LAZY_INITIAL + RUN_LAZY_STEP));
+  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP * 2), 0);
+  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL, true), 0);
 });

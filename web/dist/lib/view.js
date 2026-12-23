@@ -462,3 +462,16 @@ export function computeAdaptiveRunBodyHeight(input) {
     }
     return base;
 }
+export const RUN_LAZY_INITIAL = 40;
+export const RUN_LAZY_STEP = 80;
+/**
+ * Compute the start index for lazy-rendered `.run-body` events.
+ * Keeps initial DOM light (latest 40 events) while allowing seamless
+ * scroll-up / click-to-load access to 100% of retained history.
+ */
+export function computeRunWindowStart(totalEvents, loadedCount = RUN_LAZY_INITIAL, showAll = false) {
+    if (showAll || totalEvents <= 0)
+        return 0;
+    const count = Math.max(RUN_LAZY_INITIAL, loadedCount || RUN_LAZY_INITIAL);
+    return totalEvents > count ? totalEvents - count : 0;
+}

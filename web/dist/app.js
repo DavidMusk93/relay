@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/m
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js?v=3945fdf1';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart } from './lib/view.js?v=5f8d52c6';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=f346be23';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1141,6 +1141,7 @@ let queueIds = [];
 let serverMetrics = null;
 const metrics = { rtts: [], pollsOk: 0, pollsErr: 0 };
 const traces = new Map(); // "rootId:agent" -> { lines, status, secs, ... }
+const runLoaded = new Map(); // "taskId:agent" -> how many latest events are mounted (lazy-loaded upward)
 const perf = {
     renderMs: [], frames: [], longTasks: [],
     stateBytes: 0, nodes: 0, lastScrollP50: 0, lastScrollP95: 0,
@@ -2354,9 +2355,9 @@ function headIdentity(m) {
     return `<span class="who" data-at="${esc(s.name)}"><span class="sigil" style="background:${hue(s.name)}">${esc(initials(s.name))}</span>${esc(s.name)}</span>${extra}${by}`;
 }
 function eventsHtml(key, events, cap = 0) {
-    const start = cap && events.length > cap ? events.length - cap : 0;
+    const start = cap > 0 ? computeRunWindowStart(events.length, cap, false) : 0;
     const head = start > 0
-        ? `<div class="ev ev-meta"><div class="ev-row"><span>${start} earlier events · Expand to load</span></div></div>` : '';
+        ? `<button type="button" class="ev-lazy" data-lazy-run="${esc(key)}">↑ ${start} earlier ${start === 1 ? 'event' : 'events'} · scroll up or click to load</button>` : '';
     return head + events.slice(start).map((e, i) => {
         i += start;
         if (e.kind === 'tool') {
@@ -2506,7 +2507,7 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '',
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, 0) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body">${eventsHtml(key, shown, (expanded || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
       ${runFootHtml(events, secs, live)}
     </section>`;
 }
@@ -3497,8 +3498,10 @@ function bindTimeline() {
             };
         });
         const body = sec.querySelector('.run-body');
-        if (body)
+        if (body) {
             body.scrollTop = body.scrollHeight;
+            bindRunLazy(sec, key, body);
+        }
     });
     requestAnimationFrame(() => fitRunBodies());
     tl.querySelectorAll('details').forEach(d => {
@@ -3570,6 +3573,69 @@ function fitRunBodies() {
             body.scrollTop = body.scrollHeight;
     });
 }
+function filterEventsForRun(evs) {
+    if (filter === 'all')
+        return evs;
+    return evs.filter(e => filter === 'tools' ? (e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out')
+        : filter === 'text' ? e.kind === 'text'
+            : (e.kind === 'warn' || (e.kind === 'tool' && /failed/.test(e.result || ''))));
+}
+function bindRunEventToggles(body) {
+    body.querySelectorAll('[data-ev]').forEach((row) => {
+        if (row.getAttribute('data-static'))
+            return;
+        const k = row.getAttribute('data-ev');
+        if (evOpen.has(k)) {
+            row.classList.add('open');
+            row.querySelectorAll('.ev-out, .ev-diff').forEach((x) => x.classList.add('show'));
+        }
+        row.onclick = () => {
+            evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+            row.classList.toggle('open');
+            row.querySelectorAll('.ev-out, .ev-diff').forEach((x) => x.classList.toggle('show', evOpen.has(k)));
+        };
+    });
+}
+function loadMoreRunEvents(sec, key, body) {
+    const tr = traces.get(key);
+    if (!tr)
+        return;
+    const shown = filterEventsForRun(parsedEvents(tr));
+    const cur = runLoaded.get(key) || RUN_LAZY_INITIAL;
+    if (cur >= shown.length)
+        return;
+    const next = Math.min(shown.length, cur + RUN_LAZY_STEP);
+    runLoaded.set(key, next);
+    const prevHeight = body.scrollHeight;
+    const prevTop = body.scrollTop;
+    body.innerHTML = eventsHtml(key, shown, next >= shown.length ? 0 : next);
+    bindRunEventToggles(body);
+    const lazyBtn = body.querySelector('.ev-lazy');
+    if (lazyBtn)
+        lazyBtn.onclick = () => loadMoreRunEvents(sec, key, body);
+    const delta = body.scrollHeight - prevHeight;
+    body.scrollTop = Math.max(0, prevTop + delta);
+}
+function bindRunLazy(sec, key, body) {
+    const lazyBtn = body.querySelector('.ev-lazy');
+    if (lazyBtn)
+        lazyBtn.onclick = () => loadMoreRunEvents(sec, key, body);
+    if (body.__lazyBound)
+        return;
+    body.__lazyBound = true;
+    let loading = false;
+    body.addEventListener('scroll', () => {
+        if (loading || body.scrollTop > 72)
+            return;
+        if (!body.querySelector('.ev-lazy'))
+            return;
+        loading = true;
+        requestAnimationFrame(() => {
+            loadMoreRunEvents(sec, key, body);
+            loading = false;
+        });
+    }, { passive: true });
+}
 /* live-only patch: update run bodies without rebuilding the feed */
 function patchRuns(list) {
     let needFullRender = false;
@@ -3610,26 +3676,11 @@ function patchRuns(list) {
                     return;
                 const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
                 if (rebuild) {
-                    body.innerHTML = eventsHtml(key, filter === 'all' ? evs : evs.filter(e => filter === 'tools' ? e.kind === 'tool' : filter === 'text' ? e.kind === 'text' : e.kind === 'warn'));
-                }
-                if (rebuild) {
-                    evs.forEach((e, i) => {
-                        if (e.kind !== 'tool')
-                            return;
-                        const row = body.querySelector(`[data-ev="${CSS.escape(key + '#' + i)}"]`);
-                        if (!row || row.getAttribute('data-static'))
-                            return;
-                        const k = row.getAttribute('data-ev');
-                        if (evOpen.has(k)) {
-                            row.classList.add('open');
-                            row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.add('show'));
-                        }
-                        row.onclick = () => {
-                            evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
-                            row.classList.toggle('open');
-                            row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
-                        };
-                    });
+                    const shown = filterEventsForRun(evs);
+                    const cap = (runOpen.has(key) || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL);
+                    body.innerHTML = eventsHtml(key, shown, cap);
+                    bindRunEventToggles(body);
+                    bindRunLazy(sec, key, body);
                 }
                 const foot = sec.querySelector('.run-foot');
                 if (foot)
