@@ -9,6 +9,7 @@ import {
   progressStructKey,
   extractSubJobThread,
   expandActiveJobs,
+  buildTaskGraph,
 } from '../dist/lib/view.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
@@ -114,6 +115,40 @@ test('expandActiveJobs splits multi-subjob threads into independent queue items'
     { workId: 11076, rootId: 10777, agents: ['fd'] },
     { workId: 11044, rootId: 10777, agents: ['fd'] },
   ]);
+});
+
+test('buildTaskGraph resolves upstream ancestors, current+siblings, and downstream across report hops', () => {
+  const msgs = [
+    { id: 10777, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, body: 'root task' },
+    { id: 11028, kind: 'review', from: 'agy-dev', to: ['@gpt'], reply_to: 10777, body: 'gpt review' },
+    { id: 11044, kind: 'task', from: 'gpt', to: ['@fd'], reply_to: 11028, depth: 1, body: 'fd parallel' },
+    { id: 11045, kind: 'task', from: 'gpt', to: ['@opencode'], reply_to: 11028, depth: 1, body: 'opencode verify' },
+    { id: 11067, kind: 'report', from: 'opencode', to: ['#byte-devops'], reply_to: 11045, body: '{"status":"ok"}' },
+    { id: 11068, kind: 'msg', from: 'opencode', to: ['@gpt'], reply_to: 11067, depth: 2, body: 'callback to gpt' },
+    { id: 11076, kind: 'task', from: 'gpt', to: ['@fd'], reply_to: 11068, depth: 3, body: 'fd fix' },
+    { id: 11077, kind: 'report', from: 'gpt', to: ['#byte-devops'], reply_to: 11068, body: '{"status":"ok"}' },
+    { id: 11080, kind: 'msg', from: 'gpt', to: ['@opencode'], reply_to: 11077, depth: 3, body: 'opencode followup' },
+    { id: 11086, kind: 'report', from: 'opencode', to: ['#byte-devops'], reply_to: 11080, body: '{"status":"ok"}' },
+  ];
+  const live = [{ task_id: 11076, from: 'fd', body: '#11076 · 10s', seq: 1, ts: 1 }];
+
+  // Centered on #11068: upstream=[10777, 11028, 11045], downstream=[11076 (live), 11080 (done via report #11077)].
+  const g68 = buildTaskGraph(msgs, live, 11068);
+  assert.ok(g68);
+  assert.deepEqual(g68.upstream.map(n => n.id), [10777, 11028, 11045]);
+  assert.equal(g68.current.id, 11068);
+  assert.deepEqual(g68.downstream.map(n => ({ id: n.id, agent: n.agent, status: n.status })), [
+    { id: 11076, agent: 'fd', status: 'live' },
+    { id: 11080, agent: 'opencode', status: 'done' },
+  ]);
+
+  // Centered on #11076: sibling is #11080 (done), upstream includes #11068.
+  const g76 = buildTaskGraph(msgs, live, 11076);
+  assert.ok(g76);
+  assert.deepEqual(g76.upstream.map(n => n.id), [10777, 11028, 11045, 11068]);
+  assert.equal(g76.current.status, 'live');
+  assert.deepEqual(g76.siblings.map(n => n.id), [11080]);
+  assert.deepEqual(g76.downstream, []);
 });
 
 test('progressStructKey tracks concurrent same-agent runs and detects compact -> full event transition', () => {

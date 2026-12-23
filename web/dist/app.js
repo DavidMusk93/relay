@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/m
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=ae5a5172';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs } from './lib/view.js?v=0575792e';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph } from './lib/view.js?v=07acbe3a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -2975,6 +2975,25 @@ function renderTimeline(force) {
           </div>
         </article>`;
         }
+        const renderDepGraph = (taskId) => {
+            const g = buildTaskGraph(state.messages || [], state.live_progress || [], taskId);
+            if (!g)
+                return '';
+            const stGlyph = (st) => st === 'live' ? '<span class="dot busy"></span>' : st === 'done' ? '<span class="dg-st ok">✓</span>' : st === 'failed' ? '<span class="dg-st err">✗</span>' : '<span class="dg-st open">○</span>';
+            const nodeBtn = (n, roleCls = '') => `<button type="button" class="dg-node ${roleCls} st-${esc(n.status)}" data-open="${esc(n.id)}" title="#${esc(n.id)} (${esc(n.kind)} · @${esc(n.agent)} · ${esc(n.status)}): ${esc(n.summary)}">${stGlyph(n.status)}<span class="dg-id">#${esc(n.id)}</span><span class="dg-ag">@${esc(n.agent)}</span>${n.isRoot && !n.isCurrent ? '<span class="dg-tag">root</span>' : ''}</button>`;
+            const upHtml = g.upstream.length
+                ? `<div class="dg-row dg-up"><span class="dg-lbl">From</span><div class="dg-chain">${g.upstream.map((n, idx) => (idx ? '<span class="dg-arr">→</span>' : '') + nodeBtn(n)).join('')}</div></div>`
+                : '';
+            const sibHtml = g.siblings.length
+                ? `<span class="dg-sib-sep">siblings</span>${g.siblings.map(n => nodeBtn(n, 'dg-sib')).join('')}`
+                : '';
+            const curHtml = `<div class="dg-row dg-cur"><span class="dg-lbl">Here</span><div class="dg-chain">${nodeBtn(g.current, 'is-cur')}${sibHtml}</div></div>`;
+            const downHtml = g.downstream.length
+                ? `<div class="dg-row dg-down"><span class="dg-lbl">Spawned</span><div class="dg-chain">${g.downstream.map(n => nodeBtn(n)).join('')}</div></div>`
+                : '';
+            return `<nav class="dep-graph" aria-label="Task dependency graph">${upHtml}${curHtml}${downHtml}</nav>`;
+        };
+        const depGraphHtml = focusRoot === r.id ? renderDepGraph(r.id) : '';
         const liveSubChips = [];
         if (th.progressByTarget) {
             th.progressByTarget.forEach((agentMap, tid) => {
@@ -3009,6 +3028,7 @@ function renderTimeline(force) {
             <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
           </div>
           <div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}</div>
+          ${depGraphHtml}
           ${subJobsBar}
           ${rootRuns}
           <div class="foot">

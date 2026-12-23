@@ -212,6 +212,168 @@ export function expandActiveJobs(activeThreads) {
     return out;
 }
 /**
+ * Build a structured 3-layer dependency graph centered on `currentId`:
+ * - `upstream`: ancestor execution chain ("who spawned me", root -> parent)
+ * - `current` + `siblings`: "where I am" and parallel sibling branches
+ * - `downstream`: child tasks/reviews spawned by `currentId` (traversing through
+ *   intermediate `report` messages so handoff chains stay connected).
+ * Returns `null` for isolated single-node tasks with no lineage.
+ */
+export function buildTaskGraph(allMsgs, liveList, currentId) {
+    if (!currentId)
+        return null;
+    const byId = new Map();
+    const childrenByParent = new Map();
+    for (const m of allMsgs) {
+        if (!m || m.kind === 'progress' || m.kind === 'status')
+            continue;
+        const id = Number(m.id);
+        byId.set(id, m);
+        const pid = Number(m.reply_to || 0);
+        if (pid) {
+            let arr = childrenByParent.get(pid);
+            if (!arr) {
+                arr = [];
+                childrenByParent.set(pid, arr);
+            }
+            arr.push(m);
+        }
+    }
+    const curMsg = byId.get(currentId);
+    if (!curMsg)
+        return null;
+    const liveTargets = new Set();
+    for (const lp of (Array.isArray(liveList) ? liveList : [])) {
+        const tid = Number(lp.task_id || 0);
+        if (tid)
+            liveTargets.add(tid);
+    }
+    const isExecNode = (m) => m && (m.kind === 'task' || m.kind === 'review' || (m.kind === 'msg' && Number(m.depth || 0) > 0));
+    const statusOfNode = (m) => {
+        const id = Number(m.id);
+        if (liveTargets.has(id))
+            return 'live';
+        const kids = childrenByParent.get(id) || [];
+        const reports = kids.filter(k => k.kind === 'report');
+        if (reports.length) {
+            const lastRep = reports[reports.length - 1];
+            const body = String(lastRep.body || '');
+            if (/"status"\s*:\s*"(?:error|timeout|stopped)"/.test(body))
+                return 'failed';
+            return 'done';
+        }
+        // Check if any direct child execution is live.
+        if (kids.some(k => liveTargets.has(Number(k.id))))
+            return 'live';
+        return 'open';
+    };
+    const toNode = (m, isCurrent = false, isRoot = false) => {
+        const subj = subjectOf(m);
+        const targets = cleanTargets(m);
+        const agent = (m.kind === 'msg' && Number(m.depth || 0) > 0 && targets.length > 0)
+            ? targets[0]
+            : (subj.name || String(m.from || ''));
+        const raw = String(m.body || '').replace(/\s+/g, ' ').trim();
+        const summary = raw.length > 64 ? raw.slice(0, 63) + '…' : raw;
+        return {
+            id: Number(m.id),
+            agent,
+            kind: String(m.kind || 'task'),
+            status: statusOfNode(m),
+            summary,
+            isCurrent,
+            isRoot,
+        };
+    };
+    // 1. Upstream chain: walk reply_to upward, collapsing intermediate `report` wrappers.
+    const rawAncestors = [];
+    let walk = curMsg;
+    let guard = 0;
+    while (walk && walk.reply_to && byId.has(Number(walk.reply_to)) && guard++ < 20) {
+        const parent = byId.get(Number(walk.reply_to));
+        if (!parent || rawAncestors.some(a => a.id === parent.id) || parent.id === curMsg.id)
+            break;
+        rawAncestors.unshift(parent);
+        walk = parent;
+    }
+    const rootId = rawAncestors.length ? Number(rawAncestors[0].id) : Number(curMsg.id);
+    const upstream = rawAncestors
+        .filter((a, idx) => idx === 0 || isExecNode(a))
+        .map((a, idx) => toNode(a, false, idx === 0));
+    // 2. Siblings: other execution nodes sharing the same logical parent (direct parent or parent's report).
+    const siblings = [];
+    const directParent = upstream.length ? byId.get(upstream[upstream.length - 1].id) : null;
+    if (directParent) {
+        const cand = [];
+        const seen = new Set([Number(curMsg.id)]);
+        const collectExecKids = (pid) => {
+            for (const k of (childrenByParent.get(pid) || [])) {
+                const kid = Number(k.id);
+                if (seen.has(kid))
+                    continue;
+                if (isExecNode(k)) {
+                    seen.add(kid);
+                    cand.push(k);
+                }
+                else if (k.kind === 'report') {
+                    for (const rk of (childrenByParent.get(kid) || [])) {
+                        const rkid = Number(rk.id);
+                        if (!seen.has(rkid) && isExecNode(rk)) {
+                            seen.add(rkid);
+                            cand.push(rk);
+                        }
+                    }
+                }
+            }
+        };
+        collectExecKids(Number(directParent.id));
+        cand.sort((a, b) => {
+            const al = statusOfNode(a) === 'live' ? 1 : 0;
+            const bl = statusOfNode(b) === 'live' ? 1 : 0;
+            if (al !== bl)
+                return bl - al;
+            return Number(b.id) - Number(a.id);
+        });
+        for (const s of cand.slice(0, 6))
+            siblings.push(toNode(s, false, false));
+    }
+    // 3. Downstream: execution nodes spawned directly by currentId OR via currentId's report(s).
+    const downCand = [];
+    const downSeen = new Set([Number(curMsg.id)]);
+    for (const k of (childrenByParent.get(Number(curMsg.id)) || [])) {
+        const kid = Number(k.id);
+        if (isExecNode(k) && !downSeen.has(kid)) {
+            downSeen.add(kid);
+            downCand.push(k);
+        }
+        else if (k.kind === 'report') {
+            for (const rk of (childrenByParent.get(kid) || [])) {
+                const rkid = Number(rk.id);
+                if (isExecNode(rk) && !downSeen.has(rkid)) {
+                    downSeen.add(rkid);
+                    downCand.push(rk);
+                }
+            }
+        }
+    }
+    downCand.sort((a, b) => {
+        const al = statusOfNode(a) === 'live' ? 1 : 0;
+        const bl = statusOfNode(b) === 'live' ? 1 : 0;
+        if (al !== bl)
+            return bl - al;
+        return Number(a.id) - Number(b.id);
+    });
+    const downstream = downCand.map(d => toNode(d, false, false));
+    if (!upstream.length && !siblings.length && !downstream.length)
+        return null;
+    return {
+        upstream,
+        current: toNode(curMsg, true, Number(curMsg.id) === rootId),
+        siblings,
+        downstream,
+    };
+}
+/**
  * Build a structural key for all active runs in a thread, keyed by (targetId, agent)
  * and whether execution events have arrived yet (0 = compact bar, 1 = full run-body).
  * Prevents concurrent same-agent runs from colliding and guarantees compact -> full
