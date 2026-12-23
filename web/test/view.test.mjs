@@ -11,6 +11,7 @@ import {
   expandActiveJobs,
   buildTaskGraph,
   computeBusEdges,
+  computeAdaptiveRunBodyHeight,
 } from '../dist/lib/view.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
@@ -199,4 +200,40 @@ test('progressStructKey tracks concurrent same-agent runs and detects compact ->
   const k1 = progressStructKey(byTarget, traces);
   assert.equal(k1, '11044:fd:1,11076:fd:1');
   assert.notEqual(k0, k1);
+});
+
+test('computeAdaptiveRunBodyHeight claims empty viewport space below in focus and feed views', () => {
+  // Focused view on 1080p: feed 820px tall, run-body starts at 210px -> claims ~562px instead of fixed 340px
+  const focused = computeAdaptiveRunBodyHeight({
+    feedTop: 100, feedBottom: 920, bodyTop: 310, footHeight: 28,
+    focused: true, expanded: false, isLive: true, isLastRun: true,
+  });
+  assert.equal(focused, 562);
+
+  // Tall 1440p monitor: claims ~982px
+  const tall = computeAdaptiveRunBodyHeight({
+    feedTop: 100, feedBottom: 1250, bodyTop: 220, footHeight: 28,
+    focused: true, expanded: false, isLive: true, isLastRun: true,
+  });
+  assert.equal(tall, 982);
+
+  // Focused view with long prompt above (bodyTop near bottom): keeps >= 68% viewport floor
+  const scrolled = computeAdaptiveRunBodyHeight({
+    feedTop: 100, feedBottom: 920, bodyTop: 700, footHeight: 28,
+    focused: true, expanded: false, isLive: true, isLastRun: true,
+  });
+  assert.ok(scrolled >= 550, `expected generous floor, got ${scrolled}`);
+
+  // Expanded state removes height cap
+  assert.equal(computeAdaptiveRunBodyHeight({
+    feedTop: 100, feedBottom: 920, bodyTop: 310, footHeight: 28,
+    focused: true, expanded: true, isLive: true, isLastRun: true,
+  }), null);
+
+  // Feed view: last run claims empty space below when remaining > baseline
+  const feedLast = computeAdaptiveRunBodyHeight({
+    feedTop: 100, feedBottom: 920, bodyTop: 240, footHeight: 28,
+    focused: false, expanded: false, isLive: true, isLastRun: true,
+  });
+  assert.equal(feedLast, 632);
 });

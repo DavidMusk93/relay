@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } fro
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -1220,7 +1220,10 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
       if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 400) sc.scrollTop = sc.scrollHeight;
     });
     followBottom.observe($('timeline'));
+    const fitObserver = new ResizeObserver(() => { fitRunBodies(); });
+    fitObserver.observe($('feedScroll'));
   }
+  window.addEventListener('resize', () => fitRunBodies());
   $('probeToggle').onclick = () => {
     showProbes = !showProbes; store.set('probes', showProbes);
     $('probeToggle').classList.toggle('off', !showProbes);
@@ -2993,6 +2996,7 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
         withAnchor(() => {
           sec.classList.toggle('open', runOpen.has(key));
           toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
+          fitRunBodies();
         });
       };
       const open = sec.querySelector('.run-open');
@@ -3042,6 +3046,13 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
       const body = sec.querySelector('.run-body');
       if (body) body.scrollTop = body.scrollHeight;
     });
+    requestAnimationFrame(() => fitRunBodies());
+    tl.querySelectorAll('details').forEach(d => {
+      if (!(d as any).__fitBound) {
+        (d as any).__fitBound = true;
+        d.addEventListener('toggle', () => requestAnimationFrame(() => fitRunBodies()));
+      }
+    });
     // Trace appendices inside reports share the event-row toggle and remember
     // whether they are open per message.
     tl.querySelectorAll('.report-trace [data-ev]').forEach(row => {
@@ -3059,6 +3070,41 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
       d.addEventListener('toggle', () => {
         if (d.open) reportTraceOpen.add(id); else reportTraceOpen.delete(id);
       });
+    });
+  }
+
+  function fitRunBodies() {
+    const sc = $('feedScroll');
+    if (!sc) return;
+    const feedRect = sc.getBoundingClientRect();
+    if (!feedRect || feedRect.height < 120) return;
+    const runs = [...document.querySelectorAll('#timeline section.run[data-run]')];
+    if (!runs.length) return;
+    const focused = !!focusRoot;
+    runs.forEach((sec: any, idx: number) => {
+      const body = sec.querySelector('.run-body') as HTMLElement | null;
+      if (!body) return;
+      const expanded = sec.classList.contains('open');
+      if (expanded) {
+        body.style.maxHeight = '';
+        return;
+      }
+      const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+      const bodyRect = body.getBoundingClientRect();
+      const foot = sec.querySelector('.run-foot') as HTMLElement | null;
+      const footHeight = foot ? Math.ceil(foot.getBoundingClientRect().height) : 28;
+      const h = computeAdaptiveRunBodyHeight({
+        feedTop: feedRect.top,
+        feedBottom: feedRect.bottom,
+        bodyTop: bodyRect.top,
+        footHeight,
+        focused,
+        expanded,
+        isLive: sec.classList.contains('live'),
+        isLastRun: idx === runs.length - 1,
+      });
+      body.style.maxHeight = h ? `${h}px` : '';
+      if (nearBottom && sec.classList.contains('live')) body.scrollTop = body.scrollHeight;
     });
   }
 
@@ -3122,6 +3168,7 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
       return;
     }
     patchDepGraphs();
+    fitRunBodies();
   }
 
   function updateJump() {

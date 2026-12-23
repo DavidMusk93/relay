@@ -479,3 +479,39 @@ export function progressStructKey(
   });
   return items.sort().join(',');
 }
+
+export interface RunBodyFitInput {
+  feedTop: number;
+  feedBottom: number;
+  bodyTop: number;
+  footHeight: number;
+  focused: boolean;
+  expanded: boolean;
+  isLive: boolean;
+  isLastRun: boolean;
+  bottomPad?: number;
+}
+
+/**
+ * Compute adaptive max-height (px, or null for unconstrained) for a `.run-body`
+ * panel so it utilizes the empty viewport space below it in `#feedScroll`
+ * instead of staying clamped to a fixed 340px box.
+ */
+export function computeAdaptiveRunBodyHeight(input: RunBodyFitInput): number | null {
+  if (input.expanded) return null;
+  const feedHeight = Math.max(240, input.feedBottom - input.feedTop);
+  const pad = input.bottomPad ?? 20;
+  const remaining = Math.floor(input.feedBottom - input.bodyTop - input.footHeight - pad);
+  const viewportCap = Math.max(260, Math.floor(feedHeight - input.footHeight - 88));
+
+  if (input.focused) {
+    const floor = Math.min(viewportCap, Math.max(320, Math.floor(feedHeight * 0.68)));
+    return Math.max(floor, Math.min(viewportCap, remaining));
+  }
+
+  const base = Math.max(340, Math.min(640, Math.floor(feedHeight * 0.52)));
+  if ((input.isLastRun || input.isLive) && remaining > base) {
+    return Math.min(viewportCap, remaining);
+  }
+  return base;
+}

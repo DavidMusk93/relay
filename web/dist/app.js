@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/m
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=65f12ce8';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges } from './lib/view.js?v=951862b1';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js?v=3945fdf1';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=29ace0df';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1363,7 +1363,10 @@ if (typeof ResizeObserver === 'function') {
             sc.scrollTop = sc.scrollHeight;
     });
     followBottom.observe($('timeline'));
+    const fitObserver = new ResizeObserver(() => { fitRunBodies(); });
+    fitObserver.observe($('feedScroll'));
 }
+window.addEventListener('resize', () => fitRunBodies());
 $('probeToggle').onclick = () => {
     showProbes = !showProbes;
     store.set('probes', showProbes);
@@ -3419,6 +3422,7 @@ function bindTimeline() {
                 withAnchor(() => {
                     sec.classList.toggle('open', runOpen.has(key));
                     toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
+                    fitRunBodies();
                 });
             };
         const open = sec.querySelector('.run-open');
@@ -3488,6 +3492,13 @@ function bindTimeline() {
         if (body)
             body.scrollTop = body.scrollHeight;
     });
+    requestAnimationFrame(() => fitRunBodies());
+    tl.querySelectorAll('details').forEach(d => {
+        if (!d.__fitBound) {
+            d.__fitBound = true;
+            d.addEventListener('toggle', () => requestAnimationFrame(() => fitRunBodies()));
+        }
+    });
     // Trace appendices inside reports share the event-row toggle and remember
     // whether they are open per message.
     tl.querySelectorAll('.report-trace [data-ev]').forEach(row => {
@@ -3510,6 +3521,45 @@ function bindTimeline() {
             else
                 reportTraceOpen.delete(id);
         });
+    });
+}
+function fitRunBodies() {
+    const sc = $('feedScroll');
+    if (!sc)
+        return;
+    const feedRect = sc.getBoundingClientRect();
+    if (!feedRect || feedRect.height < 120)
+        return;
+    const runs = [...document.querySelectorAll('#timeline section.run[data-run]')];
+    if (!runs.length)
+        return;
+    const focused = !!focusRoot;
+    runs.forEach((sec, idx) => {
+        const body = sec.querySelector('.run-body');
+        if (!body)
+            return;
+        const expanded = sec.classList.contains('open');
+        if (expanded) {
+            body.style.maxHeight = '';
+            return;
+        }
+        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+        const bodyRect = body.getBoundingClientRect();
+        const foot = sec.querySelector('.run-foot');
+        const footHeight = foot ? Math.ceil(foot.getBoundingClientRect().height) : 28;
+        const h = computeAdaptiveRunBodyHeight({
+            feedTop: feedRect.top,
+            feedBottom: feedRect.bottom,
+            bodyTop: bodyRect.top,
+            footHeight,
+            focused,
+            expanded,
+            isLive: sec.classList.contains('live'),
+            isLastRun: idx === runs.length - 1,
+        });
+        body.style.maxHeight = h ? `${h}px` : '';
+        if (nearBottom && sec.classList.contains('live'))
+            body.scrollTop = body.scrollHeight;
     });
 }
 /* live-only patch: update run bodies without rebuilding the feed */
@@ -3587,6 +3637,7 @@ function patchRuns(list) {
         return;
     }
     patchDepGraphs();
+    fitRunBodies();
 }
 function updateJump() {
     const sc = $('feedScroll');

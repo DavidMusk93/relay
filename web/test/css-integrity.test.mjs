@@ -70,3 +70,14 @@ test('selected active/needs queue items override live/needs styling unmistakably
   assert.match(css, /\.qr-chip\.vol\.vol-l/, 'must define ClipVault tool-blue volume chip');
   assert.match(css, /\.qr-chip\.freq\.heat-3/, 'must define interaction-frequency heat intensity chips');
 });
+
+test('run recorder uses light-harmonized palette in :root and unconstrained height when expanded', () => {
+  const rootBlock = css.match(/:root\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(rootBlock, 'missing :root block');
+  const recMatch = rootBlock[1].match(/--rec:\s*(#[0-9a-fA-F]{3,6})/);
+  assert.ok(recMatch, 'missing --rec in :root');
+  // Light-mode --rec must not be pitch dark (#0x/#1x/#2x)
+  assert.ok(!/^#[0-3]/i.test(recMatch[1]), `light-mode --rec should harmonize with warm light FE, got ${recMatch[1]}`);
+  assert.match(css, /\.run\.open\s+\.run-body\s*\{\s*max-height:\s*none;/, '.run.open .run-body must allow unconstrained height');
+  assert.ok(!/\.run-body\s*\{\s*max-height:\s*340px;/.test(css), '.run-body must not stay hardcoded to 340px');
+});
