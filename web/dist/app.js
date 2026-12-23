@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=8357f642';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=669b85f3';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=bf1cc340';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges } from './lib/view.js?v=951862b1';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=29ace0df';

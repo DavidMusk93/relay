@@ -84,30 +84,117 @@ export function renderBarSvg(spec, hidden = new Set()) {
     }
     return renderSingleBarSvg({ ...spec, unit: units[0] || spec.unit, series: active.map(x => x.s) }, active.map(x => x.idx));
 }
+function estTextW(s, px = 10.5) {
+    let w = 0;
+    for (const ch of String(s || '')) {
+        w += /[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? px * 1.02 : px * 0.61;
+    }
+    return w;
+}
+/**
+ * Automated geometry & overlap linter for rendered chart SVGs.
+ * Returns a list of violations (empty array = pass).
+ */
+export function lintChartSvg(svgHtml) {
+    const errs = [];
+    const vb = svgHtml.match(/viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"/);
+    if (!vb)
+        return ['missing viewBox'];
+    const W = Number(vb[1]);
+    const H = Number(vb[2]);
+    const re = /<text\b([^>]*)>([^<]*)<\/text>/g;
+    const xBoxes = [];
+    let m;
+    while ((m = re.exec(svgHtml)) !== null) {
+        const attrs = m[1];
+        const text = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+        const xm = attrs.match(/\bx="([^"]+)"/);
+        const ym = attrs.match(/\by="([^"]+)"/);
+        if (!xm || !ym)
+            continue;
+        const x = Number(xm[1]);
+        const y = Number(ym[1]);
+        const anchor = (attrs.match(/text-anchor="([^"]+)"/) || [])[1] || 'start';
+        const rotM = attrs.match(/transform="rotate\((-?\d+(?:\.\d+)?)/);
+        const rotated = !!rotM;
+        const w = estTextW(text, 10.5);
+        const h = 12;
+        let x1, x2, y1, y2;
+        if (rotated) {
+            const rad = Math.abs(Number(rotM[1])) * Math.PI / 180;
+            const projW = w * Math.cos(rad) + h * Math.sin(rad);
+            const projH = w * Math.sin(rad) + h * Math.cos(rad);
+            // Rotated -deg with text-anchor="end": extends left and down from (x, y).
+            x1 = anchor === 'end' ? x - projW : x;
+            x2 = anchor === 'end' ? x + 4 : x + projW;
+            y1 = y - h * 0.5;
+            y2 = y + projH;
+        }
+        else {
+            x1 = anchor === 'middle' ? x - w / 2 : anchor === 'end' ? x - w : x;
+            x2 = anchor === 'middle' ? x + w / 2 : anchor === 'end' ? x : x + w;
+            y1 = y - h;
+            y2 = y + 2;
+        }
+        if (x1 < -2)
+            errs.push(`label "${text}" clips left edge (${x1.toFixed(1)} < 0)`);
+        if (x2 > W + 2)
+            errs.push(`label "${text}" clips right edge (${x2.toFixed(1)} > ${W})`);
+        if (y2 > H + 2)
+            errs.push(`label "${text}" clips bottom edge (${y2.toFixed(1)} > ${H})`);
+        if (attrs.includes('rc-x-lbl')) {
+            xBoxes.push({ text, x1, x2, y1, y2, rotated, cx: x, cy: y });
+        }
+    }
+    xBoxes.sort((a, b) => a.cx - b.cx);
+    for (let i = 1; i < xBoxes.length; i++) {
+        const a = xBoxes[i - 1], b = xBoxes[i];
+        if (a.rotated && b.rotated) {
+            // Parallel slanted labels never collide if their anchor spacing >= perpendicular band (~18px).
+            if (b.cx - a.cx < 18) {
+                errs.push(`rotated X labels "${a.text}" and "${b.text}" too close (${(b.cx - a.cx).toFixed(1)}px)`);
+            }
+        }
+        else if (a.x2 > b.x1 - 3) {
+            errs.push(`X labels "${a.text}" and "${b.text}" overlap (${a.x2.toFixed(1)} > ${b.x1.toFixed(1)})`);
+        }
+    }
+    return errs;
+}
 function renderSingleBarSvg(spec, colorIndices) {
-    const padL = 42, padR = 12, padT = 12, padB = 26, H = 180;
     const labels = spec.labels || [];
     const active = spec.series.map((s, i) => ({ s, idx: colorIndices[i] ?? i }));
     const allVals = active.flatMap(x => x.s.values);
     const maxV = Math.max(1e-9, ...allVals, 0);
     const yMax = maxV * 1.1;
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => fmtVal(yMax * f));
+    const maxYTickW = Math.max(24, ...yTicks.map(t => estTextW(t, 10.5)));
     const nGroups = Math.max(1, labels.length);
     const nSeries = Math.max(1, active.length);
     const barGap = 4;
     const barW = nSeries <= 2 ? 32 : nSeries <= 4 ? 22 : 16;
     const groupContentW = nSeries * barW + (nSeries - 1) * barGap;
-    const maxLabelLen = Math.max(3, ...labels.map(l => Math.min(16, l.length)));
-    const minGroupW = Math.max(groupContentW + 20, Math.min(110, maxLabelLen * 6.8 + 14));
+    const dispLabels = labels.map(l => (l.length > 16 ? l.slice(0, 15) + '…' : l));
+    const maxLabelW = Math.max(24, ...dispLabels.map(l => estTextW(l, 10.5)));
+    const minGroupW = Math.max(groupContentW + 20, Math.min(110, maxLabelW + 14));
     const plotW = Math.max(180, Math.min(640, nGroups * minGroupW));
-    const W = Math.round(padL + plotW + padR);
-    const plotH = H - padT - padB;
     const groupW = plotW / nGroups;
+    const rotateX = maxLabelW > groupW - 8;
+    const rotRad = (32 * Math.PI) / 180;
+    const firstLabelW = dispLabels.length ? estTextW(dispLabels[0], 10.5) : 0;
+    const lastLabelW = dispLabels.length ? estTextW(dispLabels[dispLabels.length - 1], 10.5) : 0;
+    const padL = Math.ceil(Math.max(44, maxYTickW + 14, rotateX ? firstLabelW * Math.cos(rotRad) + 12 - groupW / 2 : firstLabelW / 2 + 8 - groupW / 2));
+    const padR = Math.ceil(Math.max(14, rotateX ? 14 : lastLabelW / 2 + 8 - groupW / 2));
+    const padT = 14;
+    const padB = rotateX ? Math.min(84, Math.ceil(maxLabelW * Math.sin(rotRad) + 22)) : 28;
+    const plotH = 142;
+    const H = padT + plotH + padB;
+    const W = Math.round(padL + plotW + padR);
     const effBarW = Math.max(8, Math.min(barW, (groupW - 12 - barGap * (nSeries - 1)) / nSeries));
-    const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
         const y = padT + plotH * (1 - f);
-        const val = fmtVal(yMax * f);
         return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
-            `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(val)}</text>`;
+            `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(yTicks[idx])}</text>`;
     }).join('');
     const bars = [];
     for (let i = 0; i < labels.length; i++) {
@@ -132,13 +219,18 @@ function renderSingleBarSvg(spec, colorIndices) {
             `<rect x="${colX.toFixed(1)}" y="${padT}" width="${groupW.toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
             `</g>`);
         const lx = colX + groupW / 2;
-        const lbl = labels[i].length > 16 ? labels[i].slice(0, 15) + '…' : labels[i];
-        bars.push(`<text x="${lx.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(lbl)}</text>`);
+        const lbl = dispLabels[i];
+        if (rotateX) {
+            const ly = padT + plotH + 14;
+            bars.push(`<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="end" transform="rotate(-32 ${lx.toFixed(1)} ${ly.toFixed(1)})">${esc(lbl)}</text>`);
+        }
+        else {
+            bars.push(`<text x="${lx.toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="middle">${esc(lbl)}</text>`);
+        }
     }
     return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}</svg>`;
 }
 export function renderLineSvg(spec, hidden = new Set()) {
-    const padL = 44, padR = 12, padT = 12, padB = 26, H = 180;
     const labels = spec.labels || [];
     const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
     const allVals = active.flatMap(x => x.s.values);
@@ -149,15 +241,35 @@ export function renderLineSvg(spec, hidden = new Set()) {
     const minV = rawMin - rawSpan * 0.12;
     const maxV = rawMax + rawSpan * 0.12;
     const span = Math.max(1e-9, maxV - minV);
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => fmtVal(minV + span * f));
+    const maxYTickW = Math.max(24, ...yTicks.map(t => estTextW(t, 10.5)));
     const n = Math.max(2, labels.length);
     const plotW = Math.max(220, Math.min(640, (n - 1) * 68));
+    const dispLabels = labels.map(l => (l.length > 14 ? l.slice(0, 13) + '…' : l));
+    const step = Math.max(1, Math.ceil(labels.length / 8));
+    const shownIdx = labels.map((_, i) => i).filter(i => i % step === 0 || i === labels.length - 1);
+    let minStepPx = plotW;
+    for (let k = 1; k < shownIdx.length; k++) {
+        const dx = ((shownIdx[k] - shownIdx[k - 1]) / (n - 1)) * plotW;
+        if (dx < minStepPx)
+            minStepPx = dx;
+    }
+    const maxShownW = Math.max(20, ...shownIdx.map(i => estTextW(dispLabels[i] || '', 10.5)));
+    const rotateX = maxShownW > minStepPx - 8;
+    const rotRad = (32 * Math.PI) / 180;
+    const firstW = shownIdx.length ? estTextW(dispLabels[shownIdx[0]] || '', 10.5) : 0;
+    const lastW = shownIdx.length ? estTextW(dispLabels[shownIdx[shownIdx.length - 1]] || '', 10.5) : 0;
+    const padL = Math.ceil(Math.max(46, maxYTickW + 14, rotateX ? firstW * Math.cos(rotRad) + 12 : firstW / 2 + 8));
+    const padR = Math.ceil(Math.max(14, rotateX ? 14 : lastW / 2 + 8));
+    const padT = 14;
+    const padB = rotateX ? Math.min(82, Math.ceil(maxShownW * Math.sin(rotRad) + 22)) : 28;
+    const plotH = 142;
+    const H = padT + plotH + padB;
     const W = Math.round(padL + plotW + padR);
-    const plotH = H - padT - padB;
-    const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
         const y = padT + plotH * (1 - f);
-        const val = fmtVal(minV + span * f);
         return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
-            `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(val)}</text>`;
+            `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(yTicks[idx])}</text>`;
     }).join('');
     const paths = [];
     const colPts = Array.from({ length: labels.length }, () => []);
@@ -193,12 +305,14 @@ export function renderLineSvg(spec, hidden = new Set()) {
             `<rect x="${hitX.toFixed(1)}" y="${padT}" width="${Math.max(12, hitW).toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
             `</g>`);
     }
-    const step = Math.max(1, Math.ceil(labels.length / 8));
-    const xLabels = labels.map((l, i) => {
-        if (i % step !== 0 && i !== labels.length - 1)
-            return '';
+    const xLabels = shownIdx.map(i => {
         const x = padL + (i / (n - 1)) * plotW;
-        return `<text x="${x.toFixed(1)}" y="${H - 8}" class="rc-axis" text-anchor="middle">${esc(l.length > 12 ? l.slice(0, 11) + '…' : l)}</text>`;
+        const lbl = dispLabels[i] || '';
+        if (rotateX) {
+            const ly = padT + plotH + 14;
+            return `<text x="${x.toFixed(1)}" y="${ly.toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="end" transform="rotate(-32 ${x.toFixed(1)} ${ly.toFixed(1)})">${esc(lbl)}</text>`;
+        }
+        return `<text x="${x.toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="middle">${esc(lbl)}</text>`;
     }).join('');
     return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${cols.join('')}${xLabels}</svg>`;
 }

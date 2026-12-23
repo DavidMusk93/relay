@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBody, mdBlock, codeStore, extractMdPaths } from '../dist/lib/markdown.js';
+import { fmtBody, mdBlock, codeStore, extractMdPaths, lintRenderedMarkdown } from '../dist/lib/markdown.js';
 
 test('paragraphs, headings, lists and quotes', () => {
   const html = mdBlock('## Title\n\npara one\nline two\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---');
@@ -219,4 +219,21 @@ test('inline lint badges, table verdict tinting, TLA+ syntax, and lint/log diagn
   assert.match(html, /<span class="md-lint lint-ok">1 ok<\/span>/);
   assert.match(html, /class="log-line log-err"/);
   assert.match(html, /<span class="tok-key">src\/main\.rs:42:5<\/span>/);
+  assert.deepEqual(lintRenderedMarkdown(html), []);
+});
+
+test('collapses repetitive intermediate --- turn blurbs and passes markdown+chart rendering lint', () => {
+  const turns = Array.from({ length: 8 }, (_, i) => `Turn ${i + 1}: checking build status and logs.`).join('\n\n---\n\n');
+  const finalReport = [
+    '**已完成**',
+    '- 修复了全部测试并合入 MR !136。',
+    '',
+    '```relay-chart',
+    '{"type":"bar","title":"Suites","unit":"tests","labels":["CF lib","locks","graph","ci","execution","development","lifecycle","in_place","FringeDB CTest","StreamEngine CTest"],"series":[{"name":"passed","values":[179,11,4,12,26,29,6,9,31,171]}]}',
+    '```',
+  ].join('\n');
+  const html = fmtBody(`${turns}\n\n---\n\n${finalReport}`);
+  assert.match(html, /<summary>8 earlier turn notes<\/summary>/);
+  assert.match(html, /<h4>已完成<\/h4>/);
+  assert.deepEqual(lintRenderedMarkdown(html), [], 'rendered markdown and embedded chart must pass all lint checks');
 });

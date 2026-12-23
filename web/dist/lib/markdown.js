@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard, autoChartButtonForTable } from './charts.js?v=17f099ab';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=bf1cc340';
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map();
 let codeSeq = 0;
@@ -661,11 +661,84 @@ function splitFrontmatter(raw) {
     const pills = rows.slice(0, 10).map(({ k, v }) => `<span class="fm-pill"><span class="fm-k">${esc(k)}</span><span class="fm-v">${esc(v)}</span></span>`).join('');
     return { fmHtml: `<div class="md-frontmatter" aria-label="Document metadata">${pills}</div>`, rest: raw.slice(m[0].length) };
 }
+/**
+ * Collapse excessive intermediate `---`-separated progress commentary turns
+ * (e.g. legacy multi-turn transcripts with 10-30 status blurbs before the final
+ * report) into a single collapsed `<details>` while keeping the substantive
+ * final conclusion intact and uncluttered.
+ */
+function collapseIntermediateTurns(raw) {
+    // Split only on standalone `---` lines outside fenced code blocks.
+    const segments = [];
+    let cur = [];
+    let inFence = false;
+    for (const line of raw.split('\n')) {
+        if (/^\s*```/.test(line))
+            inFence = !inFence;
+        if (!inFence && /^\s*---\s*$/.test(line)) {
+            segments.push(cur.join('\n').trim());
+            cur = [];
+        }
+        else {
+            cur.push(line);
+        }
+    }
+    segments.push(cur.join('\n').trim());
+    const nonEmpty = segments.filter(Boolean);
+    if (nonEmpty.length < 5)
+        return { preludeHtml: '', mainMd: raw };
+    // Find the last substantive segment (structured report / >= 350 chars / contains chart or list).
+    let mainIdx = nonEmpty.length - 1;
+    for (let i = nonEmpty.length - 1; i >= 0; i--) {
+        const s = nonEmpty[i];
+        if (s.length >= 350 || /```relay-chart|\*\*已完成\*\*|^#{1,3}\s+/m.test(s)) {
+            mainIdx = i;
+            break;
+        }
+    }
+    if (mainIdx < 3)
+        return { preludeHtml: '', mainMd: raw };
+    const earlier = nonEmpty.slice(0, mainIdx);
+    // Only collapse when earlier turns are short progress blurbs (median < 320 chars), never structured doc sections.
+    const hasDocHeading = earlier.some(s => /^#{1,3}\s+/m.test(s));
+    if (hasDocHeading)
+        return { preludeHtml: '', mainMd: raw };
+    const avgLen = earlier.reduce((n, s) => n + s.length, 0) / earlier.length;
+    if (avgLen > 360)
+        return { preludeHtml: '', mainMd: raw };
+    const kept = nonEmpty.slice(mainIdx).join('\n\n---\n\n');
+    const preludeHtml = `<details class="md-details"><summary>${earlier.length} earlier turn notes</summary><div class="md-details-body">${earlier.map(s => `<p>${mdInline(esc(s))}</p>`).join('')}</div></details>`;
+    return { preludeHtml, mainMd: kept };
+}
+/**
+ * Automated Markdown + embedded interactive chart HTML lint gate.
+ * Returns a list of rendering violations (empty array = pass).
+ */
+export function lintRenderedMarkdown(html) {
+    const errs = [];
+    if (/<script\b/i.test(html))
+        errs.push('unescaped <script> tag');
+    if (/<[^>]*<[^>]*>/.test(html))
+        errs.push('malformed nested HTML tag');
+    for (const tag of ['code', 'strong', 'em', 'figure', 'table']) {
+        const opens = (html.match(new RegExp(`<${tag}(?:\\s|>)`, 'g')) || []).length;
+        const closes = (html.match(new RegExp(`</${tag}>`, 'g')) || []).length;
+        if (opens !== closes)
+            errs.push(`unbalanced <${tag}> tags (${opens} open vs ${closes} close)`);
+    }
+    const svgs = html.match(/<svg\b[^>]*class="rc-svg"[\s\S]*?<\/svg>/g) || [];
+    for (const svg of svgs) {
+        for (const e of lintChartSvg(svg))
+            errs.push('chart: ' + e);
+    }
+    return errs;
+}
 export function fmtBody(raw) {
-    const { fmHtml, rest } = splitFrontmatter(String(raw ?? ''));
+    const { fmHtml, rest: afterFm } = splitFrontmatter(String(raw ?? ''));
+    const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
     const parts = rest.split(/```/);
     const headings = [];
-    let html = fmHtml;
+    let html = fmHtml + preludeHtml;
     parts.forEach((seg, i) => {
         if (i % 2 === 1) {
             const nl = seg.indexOf('\n');

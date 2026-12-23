@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseChartSpec, renderChartCard, renderBarSvg, renderLineSvg, renderDataTable, tableToChartSpec, autoChartButtonForTable } from '../dist/lib/charts.js';
+import { parseChartSpec, renderChartCard, renderBarSvg, renderLineSvg, renderDataTable, tableToChartSpec, autoChartButtonForTable, lintChartSvg } from '../dist/lib/charts.js';
 
 test('parseChartSpec validates bar/line/stat payloads and rejects invalid JSON', () => {
   assert.equal(parseChartSpec('not json'), null);
@@ -125,4 +125,27 @@ test('multi-series bar and line charts emit shared X-column hover tooltips with 
     series: [{ name: 'S', values: [1, 2] }],
   }));
   assert.ok(cardHtml.includes('rc-float-tip'), 'chart card must include floating hover tooltip element');
+});
+
+test('chart SVG lint enforces zero X-axis label overlap and zero edge clipping (including #10986 10-bar dataset)', () => {
+  const barSpec = {
+    type: 'bar',
+    title: 'CF / Products 验证结果',
+    unit: 'tests',
+    labels: ['CF lib', 'locks', 'graph', 'ci', 'execution', 'development', 'lifecycle', 'in_place', 'FringeDB CTest', 'StreamEngine CTest'],
+    series: [{ name: 'passed', values: [179, 11, 4, 12, 26, 29, 6, 9, 31, 171] }],
+  };
+  const barSvg = renderBarSvg(barSpec);
+  assert.deepEqual(lintChartSvg(barSvg), [], 'dense 10-bar chart must have zero overlapping or clipped labels');
+  assert.match(barSvg, /transform="rotate\(-32/, 'dense long labels should auto-rotate to prevent collisions');
+
+  const lineSpec = {
+    type: 'line',
+    title: 'Long-label trend',
+    unit: 'ms',
+    labels: ['2026-12-23 01:00', '2026-12-23 02:00', '2026-12-23 03:00', '2026-12-23 04:00', '2026-12-23 05:00'],
+    series: [{ name: 'p99', values: [12, 18, 15, 22, 19] }],
+  };
+  const lineSvg = renderLineSvg(lineSpec);
+  assert.deepEqual(lintChartSvg(lineSvg), [], 'dense line chart must have zero overlapping or clipped labels');
 });
