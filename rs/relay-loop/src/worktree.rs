@@ -131,25 +131,74 @@ pub fn sync_repo_ff(repo: &str) -> Result<String, String> {
     Ok(format!("sync {}: ff-merged to {}", repo, head))
 }
 
-/// Materialize or reuse an isolated git worktree for a thread (`task-<thread_root>`).
+/// Ensure an untracked symlink name is listed in git's local `info/exclude`
+/// so shared infra symlinks never dirty `git status` or trigger worktree retention.
 #[cfg(unix)]
-fn link_shared_venvs(repo: &str, wt_path: &str) {
-    let src = Path::new(repo).join(".tmp").join("venvs");
-    if !src.is_dir() {
+fn ensure_git_exclude(wt_path: &str, entry: &str) {
+    let Ok(exc_path) = git_output(wt_path, &["rev-parse", "--git-path", "info/exclude"]) else {
+        return;
+    };
+    let exc_p = Path::new(wt_path).join(exc_path.trim());
+    let existing = fs::read_to_string(&exc_p).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == entry) {
         return;
     }
-    let dst_tmp = Path::new(wt_path).join(".tmp");
-    let dst = dst_tmp.join("venvs");
-    if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
-        return;
+    if let Some(parent) = exc_p.parent() {
+        let _ = fs::create_dir_all(parent);
     }
-    if fs::create_dir_all(&dst_tmp).is_ok() {
-        let _ = std::os::unix::fs::symlink(&src, &dst);
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(entry);
+    updated.push('\n');
+    let _ = fs::write(&exc_p, updated);
+}
+
+/// Symlink shared non-tracked infrastructure from the base repo into every
+/// isolated task/slot worktree so shared venvs, builds, bins, repos, and tool
+/// caches are globally available without per-worktree duplication.
+#[cfg(unix)]
+fn link_shared_infra(repo: &str, wt_path: &str) {
+    let repo_p = Path::new(repo);
+    let wt_p = Path::new(wt_path);
+
+    let tmp_shared = ["venvs", "build", "bin", "repos", "harness"];
+    let dst_tmp = wt_p.join(".tmp");
+    for name in tmp_shared {
+        let src = repo_p.join(".tmp").join(name);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = dst_tmp.join(name);
+        if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if fs::create_dir_all(&dst_tmp).is_ok() {
+            if std::os::unix::fs::symlink(&src, &dst).is_ok() {
+                ensure_git_exclude(wt_path, ".tmp");
+            }
+        }
+    }
+
+    let dot_shared = [".baton", ".cache", ".codebase", ".meegle", ".pip", ".pi", ".trae"];
+    for name in dot_shared {
+        let src = repo_p.join(name);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = wt_p.join(name);
+        if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if std::os::unix::fs::symlink(&src, &dst).is_ok() {
+            ensure_git_exclude(wt_path, name);
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn link_shared_venvs(_repo: &str, _wt_path: &str) {}
+fn link_shared_infra(_repo: &str, _wt_path: &str) {}
 
 /// Fetches origin first so new worktrees start aligned with the latest base ref,
 /// and rebases clean reused worktrees onto the latest base ref.
@@ -226,7 +275,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
                 let _ = git_output(&task_str, &["rebase", "--abort"]);
             }
         }
-        link_shared_venvs(repo, &task_str);
+        link_shared_infra(repo, &task_str);
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
@@ -243,7 +292,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
             let head_ok = git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok();
             let _ = git_output(&slot_str, &["clean", "-fd"]);
             if head_ok {
-                link_shared_venvs(repo, &slot_str);
+                link_shared_infra(repo, &slot_str);
                 return Ok(TaskWorktree {
                     repo: repo.to_string(),
                     path: slot_str,
@@ -257,7 +306,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
         let _ = git_output(repo, &["worktree", "prune"]);
         let task_str = task_path.to_string_lossy().to_string();
         git_output(repo, &["worktree", "add", "--detach", &task_str, &base_oid])?;
-        link_shared_venvs(repo, &task_str);
+        link_shared_infra(repo, &task_str);
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
@@ -269,7 +318,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
 
     let _ = git_output(repo, &["worktree", "prune"]);
     git_output(repo, &["worktree", "add", "--detach", &slot_str, &base_oid])?;
-    link_shared_venvs(repo, &slot_str);
+    link_shared_infra(repo, &slot_str);
     Ok(TaskWorktree {
         repo: repo.to_string(),
         path: slot_str,
@@ -910,6 +959,30 @@ mod tests {
         assert!(trunc[0].truncated);
         assert!(trunc[0].content.len() <= 80);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn link_shared_infra_symlinks_tmp_and_dot_dirs_into_worktree() {
+        let base = temp_dir("shared-infra");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), ".tmp/\n.baton/\n.cache/\n.pi/\n").unwrap();
+        git_output(repo.to_str().unwrap(), &["add", ".gitignore"]).unwrap();
+        git_output(repo.to_str().unwrap(), &["commit", "-m", "ignore infra"]).unwrap();
+
+        for rel in [".tmp/venvs", ".tmp/build", ".tmp/bin", ".tmp/repos", ".tmp/harness", ".baton", ".cache", ".pi"] {
+            fs::create_dir_all(repo.join(rel)).unwrap();
+        }
+
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 77, 0).unwrap();
+        for rel in [".tmp/venvs", ".tmp/build", ".tmp/bin", ".tmp/repos", ".tmp/harness", ".baton", ".cache", ".pi"] {
+            let p = Path::new(&wt.path).join(rel);
+            assert!(fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false), "expected symlink at {}", p.display());
+        }
+        assert!(is_clean(&wt.path), "shared infra symlinks must keep git worktree clean");
         let _ = fs::remove_dir_all(&base);
     }
 }
