@@ -20,4 +20,5 @@ Inspired by `ai-gen/feedback/`, every operator correction or architectural defec
 | [0014](0014-fe-followup-warning-pill.md) | Render `followup: incomplete` notes as warning pills in Relay FE | done | `web` `npm test` (`44/44`) | `b98dcb4` |
 | [0015](0015-code-lint-per-file-and-narrative-guard.md) | Protect `relay-dispatch` from wakeup overwrite & skip `HEAD` in `diff_anchor` | done | `cargo test` (`55/55`) + `d2-ts` rebuild | `e430954` |
 | [0016](0016-agent-dispatch-tla-and-parser-fixes.md) | TLA+ verified agent dispatch: fix header leak, multi-target fan-out, round-trip handoff | done | `agent_dispatch.ts` (`58` states) + `cargo test` (`56/56`) | `bad646f` |
-| [0017](0017-delegate-callback-and-depth-5.md) | Raise `max_dispatch_depth` to `5` & auto-wake upstream caller after delegated report | done | `cargo test` (`57/57`) + `d2-ts` deploy | pending |
+| [0017](0017-delegate-callback-and-depth-5.md) | Raise `max_dispatch_depth` to `5` & auto-wake upstream caller after delegated report | done | `cargo test` (`57/57`) + `d2-ts` deploy | `5c29d1f` |
+| [0018](0018-execution-gate-and-fanout-join.md) | Execution-path gate, SOTA escalation, and fan-out/fan-in join barrier | done | `execution_gate.ts` (`31` states) + `fanout_join.ts` (`45` states) + `cargo test` (`60/60`) | pending |

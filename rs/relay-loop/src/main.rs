@@ -87,6 +87,10 @@ struct Config {
     allow_dispatch: bool,
     max_dispatch_depth: u32,
     max_dispatch_per_turn: usize,
+    agent_tier: String,
+    max_gate_retries: u32,
+    escalation_agent: String,
+    join_timeout_secs: u64,
     max_turns: i64,
     max_session_turns: u64,
     max_session_tokens: u64,
@@ -131,6 +135,7 @@ impl Default for Config {
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
+            agent_tier: "standard".into(), max_gate_retries: 1, escalation_agent: String::new(), join_timeout_secs: 600,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -224,6 +229,13 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "allow_dispatch" | "allow-dispatch" => cfg.allow_dispatch = !matches!(v.trim(), "0" | "false" | "no"),
         "max_dispatch_depth" | "max-dispatch-depth" => cfg.max_dispatch_depth = v.parse().unwrap_or(cfg.max_dispatch_depth).min(12),
         "max_dispatch_per_turn" | "max-dispatch-per-turn" => cfg.max_dispatch_per_turn = v.parse().unwrap_or(cfg.max_dispatch_per_turn).min(16),
+        "agent_tier" | "agent-tier" | "tier" => {
+            let t = v.trim().to_ascii_lowercase();
+            if matches!(t.as_str(), "standard" | "sota" | "specialist") { cfg.agent_tier = t; }
+        }
+        "max_gate_retries" | "max-gate-retries" => cfg.max_gate_retries = v.parse().unwrap_or(cfg.max_gate_retries).min(3),
+        "escalation_agent" | "escalation-agent" => cfg.escalation_agent = v.trim().trim_start_matches('@').to_string(),
+        "join_timeout" | "join-timeout" | "join_timeout_secs" => cfg.join_timeout_secs = v.parse().unwrap_or(cfg.join_timeout_secs).clamp(30, 3600),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
         "max_session_turns" | "max-session-turns" => cfg.max_session_turns = v.parse().unwrap_or(cfg.max_session_turns),
         "max_session_tokens" | "max-session-tokens" => cfg.max_session_tokens = v.parse().unwrap_or(cfg.max_session_tokens),
@@ -1674,6 +1686,196 @@ fn delegate_caller(t: &Task, self_name: &str, max_depth: u32, dispatched: &[Stri
     Some(caller.to_string())
 }
 
+/// Deterministic execution-path gate verdict (mirrors web/spec/execution_gate.ts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateVerdict {
+    passed: bool,
+    failures: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn evaluate_execution_gate(
+    cfg: &Config,
+    wt: Option<&worktree::TaskWorktree>,
+    res: &RunResult,
+) -> GateVerdict {
+    let mut failures = Vec::new();
+    let mut notes = Vec::new();
+    if res.cancelled || res.timed_out || !res.succeeded {
+        return GateVerdict { passed: false, failures, notes };
+    }
+    if res.output.trim().is_empty() {
+        failures.push("empty report output".into());
+    }
+    if cfg.post_lint {
+        if let Some(w) = wt {
+            for lnote in worktree::run_post_lint(w) {
+                if lnote.contains(" fail ") {
+                    failures.push(lnote.clone());
+                }
+                notes.push(lnote);
+            }
+        }
+    }
+    GateVerdict { passed: failures.is_empty(), failures, notes }
+}
+
+fn gate_repair_prompt(failures: &[String], attempt: u32, max_retries: u32) -> String {
+    format!(
+        "Deterministic execution-path gate failed (repair attempt {}/{}):\n- {}\n\nFix these exact gate failures in your workspace/report and provide a concise final result.",
+        attempt,
+        max_retries,
+        failures.join("\n- ")
+    )
+}
+
+/// Decide whether a failed/degraded task should self-escalate to a configured
+/// SOTA/specialist agent (enforces invNoSelfOrSotaEscalation & invBoundedEscalationDepth).
+fn escalation_target(
+    cfg: &Config,
+    t: &Task,
+    next_chain: &[String],
+    res: &RunResult,
+) -> Option<String> {
+    if res.succeeded || res.cancelled {
+        return None;
+    }
+    if cfg.agent_tier == "sota" {
+        return None;
+    }
+    let target = cfg.escalation_agent.trim().trim_start_matches('@');
+    if target.is_empty() || target == cfg.name {
+        return None;
+    }
+    if t.depth + 1 > cfg.max_dispatch_depth.min(12) as i32 {
+        return None;
+    }
+    if next_chain.iter().any(|n| n.trim_start_matches('@') == target) {
+        return None;
+    }
+    Some(target.to_string())
+}
+
+/// Self-organizing Fan-Out / Fan-In Barrier (mirrors web/spec/fanout_join.ts).
+#[derive(Debug, Clone)]
+struct JoinGroup {
+    expected: std::collections::HashSet<i64>,
+    settled: Vec<(i64, String, String)>, // (child_id, from, summary)
+    created_at: Instant,
+    reply_to: i64,
+    depth: i32,
+    chain: Vec<String>,
+    released: bool,
+}
+
+#[derive(Debug, Default)]
+struct JoinBarrier {
+    groups: std::collections::HashMap<i64, JoinGroup>, // keyed by group_id (parent task id)
+    child_to_group: std::collections::HashMap<i64, i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum JoinAction {
+    PassThrough,
+    Hold { settled: usize, expected: usize },
+    Release { combined_body: String, reply_to: i64, depth: i32, chain: Vec<String> },
+    IgnoreLate,
+}
+
+fn parse_callback_subtask_id(body: &str) -> Option<i64> {
+    let rest = body.trim().strip_prefix("Delegated subtask #")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok()
+}
+
+impl JoinBarrier {
+    fn register_fanout(
+        &mut self,
+        parent_id: i64,
+        child_ids: &[i64],
+        reply_to: i64,
+        depth: i32,
+        chain: Vec<String>,
+    ) {
+        if child_ids.len() < 2 {
+            return;
+        }
+        let mut expected = std::collections::HashSet::new();
+        for &cid in child_ids {
+            expected.insert(cid);
+            self.child_to_group.insert(cid, parent_id);
+        }
+        self.groups.insert(parent_id, JoinGroup {
+            expected,
+            settled: Vec::new(),
+            created_at: Instant::now(),
+            reply_to,
+            depth,
+            chain,
+            released: false,
+        });
+    }
+
+    fn ingest_callback(&mut self, child_id: i64, from: &str, body: &str) -> JoinAction {
+        let Some(&gid) = self.child_to_group.get(&child_id) else {
+            return JoinAction::PassThrough;
+        };
+        let Some(g) = self.groups.get_mut(&gid) else {
+            return JoinAction::PassThrough;
+        };
+        if g.released {
+            return JoinAction::IgnoreLate;
+        }
+        if !g.settled.iter().any(|(id, _, _)| *id == child_id) {
+            g.settled.push((child_id, from.to_string(), one_line(body, 500)));
+        }
+        let expected = g.expected.len();
+        if g.settled.len() < expected {
+            return JoinAction::Hold { settled: g.settled.len(), expected };
+        }
+        g.released = true;
+        let combined_body = Self::format_release(gid, g, false);
+        JoinAction::Release {
+            combined_body,
+            reply_to: g.reply_to,
+            depth: g.depth,
+            chain: g.chain.clone(),
+        }
+    }
+
+    fn collect_timed_out(&mut self, timeout: Duration) -> Vec<(i64, String, i64, i32, Vec<String>)> {
+        let mut out = Vec::new();
+        for (&gid, g) in self.groups.iter_mut() {
+            if !g.released && g.created_at.elapsed() >= timeout {
+                g.released = true;
+                let body = Self::format_release(gid, g, true);
+                out.push((gid, body, g.reply_to, g.depth, g.chain.clone()));
+            }
+        }
+        out
+    }
+
+    fn format_release(parent_id: i64, g: &JoinGroup, timed_out: bool) -> String {
+        let header = if timed_out {
+            format!(
+                "Fan-in join barrier timed out for parent #{} ({}/{} subtasks settled):",
+                parent_id, g.settled.len(), g.expected.len()
+            )
+        } else {
+            format!(
+                "All {} parallel subtasks for parent #{} settled:",
+                g.expected.len(), parent_id
+            )
+        };
+        let mut lines = vec![header];
+        for (cid, from, sum) in &g.settled {
+            lines.push(format!("- #{} (@{}): {}", cid, from, sum));
+        }
+        lines.push("Synthesize all subtask results and continue.".into());
+        lines.join("\n")
+    }
+}
+
 fn check_dispatch(
     d: &Dispatch,
     self_name: &str,
@@ -1905,8 +2107,15 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     )
 }
 
-/// Run one task end to end: sync, worktree, thread-bound session, prompt, trace, dispatches, cleanup, report, finish.
-fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut Logger) -> bool {
+/// Run one task end to end: sync, worktree, thread-bound session, prompt, trace, execution gate, dispatches, cleanup, report, finish.
+fn process_task(
+    cfg: &Config,
+    c: *mut MbpClient,
+    t: &Task,
+    slot: u32,
+    join_barrier: &Arc<Mutex<JoinBarrier>>,
+    log: &mut Logger,
+) -> bool {
     let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
     let session_key = thread_session_key(thread_root);
 
@@ -1962,8 +2171,10 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     }
 
     let mut rl_attempts: u32 = 0;
+    let mut gate_retries: u32 = 0;
+    let mut gate_notes: Vec<String> = Vec::new();
     let mut active_prompt = prompt.clone();
-    let result = loop {
+    let mut result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
         let shared_rem = remaining_rate_limit_cooldown_secs();
         if shared_rem > 0 {
@@ -2000,6 +2211,31 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
                 active_prompt = prompt.clone();
             }
             continue;
+        }
+        // Execution-path gate (mirrors web/spec/execution_gate.ts): intercept
+        // deterministic lint / empty-report failures before releasing status=ok.
+        if res.succeeded && !res.cancelled && !res.timed_out {
+            let verdict = evaluate_execution_gate(&task_cfg, task_wt.as_ref(), &res);
+            gate_notes = verdict.notes;
+            if !verdict.passed {
+                if gate_retries < task_cfg.max_gate_retries {
+                    gate_retries += 1;
+                    log.log(&format!(
+                        "task #{} failed execution gate (retry {}/{}): {}",
+                        t.id, gate_retries, task_cfg.max_gate_retries, verdict.failures.join("; ")
+                    ));
+                    if task_cfg.progress_secs > 0 {
+                        let pnote = format!("#{} · gate repair {}/{}: {}", t.id, gate_retries, task_cfg.max_gate_retries, one_line(&verdict.failures[0], 100));
+                        post_progress(c, &task_cfg.name, &task_cfg.reply_to, &pnote, t.id);
+                    }
+                    active_prompt = gate_repair_prompt(&verdict.failures, gate_retries, task_cfg.max_gate_retries);
+                    continue;
+                }
+                let mut degraded = res;
+                degraded.succeeded = false;
+                degraded.error_detail = format!("execution gate failed: {}", verdict.failures.join("; "));
+                break degraded;
+            }
         }
         break res;
     };
@@ -2050,15 +2286,19 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     if !docs_attached.is_empty() {
         notes.push(format!("docs: {} attached", docs_attached.len()));
     }
+    for gnote in &gate_notes {
+        notes.push(gnote.clone());
+    }
+    if gate_retries > 0 {
+        if result.succeeded {
+            notes.push(format!("gate: repaired after {} retry(s)", gate_retries));
+        } else if !result.cancelled {
+            notes.push(format!("gate: failed after {} retry(s)", gate_retries));
+        }
+    }
     if let Some(wt) = task_wt.as_ref() {
         match worktree::finalize(wt) {
             Ok(disp) => {
-                if cfg.post_lint && matches!(disp, worktree::WorktreeDisposition::Retained { has_commits: true, .. }) {
-                    for lnote in worktree::run_post_lint(wt) {
-                        log.log(&format!("task #{} slot {}: {}", t.id, slot, lnote));
-                        notes.push(lnote);
-                    }
-                }
                 let note = disp.note();
                 log.log(&format!("task #{} slot {}: {}", t.id, slot, note));
                 notes.push(note);
@@ -2071,6 +2311,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         }
     }
     let mut dispatched_targets: Vec<String> = Vec::new();
+    let mut dispatched_ids: Vec<i64> = Vec::new();
     let mut next_chain = t.chain.clone();
     if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
     if cfg.allow_dispatch && !result.output.trim().is_empty() {
@@ -2083,6 +2324,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
                                         t.depth + 1, &chain_csv(&next_chain), log) {
                         Some(id) => {
                             dispatched_targets.push(to.clone());
+                            dispatched_ids.push(id);
                             log.log(&format!("dispatched #{} -> {} (depth {})", id, to, t.depth + 1));
                             notes.push(format!("dispatched {} (depth {}, message #{})", to, t.depth + 1, id));
                         }
@@ -2093,6 +2335,45 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
                     log.log(&format!("dispatch blocked: {} ({})", d.to, why));
                     notes.push(format!("dispatch to {} blocked: {}", d.to.trim(), why));
                 }
+            }
+        }
+    }
+    if dispatched_ids.len() >= 2 {
+        join_barrier.lock().unwrap().register_fanout(
+            t.id,
+            &dispatched_ids,
+            thread_root,
+            t.depth,
+            next_chain.clone(),
+        );
+        notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
+    }
+    if cfg.allow_dispatch {
+        if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result) {
+            let esc_to = format!("@{}", sota);
+            let reason = if !result.error_detail.is_empty() {
+                result.error_detail.as_str()
+            } else if result.timed_out {
+                "turn timed out"
+            } else {
+                "execution failed"
+            };
+            let esc_body = format!(
+                "Escalated from @{} (tier={}, task #{}, reason: {}).\n\nOriginal request:\n{}\n\nLast output:\n{}",
+                cfg.name,
+                task_cfg.agent_tier,
+                t.id,
+                one_line(reason, 220),
+                one_line(&t.body, 600),
+                one_line(result.output.trim(), 600),
+            );
+            if let Some(eid) = retry_send_ex(
+                c, &cfg.name, &esc_to, &esc_body, "task", t.id,
+                t.depth + 1, &chain_csv(&next_chain), log,
+            ) {
+                dispatched_targets.push(esc_to.clone());
+                log.log(&format!("escalated task #{} -> {} (depth {}, message #{})", t.id, esc_to, t.depth + 1, eid));
+                notes.push(format!("escalated -> {} (depth {}, message #{})", esc_to, t.depth + 1, eid));
             }
         }
     }
@@ -2150,6 +2431,7 @@ fn worker_loop(
     in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
     cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
     threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
+    join_barrier: Arc<Mutex<JoinBarrier>>,
 ) {
     let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -2162,7 +2444,7 @@ fn worker_loop(
             guard.recv()
         };
         let Ok(task) = task else { break };
-        let ok = process_task(&cfg, client.0, &task, slot, &mut log);
+        let ok = process_task(&cfg, client.0, &task, slot, &join_barrier, &mut log);
         // process_task finishes the task itself (done/failed/released); this is
         // only the slot accounting.
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
@@ -2223,6 +2505,7 @@ fn main() {
     // every poll.
     let skipped: Arc<Mutex<std::collections::HashSet<i64>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let join_barrier: Arc<Mutex<JoinBarrier>> = Arc::new(Mutex::new(JoinBarrier::default()));
     let mut workers = Vec::new();
     for slot in 0..cfg.concurrency {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
@@ -2231,7 +2514,8 @@ fn main() {
         let threads_w = Arc::clone(&threads_map);
         let inflight_w = Arc::clone(&in_flight);
         let cancels_w = Arc::clone(&cancels);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w)));
+        let join_w = Arc::clone(&join_barrier);
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w, join_w)));
     }
 
     let exe_path = self_exe_path();
@@ -2289,6 +2573,19 @@ fn main() {
         if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
         if n <= 0 || msgs.is_null() { continue; }
         let mut dispatched = 0usize;
+        // Release any fan-in barrier that exceeded join_timeout_secs (invTimeoutWakesOnce).
+        let timed_out_joins = join_barrier.lock().unwrap().collect_timed_out(Duration::from_secs(cfg.join_timeout_secs));
+        for (gid, jbody, jreply, jdepth, jchain) in timed_out_joins {
+            if active.load(Ordering::SeqCst) < cfg.concurrency as usize {
+                active.fetch_add(1, Ordering::SeqCst);
+                let token = Arc::new(CancelHandle::new());
+                cancels.lock().unwrap().insert(gid, Arc::clone(&token));
+                threads_map.lock().unwrap().insert(gid, jreply);
+                log.log(&format!("fan-in join barrier timed out for parent #{}; waking coordinator", gid));
+                let _ = tx.send(Task { id: gid, from: "relay-join".into(), kind: "msg".into(), body: jbody, reply_to: jreply, depth: jdepth, chain: jchain, cancel: token });
+                dispatched += 1;
+            }
+        }
         for i in 0..n as usize {
             let (id, from, kind, body, reply_to, depth, chain) = unsafe {
                 let m = &*msgs.add(i);
@@ -2380,6 +2677,34 @@ fn main() {
                     log.log(&format!("skip message #{} (addressed to another agent)", id));
                 }
                 continue;
+            }
+            let mut body = body;
+            let mut reply_to = reply_to;
+            let mut depth = depth;
+            let mut chain = chain;
+            if kind == "msg" {
+                if let Some(child_id) = parse_callback_subtask_id(&body) {
+                    match join_barrier.lock().unwrap().ingest_callback(child_id, &from, &body) {
+                        JoinAction::PassThrough => {}
+                        JoinAction::Hold { settled, expected } => {
+                            log.log(&format!("fan-in barrier holding callback #{} (subtask #{}, {}/{} settled)", id, child_id, settled, expected));
+                            consume(c, &cfg, id, &mut log);
+                            continue;
+                        }
+                        JoinAction::IgnoreLate => {
+                            log.log(&format!("fan-in barrier ignoring late callback #{} (subtask #{})", id, child_id));
+                            consume(c, &cfg, id, &mut log);
+                            continue;
+                        }
+                        JoinAction::Release { combined_body, reply_to: jreply, depth: jdepth, chain: jchain } => {
+                            log.log(&format!("fan-in barrier released on callback #{} (subtask #{})", id, child_id));
+                            body = combined_body;
+                            reply_to = jreply;
+                            depth = jdepth;
+                            chain = jchain;
+                        }
+                    }
+                }
             }
             if active.load(Ordering::SeqCst) >= cfg.concurrency as usize {
                 // Every slot is busy: leave new tasks queued, log once per id, and avoid tight spin.
@@ -2988,5 +3313,72 @@ mod tests {
         apply_kv(&mut cfg, "rate_limit_max_wait", "180");
         assert_eq!(cfg.rate_limit_retries, 4);
         assert_eq!(cfg.rate_limit_max_wait_secs, 180);
+    }
+
+    #[test]
+    fn execution_gate_and_sota_escalation_enforce_tla_invariants() {
+        let mut cfg = Config::default();
+        cfg.name = "fd".into();
+        apply_kv(&mut cfg, "agent_tier", "standard");
+        apply_kv(&mut cfg, "max_gate_retries", "2");
+        apply_kv(&mut cfg, "escalation_agent", "@sota");
+        apply_kv(&mut cfg, "join_timeout", "300");
+        assert_eq!(cfg.agent_tier, "standard");
+        assert_eq!(cfg.max_gate_retries, 2);
+        assert_eq!(cfg.escalation_agent, "sota");
+        assert_eq!(cfg.join_timeout_secs, 300);
+
+        let empty_ok = RunResult {
+            output: "   ".into(), succeeded: true, timed_out: false, cancelled: false,
+            spawn_error: None, error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let v = evaluate_execution_gate(&cfg, None, &empty_ok);
+        assert!(!v.passed, "invNoUnverifiedOk: empty output must fail execution gate");
+
+        let failed = RunResult {
+            output: "partial".into(), succeeded: false, timed_out: false, cancelled: false,
+            spawn_error: None, error_detail: "execution gate failed".into(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let task = Task {
+            id: 500, from: "lead".into(), kind: "task".into(), body: "fix bug".into(),
+            reply_to: 500, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
+        };
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &failed), Some("sota".into()));
+        // invNoSelfOrSotaEscalation: already in chain or SOTA tier never escalates again.
+        assert_eq!(escalation_target(&cfg, &task, &["fd".into(), "sota".into()], &failed), None);
+        let mut sota_cfg = cfg.clone();
+        sota_cfg.agent_tier = "sota".into();
+        assert_eq!(escalation_target(&sota_cfg, &task, &["fd".into()], &failed), None);
+    }
+
+    #[test]
+    fn fanout_join_barrier_holds_until_all_settle_and_ignores_late_callbacks() {
+        assert_eq!(parse_callback_subtask_id("Delegated subtask #10901 finished (report #10905, status=ok)"), Some(10901));
+        assert_eq!(parse_callback_subtask_id("normal message"), None);
+
+        let mut jb = JoinBarrier::default();
+        jb.register_fanout(100, &[201, 202], 100, 1, vec!["flowkit".into()]);
+        assert_eq!(
+            jb.ingest_callback(201, "se", "Delegated subtask #201 finished"),
+            JoinAction::Hold { settled: 1, expected: 2 }
+        );
+        match jb.ingest_callback(202, "fd", "Delegated subtask #202 finished") {
+            JoinAction::Release { combined_body, reply_to, .. } => {
+                assert_eq!(reply_to, 100);
+                assert!(combined_body.contains("#201 (@se)"));
+                assert!(combined_body.contains("#202 (@fd)"));
+            }
+            other => panic!("expected Release, got {:?}", other),
+        }
+        // invAtMostOnceWake: duplicate/late callback after release is ignored.
+        assert_eq!(jb.ingest_callback(201, "se", "late dup"), JoinAction::IgnoreLate);
+
+        // invTimeoutWakesOnce: timeout releases partial progress once, then ignores late child.
+        let mut jb2 = JoinBarrier::default();
+        jb2.register_fanout(300, &[401, 402], 300, 1, vec!["flowkit".into()]);
+        let timed = jb2.collect_timed_out(Duration::from_secs(0));
+        assert_eq!(timed.len(), 1);
+        assert!(timed[0].1.contains("timed out"));
+        assert_eq!(jb2.ingest_callback(401, "se", "late"), JoinAction::IgnoreLate);
     }
 }
