@@ -584,12 +584,11 @@ fn report_json_with_diff(
         if output.is_empty() {
             ("stopped", "stopped by operator".into(), String::new())
         } else {
-            ("stopped", "stopped by operator — partial output".into(),
-             truncate_reply(output, 64000))
+            ("stopped", "stopped by operator — partial output".into(), output.to_string())
         }
     } else if result.timed_out {
         if !output.is_empty() {
-            ("timeout", "timed out — partial output".into(), truncate_reply(output, 64000))
+            ("timeout", "timed out — partial output".into(), output.to_string())
         } else if !result.stderr_tail.trim().is_empty() {
             ("timeout", format!("agent {} timed out; last log: {}", name, result.stderr_tail.trim()), String::new())
         } else {
@@ -603,9 +602,9 @@ fn report_json_with_diff(
         } else {
             "runner exited non-zero".into()
         };
-        ("error", format!("failed (partial output): {}", why), truncate_reply(output, 64000))
+        ("error", format!("failed (partial output): {}", why), output.to_string())
     } else if !output.is_empty() {
-        ("ok", String::new(), truncate_reply(output, 64000))
+        ("ok", String::new(), output.to_string())
     } else if !result.error_detail.trim().is_empty() {
         ("error", format!("agent {} failed: {}", name, result.error_detail.trim()), String::new())
     } else if !result.stderr_tail.trim().is_empty() {
