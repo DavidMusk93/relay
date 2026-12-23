@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBody, mdBlock, codeStore } from '../dist/lib/markdown.js';
+import { fmtBody, mdBlock, codeStore, extractMdPaths } from '../dist/lib/markdown.js';
 
 test('paragraphs, headings, lists and quotes', () => {
   const html = mdBlock('## Title\n\npara one\nline two\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---');
@@ -145,4 +145,25 @@ test('relay-ask blocks render interactive decision cards', () => {
   assert.match(html, /Merge MR !42\?/);
   assert.match(html, /data-ask-reply="Approve and merge"/);
   assert.match(html, /data-ask-reply="Hold for review"/);
+});
+
+test('structured text receipt block renders as compact metadata card with copyable md paths', () => {
+  const md = [
+    '```text',
+    'docs_read: AGENTS.md, docs/reports/2026-12-23-tide-cube-gateway-capability-roadmap.md',
+    'anchor_results: MR !1644 merged at 23343f0da',
+    'changed_artifacts: docs/reports/a.md; docs/reports/b.md',
+    'successor_id: none',
+    '```',
+  ].join('\n');
+  const html = fmtBody(md);
+  assert.match(html, /class="md-receipt"/);
+  assert.match(html, /<dt>docs read<\/dt>/);
+  assert.match(html, /data-copy-path="docs\/reports\/2026-12-23-tide-cube-gateway-capability-roadmap\.md"/);
+  assert.match(html, /class="receipt-badge ok">none<\/span>/);
+  assert.deepEqual(extractMdPaths(md), [
+    'docs/reports/2026-12-23-tide-cube-gateway-capability-roadmap.md',
+    'docs/reports/a.md',
+    'docs/reports/b.md',
+  ]);
 });

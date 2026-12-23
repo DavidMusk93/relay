@@ -258,6 +258,66 @@ function isAsciiDiagram(lang: string, code: string): boolean {
   return /\+---+\+/.test(code) || (/[|┌┐└┘├┤]/.test(code) && /[-─]{3,}/.test(code));
 }
 
+const RECEIPT_KEYS = new Set([
+  'docs_read',
+  'anchor_results',
+  'ambiguities',
+  'changed_artifacts',
+  'verification_evidence',
+  'successor_id',
+  'residual',
+  'risks',
+  'next_steps',
+]);
+
+function renderReceiptCard(code: string, codeId: string): string | null {
+  const rows: { key: string; val: string }[] = [];
+  for (const raw of code.split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    const m = t.match(/^([a-z][a-z0-9_]+):\s*(.*)$/);
+    if (!m || !RECEIPT_KEYS.has(m[1])) return null;
+    rows.push({ key: m[1], val: m[2].trim() });
+  }
+  if (rows.length < 3) return null;
+  const body = rows.map(({ key, val }) => {
+    const label = key.replace(/_/g, ' ');
+    let valHtml: string;
+    if (key === 'successor_id') {
+      const isNone = /^(none|null|-|n\/a)$/i.test(val);
+      valHtml = `<span class="receipt-badge ${isNone ? 'ok' : 'warn'}">${esc(val || 'none')}</span>`;
+    } else if (key === 'changed_artifacts' || key === 'docs_read') {
+      const parts = val.split(/[;,]\s*/).filter(Boolean);
+      valHtml = parts.map(p => {
+        const clean = p.trim();
+        const isPath = /^[\w.~/*-]+$/.test(clean) && (clean.includes('/') || /\.[A-Za-z0-9]{1,6}$/.test(clean));
+        return isPath
+          ? `<code class="path" data-copy-path="${esc(clean)}" title="Click to copy path">${esc(clean)}</code>`
+          : mdInline(esc(clean));
+      }).join(' ');
+    } else {
+      valHtml = mdInline(esc(val));
+    }
+    return `<div class="receipt-row"><dt>${esc(label)}</dt><dd>${valHtml}</dd></div>`;
+  }).join('');
+  return `<section class="md-receipt" aria-label="Report receipt"><div class="receipt-hd"><span class="receipt-tag">receipt</span><span class="receipt-count">${rows.length} fields</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${codeId}">Copy</button></div><dl class="receipt-dl">${body}</dl></section>`;
+}
+
+export function extractMdPaths(raw: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const text = String(raw ?? '');
+  const re = /(?:^|[\s`'"(,;])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.md)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const p = m[1];
+    if (seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
 function renderDispatchCard(code: string): string {
   let to = '', kind = 'task';
   const bodyLines: string[] = [];
@@ -448,6 +508,10 @@ export function fmtBody(raw: unknown): string {
       }
       const id = 'c' + (++codeSeq);
       codeStore.set(id, code);
+      if (!lang || /^(text|txt)$/i.test(lang)) {
+        const receiptHtml = renderReceiptCard(code, id);
+        if (receiptHtml) { html += receiptHtml; return; }
+      }
       const lines = code.split('\n');
       const longCode = lines.length > 22;
       if (/^(diff|patch)$/i.test(lang)) {

@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff } from './lib/markdown.js';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
@@ -407,6 +407,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       openDiffDrawer(Number(openBtn.getAttribute('data-open-diff')));
       return;
     }
+    const docBtn = t.closest('[data-open-doc]') as HTMLElement | null;
+    if (docBtn) {
+      openDocReader(Number(docBtn.getAttribute('data-open-doc')));
+      return;
+    }
     const revBtn = t.closest('[data-request-review]') as HTMLElement | null;
     if (revBtn) {
       void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
@@ -601,12 +606,154 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && document.getElementById('imgLightbox')) {
       document.getElementById('imgLightbox')?.remove();
+    } else if (ev.key === 'Escape' && document.getElementById('docOverlay')) {
+      closeDocReader();
     } else if (ev.key === 'Escape' && document.getElementById('diffOverlay')) {
       closeDiffDrawer();
     } else if (ev.key === 'Escape' && document.body.classList.contains('insp-open')) {
       setInspOpen(false);
     }
   });
+  function canReadDoc(m: any): boolean {
+    if (!m || !m.body) return false;
+    const raw = m.kind === 'report' ? (reportFields(m.body).narrative || m.body) : String(m.body);
+    return raw.length >= 280 || /^#{1,4}\s+/m.test(raw) || /```(?:text|relay-chart|markdown|md)/i.test(raw) || /\.md\b/.test(raw);
+  }
+  function closeDocReader() {
+    const ov = document.getElementById('docOverlay');
+    if (ov) ov.remove();
+    document.body.classList.remove('doc-open');
+  }
+  function openDocReader(msgId: number) {
+    const msg = (state.messages || []).find((m: any) => m.id === msgId);
+    if (!msg) { toast('Report not loaded'); return; }
+    closeDocReader();
+    const isRep = msg.kind === 'report';
+    const fields = isRep ? reportFields(msg.body) : null;
+    const mdText = (fields && fields.narrative) ? fields.narrative : String(msg.body || '');
+    const mdPaths = extractMdPaths(mdText);
+    const title = plainTitle(mdText, 88) || `Message #${msgId}`;
+    const wordCount = mdText.trim().split(/\s+/).filter(Boolean).length;
+    const readMin = Math.max(1, Math.ceil(wordCount / 220));
+
+    const overlay = document.createElement('div');
+    overlay.id = 'docOverlay';
+    overlay.className = 'diff-overlay doc-overlay';
+    overlay.onclick = (e) => { if (e.target === overlay) closeDocReader(); };
+
+    const refsHtml = mdPaths.length
+      ? `<div class="doc-refs" aria-label="Referenced Markdown documents"><span class="doc-refs-lbl">Docs</span>${mdPaths.map(p =>
+          `<button type="button" class="doc-ref-chip" data-copy-path="${esc(p)}" title="Click to copy ${esc(p)}">${esc(p.split('/').pop() || p)}</button>`
+        ).join('')}</div>`
+      : '';
+
+    overlay.innerHTML = `<div class="diff-drawer doc-drawer" role="dialog" aria-modal="true" aria-label="Document Reader #${esc(msgId)}">
+      <div class="diff-drawer-hd doc-drawer-hd">
+        <span class="title">Doc</span>
+        ${idBadge(msgId)}
+        <span class="doc-meta-pill">${esc(msg.from || 'agent')}</span>
+        <span class="doc-meta-muted">${readMin} min read · ${mdText.length.toLocaleString()} chars</span>
+        <div class="spacer"></div>
+        <div class="doc-mode-seg" role="group" aria-label="View mode">
+          <button type="button" class="on" data-doc-mode="render">Rendered</button>
+          <button type="button" data-doc-mode="source">Source</button>
+        </div>
+        <button type="button" class="ghost sm" id="docCopyBtn">Copy MD</button>
+        <button type="button" class="ghost sm" id="docPrintBtn">Print</button>
+        <button type="button" class="ghost sm" id="docCloseBtn" aria-label="Close reader">Close</button>
+      </div>
+      ${refsHtml}
+      <div class="doc-drawer-body">
+        <aside class="doc-toc-col" id="docTocCol" aria-label="Table of contents"></aside>
+        <div class="doc-main-col">
+          <article class="doc-article" id="docArticle">
+            <header class="doc-article-hd">
+              <div class="doc-article-kicker">${esc(msg.kind || 'doc')} · #${esc(msgId)} · ${esc(relTime(msg.ts))}</div>
+              <h1 class="doc-article-title">${esc(title)}</h1>
+            </header>
+            <div class="doc-rendered body" id="docRendered">${fmtBody(mdText)}</div>
+            <pre class="doc-source hide" id="docSource"><code>${esc(mdText)}</code></pre>
+          </article>
+        </div>
+      </div>
+    </div>`;
+
+    document.body.appendChild(overlay);
+    document.body.classList.add('doc-open');
+    trackUx('doc_reader_open');
+
+    const article = overlay.querySelector('#docRendered') as HTMLElement;
+    const sourceEl = overlay.querySelector('#docSource') as HTMLElement;
+    const tocCol = overlay.querySelector('#docTocCol') as HTMLElement;
+    const mainCol = overlay.querySelector('.doc-main-col') as HTMLElement;
+
+    // Build live outline from rendered headings inside the article.
+    const heads = [...article.querySelectorAll('h1, h2, h3, h4')];
+    if (heads.length >= 2) {
+      const items = heads.map((h, idx) => {
+        if (!h.id) h.id = `doc-h-${msgId}-${idx}`;
+        const lvl = Number(h.tagName.slice(1));
+        const label = (h.textContent || '').replace(/#$/, '').trim();
+        return `<button type="button" class="doc-toc-item lvl-${lvl}" data-doc-jump="${esc(h.id)}">${esc(label)}</button>`;
+      }).join('');
+      tocCol.innerHTML = `<div class="doc-toc-title">Contents</div><nav class="doc-toc-nav">${items}</nav>`;
+    } else {
+      tocCol.classList.add('empty');
+      overlay.querySelector('.doc-drawer-body')?.classList.add('no-toc');
+    }
+
+    // Wire drawer controls.
+    (overlay.querySelector('#docCloseBtn') as HTMLButtonElement).onclick = () => closeDocReader();
+    (overlay.querySelector('#docPrintBtn') as HTMLButtonElement).onclick = () => { window.print(); trackUx('doc_reader_print'); };
+    (overlay.querySelector('#docCopyBtn') as HTMLButtonElement).onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(mdText);
+        const btn = overlay.querySelector('#docCopyBtn') as HTMLButtonElement;
+        btn.textContent = 'Copied ✓';
+        setTimeout(() => { btn.textContent = 'Copy MD'; }, 1400);
+        toast('Markdown copied');
+      } catch {}
+    };
+    overlay.querySelectorAll('[data-doc-mode]').forEach(btn => {
+      (btn as HTMLButtonElement).onclick = () => {
+        const mode = btn.getAttribute('data-doc-mode');
+        overlay.querySelectorAll('[data-doc-mode]').forEach(b => b.classList.toggle('on', b === btn));
+        article.classList.toggle('hide', mode === 'source');
+        sourceEl.classList.toggle('hide', mode !== 'source');
+        trackUx('doc_reader_mode_' + mode);
+      };
+    });
+    overlay.querySelectorAll('[data-doc-jump]').forEach(btn => {
+      (btn as HTMLButtonElement).onclick = () => {
+        const id = btn.getAttribute('data-doc-jump') || '';
+        const target = overlay.querySelector(`#${CSS.escape(id)}`) as HTMLElement | null;
+        if (!target) return;
+        mainCol.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: 'smooth' });
+        target.classList.add('sec-flash');
+        setTimeout(() => target.classList.remove('sec-flash'), 900);
+      };
+    });
+    overlay.querySelectorAll('.copy-code').forEach(b => {
+      (b as HTMLButtonElement).onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || '');
+          const prev = b.textContent;
+          b.textContent = 'Copied ✓';
+          setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
+          toast('Code copied');
+        } catch {}
+      };
+    });
+    overlay.querySelectorAll('[data-code-expand]').forEach(b => {
+      (b as HTMLButtonElement).onclick = () => {
+        const fig = b.closest('figure.code');
+        if (!fig) return;
+        const total = b.getAttribute('data-code-expand') || '';
+        const folded = fig.classList.toggle('code-fold');
+        b.textContent = folded ? `Expand ${total} lines` : 'Collapse';
+      };
+    });
+  }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
@@ -2126,6 +2273,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
           <div class="foot reply-foot">
             ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
             <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
+            ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
             <button type="button" class="act" data-copy="${esc(c.id)}" title="Copy message text">Copy</button>
             ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
           </div>
@@ -2170,6 +2318,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             ${(!focusRoot && hasReport && agent && !th.progress.size) ? `<button type="button" class="act ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}" data-timed-out="${timedOut ? '1' : '0'}" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${timedOut ? 'Resume' : 'Continue'}</button>` : ''}
             ${(!focusRoot && hasReport) ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : ''}
             <button type="button" class="act" data-reply="${esc(r.id)}" title="Reply to #${esc(r.id)}">Reply</button>
+            ${canReadDoc(r) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(r.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
             <button type="button" class="act" data-copy="${esc(r.id)}" title="Copy message text">Copy</button>
             ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
           </div>
