@@ -2374,7 +2374,12 @@ fn process_task(
                 "execution failed"
             };
             let esc_body = format!(
-                "Escalated from @{} (tier={}, task #{}, reason: {}).\n\nOriginal request:\n{}\n\nLast output:\n{}",
+                "SOTA review & dynamic dispatch requested by @{} (tier={}, task #{}, reason: {}).\n\n\
+                 Role: Review the objective, failure diagnostics, and worker output below. \
+                 Do NOT grind heavy implementation yourself (preserve SOTA budget); \
+                 diagnose the exact root cause / missing gate and emit a crisp `relay-dispatch` \
+                 to the best execution agent (@opencode or repo specialist) with concrete next steps.\n\n\
+                 Original request:\n{}\n\nLast output:\n{}",
                 cfg.name,
                 task_cfg.agent_tier,
                 t.id,
@@ -2383,12 +2388,12 @@ fn process_task(
                 one_line(result.output.trim(), 600),
             );
             if let Some(eid) = retry_send_ex(
-                c, &cfg.name, &esc_to, &esc_body, "task", t.id,
+                c, &cfg.name, &esc_to, &esc_body, "review", t.id,
                 t.depth + 1, &chain_csv(&next_chain), log,
             ) {
                 dispatched_targets.push(esc_to.clone());
-                log.log(&format!("escalated task #{} -> {} (depth {}, message #{})", t.id, esc_to, t.depth + 1, eid));
-                notes.push(format!("escalated -> {} (depth {}, message #{})", esc_to, t.depth + 1, eid));
+                log.log(&format!("escalated review for task #{} -> {} (depth {}, message #{})", t.id, esc_to, t.depth + 1, eid));
+                notes.push(format!("escalated review -> {} (depth {}, message #{})", esc_to, t.depth + 1, eid));
             }
         }
     }
