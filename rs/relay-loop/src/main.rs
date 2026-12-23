@@ -1781,6 +1781,26 @@ fn lint_report_style(output: &str) -> Option<String> {
     None
 }
 
+/// Mechanical semantic lint for embedded `relay-chart` JSON blocks:
+/// rejects mixing incompatible physical dimensions (e.g. CPU % and Memory/RSS GiB/MB/bytes)
+/// on a single shared axis so agents split them into separate charts before reporting.
+fn lint_chart_specs(output: &str) -> Option<String> {
+    let mut rest = output;
+    while let Some(pos) = rest.find("```relay-chart") {
+        let after = &rest[pos + "```relay-chart".len()..];
+        let Some(end) = after.find("```") else { break };
+        let block = after[..end].trim();
+        let low = block.to_ascii_lowercase();
+        let has_cpu = low.contains("cpu");
+        let has_mem = low.contains("rss") || low.contains("mem") || low.contains("gib") || low.contains("mib") || low.contains("bytes") || low.contains("内存") || low.contains("字节");
+        if has_cpu && has_mem {
+            return Some("relay-chart mixes CPU and Memory/RSS/bytes on one chart; split into separate charts per physical unit".into());
+        }
+        rest = &after[end + 3..];
+    }
+    None
+}
+
 fn evaluate_execution_gate(
     cfg: &Config,
     wt: Option<&worktree::TaskWorktree>,
@@ -1793,10 +1813,17 @@ fn evaluate_execution_gate(
     }
     if res.output.trim().is_empty() {
         failures.push("empty report output".into());
-    } else if let Some(style_err) = lint_report_style(&res.output) {
-        let msg = format!("lint: report-style fail ({})", style_err);
-        failures.push(msg.clone());
-        notes.push(msg);
+    } else {
+        if let Some(style_err) = lint_report_style(&res.output) {
+            let msg = format!("lint: report-style fail ({})", style_err);
+            failures.push(msg.clone());
+            notes.push(msg);
+        }
+        if let Some(chart_err) = lint_chart_specs(&res.output) {
+            let msg = format!("lint: relay-chart fail ({})", chart_err);
+            failures.push(msg.clone());
+            notes.push(msg);
+        }
     }
     if cfg.post_lint {
         if let Some(w) = wt {
@@ -3549,6 +3576,8 @@ mod tests {
         assert!(lint_report_style("Done.\n\n如有任何问题随时告诉我。").is_some());
         assert!(lint_report_style("Happy to help! Here is the fix.").is_some());
         assert!(lint_report_style("已完成 MR !1644 合并，单测 71/71 通过。").is_none());
+        assert!(lint_chart_specs("```relay-chart\n{\"type\":\"bar\",\"labels\":[\"CPU 峰值\",\"RSS 峰值 GiB\"],\"series\":[]}\n```").is_some());
+        assert!(lint_chart_specs("```relay-chart\n{\"type\":\"bar\",\"labels\":[\"CPU 均值\",\"CPU 峰值\"],\"series\":[]}\n```").is_none());
 
         let mut pf_cfg = Config::default();
         pf_cfg.tools_hint = "nonexistent-fake-lint, md-lint".into();

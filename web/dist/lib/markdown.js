@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=bf1cc340';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=65f12ce8';
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map();
 let codeSeq = 0;

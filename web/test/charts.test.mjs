@@ -149,3 +149,34 @@ test('chart SVG lint enforces zero X-axis label overlap and zero edge clipping (
   const lineSvg = renderLineSvg(lineSpec);
   assert.deepEqual(lintChartSvg(lineSvg), [], 'dense line chart must have zero overlapping or clipped labels');
 });
+
+test('mixed CPU (%) and Memory (GiB/bytes) charts automatically split into independent-scale subplots', () => {
+  // Label-mixed case (#10933): CPU % (840..3063) mixed with RSS GiB (40..72).
+  const lblMixed = parseChartSpec(JSON.stringify({
+    type: 'bar',
+    title: 'CPU & RSS',
+    unit: '%',
+    labels: ['CPU 均值', 'CPU 峰值', 'RSS 均值 GiB', 'RSS 峰值 GiB'],
+    series: [
+      { name: 'seed-8421', values: [840.2, 2325.7, 40.25, 50.83] },
+      { name: 'controls-8331', values: [899.1, 3063.1, 53.78, 72.70] },
+    ],
+  }));
+  const lblHtml = renderBarSvg(lblMixed);
+  assert.ok(lblHtml.includes('rc-subplots'), 'mixed CPU/RSS X-labels must split into separate subplots');
+  assert.ok(lblHtml.includes('rc-sub-lbl">%<') && lblHtml.includes('rc-sub-lbl">GiB<'));
+
+  // Series-mixed case (#10870): bytes (628020) mixed with RSS GiB x1000 (3484).
+  const serMixed = parseChartSpec(JSON.stringify({
+    type: 'bar',
+    title: 'Bytes & RSS',
+    unit: 'bytes',
+    labels: ['LZ4', 'ZSTD'],
+    series: [
+      { name: '落盘字节', values: [628020, 499181] },
+      { name: 'RSS GiB x1000', values: [3484, 3489] },
+    ],
+  }));
+  const serHtml = renderBarSvg(serMixed);
+  assert.ok(serHtml.includes('rc-subplots'), 'mixed bytes/RSS series must split into separate subplots');
+});

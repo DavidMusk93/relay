@@ -69,20 +69,86 @@ function fmtVal(n, unit = '') {
                 : n.toFixed(2).replace(/\.?0+$/, '');
     return unit ? `${num} ${unit}` : num;
 }
+function inferDimUnit(text, fallback = '') {
+    const s = String(text || '');
+    if (/\b(?:GiB|GB)\b/i.test(s))
+        return 'GiB';
+    if (/\b(?:MiB|MB)\b/i.test(s))
+        return 'MiB';
+    if (/\b(?:KiB|KB)\b/i.test(s))
+        return 'KiB';
+    if (/\bbytes?\b|字节/i.test(s))
+        return 'bytes';
+    if (/\b(?:ns\/row|ns)\b/i.test(s))
+        return 'ns';
+    if (/\bms\b/i.test(s))
+        return 'ms';
+    if (/\b(?:sec|secs|s)\b/i.test(s))
+        return 's';
+    if (/\b(?:RSS|MEM|memory)\b|内存/i.test(s))
+        return 'mem';
+    if (/\bCPU\b|%/i.test(s))
+        return '%';
+    return fallback;
+}
 export function renderBarSvg(spec, hidden = new Set()) {
     const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
-    const units = [...new Set(active.map(x => x.s.unit || spec.unit || ''))];
-    // Split mixed-unit bar charts into per-unit subplots so small units (e.g. ms)
-    // are never flattened by large units (e.g. MB).
-    if (units.length > 1) {
-        return `<div class="rc-subplots">${units.map(u => {
-            const subSeries = active.filter(x => (x.s.unit || spec.unit || '') === u);
-            const subSpec = { ...spec, unit: u, series: subSeries.map(x => x.s) };
-            const subLbl = u ? `<div class="rc-sub-lbl">${esc(u)}</div>` : '';
-            return `<div class="rc-subplot">${subLbl}${renderSingleBarSvg(subSpec, subSeries.map(x => x.idx))}</div>`;
+    if (!active.length)
+        return '';
+    // 1. Split mixed-dimension/mixed-unit series (explicit unit OR inferred from series name,
+    //    or >20x scale mismatch across series so small metrics are never flattened to 1px).
+    const seriesUnits = active.map(x => x.s.unit || inferDimUnit(x.s.name, spec.unit || ''));
+    const uniqueSeriesUnits = [...new Set(seriesUnits)];
+    const seriesMaxes = active.map(x => Math.max(0, ...x.s.values.map(v => Math.abs(v || 0))));
+    const maxS = Math.max(1e-9, ...seriesMaxes);
+    const minPosS = Math.min(...seriesMaxes.filter(v => v > 0), maxS);
+    const scaleSkew = active.length > 1 && maxS / Math.max(1e-9, minPosS) >= 20;
+    if (uniqueSeriesUnits.length > 1 || scaleSkew) {
+        const groups = [];
+        if (uniqueSeriesUnits.length > 1) {
+            for (const u of uniqueSeriesUnits) {
+                const items = active.filter((_, i) => seriesUnits[i] === u);
+                groups.push({ label: u, items, unit: u });
+            }
+        }
+        else {
+            for (const item of active) {
+                groups.push({ label: item.s.name, items: [item], unit: item.s.unit || spec.unit || '' });
+            }
+        }
+        return `<div class="rc-subplots">${groups.map(g => {
+            const subSpec = { ...spec, unit: g.unit, series: g.items.map(x => x.s) };
+            const subLbl = g.label ? `<div class="rc-sub-lbl">${esc(g.label)}</div>` : '';
+            return `<div class="rc-subplot">${subLbl}${renderSingleBarSvg(subSpec, g.items.map(x => x.idx))}</div>`;
         }).join('')}</div>`;
     }
-    return renderSingleBarSvg({ ...spec, unit: units[0] || spec.unit, series: active.map(x => x.s) }, active.map(x => x.idx));
+    // 2. Split mixed-dimension X-axis labels (e.g. ["CPU 均值", "CPU 峰值", "RSS 均值 GiB", "RSS 峰值 GiB"])
+    //    so CPU (%) and Memory (GiB) never share a single distorted Y axis.
+    const labels = spec.labels || [];
+    if (labels.length >= 2) {
+        const lblDims = labels.map(l => inferDimUnit(l, ''));
+        const distinctDims = [...new Set(lblDims.filter(Boolean))];
+        if (distinctDims.length > 1) {
+            const buckets = new Map();
+            labels.forEach((_, i) => {
+                const d = lblDims[i] || distinctDims[0];
+                const arr = buckets.get(d) || [];
+                arr.push(i);
+                buckets.set(d, arr);
+            });
+            return `<div class="rc-subplots">${[...buckets.entries()].map(([dim, idxs]) => {
+                const subSpec = {
+                    ...spec,
+                    unit: dim === 'mem' ? '' : dim,
+                    labels: idxs.map(i => labels[i]),
+                    series: active.map(x => ({ ...x.s, unit: dim === 'mem' ? '' : dim, values: idxs.map(i => x.s.values[i] ?? 0) })),
+                };
+                const subLbl = `<div class="rc-sub-lbl">${esc(dim === 'mem' ? 'Memory' : dim)}</div>`;
+                return `<div class="rc-subplot">${subLbl}${renderSingleBarSvg(subSpec, active.map(x => x.idx))}</div>`;
+            }).join('')}</div>`;
+        }
+    }
+    return renderSingleBarSvg({ ...spec, unit: uniqueSeriesUnits[0] || spec.unit, series: active.map(x => x.s) }, active.map(x => x.idx));
 }
 function estTextW(s, px = 10.5) {
     let w = 0;
