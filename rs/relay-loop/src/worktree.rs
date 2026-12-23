@@ -520,14 +520,40 @@ pub fn collect_docs(
 }
 
 /// Resolve the cleanest diff anchor for a task worktree:
-/// - For reused worktrees (`task-<root>`), anchor to `turn_start_oid` (the HEAD
-///   right before THIS turn began) so diverged feature branches never sweep
-///   hundreds of historical files into `collect_diff()` or `run_post_lint()`.
-/// - Otherwise prefer `merge-base(base_ref, HEAD)` so warm/rebased worktrees
-///   only show this task's changes instead of upstream drift.
+/// 1. If `HEAD` is already reachable from any `refs/remotes/origin/*` ref (e.g.,
+///    the agent checked out or merged+pushed an existing remote branch like
+///    `origin/velox_stream`), anchor to `"HEAD"` so hundreds of historical
+///    branch files are never swept into `collect_diff()` or `run_post_lint()`.
+/// 2. If `turn_start_oid` is an ancestor of `HEAD` (normal single-turn work or
+///    reused worktree with new local commits), anchor to `turn_start_oid`.
+/// 3. If the current branch has an upstream `@{u}` (e.g. a feature branch with
+///    local commits), anchor to `merge-base(@{u}, HEAD)`.
+/// 4. Otherwise fall back to `merge-base(target_ref, HEAD)` / `base_oid`.
 fn diff_anchor(wt: &TaskWorktree) -> String {
-    if wt.reused && !wt.turn_start_oid.trim().is_empty() {
-        return wt.turn_start_oid.clone();
+    let head_oid = git_output(&wt.path, &["rev-parse", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !head_oid.is_empty() && head_oid != wt.turn_start_oid.trim() {
+        if let Ok(refs) = git_output(&wt.path, &["for-each-ref", "--contains", "HEAD", "refs/remotes/origin"]) {
+            if !refs.trim().is_empty() {
+                return "HEAD".to_string();
+            }
+        }
+    }
+    let start = wt.turn_start_oid.trim();
+    if !start.is_empty()
+        && git_output(&wt.path, &["merge-base", "--is-ancestor", start, "HEAD"]).is_ok()
+    {
+        return start.to_string();
+    }
+    if git_output(&wt.path, &["rev-parse", "--verify", "-q", "@{u}"]).is_ok() {
+        if let Ok(mb) = git_output(&wt.path, &["merge-base", "@{u}", "HEAD"]) {
+            let s = mb.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
     }
     let tref = wt.target_ref.trim();
     if !tref.is_empty() && tref != "HEAD" {
@@ -1039,6 +1065,34 @@ mod tests {
         let diff = collect_diff(&wt2, 16 * 1024).expect("turn 2 diff expected");
         let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["turn2.txt"], "reused worktree diff must not include legacy branch files: {:?}", paths);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkout_of_diverged_remote_branch_does_not_sweep_legacy_files_into_diff_or_lint() {
+        let base = temp_dir("remote-branch-switch");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // Simulate a long-lived remote feature branch `refs/remotes/origin/velox_stream`
+        // with a legacy shell script that has never been touched by the current task.
+        git_output(repo.to_str().unwrap(), &["checkout", "-b", "velox_stream"]).unwrap();
+        fs::write(repo.join("legacy_script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        git_output(repo.to_str().unwrap(), &["add", "legacy_script.sh"]).unwrap();
+        git_output(repo.to_str().unwrap(), &["commit", "-m", "velox_stream legacy commit"]).unwrap();
+        let velox_oid = git_output(repo.to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        git_output(repo.to_str().unwrap(), &["update-ref", "refs/remotes/origin/velox_stream", &velox_oid]).unwrap();
+        git_output(repo.to_str().unwrap(), &["checkout", "-"]).unwrap();
+
+        // Task worktree starts on main, then agent checks out origin/velox_stream (exact remote commit).
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 11208, 0).unwrap();
+        git_output(&wt.path, &["checkout", "--detach", &velox_oid]).unwrap();
+
+        assert_eq!(diff_anchor(&wt), "HEAD", "exact remote branch commit must anchor to HEAD");
+        assert!(collect_diff(&wt, 16 * 1024).is_none(), "must not sweep legacy remote branch files into diff/lint");
 
         let _ = fs::remove_dir_all(&base);
     }
