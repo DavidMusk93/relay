@@ -68,6 +68,7 @@ struct Config {
     add_dirs: String,
     preamble_mode: String,
     model: String,
+    thinking: String,
     caps: String,
     groups: String,
     topics: String,
@@ -115,7 +116,7 @@ impl Default for Config {
             runner_args: String::new(), claude_permission_mode: "acceptEdits".into(),
             claude_tools: "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch".into(),
             add_dirs: String::new(),
-            preamble_mode: "first".into(), model: String::new(),
+            preamble_mode: "first".into(), model: String::new(), thinking: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             sync_repos: String::new(), tools_hint: String::new(), post_lint: false,
@@ -202,6 +203,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "add_dirs" | "add-dirs" | "codex_add_dirs" | "codex-add-dirs" => cfg.add_dirs = v,
         "preamble_mode" | "preamble-mode" => cfg.preamble_mode = v,
         "model" => cfg.model = v,
+        "thinking" | "reasoning_effort" | "reasoning-effort" => cfg.thinking = v.trim().to_ascii_lowercase(),
         "caps" => cfg.caps = v,
         "groups" => cfg.groups = v,
         "topics" => cfg.topics = v,
@@ -1118,6 +1120,7 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
             let mut cmd = Command::new(runner_bin(cfg));
             cmd.arg("--mode").arg("json").arg("-p");
             if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
+            if !cfg.thinking.is_empty() { cmd.arg("--thinking").arg(&cfg.thinking); }
             let sid = format!("relay-{}-{}", cfg.name, session_key);
             cmd.arg("--session-id").arg(sid);
             cmd.arg("--session-dir").arg(&cfg.session_dir);
@@ -1145,18 +1148,30 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
             (cmd, None)
         }
         Flavor::CodexJson => {
-            let mut cmd = Command::new(runner_bin(cfg));
+            let bin = runner_bin(cfg);
+            let is_codex_cli = Path::new(&bin)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s == "codex" || s.starts_with("codex-"))
+                .unwrap_or(false);
+            let mut cmd = Command::new(bin);
             cmd.arg("exec");
             if resume_sid.is_some() {
-                // `Usage: traecli exec resume [OPTIONS] [SESSION_ID] [PROMPT]`
                 // Put all options (including `-m <model>`) before SESSION_ID and PROMPT
                 // so model binding is strictly identical on fresh exec and resume.
                 cmd.arg("resume");
             }
             cmd.arg("--json");
             cmd.arg("--skip-git-repo-check");
-            // Headless: there is nobody to answer an approval prompt (pi gets `--approve`).
-            cmd.arg("-y");
+            // Headless: codex-cli uses --dangerously-bypass-approvals-and-sandbox; traex uses -y.
+            if is_codex_cli {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+                if !cfg.thinking.is_empty() {
+                    cmd.arg("-c").arg(format!("model_reasoning_effort={}", cfg.thinking));
+                }
+            } else {
+                cmd.arg("-y");
+            }
             if !cfg.model.is_empty() { cmd.arg("-m").arg(&cfg.model); }
             if let Some(sid) = resume_sid {
                 cmd.arg(sid);
@@ -2174,7 +2189,7 @@ fn process_task(
     let mut gate_retries: u32 = 0;
     let mut gate_notes: Vec<String> = Vec::new();
     let mut active_prompt = prompt.clone();
-    let mut result = loop {
+    let result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
         let shared_rem = remaining_rate_limit_cooldown_secs();
         if shared_rem > 0 {
@@ -3380,5 +3395,32 @@ mod tests {
         assert_eq!(timed.len(), 1);
         assert!(timed[0].1.contains("timed out"));
         assert_eq!(jb2.ingest_callback(401, "se", "late"), JoinAction::IgnoreLate);
+    }
+
+    #[test]
+    fn codex_cli_and_pi_cli_pass_thinking_and_headless_flags() {
+        let mut ccfg = Config::default();
+        ccfg.name = "gpt".into();
+        ccfg.runner = "codex".into();
+        ccfg.runner_format = "codex-json".into();
+        ccfg.model = "gpt-6.2-sol".into();
+        apply_kv(&mut ccfg, "thinking", "high");
+        let (cmd, _) = build_command(&ccfg, "t1", None, "hello");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"), "{:?}", args);
+        assert!(!args.iter().any(|a| a == "-y"), "real codex must not receive -y: {:?}", args);
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=high"), "{:?}", args);
+        assert!(args.windows(2).any(|w| w[0] == "-m" && w[1] == "gpt-6.2-sol"), "{:?}", args);
+
+        let mut pcfg = Config::default();
+        pcfg.name = "opencode".into();
+        pcfg.runner = "pi".into();
+        pcfg.runner_format = "pi-json".into();
+        pcfg.model = "opencode-go/deepseek-v4.1-flash".into();
+        apply_kv(&mut pcfg, "thinking", "high");
+        let (pcmd, _) = build_command(&pcfg, "t2", None, "hello");
+        let pargs: Vec<String> = pcmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(pargs.windows(2).any(|w| w[0] == "--thinking" && w[1] == "high"), "{:?}", pargs);
+        assert!(pargs.windows(2).any(|w| w[0] == "--model" && w[1] == "opencode-go/deepseek-v4.1-flash"), "{:?}", pargs);
     }
 }
