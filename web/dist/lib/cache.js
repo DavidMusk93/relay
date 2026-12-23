@@ -9,7 +9,39 @@ const STORE_DOCS = 'docs';
 const STORE_TRACES = 'traces';
 const MAX_CACHED_MSGS = 600;
 const MAX_CACHED_TRACES = 120;
-const MAX_TRACE_LINES = 2000;
+const MAX_TRACE_LINES = 4000;
+export function isPriorityTraceLine(line) {
+    if (!line)
+        return false;
+    if (line.startsWith('>> ') || line.startsWith('!! '))
+        return true;
+    if (line.startsWith('+')) {
+        const sp = line.indexOf(' ');
+        if (sp > 0) {
+            const rest = line.slice(sp + 1);
+            return rest.startsWith('>> ') || rest.startsWith('!! ');
+        }
+    }
+    return false;
+}
+/**
+ * Bound trace lines for IndexedDB storage while ALWAYS preserving 100% of
+ * assistant text (`>>`) and warning (`!!`) lines in chronological order.
+ */
+export function compactTraceLines(lines, maxLines = MAX_TRACE_LINES) {
+    if (!Array.isArray(lines) || lines.length <= maxLines)
+        return [...(lines || [])];
+    let excess = lines.length - maxLines;
+    const out = [];
+    for (const l of lines) {
+        if (excess > 0 && !isPriorityTraceLine(l)) {
+            excess--;
+            continue;
+        }
+        out.push(l);
+    }
+    return out;
+}
 export function isCacheableMessage(m) {
     if (!m || !m.id)
         return false;
@@ -204,7 +236,7 @@ export class RelayBrowserCache {
     putTrace(key, tr) {
         if (!key || !tr || !Array.isArray(tr.lines) || !tr.lines.length)
             return;
-        const lines = tr.lines.length > MAX_TRACE_LINES ? tr.lines.slice(-MAX_TRACE_LINES) : tr.lines;
+        const lines = compactTraceLines(tr.lines, MAX_TRACE_LINES);
         const prev = this.traceMem.get(key);
         const secs = Number(tr.secs || 0);
         const status = String(tr.status || '');

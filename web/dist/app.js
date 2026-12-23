@@ -4,7 +4,7 @@ import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, 
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js?v=3945fdf1';
-import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=c9d3131c';
+import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=f346be23';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -2506,7 +2506,7 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '',
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, (expanded || focusRoot) ? 0 : (live ? 32 : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body">${eventsHtml(key, shown, 0) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
       ${runFootHtml(events, secs, live)}
     </section>`;
 }

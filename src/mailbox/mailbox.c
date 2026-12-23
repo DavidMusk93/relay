@@ -337,6 +337,67 @@ static void live_prog_clear_locked(mailbox *m, long long task_id, const char *fr
     }
 }
 
+/* Priority trace lines (assistant text `>>` and warnings `!!`) are compact and
+ * high-signal; always retain them in full when bounding a live run's trace. */
+static int is_priority_prog_line(const char *s, size_t len) {
+    if (len >= 3 && (!memcmp(s, ">> ", 3) || !memcmp(s, "!! ", 3))) return 1;
+    if (len >= 5 && s[0] == '+') {
+        const char *sp = memchr(s, ' ', len);
+        if (sp) {
+            size_t rem = len - (size_t)(sp + 1 - s);
+            if (rem >= 3 && (!memcmp(sp + 1, ">> ", 3) || !memcmp(sp + 1, "!! ", 3))) return 1;
+        }
+    }
+    return 0;
+}
+
+static void trim_live_prog_preserve_priority(sb *merged, size_t limit) {
+    if (merged->len <= limit) return;
+    const char *h_end = strchr(merged->s, '\n');
+    if (!h_end) return;
+    size_t hlen = (size_t)(h_end - merged->s);
+    const char *p = h_end + 1;
+    const char *end = merged->s + merged->len;
+    size_t cap = 256, n = 0;
+    const char **starts = xmalloc(cap * sizeof(*starts));
+    size_t *lens = xmalloc(cap * sizeof(*lens));
+    unsigned char *prio = xmalloc(cap * sizeof(*prio));
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (n == cap) {
+            cap *= 2;
+            starts = xrealloc(starts, cap * sizeof(*starts));
+            lens = xrealloc(lens, cap * sizeof(*lens));
+            prio = xrealloc(prio, cap * sizeof(*prio));
+        }
+        starts[n] = p;
+        lens[n] = llen;
+        prio[n] = (unsigned char)is_priority_prog_line(p, llen);
+        n++;
+        p = nl ? nl + 1 : end;
+    }
+    size_t excess = merged->len - limit;
+    unsigned char *drop = xcalloc(n ? n : 1, 1);
+    /* Pass 1: drop oldest non-priority (tool/output) lines until within budget. */
+    for (size_t i = 0; i < n && excess > 0; i++) {
+        if (prio[i]) continue;
+        drop[i] = 1;
+        size_t cost = lens[i] + 1;
+        excess = cost >= excess ? 0 : excess - cost;
+    }
+    sb trimmed; sb_init(&trimmed);
+    sb_putn(&trimmed, merged->s, hlen);
+    for (size_t i = 0; i < n; i++) {
+        if (drop[i]) continue;
+        sb_putc(&trimmed, '\n');
+        sb_putn(&trimmed, starts[i], lens[i]);
+    }
+    free(starts); free(lens); free(prio); free(drop);
+    sb_free(merged);
+    *merged = trimmed;
+}
+
 static void live_prog_put_locked(mailbox *m, long long task_id, const char *from, long long ts, const char *body) {
     int slot = -1, oldest = 0;
     long long oldest_ts = 0;
@@ -381,23 +442,8 @@ static void live_prog_put_locked(mailbox *m, long long task_id, const char *from
     } else {
         sb_puts(&merged, body);
     }
-    /* Keep bounded to 24 KiB per live run: trim oldest lines after header. */
-    if (merged.len > 24576u) {
-        const char *h_end = strchr(merged.s, '\n');
-        if (h_end) {
-            size_t hlen = (size_t)(h_end - merged.s);
-            size_t drop = merged.len - 24576u;
-            const char *cut = h_end + 1 + drop;
-            const char *nl2 = strchr(cut, '\n');
-            if (nl2) {
-                sb trimmed; sb_init(&trimmed);
-                sb_putn(&trimmed, merged.s, hlen);
-                sb_puts(&trimmed, nl2);
-                sb_free(&merged);
-                merged = trimmed;
-            }
-        }
-    }
+    /* Keep bounded to 256 KiB per live run while preserving 100% of text (>>) and warning (!!) lines. */
+    trim_live_prog_preserve_priority(&merged, 262144u);
     free(lp->body);
     lp->used = 1;
     lp->task_id = task_id;

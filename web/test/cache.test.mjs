@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isCacheableMessage, mergeMessagesWithCache, RelayBrowserCache } from '../dist/lib/cache.js';
+import { isCacheableMessage, mergeMessagesWithCache, compactTraceLines, RelayBrowserCache } from '../dist/lib/cache.js';
 import { merge } from '../dist/lib/trace.js';
 
 test('isCacheableMessage excludes ephemeral progress/control and body_cut previews', () => {
@@ -55,4 +55,25 @@ test('RelayBrowserCache works cleanly in non-IndexedDB environments (in-memory f
     '+8s > bash git diff',
   ]);
   cache.flushNow();
+});
+
+test('compactTraceLines retains 100% of text (>>) and warning (!!) lines when bounding long traces', () => {
+  const lines = [
+    '+1s >> initial plan and reasoning',
+    '+2s !! warning: cache miss detected',
+    '+3s > bash step 1',
+    '+4s > bash step 2',
+    '+5s > bash step 3',
+    '+6s >> mid-run conclusion',
+    '+7s > bash step 4',
+    '+8s > bash step 5',
+  ];
+  const compacted = compactTraceLines(lines, 5);
+  assert.deepEqual(compacted, [
+    '+1s >> initial plan and reasoning',
+    '+2s !! warning: cache miss detected',
+    '+6s >> mid-run conclusion',
+    '+7s > bash step 4',
+    '+8s > bash step 5',
+  ]);
 });

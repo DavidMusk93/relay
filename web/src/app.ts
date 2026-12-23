@@ -2161,7 +2161,7 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, (expanded || focusRoot) ? 0 : (live ? 32 : 12)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body">${eventsHtml(key, shown, 0) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
       ${runFootHtml(events, secs, live)}
     </section>`;
   }
