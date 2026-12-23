@@ -130,7 +130,7 @@ impl Default for Config {
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
-            concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 2,
+            concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -222,8 +222,8 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "server_cn" | "server-cn" => cfg.server_cn = v,
         "concurrency" | "slots" => cfg.concurrency = v.parse().unwrap_or(cfg.concurrency).clamp(1, 16),
         "allow_dispatch" | "allow-dispatch" => cfg.allow_dispatch = !matches!(v.trim(), "0" | "false" | "no"),
-        "max_dispatch_depth" | "max-dispatch-depth" => cfg.max_dispatch_depth = v.parse().unwrap_or(cfg.max_dispatch_depth).min(8),
-        "max_dispatch_per_turn" | "max-dispatch-per-turn" => cfg.max_dispatch_per_turn = v.parse().unwrap_or(cfg.max_dispatch_per_turn).min(8),
+        "max_dispatch_depth" | "max-dispatch-depth" => cfg.max_dispatch_depth = v.parse().unwrap_or(cfg.max_dispatch_depth).min(12),
+        "max_dispatch_per_turn" | "max-dispatch-per-turn" => cfg.max_dispatch_per_turn = v.parse().unwrap_or(cfg.max_dispatch_per_turn).min(16),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
         "max_session_turns" | "max-session-turns" => cfg.max_session_turns = v.parse().unwrap_or(cfg.max_session_turns),
         "max_session_tokens" | "max-session-tokens" => cfg.max_session_tokens = v.parse().unwrap_or(cfg.max_session_tokens),
@@ -1639,7 +1639,7 @@ fn parse_dispatches(output: &str) -> Vec<Dispatch> {
 /// When a delegated subtask (`depth >= 1`) finishes, return its upstream caller
 /// so relay-loop wakes it automatically instead of stranding the workflow.
 fn delegate_caller(t: &Task, self_name: &str, max_depth: u32, dispatched: &[String]) -> Option<String> {
-    if t.depth < 1 || t.depth + 1 > max_depth.min(8) as i32 {
+    if t.depth < 1 || t.depth + 1 > max_depth.min(12) as i32 {
         return None;
     }
     let caller = t.chain.last()?.trim().trim_start_matches('@');
@@ -1675,16 +1675,16 @@ fn check_dispatch(
         return Err(format!("per-turn dispatch cap reached ({})", cfg.max_dispatch_per_turn));
     }
     let next_depth = depth + 1;
-    if next_depth > cfg.max_dispatch_depth as i32 || next_depth > 8 {
-        return Err(format!("depth {} exceeds budget {}", next_depth, cfg.max_dispatch_depth.min(8)));
+    if next_depth > cfg.max_dispatch_depth as i32 || next_depth > 12 {
+        return Err(format!("depth {} exceeds budget {}", next_depth, cfg.max_dispatch_depth.min(12)));
     }
     if chain.len() >= 16 {
         return Err("chain too long (16)".into());
     }
-    // Allow one round-trip return (e.g. A -> B -> A review handoff) while
-    // strictly blocking unbounded ping-pong loops.
-    if chain.iter().filter(|c| c.as_str() == name).count() >= 2 {
-        return Err(format!("cycle: {} already visited twice in the chain", name));
+    // Allow iterative A <-> B collaboration (up to 3 prior visits); depth bound
+    // guarantees finite termination without blocking real back-and-forth work.
+    if chain.iter().filter(|c| c.as_str() == name).count() >= 4 {
+        return Err(format!("cycle: {} already visited 4 times in the chain", name));
     }
     if d.body.len() > 15000 {
         return Err("dispatch body too large".into());
@@ -2705,10 +2705,10 @@ mod tests {
         assert!(check_dispatch(&d("@pi-od"), "pi-od", 0, &chain, 0, &cfg).unwrap_err().contains("self"));
         // malformed target
         assert!(check_dispatch(&d("pi-go"), "pi-od", 0, &chain, 0, &cfg).is_err());
-        // single round-trip handoff back to delegator is allowed
+        // iterative round-trip handoff is allowed up to 3 prior visits
         assert!(check_dispatch(&d("@lead"), "pi-od", 0, &chain, 0, &cfg).is_ok());
-        // infinite ping-pong (>= 2 prior visits) is blocked
-        let loop_chain = vec!["lead".to_string(), "pi-od".to_string(), "lead".to_string()];
+        // unbounded ping-pong (>= 4 prior visits) is blocked
+        let loop_chain = vec!["lead".into(), "pi-od".into(), "lead".into(), "lead".into(), "lead".into()];
         assert!(check_dispatch(&d("@lead"), "pi-od", 0, &loop_chain, 0, &cfg).unwrap_err().contains("cycle"));
         // depth budget
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 3, &chain, 0, &cfg).unwrap_err().contains("depth"));

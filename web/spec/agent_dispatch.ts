@@ -12,7 +12,7 @@
 let depth = 0;
 let maxDepth = 5;
 let dispatchedInTurn = 0;
-let maxPerTurn = 3;
+let maxPerTurn = 6;
 let headerLeakedIntoBody = false;
 let selfDispatched = false;
 let invalidTargetAccepted = false;
@@ -69,9 +69,9 @@ export function sendParsedDispatch() {
     phase = "idle";
     return;
   }
-  // Allow one round-trip return (count < 2) while preventing unbounded ping-pong.
+  // Allow iterative A<->B collaboration while depth + visit cap guarantee termination.
   const targetVisits = lastTarget === "A" ? chainA : lastTarget === "B" ? chainB : chainC;
-  if (targetVisits >= 2) {
+  if (targetVisits >= 4) {
     phase = "idle";
     return;
   }
@@ -117,9 +117,9 @@ export function invPerTurnCapRespected(): boolean {
   return dispatchedInTurn <= maxPerTurn;
 }
 
-/** No agent is visited more than twice in the same chain (prevents ping-pong loops). */
+/** Visit count per agent stays strictly bounded (<= 4), guaranteeing termination with depth. */
 export function invNoInfinitePingPong(): boolean {
-  return chainA <= 2 && chainB <= 2 && chainC <= 2;
+  return chainA <= 4 && chainB <= 4 && chainC <= 4;
 }
 
 /** Duplicate targets within a single block never fire twice. */
