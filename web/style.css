@@ -1227,6 +1227,8 @@
 .md-callout.callout-important .callout-title{color:var(--signal)}
 .md-callout.callout-warning{background:var(--warn-soft);border-left-color:var(--warn)}
 .md-callout.callout-caution{background:var(--danger-soft);border-left-color:var(--danger)}
+.to-arrow{font-family:var(--mono);font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:3px}
+.to-ag{color:var(--accent);font-weight:600}
 .doc-drawer-body{flex:1;display:grid;grid-template-columns:236px minmax(0,1fr);min-height:0;overflow:hidden}
 .doc-drawer-body.no-toc{grid-template-columns:minmax(0,1fr)}
 .doc-toc-col{border-right:1px solid var(--line);background:var(--surface-2);padding:14px 12px;overflow-y:auto;overflow-x:hidden}

@@ -1891,11 +1891,37 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
     renderLiveBand();
   }
+  function cleanTargets(m: any): string[] {
+    const to = Array.isArray(m && m.to) ? m.to : [];
+    const out: string[] = [];
+    for (const raw of to) {
+      const s = String(raw || '').trim();
+      if (!s || s.startsWith('#')) continue;
+      const name = s.replace(/^@/, '');
+      if (name && !out.includes(name)) out.push(name);
+    }
+    return out;
+  }
   function chainBadge(m: any) {
     if (!m || !m.depth) return '';
+    const hops: string[] = [];
+    const pushHop = (x: string) => {
+      const s = String(x || '').trim().replace(/^@/, '');
+      if (s && hops[hops.length - 1] !== s) hops.push(s);
+    };
     const ch = Array.isArray(m.chain) ? m.chain.filter(Boolean) : [];
-    const label = ch.length ? `${ch.join(' → ')} → ${m.from || '?'}` : `handoff d${m.depth}`;
+    for (const c of ch) pushHop(c);
+    if (m.from) pushHop(m.from);
+    const targets = cleanTargets(m);
+    if (targets.length) pushHop(targets.join(', '));
+    const label = hops.length >= 2 ? hops.join(' → ') : `handoff d${m.depth}`;
     return `<span class="kind chain" title="Self-orchestration handoff depth ${esc(m.depth)}">${esc(label)}</span>`;
+  }
+  function targetBadge(m: any) {
+    if (!m || m.kind === 'report' || m.depth) return '';
+    const targets = cleanTargets(m);
+    if (!targets.length) return '';
+    return `<span class="to-arrow" title="Addressed to">→ ${targets.map(t => `<span class="to-ag">@${esc(t)}</span>`).join(', ')}</span>`;
   }
 
   function renderLiveBand() {
@@ -2284,7 +2310,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     };
     const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + ordered.map(th => {
       const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
-      return `${th.root.id}:${activeWorkingId(th)}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
+      const liveAgs = [...th.progress.keys()].sort().join('+');
+      return `${th.root.id}:${activeWorkingId(th)}:${liveAgs}:${statusOf(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
     }).join(',');
     if (qKey === lastQueueKey) return;
     lastQueueKey = qKey;
@@ -2321,9 +2348,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     };
     const item = (th, bucket) => {
       const r = th.root;
-      const agent = [...th.progress.keys()][0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
-      const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
+      const liveAgents = [...th.progress.keys()];
+      const agent = liveAgents[0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
+      const agentDisplay = liveAgents.length > 1
+        ? liveAgents.map(a => '@' + a).join(' · ')
+        : (agent ? '@' + agent : '#' + workId);
+      const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       const msgCount = 1 + th.replies.length;
       const rTone = recencyTone(last.ts);
       const vBand = volumeBand(msgCount);
@@ -2353,7 +2384,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       return `<button type="button" class="${cls}" data-qr-open="${esc(r.id)}" aria-current="${isSel ? 'true' : 'false'}">
         <div class="qr-row">
           <span class="dot ${bucket === 'live' ? 'busy' : bucket === 'needs' ? 'on' : ''}"></span>
-          <span class="mono qr-agent">${agent ? '@' + esc(agent) : '#' + esc(workId)}</span>
+          <span class="mono qr-agent">${esc(agentDisplay)}</span>
           ${idBadge(workId, idTip)}
           <div class="spacer"></div>
           <span class="qr-chip time ${rTone}">${esc(relTime(last.ts))}</span>
@@ -2494,6 +2525,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         return `<div class="reply" data-msg-id="${esc(c.id)}">
           <div class="entry-head">
             <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
+            ${targetBadge(c)}
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
             ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · </span>${idBadge(c.id)}
@@ -2534,6 +2566,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <div class="entry-main">
           <div class="entry-head">
             <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
+            ${targetBadge(r)}
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
             ${statusChip(status)}
             ${isUnread ? `<span class="kind new">new</span>` : ''}
