@@ -1984,7 +1984,6 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
     const totalSlots = scopedAgents.reduce((n: number, a: any) => n + Math.max(1, a.slots || 1), 0);
     $('runPill').style.display = total ? '' : 'none';
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
-    renderLiveBand();
   }
   function chainBadge(m: any) {
     const label = handoffChainLabel(m);
@@ -2000,31 +1999,6 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
       ? `<span class="from-by" title="Dispatched by ${esc(s.assignedBy)}">by ${esc(s.assignedBy)}</span>`
       : '';
     return `<span class="who" data-at="${esc(s.name)}"><span class="sigil" style="background:${hue(s.name)}">${esc(initials(s.name))}</span>${esc(s.name)}</span>${extra}${by}`;
-  }
-
-  function renderLiveBand() {
-    const band = $('liveBand');
-    const rows = [];
-    runningByAgent.forEach((jobs, agent) => jobs.forEach(j => {
-      const workId = j.stopId || j.taskId;
-      const tr = traces.get(workId + ':' + agent) || traces.get(j.taskId + ':' + agent);
-      rows.push({ agent, workId, taskId: j.taskId, phase: phaseOf(tr ? tr.status : j.status), secs: tr ? tr.secs : 0 });
-    }));
-    if (!rows.length) { band.hidden = true; band.innerHTML = ''; return; }
-    band.hidden = false;
-    band.innerHTML = rows.map(r => `<span class="live-chip">
-      <span class="dot busy"></span>
-      <span class="ag">${esc(r.agent)}</span>
-      <span class="task">#${esc(r.workId)}</span>
-      <span class="ph">${esc(r.phase)}${r.secs ? ` · ${esc(r.secs)}s` : ''}</span>
-      <button type="button" data-live-open="${esc(r.workId)}">open</button>
-      <button type="button" class="stop" data-live-stop="${esc(r.workId)}|${esc(r.agent)}">stop</button>
-    </span>`).join('');
-    band.querySelectorAll('[data-live-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-live-open'))));
-    band.querySelectorAll('[data-live-stop]').forEach(b => b.onclick = () => {
-      const [id, agent] = b.getAttribute('data-live-stop').split('|');
-      stopTask(agent, Number(id));
-    });
   }
 
   function eventsHtml(key, events, cap = 0) {
@@ -2229,8 +2203,12 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
     for (const th of threads) {
       const last = latestReplyId(th);
       if (!last || last <= (readMark[th.root.id] || 0)) continue;
-      const newest = th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
-      if (newest.from && newest.from !== 'lead') unread.set(th.root.id, last);
+      const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead');
+      const newest = newestReport || th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+      if (newest && newest.from && newest.from !== 'lead') {
+        const targetJobId = newest.kind === 'report' ? Number(newest.reply_to || th.root.id) : Number(newest.id || th.root.id);
+        unread.set(th.root.id, { lastId: last, targetJobId, rootId: th.root.id });
+      }
     }
     notifyNewUnread(unread);
     unreadByTask = unread;
@@ -3464,9 +3442,13 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
   paintAlerts();
   $('unreadPill').onclick = () => {
     if (!unreadByTask.size) return;
-    const target = Math.max(...[...unreadByTask.keys()]);
-    selectRoom('all');
-    focusTask(target);
+    let best: any = null;
+    for (const v of unreadByTask.values()) {
+      if (!best || (v && v.lastId > best.lastId)) best = v;
+    }
+    if (!best) return;
+    markTaskRead(best.rootId);
+    openTask(best.targetJobId || best.rootId);
   };
 
   /* ---------- keyboard ---------- */
