@@ -164,7 +164,7 @@ fn link_shared_infra(repo: &str, wt_path: &str) {
     let repo_p = Path::new(repo);
     let wt_p = Path::new(wt_path);
 
-    let tmp_shared = ["venvs", "build", "bin", "repos", "harness"];
+    let tmp_shared = ["venvs", "build", "bin", "repos", "harness", "nmem"];
     let dst_tmp = wt_p.join(".tmp");
     for name in tmp_shared {
         let src = repo_p.join(".tmp").join(name);
