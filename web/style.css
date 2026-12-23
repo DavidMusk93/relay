@@ -1321,24 +1321,24 @@
 .dg-stat.ok{color:var(--ok);border-color:rgba(16,185,129,.25);background:var(--ok-soft)}
 .dg-stat.err{color:var(--danger);border-color:rgba(239,68,68,.28);background:var(--danger-soft)}
 .dg-stage{
-  position:relative;padding:16px 14px 18px;
+  position:relative;padding:16px 14px 18px;overflow-x:auto;scrollbar-width:thin;
   background-image:radial-gradient(var(--line) 1px,transparent 1px);
   background-size:16px 16px;
 }
-.dg-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+.dg-svg{position:absolute;top:0;left:0;pointer-events:none;z-index:0}
 .dg-edge{fill:none;stroke:var(--line-2);stroke-width:1.75;stroke-linecap:round;opacity:.85;transition:stroke .2s var(--ease)}
 .dg-edge.to-sib{stroke-dasharray:4 4;opacity:.5}
 .dg-edge.st-live{stroke:var(--signal);stroke-width:2.2;stroke-dasharray:7 5;animation:dgFlow .9s linear infinite;opacity:1;filter:drop-shadow(0 0 3px rgba(255,74,0,.35))}
 .dg-edge.st-done{stroke:var(--ok);opacity:.72}
 .dg-edge.st-failed{stroke:var(--danger);opacity:.85}
 .dg-edge.st-open{stroke-dasharray:4 4;opacity:.6}
-.dg-tiers{position:relative;z-index:1;display:flex;flex-direction:column;gap:24px}
+.dg-tiers{position:relative;z-index:1;display:flex;flex-direction:column;gap:28px;min-width:max-content}
 .dg-tier{display:flex;align-items:center;gap:10px}
 .dg-tier-lbl{
   flex:0 0 58px;font-family:var(--mono);font-size:9.5px;font-weight:700;
   text-transform:uppercase;letter-spacing:.06em;color:var(--faint);text-align:right;
 }
-.dg-tier-nodes{display:flex;align-items:stretch;flex-wrap:wrap;gap:10px;flex:1;min-width:0}
+.dg-tier-nodes{display:flex;align-items:stretch;flex-wrap:nowrap;gap:12px;flex:1;min-width:0}
 .dg-step-arr{align-self:center;font-family:var(--mono);font-size:12px;color:var(--faint)}
 .dg-card{
   position:relative;display:flex;flex-direction:column;gap:5px;text-align:left;

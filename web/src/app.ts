@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } fro
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -2634,10 +2634,12 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
     const svg = nav.querySelector('.dg-svg') as SVGSVGElement | null;
     if (!stage || !svg) return;
     const sr = stage.getBoundingClientRect();
-    if (sr.width < 20 || sr.height < 20) return;
-    svg.setAttribute('viewBox', `0 0 ${Math.round(sr.width)} ${Math.round(sr.height)}`);
-    svg.setAttribute('width', String(Math.round(sr.width)));
-    svg.setAttribute('height', String(Math.round(sr.height)));
+    const sw = Math.max(Math.round(stage.scrollWidth), Math.round(sr.width));
+    const sh = Math.max(Math.round(stage.scrollHeight), Math.round(sr.height));
+    if (sw < 20 || sh < 20) return;
+    svg.setAttribute('viewBox', `0 0 ${sw} ${sh}`);
+    svg.setAttribute('width', String(sw));
+    svg.setAttribute('height', String(sh));
 
     const cur = stage.querySelector('.dg-card[data-dg-role="cur"]') as HTMLElement | null;
     if (!cur) return;
@@ -2648,31 +2650,29 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
     const pt = (el: HTMLElement, side: 'top' | 'bottom') => {
       const r = el.getBoundingClientRect();
       return {
-        x: Math.round(r.left - sr.left + r.width / 2),
-        y: Math.round(side === 'top' ? r.top - sr.top : r.bottom - sr.top),
+        x: Math.round(r.left - sr.left + stage.scrollLeft + r.width / 2),
+        y: Math.round(side === 'top' ? r.top - sr.top + stage.scrollTop : r.bottom - sr.top + stage.scrollTop),
       };
-    };
-    const curve = (a: { x: number; y: number }, b: { x: number; y: number }, cls: string) => {
-      const dy = Math.max(18, Math.abs(b.y - a.y) * 0.52);
-      const d = `M ${a.x} ${a.y} C ${a.x} ${a.y + dy}, ${b.x} ${b.y - dy}, ${b.x} ${b.y}`;
-      return `<path class="dg-edge ${cls}" d="${d}" />`;
     };
 
     const paths: string[] = [];
     const parentEl = ups.length ? ups[ups.length - 1] : null;
     if (parentEl) {
       const pOut = pt(parentEl, 'bottom');
-      const curSt = cur.getAttribute('data-dg-st') || 'open';
-      paths.push(curve(pOut, pt(cur, 'top'), `st-${curSt} to-cur`));
-      for (const s of sibs) {
-        const sst = s.getAttribute('data-dg-st') || 'open';
-        paths.push(curve(pOut, pt(s, 'top'), `st-${sst} to-sib`));
+      const midTargets = [
+        { pt: pt(cur, 'top'), cls: `st-${cur.getAttribute('data-dg-st') || 'open'} to-cur` },
+        ...sibs.map(s => ({ pt: pt(s, 'top'), cls: `st-${s.getAttribute('data-dg-st') || 'open'} to-sib` })),
+      ];
+      for (const e of computeBusEdges(pOut, midTargets)) {
+        paths.push(`<path class="dg-edge ${e.cls}" d="${e.d}" />`);
       }
     }
-    const cOut = pt(cur, 'bottom');
-    for (const d of downs) {
-      const dst = d.getAttribute('data-dg-st') || 'open';
-      paths.push(curve(cOut, pt(d, 'top'), `st-${dst} to-down`));
+    if (downs.length) {
+      const cOut = pt(cur, 'bottom');
+      const downTargets = downs.map(d => ({ pt: pt(d, 'top'), cls: `st-${d.getAttribute('data-dg-st') || 'open'} to-down` }));
+      for (const e of computeBusEdges(cOut, downTargets)) {
+        paths.push(`<path class="dg-edge ${e.cls}" d="${e.d}" />`);
+      }
     }
     svg.innerHTML = paths.join('');
   }

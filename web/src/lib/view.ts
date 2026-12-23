@@ -382,7 +382,7 @@ export function buildTaskGraph(
       if (al !== bl) return bl - al;
       return Number(b.id) - Number(a.id);
     });
-    for (const s of cand.slice(0, 6)) siblings.push(toNode(s, false, false));
+    for (const s of cand.slice(0, 3)) siblings.push(toNode(s, false, false));
   }
 
   // 3. Downstream: execution nodes spawned directly by currentId OR via currentId's report(s).
@@ -419,6 +419,43 @@ export function buildTaskGraph(
     siblings,
     downstream,
   };
+}
+
+export type DagPoint = { x: number; y: number };
+export type DagEdgeSpec = { d: string; cls: string; busY: number };
+
+/**
+ * Compute zero-crossing rounded orthogonal bus SVG paths from a single parent
+ * anchor to one or more children on the next horizontal tier.
+ * Invariant (verified by unit test): `busY` stays strictly inside the vertical
+ * gutter `(parent.y, minChildY)` so edges never cross through card boxes.
+ */
+export function computeBusEdges(
+  parent: DagPoint,
+  children: { pt: DagPoint; cls: string }[],
+): DagEdgeSpec[] {
+  if (!children.length) return [];
+  const minChildY = Math.min(...children.map(c => c.pt.y));
+  const gap = Math.max(4, minChildY - parent.y);
+  const busY = Math.round(parent.y + gap * 0.5);
+  const r = Math.min(8, Math.floor(gap * 0.25));
+  return children.map(({ pt, cls }) => {
+    const dx = pt.x - parent.x;
+    if (Math.abs(dx) <= 2) {
+      return { d: `M ${parent.x} ${parent.y} L ${pt.x} ${pt.y}`, cls, busY };
+    }
+    const dir = dx > 0 ? 1 : -1;
+    const rad = Math.min(r, Math.floor(Math.abs(dx) / 2));
+    const d = [
+      `M ${parent.x} ${parent.y}`,
+      `L ${parent.x} ${busY - rad}`,
+      `Q ${parent.x} ${busY} ${parent.x + dir * rad} ${busY}`,
+      `L ${pt.x - dir * rad} ${busY}`,
+      `Q ${pt.x} ${busY} ${pt.x} ${busY + rad}`,
+      `L ${pt.x} ${pt.y}`,
+    ].join(' ');
+    return { d, cls, busY };
+  });
 }
 
 /**

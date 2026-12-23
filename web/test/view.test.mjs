@@ -10,6 +10,7 @@ import {
   extractSubJobThread,
   expandActiveJobs,
   buildTaskGraph,
+  computeBusEdges,
 } from '../dist/lib/view.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
@@ -161,6 +162,24 @@ test('buildTaskGraph resolves upstream ancestors, current+siblings, and downstre
   const sub104 = extractSubJobThread(msgsRunning, [], 11104);
   assert.ok(sub104);
   assert.equal(sub104.progressByTarget.has(11104), true);
+});
+
+test('computeBusEdges routes orthogonal bus strictly in vertical gutter with zero card overlap', () => {
+  const parent = { x: 140, y: 60 };
+  const children = [
+    { pt: { x: 140, y: 100 }, cls: 'st-live to-cur' },
+    { pt: { x: 340, y: 100 }, cls: 'st-done to-sib' },
+    { pt: { x: 520, y: 100 }, cls: 'st-failed to-sib' },
+  ];
+  const edges = computeBusEdges(parent, children);
+  assert.equal(edges.length, 3);
+  for (const e of edges) {
+    assert.ok(e.busY > parent.y && e.busY < 100, `busY ${e.busY} must lie strictly between parent.y and child.y`);
+  }
+  // Straight vertical alignment emits a clean line with no unnecessary curves.
+  assert.equal(edges[0].d, 'M 140 60 L 140 100');
+  // Lateral children use rounded orthogonal bus routing.
+  assert.match(edges[1].d, /^M 140 60 L 140 \d+ Q 140 80 \d+ 80 L \d+ 80 Q 340 80 340 \d+ L 340 100$/);
 });
 
 test('progressStructKey tracks concurrent same-agent runs and detects compact -> full event transition', () => {
