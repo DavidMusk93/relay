@@ -159,11 +159,19 @@ test('structured text receipt block renders as compact metadata card with copyab
   const html = fmtBody(md);
   assert.match(html, /class="md-receipt"/);
   assert.match(html, /<dt>docs read<\/dt>/);
-  assert.match(html, /data-copy-path="docs\/reports\/2026-12-23-tide-cube-gateway-capability-roadmap\.md"/);
+  assert.match(html, /data-open-md-path="docs\/reports\/2026-12-23-tide-cube-gateway-capability-roadmap\.md"/);
   assert.match(html, /class="receipt-badge ok">none<\/span>/);
   assert.deepEqual(extractMdPaths(md), [
     'docs/reports/2026-12-23-tide-cube-gateway-capability-roadmap.md',
     'docs/reports/a.md',
     'docs/reports/b.md',
   ]);
+});
+
+test('YAML frontmatter renders as clean document metadata pills', () => {
+  const md = '---\ndoc_id: cube-roadmap\nstatus: active\n---\n\n# Roadmap\n\nBody.';
+  const html = fmtBody(md);
+  assert.match(html, /class="md-frontmatter"/);
+  assert.match(html, /<span class="fm-k">doc_id<\/span><span class="fm-v">cube-roadmap<\/span>/);
+  assert.match(html, /<h1[^>]*>Roadmap/);
 });

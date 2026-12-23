@@ -2044,7 +2044,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
         .as_ref()
         .map(|wt| {
             let dfiles = diff_summary.as_ref().map(|d| d.files.as_slice()).unwrap_or(&[]);
-            worktree::collect_docs(wt, &result.output, dfiles, 8, 64 * 1024, 256 * 1024)
+            worktree::collect_docs(wt, &result.output, dfiles, 12, 512 * 1024, 1024 * 1024)
         })
         .unwrap_or_default();
     if !docs_attached.is_empty() {

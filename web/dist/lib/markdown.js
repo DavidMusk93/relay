@@ -46,6 +46,10 @@ export const mdInline = (seg) => {
     out = out.replace(/\u0001(\d+)\u0001/g, (_m, i) => links[Number(i)] || '');
     out = out.replace(/\u0000(\d+)\u0000/g, (_m, i) => {
         const c = codes[Number(i)];
+        const isMdDoc = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.md$/.test(c) && !c.includes('..');
+        if (isMdDoc) {
+            return `<button type="button" class="md-doc-chip" data-open-md-path="${c}" title="Open rendered Markdown: ${c}">${c}</button>`;
+        }
         const isPath = /^[\w.~/-]+$/.test(c) && (c.includes('/') || /\.[A-Za-z0-9]{1,6}$/.test(c));
         return isPath
             ? `<code class="path" data-copy-path="${c}" title="Click to copy path">${c}</code>`
@@ -288,6 +292,10 @@ function renderReceiptCard(code, codeId) {
             const parts = val.split(/[;,]\s*/).filter(Boolean);
             valHtml = parts.map(p => {
                 const clean = p.trim();
+                const isMdDoc = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.md$/.test(clean) && !clean.includes('..');
+                if (isMdDoc) {
+                    return `<button type="button" class="md-doc-chip" data-open-md-path="${esc(clean)}" title="Open rendered Markdown: ${esc(clean)}">${esc(clean)}</button>`;
+                }
                 const isPath = /^[\w.~/*-]+$/.test(clean) && (clean.includes('/') || /\.[A-Za-z0-9]{1,6}$/.test(clean));
                 return isPath
                     ? `<code class="path" data-copy-path="${esc(clean)}" title="Click to copy path">${esc(clean)}</code>`
@@ -504,10 +512,26 @@ function highlightCode(code, lang) {
     out += esc(code.slice(last));
     return out;
 }
+function splitFrontmatter(raw) {
+    const m = raw.match(/^---\r?\n([\s\S]{1,4000}?)\r?\n---\r?\n/);
+    if (!m)
+        return { fmHtml: '', rest: raw };
+    const rows = [];
+    for (const line of m[1].split(/\r?\n/)) {
+        const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+        if (kv && kv[2].trim())
+            rows.push({ k: kv[1], v: kv[2].trim() });
+    }
+    if (!rows.length)
+        return { fmHtml: '', rest: raw };
+    const pills = rows.slice(0, 10).map(({ k, v }) => `<span class="fm-pill"><span class="fm-k">${esc(k)}</span><span class="fm-v">${esc(v)}</span></span>`).join('');
+    return { fmHtml: `<div class="md-frontmatter" aria-label="Document metadata">${pills}</div>`, rest: raw.slice(m[0].length) };
+}
 export function fmtBody(raw) {
-    const parts = String(raw ?? '').split(/```/);
+    const { fmHtml, rest } = splitFrontmatter(String(raw ?? ''));
+    const parts = rest.split(/```/);
     const headings = [];
-    let html = '';
+    let html = fmHtml;
     parts.forEach((seg, i) => {
         if (i % 2 === 1) {
             const nl = seg.indexOf('\n');

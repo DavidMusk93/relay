@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=e44854e2';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=fb8d8634';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=ae5a5172';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
@@ -445,6 +445,21 @@ document.addEventListener('click', (ev) => {
         openDocReader(Number(docBtn.getAttribute('data-open-doc')), docBtn.getAttribute('data-doc-path') || undefined);
         return;
     }
+    const mdChip = t.closest('[data-open-md-path]');
+    if (mdChip) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const mdPath = mdChip.getAttribute('data-open-md-path') || '';
+        const hostMsg = mdChip.closest('[data-msg-id]');
+        const msgId = hostMsg ? Number(hostMsg.getAttribute('data-msg-id')) : 0;
+        if (mdPath && msgId) {
+            openDocReader(msgId, mdPath);
+        }
+        else if (mdPath) {
+            openStandaloneDoc(mdPath);
+        }
+        return;
+    }
     const revBtn = t.closest('[data-request-review]');
     if (revBtn) {
         void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
@@ -689,52 +704,89 @@ function closeDocReader() {
         ov.remove();
     document.body.classList.remove('doc-open');
 }
+const docFetchCache = new Map();
+async function fetchRemoteDoc(path, agent, rootId) {
+    const cacheKey = `${rootId || 0}:${agent || ''}:${path}`;
+    const hit = docFetchCache.get(cacheKey);
+    if (hit)
+        return hit;
+    const qs = new URLSearchParams({ path });
+    if (agent)
+        qs.set('agent', agent);
+    if (rootId)
+        qs.set('root', String(rootId));
+    const resp = await fetch(`${base}/api/doc?${qs.toString()}`, { credentials: 'same-origin' });
+    if (!resp.ok) {
+        let errMsg = `HTTP ${resp.status}`;
+        try {
+            const j = await resp.json();
+            if (j && j.error)
+                errMsg = j.error;
+        }
+        catch { }
+        throw new Error(errMsg);
+    }
+    const data = await resp.json();
+    const out = { content: String(data.content || ''), source: String(data.source || '') };
+    docFetchCache.set(cacheKey, out);
+    return out;
+}
+function openStandaloneDoc(path) {
+    openDocReader(0, path);
+}
 function openDocReader(msgId, initialPath) {
-    const msg = (state.messages || []).find((m) => m.id === msgId);
-    if (!msg) {
+    const msg = msgId ? (state.messages || []).find((m) => m.id === msgId) : null;
+    if (msgId && !msg) {
         toast('Report not loaded');
         return;
     }
     closeDocReader();
-    const isRep = msg.kind === 'report';
+    const isRep = !!msg && msg.kind === 'report';
     const fields = isRep ? reportFields(msg.body) : null;
-    const reportMd = (fields && fields.narrative) ? fields.narrative : String(msg.body || '');
+    const reportMd = msg ? ((fields && fields.narrative) ? fields.narrative : String(msg.body || '')) : '';
     const attachedDocs = (fields && Array.isArray(fields.docs)) ? fields.docs : [];
     const attachedMap = new Map();
     for (const d of attachedDocs)
-        attachedMap.set(d.path, d);
-    const refPaths = extractMdPaths(reportMd);
-    const missingPaths = refPaths.filter(p => !attachedMap.has(p));
-    let activeKey = (initialPath && attachedMap.has(initialPath)) ? initialPath : '__report__';
+        attachedMap.set(d.path, { content: d.content, source: 'attached' });
+    const rootId = msg ? (msg.root || msg.reply_to || msg.id || 0) : 0;
+    const agentName = msg ? String(msg.from || '') : '';
+    const allDocPaths = [];
+    const pushPath = (p) => { if (p && !allDocPaths.includes(p))
+        allDocPaths.push(p); };
+    for (const d of attachedDocs)
+        pushPath(d.path);
+    for (const p of extractMdPaths(reportMd))
+        pushPath(p);
+    if (initialPath)
+        pushPath(initialPath);
+    let activeKey = initialPath ? initialPath : (msg ? '__report__' : (allDocPaths[0] || '__report__'));
     const overlay = document.createElement('div');
     overlay.id = 'docOverlay';
     overlay.className = 'diff-overlay doc-overlay';
     overlay.onclick = (e) => { if (e.target === overlay)
         closeDocReader(); };
     const tabBtns = [
-        `<button type="button" class="doc-tab" data-doc-tab="__report__">Report</button>`,
-        ...attachedDocs.map(d => {
-            const base = d.path.split('/').pop() || d.path;
-            return `<button type="button" class="doc-tab" data-doc-tab="${esc(d.path)}" title="${esc(d.path)}">${esc(base)}${d.truncated ? ' <span class="doc-tab-trunc">partial</span>' : ''}</button>`;
+        ...(msg ? [`<button type="button" class="doc-tab" data-doc-tab="__report__">Report</button>`] : []),
+        ...allDocPaths.map(p => {
+            const baseName = p.split('/').pop() || p;
+            return `<button type="button" class="doc-tab" data-doc-tab="${esc(p)}" title="${esc(p)}">${esc(baseName)}</button>`;
         }),
     ].join('');
-    const missingHtml = missingPaths.length
-        ? `<span class="doc-missing-lbl">Not attached:</span>` + missingPaths.map(p => `<button type="button" class="doc-ref-chip missing" data-copy-path="${esc(p)}" title="Historical report without embedded file content — click to copy path">${esc(p.split('/').pop() || p)}</button>`).join('')
+    const refsHtml = allDocPaths.length
+        ? `<div class="doc-refs" aria-label="Documents">${tabBtns}</div>`
         : '';
-    const refsHtml = (attachedDocs.length || missingPaths.length)
-        ? `<div class="doc-refs" aria-label="Documents">${tabBtns}${missingHtml}</div>`
-        : '';
-    overlay.innerHTML = `<div class="diff-drawer doc-drawer" role="dialog" aria-modal="true" aria-label="Document Reader #${esc(msgId)}">
+    overlay.innerHTML = `<div class="diff-drawer doc-drawer" role="dialog" aria-modal="true" aria-label="Document Reader">
       <div class="diff-drawer-hd doc-drawer-hd">
         <span class="title">Doc</span>
-        ${idBadge(msgId)}
-        <span class="doc-meta-pill">${esc(msg.from || 'agent')}</span>
+        ${msgId ? idBadge(msgId) : ''}
+        ${agentName ? `<span class="doc-meta-pill">${esc(agentName)}</span>` : ''}
         <span class="doc-meta-muted" id="docMetaRead">–</span>
         <div class="spacer"></div>
         <div class="doc-mode-seg" role="group" aria-label="View mode">
           <button type="button" class="on" data-doc-mode="render">Rendered</button>
           <button type="button" data-doc-mode="source">Source</button>
         </div>
+        <button type="button" class="ghost sm hide" id="docCopyPathBtn">Copy path</button>
         <button type="button" class="ghost sm" id="docCopyBtn">Copy MD</button>
         <button type="button" class="ghost sm" id="docPrintBtn">Print</button>
         <button type="button" class="ghost sm" id="docCloseBtn" aria-label="Close reader">Close</button>
@@ -766,32 +818,28 @@ function openDocReader(msgId, initialPath) {
     const kickerEl = overlay.querySelector('#docKicker');
     const titleEl = overlay.querySelector('#docTitle');
     const metaReadEl = overlay.querySelector('#docMetaRead');
+    const copyPathBtn = overlay.querySelector('#docCopyPathBtn');
     let currentMd = reportMd;
     let currentMode = 'render';
-    const renderActive = () => {
-        const doc = activeKey === '__report__' ? null : attachedMap.get(activeKey);
-        currentMd = doc ? doc.content : reportMd;
-        const wordCount = currentMd.trim().split(/\s+/).filter(Boolean).length;
+    let renderSeq = 0;
+    const paintMarkdown = (md, kicker, headingTitle, pathForCopy) => {
+        currentMd = md;
+        const wordCount = md.trim().split(/\s+/).filter(Boolean).length;
         const readMin = Math.max(1, Math.ceil(wordCount / 220));
-        metaReadEl.textContent = `${readMin} min read · ${currentMd.length.toLocaleString()} chars${doc && doc.truncated ? ' · truncated' : ''}`;
-        kickerEl.textContent = doc
-            ? `attached file · ${doc.path}`
-            : `${msg.kind || 'doc'} · #${msgId} · ${relTime(msg.ts)}`;
-        titleEl.textContent = doc
-            ? (plainTitle(doc.content, 96) || doc.path.split('/').pop() || doc.path)
-            : (plainTitle(reportMd, 88) || `Message #${msgId}`);
-        article.innerHTML = fmtBody(currentMd);
-        sourceCode.textContent = currentMd;
+        metaReadEl.textContent = `${readMin} min read · ${md.length.toLocaleString()} chars`;
+        kickerEl.textContent = kicker;
+        titleEl.textContent = headingTitle;
+        copyPathBtn.classList.toggle('hide', !pathForCopy);
+        copyPathBtn.setAttribute('data-copy-path', pathForCopy);
+        article.innerHTML = fmtBody(md);
+        sourceCode.textContent = md;
         article.classList.toggle('hide', currentMode === 'source');
         sourceEl.classList.toggle('hide', currentMode !== 'source');
-        overlay.querySelectorAll('[data-doc-tab]').forEach(btn => {
-            btn.classList.toggle('on', btn.getAttribute('data-doc-tab') === activeKey);
-        });
         const heads = [...article.querySelectorAll('h1, h2, h3, h4')];
         if (heads.length >= 2) {
             const items = heads.map((h, idx) => {
                 if (!h.id)
-                    h.id = `doc-h-${msgId}-${idx}`;
+                    h.id = `doc-h-${msgId || 'x'}-${idx}`;
                 const lvl = Number(h.tagName.slice(1));
                 const label = (h.textContent || '').replace(/#$/, '').trim();
                 return `<button type="button" class="doc-toc-item lvl-${lvl}" data-doc-jump="${esc(h.id)}">${esc(label)}</button>`;
@@ -840,11 +888,51 @@ function openDocReader(msgId, initialPath) {
             };
         });
     };
-    renderActive();
+    const renderActive = async () => {
+        const mySeq = ++renderSeq;
+        overlay.querySelectorAll('[data-doc-tab]').forEach(btn => {
+            btn.classList.toggle('on', btn.getAttribute('data-doc-tab') === activeKey);
+        });
+        if (activeKey === '__report__') {
+            paintMarkdown(reportMd, `${msg?.kind || 'doc'} · #${msgId} · ${msg ? relTime(msg.ts) : ''}`, plainTitle(reportMd, 88) || `Message #${msgId}`, '');
+            return;
+        }
+        const embedded = attachedMap.get(activeKey);
+        if (embedded) {
+            paintMarkdown(embedded.content, activeKey, plainTitle(embedded.content, 96) || activeKey.split('/').pop() || activeKey, activeKey);
+            return;
+        }
+        // Fetch live from agent host via /api/doc (handles all historical & existing repo docs!).
+        kickerEl.textContent = activeKey;
+        titleEl.textContent = activeKey.split('/').pop() || activeKey;
+        metaReadEl.textContent = 'Loading…';
+        copyPathBtn.classList.remove('hide');
+        copyPathBtn.setAttribute('data-copy-path', activeKey);
+        tocCol.innerHTML = '';
+        tocCol.classList.add('empty');
+        bodyGrid.classList.add('no-toc');
+        article.innerHTML = `<div class="doc-loading">Loading <code>${esc(activeKey)}</code>…</div>`;
+        article.classList.remove('hide');
+        sourceEl.classList.add('hide');
+        try {
+            const fetched = await fetchRemoteDoc(activeKey, agentName, rootId);
+            if (mySeq !== renderSeq)
+                return;
+            attachedMap.set(activeKey, fetched);
+            paintMarkdown(fetched.content, `${activeKey}${fetched.source ? ` · ${fetched.source}` : ''}`, plainTitle(fetched.content, 96) || activeKey.split('/').pop() || activeKey, activeKey);
+        }
+        catch (e) {
+            if (mySeq !== renderSeq)
+                return;
+            metaReadEl.textContent = 'Unavailable';
+            article.innerHTML = `<div class="doc-error">Could not load <code>${esc(activeKey)}</code>: ${esc(e?.message || 'not found')}</div>`;
+        }
+    };
+    void renderActive();
     overlay.querySelectorAll('[data-doc-tab]').forEach(btn => {
         btn.onclick = () => {
             activeKey = btn.getAttribute('data-doc-tab') || '__report__';
-            renderActive();
+            void renderActive();
             trackUx('doc_reader_switch');
         };
     });
@@ -870,21 +958,32 @@ function openDocReader(msgId, initialPath) {
         };
     });
 }
-function docsStrip(docs, id) {
-    if (!Array.isArray(docs) || !docs.length)
+function docsStrip(docs, id, narrative = '') {
+    const paths = [];
+    if (Array.isArray(docs)) {
+        for (const d of docs) {
+            if (d && d.path && !paths.includes(d.path))
+                paths.push(d.path);
+        }
+    }
+    for (const p of extractMdPaths(narrative)) {
+        if (!paths.includes(p))
+            paths.push(p);
+    }
+    if (!paths.length)
         return '';
-    const chips = docs.map((d) => {
-        const base = String(d.path || '').split('/').pop() || d.path;
-        return `<button type="button" class="doc-strip-chip" data-open-doc="${esc(id)}" data-doc-path="${esc(d.path)}" title="Open rendered Markdown: ${esc(d.path)}">${esc(base)}${d.truncated ? ' · partial' : ''}</button>`;
+    const chips = paths.map((p) => {
+        const baseName = p.split('/').pop() || p;
+        return `<button type="button" class="doc-strip-chip" data-open-doc="${esc(id)}" data-doc-path="${esc(p)}" title="Open rendered Markdown: ${esc(p)}">${esc(baseName)}</button>`;
     }).join('');
-    return `<div class="docs-strip" aria-label="Attached Markdown documents"><span class="docs-strip-lbl">${docs.length} ${docs.length === 1 ? 'doc' : 'docs'}</span>${chips}</div>`;
+    return `<div class="docs-strip" aria-label="Referenced Markdown documents"><span class="docs-strip-lbl">${paths.length} ${paths.length === 1 ? 'doc' : 'docs'}</span>${chips}</div>`;
 }
 function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
     html += outcomeBar(f.trace);
     html += diffCard(f.diff, id, '');
-    html += docsStrip(f.docs, id);
+    html += docsStrip(f.docs, id, f.narrative);
     if (f.narrative)
         html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id, f.narrative);

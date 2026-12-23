@@ -23,6 +23,7 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -2111,6 +2112,105 @@ static int parse_pos_id(const char *start, const char *end, long long *out_id) {
 
 typedef struct { mailbox *m; int fd; int is_api; } conn_arg;
 
+static int valid_doc_path(const char *p) {
+    size_t n = strlen(p);
+    if (n < 4 || n > 256) return 0;
+    if (p[0] == '/' || strstr(p, "..") != NULL) return 0;
+    if (strcmp(p + n - 3, ".md") != 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)p[i];
+        if (!(isalnum(ch) || ch == '.' || ch == '_' || ch == '-' || ch == '/')) return 0;
+    }
+    return 1;
+}
+
+static int valid_doc_agent(const char *s) {
+    size_t n = strlen(s);
+    if (n > 32) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!(isalnum(ch) || ch == '_' || ch == '-')) return 0;
+    }
+    return 1;
+}
+
+static int valid_doc_root(const char *s) {
+    size_t n = strlen(s);
+    if (n > 12) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isdigit((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+static void handle_doc(hconn *c, const hreq *r) {
+    if (strcmp(r->method, "GET") != 0) {
+        send_err_allow(c, 405, "GET", "method not allowed");
+        return;
+    }
+    char raw_path[512] = {0}, path[512] = {0};
+    char raw_agent[64] = {0}, agent[64] = {0};
+    char raw_root[32] = {0}, root_id[32] = {0};
+    if (!query_param(r->query, "path", raw_path, sizeof(raw_path))) {
+        send_err(c, 400, "path required");
+        return;
+    }
+    url_decode(raw_path, path, sizeof(path));
+    if (query_param(r->query, "agent", raw_agent, sizeof(raw_agent)))
+        url_decode(raw_agent, agent, sizeof(agent));
+    if (query_param(r->query, "root", raw_root, sizeof(raw_root)))
+        url_decode(raw_root, root_id, sizeof(root_id));
+    if (!valid_doc_path(path) || !valid_doc_agent(agent) || !valid_doc_root(root_id)) {
+        send_err(c, 400, "invalid doc query");
+        return;
+    }
+    const char *helper = "/opt/relay/bin/fetch-doc";
+    if (access(helper, X_OK) != 0) {
+        send_err(c, 503, "doc fetcher unavailable");
+        return;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) { send_err(c, 500, "pipe failed"); return; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        send_err(c, 500, "fork failed");
+        return;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(pfd[1]);
+        char *argv[] = { (char *)helper, path, agent, root_id, NULL };
+        execv(helper, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    sb out; sb_init(&out);
+    char buf[8192];
+    ssize_t nr;
+    while ((nr = read(pfd[0], buf, sizeof(buf))) > 0) {
+        if (out.len + (size_t)nr > MAX_BODY_BYTES) break;
+        sb_putn(&out, buf, (size_t)nr);
+    }
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (code == 0 && out.len > 0 && out.s[0] == '{') {
+        send_json(c, 200, out.s);
+    } else if (code == 44) {
+        send_err(c, 404, "document not found");
+    } else if (code == 22) {
+        send_err(c, 400, "invalid doc path");
+    } else {
+        send_err(c, 502, "failed to fetch document");
+    }
+    sb_free(&out);
+}
+
 static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *peer_cn) {
     const char *rest_raw = NULL;
     if (!path_strip_base(r->path, m->base_path, &rest_raw)) { send_err(c, 404, "not found"); return; }
@@ -2157,6 +2257,7 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
             pthread_mutex_unlock(&m->mu);
         }
         if (!authed) { send_err(c, 401, "unauthorized"); return; }
+        if (!strcmp(rest_raw, "/api/doc")) { handle_doc(c, r); return; }
         char norm[2048];
         snprintf(norm, sizeof(norm), "/v1/%s", rest_raw + 5);
         if (!strcmp(norm, "/v1/")) { send_err(c, 404, "not found"); return; }

@@ -71,6 +71,7 @@ install_local() {
   install -m 0755 "$BIN_DIR/relayd" /opt/relay/bin/relayd.new && mv -f /opt/relay/bin/relayd.new /opt/relay/bin/relayd
   install -m 0755 "$BIN_DIR/relay-ctl" /opt/relay/bin/relay-ctl.new && mv -f /opt/relay/bin/relay-ctl.new /opt/relay/bin/relay-ctl
   install -m 0755 "$HERE/run-relayd.sh" /opt/relay/bin/run-relayd.sh.new && mv -f /opt/relay/bin/run-relayd.sh.new /opt/relay/bin/run-relayd.sh
+  install -m 0755 "$HERE/fetch-doc.sh" /opt/relay/bin/fetch-doc.new && mv -f /opt/relay/bin/fetch-doc.new /opt/relay/bin/fetch-doc
   # The web root is the built tree: index.html, style.css, app.js, lib/*.js.
   install -d -m 0755 /opt/relay/web.new
   cp -a "$ROOT/web/dist/." /opt/relay/web.new/
