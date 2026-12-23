@@ -1709,6 +1709,44 @@ struct GateVerdict {
     notes: Vec<String>,
 }
 
+/// Mechanical style/tone lint for final agent reports: rejects filler
+/// pleasantries ("好的/很高兴/随时告诉我/Happy to help") so output stays
+/// serious, concise, and direct. High-precision to avoid false positives.
+fn lint_report_style(output: &str) -> Option<String> {
+    let text = output.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let last_line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let first_low = first_line.to_ascii_lowercase();
+    let last_low = last_line.to_ascii_lowercase();
+
+    const LEAD_PHRASES: &[&str] = &[
+        "好的，", "好的,", "好的！", "好的!", "没问题，", "没问题！",
+        "很高兴", "非常乐意", "当然可以", "当然！", "太棒了",
+        "sure!", "sure,", "certainly!", "of course!", "great question",
+        "happy to help", "awesome!", "glad to help", "absolutely!",
+    ];
+    for p in LEAD_PHRASES {
+        if first_low.starts_with(p) {
+            return Some(format!("leading pleasantry/filler {:?}", p));
+        }
+    }
+
+    const TRAIL_PHRASES: &[&str] = &[
+        "随时告诉我", "如有需要", "如有任何问题", "希望对你有帮助", "希望对您有帮助",
+        "欢迎随时", "如果需要进一步", "let me know if you need", "happy to help",
+        "hope this helps", "feel free to ask",
+    ];
+    for p in TRAIL_PHRASES {
+        if last_low.contains(p) {
+            return Some(format!("trailing pleasantry/filler {:?}", p));
+        }
+    }
+    None
+}
+
 fn evaluate_execution_gate(
     cfg: &Config,
     wt: Option<&worktree::TaskWorktree>,
@@ -1721,6 +1759,10 @@ fn evaluate_execution_gate(
     }
     if res.output.trim().is_empty() {
         failures.push("empty report output".into());
+    } else if let Some(style_err) = lint_report_style(&res.output) {
+        let msg = format!("lint: report-style fail ({})", style_err);
+        failures.push(msg.clone());
+        notes.push(msg);
     }
     if cfg.post_lint {
         if let Some(w) = wt {
@@ -3407,6 +3449,11 @@ mod tests {
         let merged = merge_gate_repair_output(primary, repair);
         assert!(merged.contains("Baton E2E Acceptance Matrix"), "{}", merged);
         assert!(merged.contains("**Gate repair:** Both gate failures are fixed."), "{}", merged);
+
+        assert!(lint_report_style("好的，我已完成修复。").is_some());
+        assert!(lint_report_style("Done.\n\n如有任何问题随时告诉我。").is_some());
+        assert!(lint_report_style("Happy to help! Here is the fix.").is_some());
+        assert!(lint_report_style("已完成 MR !1644 合并，单测 71/71 通过。").is_none());
     }
 
     #[test]
