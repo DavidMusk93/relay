@@ -90,6 +90,7 @@ struct Config {
     max_dispatch_per_turn: usize,
     agent_tier: String,
     max_gate_retries: u32,
+    l1_review_agent: String,
     escalation_agent: String,
     join_timeout_secs: u64,
     max_turns: i64,
@@ -136,7 +137,7 @@ impl Default for Config {
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
-            agent_tier: "standard".into(), max_gate_retries: 1, escalation_agent: String::new(), join_timeout_secs: 1800,
+            agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -236,6 +237,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
             if matches!(t.as_str(), "standard" | "sota" | "specialist") { cfg.agent_tier = t; }
         }
         "max_gate_retries" | "max-gate-retries" => cfg.max_gate_retries = v.parse().unwrap_or(cfg.max_gate_retries).min(3),
+        "l1_review_agent" | "l1-review-agent" => cfg.l1_review_agent = v.trim().trim_start_matches('@').to_string(),
         "escalation_agent" | "escalation-agent" => cfg.escalation_agent = v.trim().trim_start_matches('@').to_string(),
         "join_timeout" | "join-timeout" | "join_timeout_secs" => cfg.join_timeout_secs = v.parse().unwrap_or(cfg.join_timeout_secs).clamp(30, 7200),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
@@ -2028,17 +2030,79 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
     }
 }
 
+/// Structured acceptance criteria item parsed from a `relay-contract` fenced block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContractItem {
+    id: String,
+    done: bool,
+    owner: String,
+    evidence: String,
+}
+
+fn parse_contract_items(output: &str) -> Vec<ContractItem> {
+    let mut in_block = false;
+    let mut items = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-contract") {
+                in_block = true;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_block = false;
+            continue;
+        }
+        let (done, rest) = if let Some(r) = t.strip_prefix("- [x]").or_else(|| t.strip_prefix("- [X]")) {
+            (true, r.trim())
+        } else if let Some(r) = t.strip_prefix("- [ ]") {
+            (false, r.trim())
+        } else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').map(|p| p.trim()).collect();
+        let id = parts.first().copied().unwrap_or("").to_string();
+        if id.is_empty() { continue; }
+        let mut owner = String::new();
+        let mut evidence = String::new();
+        for p in parts.iter().skip(1) {
+            if let Some(v) = p.strip_prefix("owner:").or_else(|| p.strip_prefix("Owner:")) {
+                owner = v.trim().to_string();
+            } else if let Some(v) = p.strip_prefix("evidence:").or_else(|| p.strip_prefix("Evidence:")) {
+                evidence = v.trim().to_string();
+            }
+        }
+        items.push(ContractItem { id, done, owner, evidence });
+    }
+    items
+}
+
+fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
+    if items.is_empty() { return None; }
+    let closed = items.iter().filter(|i| i.done).count();
+    let pending: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).take(4).collect();
+    if pending.is_empty() {
+        Some(format!("contract: {}/{} closed", closed, items.len()))
+    } else {
+        Some(format!("contract: {}/{} closed (open: {})", closed, items.len(), pending.join(", ")))
+    }
+}
+
 /// Decide whether a failed/degraded or incomplete-without-dispatch task should
-/// self-escalate to a configured SOTA/specialist control-plane arbitrator.
+/// self-escalate to a configured tiered reviewer (L1 fast reviewer -> L2 SOTA arbitrator).
 /// Enforces:
 /// - `invNoSelfOrSotaEscalation`: SOTA tier and self never escalate; `review` never re-escalates.
 /// - `invBoundedEscalationDepth`: reserves +1 final-arbitration hop above `max_dispatch_depth`
 ///   (strictly bounded by mailbox `MAX_DEPTH = 8`), and allows escalating back to the SOTA
 ///   coordinator even if it initiated the chain earlier.
+/// - Tiered routing: routine incomplete/gate issues route to `l1_review_agent` first when
+///   configured and not yet visited in `next_chain`; timeouts, hard crashes, or post-L1 failures
+///   escalate directly to `escalation_agent` (L2 SOTA).
 fn escalation_target(
     cfg: &Config,
     t: &Task,
-    _next_chain: &[String],
+    next_chain: &[String],
     res: &RunResult,
     incomplete_without_dispatch: bool,
 ) -> Option<String> {
@@ -2048,17 +2112,23 @@ fn escalation_target(
     if cfg.agent_tier == "sota" || t.kind == "review" {
         return None;
     }
-    let target = cfg.escalation_agent.trim().trim_start_matches('@');
-    if target.is_empty() || target == cfg.name {
-        return None;
-    }
     // Reserve 1 final-arbitration hop above max_dispatch_depth (capped at mailbox MAX_DEPTH=8)
-    // so a failure at the leaf of a depth-5 chain still wakes the SOTA arbitrator.
+    // so a failure at the leaf of a depth-5 chain still wakes the reviewer/arbitrator.
     let esc_cap = (cfg.max_dispatch_depth + 1).min(8) as i32;
     if t.depth + 1 > esc_cap {
         return None;
     }
-    Some(target.to_string())
+    let l1 = cfg.l1_review_agent.trim().trim_start_matches('@');
+    let l2 = cfg.escalation_agent.trim().trim_start_matches('@');
+    let is_routine_l1 = !res.timed_out && res.spawn_error.is_none()
+        && (incomplete_without_dispatch || res.error_detail.starts_with("execution gate failed"));
+    if is_routine_l1 && !l1.is_empty() && l1 != cfg.name && !next_chain.iter().any(|c| c == l1) {
+        return Some(l1.to_string());
+    }
+    if l2.is_empty() || l2 == cfg.name {
+        return None;
+    }
+    Some(l2.to_string())
 }
 
 /// Self-organizing Fan-Out / Fan-In Barrier (mirrors web/spec/fanout_join.ts).
@@ -2713,13 +2783,21 @@ fn process_task(
             );
         }
     }
+    let contract_items = parse_contract_items(&result.output);
+    let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
+    if let Some(cnote) = contract_summary_note(&contract_items) {
+        notes.push(cnote);
+    }
     if cfg.allow_dispatch && !has_async_wait {
-        let incomplete_without_dispatch = incomplete_successor.is_some() && dispatched_ids.is_empty();
+        let incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0) && dispatched_ids.is_empty();
         if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
             let esc_to = format!("@{}", sota);
             let incomplete_reason;
             let reason = if let Some(ref succ) = incomplete_successor {
                 incomplete_reason = format!("incomplete (successor={}) with no relay-dispatch", succ);
+                incomplete_reason.as_str()
+            } else if open_contract_items > 0 {
+                incomplete_reason = format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items);
                 incomplete_reason.as_str()
             } else if !result.error_detail.is_empty() {
                 result.error_detail.as_str()
@@ -3924,5 +4002,42 @@ mod tests {
         assert_eq!(poll_backoff_secs(3), 4);
         assert_eq!(poll_backoff_secs(4), 8);
         assert_eq!(poll_backoff_secs(9), 10);
+    }
+
+    #[test]
+    fn relay_contract_and_tiered_l1_l2_review_routing_work() {
+        let md = "Summary\n```relay-contract\n- [x] local_e2e | owner: @flowkit | evidence: 8/8 gates\n- [ ] mr_ci_green | owner: @flowkit | evidence: pending MR !1646\n```\n";
+        let items = parse_contract_items(md);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].done);
+        assert!(!items[1].done);
+        assert_eq!(items[1].id, "mr_ci_green");
+        assert_eq!(contract_summary_note(&items), Some("contract: 1/2 closed (open: mr_ci_green)".into()));
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 12000, from: "lead".into(), kind: "task".into(), body: "ship".into(),
+            reply_to: 0, depth: 1, chain: vec!["flowkit".into()], cancel: Arc::new(CancelHandle::new()),
+        };
+        let gate_fail = RunResult {
+            succeeded: false, timed_out: false, cancelled: false, output: String::new(),
+            trace_tail: String::new(), spawn_error: None,
+            error_detail: "execution gate failed: lint".into(), stderr_tail: String::new(),
+        };
+        // Routine gate failure -> L1 (@opencode) first
+        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &gate_fail, false), Some("opencode".into()));
+        // Once L1 already tried -> escalate to L2 SOTA (@gpt)
+        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into(), "opencode".into()], &gate_fail, false), Some("gpt".into()));
+        // Hard timeout -> bypass L1 directly to L2 SOTA (@gpt)
+        let timed = RunResult {
+            succeeded: false, timed_out: true, cancelled: false, output: String::new(),
+            trace_tail: String::new(), spawn_error: None,
+            error_detail: "turn timed out".into(), stderr_tail: String::new(),
+        };
+        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &timed, false), Some("gpt".into()));
     }
 }
