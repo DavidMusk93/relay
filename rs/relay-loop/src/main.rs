@@ -132,7 +132,7 @@ impl Default for Config {
                  (3) keep scratch artifacts under `flowkit/.tmp/` and promote durable value to `flowkit/{docs,scripts,src}/`; \
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context. \
-                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline. \
+                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
@@ -1673,6 +1673,139 @@ fn parse_dispatch_targets(raw: &str) -> Vec<String> {
     out
 }
 
+/// Parse comma-separated server URLs for multi-node failover (`--server url1,url2,url3`).
+fn parse_server_urls(raw: &str) -> Vec<String> {
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if urls.is_empty() { vec![raw.trim().to_string()] } else { urls }
+}
+
+fn poll_backoff_secs(consec_errs: u32) -> u64 {
+    match consec_errs {
+        0 => 1,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 10,
+    }
+}
+
+/// Slot-releasing async wait specification (`relay-wait` fenced block).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitSpec {
+    check: String,
+    interval_secs: u64,
+    timeout_secs: u64,
+    after_secs: u64,
+    resume: String,
+}
+
+fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
+    let mut in_block = false;
+    let (mut check, mut resume) = (String::new(), String::new());
+    let (mut interval_secs, mut timeout_secs, mut after_secs) = (30u64, 1800u64, 0u64);
+    let mut found = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-wait") {
+                in_block = true;
+                found = true;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "check" | "cmd" => check = val.to_string(),
+                "interval" | "interval_secs" => interval_secs = val.parse::<u64>().unwrap_or(30).clamp(10, 300),
+                "timeout" | "timeout_secs" => timeout_secs = val.parse::<u64>().unwrap_or(1800).clamp(30, 7200),
+                "after" | "after_secs" | "delay" => after_secs = val.parse::<u64>().unwrap_or(0).clamp(10, 7200),
+                "resume" | "prompt" | "message" => resume = val.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if !found || (check.is_empty() && after_secs == 0) {
+        return None;
+    }
+    if resume.is_empty() {
+        resume = "External wait condition settled; continue task.".into();
+    }
+    Some(WaitSpec { check, interval_secs, timeout_secs, after_secs, resume })
+}
+
+fn spawn_wait_watcher(
+    cfg: Config,
+    spec: WaitSpec,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    chain_csv_str: String,
+    workdir: String,
+) {
+    thread::spawn(move || {
+        let mut log = Logger::new(&cfg.log_file);
+        let started = Instant::now();
+        let outcome = if spec.check.is_empty() {
+            thread::sleep(Duration::from_secs(spec.after_secs));
+            format!("timer elapsed ({}s)", spec.after_secs)
+        } else {
+            let deadline = Duration::from_secs(spec.timeout_secs);
+            let mut last_out: String;
+            loop {
+                let res = Command::new("sh")
+                    .arg("-c")
+                    .arg(&spec.check)
+                    .current_dir(&workdir)
+                    .output();
+                match res {
+                    Ok(out) => {
+                        let s = String::from_utf8_lossy(&out.stdout);
+                        let e = String::from_utf8_lossy(&out.stderr);
+                        last_out = one_line(if s.trim().is_empty() { e.trim() } else { s.trim() }, 400);
+                        if out.status.success() {
+                            break format!("check succeeded in {}s: {}", started.elapsed().as_secs(), last_out);
+                        }
+                    }
+                    Err(err) => {
+                        last_out = format!("spawn error: {}", err);
+                    }
+                }
+                if started.elapsed() >= deadline {
+                    break format!("wait timed out after {}s (last output: {})", started.elapsed().as_secs(), last_out);
+                }
+                thread::sleep(Duration::from_secs(spec.interval_secs));
+            }
+        };
+        let urls = parse_server_urls(&cfg.server);
+        let url = urls.first().map(|s| s.as_str()).unwrap_or(&cfg.server);
+        let (cs, cca, ccert, ckey, ccn) = (cstr(url), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+        let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+        if raw.is_null() {
+            log.log(&format!("relay-wait watcher for #{} failed to connect", task_id));
+            return;
+        }
+        let body = format!(
+            "@{} [relay-wait settled for #{}] {}\n\nResume instructions:\n{}",
+            cfg.name, task_id, outcome, spec.resume
+        );
+        let to = format!("@{}", cfg.name);
+        if let Some(mid) = retry_send_ex(raw, &cfg.name, &to, &body, "msg", thread_root, depth.max(1), &chain_csv_str, &mut log) {
+            log.log(&format!("relay-wait watcher woke @{} with message #{} ({})", cfg.name, mid, one_line(&outcome, 120)));
+        }
+        unsafe { mbp_free(raw); }
+    });
+}
+
 /// Parse every `relay-dispatch` fenced block in the agent's final text.
 /// Supports multi-target `to: @a, @b`, strips markdown backticks around targets,
 /// and strictly excludes `to:`/`kind:` header lines from `d.body`.
@@ -2558,7 +2691,29 @@ fn process_task(
         );
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
-    if cfg.allow_dispatch {
+    let mut has_async_wait = false;
+    if !result.cancelled && !result.output.trim().is_empty() {
+        if let Some(wspec) = parse_wait_spec(&result.output) {
+            has_async_wait = true;
+            let label = if wspec.check.is_empty() {
+                format!("timer {}s", wspec.after_secs)
+            } else {
+                format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
+            };
+            log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", t.id, label));
+            notes.push(format!("async wait scheduled ({}) — slot released", label));
+            spawn_wait_watcher(
+                cfg.clone(),
+                wspec,
+                t.id,
+                thread_root,
+                t.depth.max(1),
+                chain_csv(&next_chain),
+                task_cfg.workdir.clone(),
+            );
+        }
+    }
+    if cfg.allow_dispatch && !has_async_wait {
         let incomplete_without_dispatch = incomplete_successor.is_some() && dispatched_ids.is_empty();
         if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
             let esc_to = format!("@{}", sota);
@@ -2655,7 +2810,8 @@ fn worker_loop(
     threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
     join_barrier: Arc<Mutex<JoinBarrier>>,
 ) {
-    let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+    let urls = parse_server_urls(&cfg.server);
+    let (cs, cca, ccert, ckey, ccn) = (cstr(&urls[0]), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
     let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if raw.is_null() { eprintln!("worker {}: mbp_new failed", slot); return; }
     let client = SendClient(raw);
@@ -2718,8 +2874,11 @@ fn main() {
     log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={} turn_timeout={}s turn_silence_kill={}s turn_cap={}s",
                      cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency,
                      cfg.turn_timeout_secs, cfg.turn_silence_kill_secs, cfg.turn_cap_secs));
-    let (cs, cca, ccert, ckey, ccn) = (cstr(&cfg.server), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
-    let c = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+    let server_urls = parse_server_urls(&cfg.server);
+    let mut server_idx: usize = 0;
+    let mut consec_poll_errs: u32 = 0;
+    let (cca, ccert, ckey, ccn) = (cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+    let mut c = unsafe { mbp_new(cstr(&server_urls[0]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if c.is_null() { eprintln!("mbp_new failed"); std::process::exit(1); }
     let (cname, charness, ccaps, cgroups, ctopics) = (cstr(&cfg.name), cstr(&cfg.harness_name), cstr(&cfg.caps), cstr(&cfg.groups), cstr(&cfg.topics));
     let mut registered = false;
@@ -2823,7 +2982,25 @@ fn main() {
         let poll_wait = if update_pending { 1000 } else { cfg.wait_ms.clamp(0, 15000) } as c_int;
         let rc = unsafe { mbp_poll(c, cname.as_ptr(), poll_wait, want, &mut msgs, &mut n) };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
-        if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
+        if rc != 0 {
+            consec_poll_errs = consec_poll_errs.saturating_add(1);
+            let wait_s = poll_backoff_secs(consec_poll_errs);
+            log.log(&format!("poll failed (err #{}, backoff {}s): {}", consec_poll_errs, wait_s, last_err(c)));
+            if server_urls.len() > 1 && consec_poll_errs >= 2 {
+                server_idx = (server_idx + 1) % server_urls.len();
+                let next_url = &server_urls[server_idx];
+                let nc = unsafe { mbp_new(cstr(next_url).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+                if !nc.is_null() {
+                    unsafe { mbp_free(c); }
+                    c = nc;
+                    log.log(&format!("failover: switched relay endpoint -> {}", next_url));
+                    let _ = unsafe { mbp_register_slots(c, cname.as_ptr(), charness.as_ptr(), ccaps.as_ptr(), cgroups.as_ptr(), ctopics.as_ptr(), cfg.concurrency as c_int) };
+                }
+            }
+            thread::sleep(Duration::from_secs(wait_s));
+            continue;
+        }
+        consec_poll_errs = 0;
         let mut dispatched = 0usize;
         // Release any fan-in barrier that exceeded idle join_timeout_secs or 2h hard cap (even when mailbox is quiet).
         if !update_pending {
@@ -3722,5 +3899,30 @@ mod tests {
         let pargs: Vec<String> = pcmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(pargs.windows(2).any(|w| w[0] == "--thinking" && w[1] == "high"), "{:?}", pargs);
         assert!(pargs.windows(2).any(|w| w[0] == "--model" && w[1] == "opencode-go/deepseek-v4.1-flash"), "{:?}", pargs);
+    }
+
+    #[test]
+    fn relay_wait_and_multi_server_failover_parse_cleanly() {
+        let out = "CI is still running.\n```relay-wait\ncheck: curl -sf http://ci/status\ninterval: 20\ntimeout: 900\nresume: Verify green CI and merge\n```\n";
+        let w = parse_wait_spec(out).expect("should parse relay-wait");
+        assert_eq!(w.check, "curl -sf http://ci/status");
+        assert_eq!(w.interval_secs, 20);
+        assert_eq!(w.timeout_secs, 900);
+        assert_eq!(w.resume, "Verify green CI and merge");
+
+        let timer = parse_wait_spec("```relay-wait\nafter: 120\nresume: Check seed lag\n```").expect("should parse timer");
+        assert!(timer.check.is_empty());
+        assert_eq!(timer.after_secs, 120);
+        assert!(parse_wait_spec("no wait block here").is_none());
+
+        assert_eq!(
+            parse_server_urls("https://n1:8791/team/, https://n2:8791/team , https://n3:8791/team"),
+            vec!["https://n1:8791/team", "https://n2:8791/team", "https://n3:8791/team"]
+        );
+        assert_eq!(poll_backoff_secs(1), 1);
+        assert_eq!(poll_backoff_secs(2), 2);
+        assert_eq!(poll_backoff_secs(3), 4);
+        assert_eq!(poll_backoff_secs(4), 8);
+        assert_eq!(poll_backoff_secs(9), 10);
     }
 }
