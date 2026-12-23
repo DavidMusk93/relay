@@ -1811,29 +1811,33 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
 }
 
 /// Decide whether a failed/degraded or incomplete-without-dispatch task should
-/// self-escalate to a configured SOTA/specialist agent (enforces
-/// invNoSelfOrSotaEscalation & invBoundedEscalationDepth).
+/// self-escalate to a configured SOTA/specialist control-plane arbitrator.
+/// Enforces:
+/// - `invNoSelfOrSotaEscalation`: SOTA tier and self never escalate; `review` never re-escalates.
+/// - `invBoundedEscalationDepth`: reserves +1 final-arbitration hop above `max_dispatch_depth`
+///   (strictly bounded by mailbox `MAX_DEPTH = 8`), and allows escalating back to the SOTA
+///   coordinator even if it initiated the chain earlier.
 fn escalation_target(
     cfg: &Config,
     t: &Task,
-    next_chain: &[String],
+    _next_chain: &[String],
     res: &RunResult,
     incomplete_without_dispatch: bool,
 ) -> Option<String> {
     if res.cancelled || (res.succeeded && !incomplete_without_dispatch) {
         return None;
     }
-    if cfg.agent_tier == "sota" {
+    if cfg.agent_tier == "sota" || t.kind == "review" {
         return None;
     }
     let target = cfg.escalation_agent.trim().trim_start_matches('@');
     if target.is_empty() || target == cfg.name {
         return None;
     }
-    if t.depth + 1 > cfg.max_dispatch_depth.min(12) as i32 {
-        return None;
-    }
-    if next_chain.iter().any(|n| n.trim_start_matches('@') == target) {
+    // Reserve 1 final-arbitration hop above max_dispatch_depth (capped at mailbox MAX_DEPTH=8)
+    // so a failure at the leaf of a depth-5 chain still wakes the SOTA arbitrator.
+    let esc_cap = (cfg.max_dispatch_depth + 1).min(8) as i32;
+    if t.depth + 1 > esc_cap {
         return None;
     }
     Some(target.to_string())
@@ -3492,11 +3496,22 @@ mod tests {
         };
         assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &ok_incomplete, true), Some("sota".into()));
         assert_eq!(escalation_target(&cfg, &task, &["fd".into()], &ok_incomplete, false), None);
-        // invNoSelfOrSotaEscalation: already in chain or SOTA tier never escalates again.
-        assert_eq!(escalation_target(&cfg, &task, &["fd".into(), "sota".into()], &failed, false), None);
+        // #11208 regression: failure at leaf depth == max_dispatch_depth with SOTA already in chain
+        // MUST still escalate to SOTA for final arbitration (using reserved +1 hop).
+        let leaf_task = Task {
+            id: 11173, from: "opencode".into(), kind: "msg".into(), body: "verify".into(),
+            reply_to: 11172, depth: cfg.max_dispatch_depth as i32, chain: vec!["sota".into(), "opencode".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        assert_eq!(escalation_target(&cfg, &leaf_task, &["sota".into(), "opencode".into(), "fd".into()], &failed, false), Some("sota".into()));
+        // invNoSelfOrSotaEscalation: SOTA tier or review tasks never re-escalate; depth > esc_cap stops.
         let mut sota_cfg = cfg.clone();
         sota_cfg.agent_tier = "sota".into();
         assert_eq!(escalation_target(&sota_cfg, &task, &["fd".into()], &failed, true), None);
+        let review_task = Task { kind: "review".into(), ..task.clone() };
+        assert_eq!(escalation_target(&cfg, &review_task, &["fd".into()], &failed, true), None);
+        let too_deep = Task { depth: 8, ..task.clone() };
+        assert_eq!(escalation_target(&cfg, &too_deep, &["fd".into()], &failed, true), None);
 
         let primary = "## Baton E2E Acceptance Matrix\n\nAll 12 query-selection-cache cases matched TLA+ invariants.";
         let repair = "Both gate failures are fixed.";
