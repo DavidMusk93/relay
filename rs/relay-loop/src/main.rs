@@ -136,7 +136,7 @@ impl Default for Config {
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
-            agent_tier: "standard".into(), max_gate_retries: 1, escalation_agent: String::new(), join_timeout_secs: 600,
+            agent_tier: "standard".into(), max_gate_retries: 1, escalation_agent: String::new(), join_timeout_secs: 1800,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -237,7 +237,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         }
         "max_gate_retries" | "max-gate-retries" => cfg.max_gate_retries = v.parse().unwrap_or(cfg.max_gate_retries).min(3),
         "escalation_agent" | "escalation-agent" => cfg.escalation_agent = v.trim().trim_start_matches('@').to_string(),
-        "join_timeout" | "join-timeout" | "join_timeout_secs" => cfg.join_timeout_secs = v.parse().unwrap_or(cfg.join_timeout_secs).clamp(30, 3600),
+        "join_timeout" | "join-timeout" | "join_timeout_secs" => cfg.join_timeout_secs = v.parse().unwrap_or(cfg.join_timeout_secs).clamp(30, 7200),
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
         "max_session_turns" | "max-session-turns" => cfg.max_session_turns = v.parse().unwrap_or(cfg.max_session_turns),
         "max_session_tokens" | "max-session-tokens" => cfg.max_session_tokens = v.parse().unwrap_or(cfg.max_session_tokens),
@@ -1261,6 +1261,17 @@ extern "C" {
 }
 
 const SIGTERM: i32 = 15;
+const SIGUSR1: i32 = 10;
+
+static DRAIN_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigusr1(_sig: c_int) {
+    DRAIN_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+extern "C" {
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
 const SIGKILL: i32 = 9;
 const STOP_GRACE_MS: u64 = 600;
 const POLL_TICK_MS: u64 = 50;
@@ -1718,8 +1729,26 @@ fn parse_dispatches(output: &str) -> Vec<Dispatch> {
 /// a depth budget, a chain without repeats, and a per-turn count.
 /// When a delegated subtask (`depth >= 1`) finishes, return its upstream caller
 /// so relay-loop wakes it automatically instead of stranding the workflow.
-fn delegate_caller(t: &Task, self_name: &str, max_depth: u32, dispatched: &[String]) -> Option<String> {
-    if t.depth < 1 || t.depth + 1 > max_depth.min(12) as i32 {
+/// Unwind depth when returning a completed subtask callback to its upstream caller.
+/// Keeps `depth >= 1` so `should_trigger_for_mentions` always routes callbacks
+/// regardless of collaborator `@mentions` in the summary body.
+fn callback_depth(current_depth: i32) -> i32 {
+    current_depth.saturating_sub(1).max(1)
+}
+
+/// Compute downstream depth for a `relay-dispatch`. SOTA arbitrators (`agent_tier == "sota"`)
+/// reset the local delegation depth to `1` when opening a new remediation milestone, while
+/// `chain.len() < 16` and the per-agent visit guard still enforce strict finite termination.
+fn dispatch_next_depth(cfg: &Config, current_depth: i32) -> i32 {
+    if cfg.agent_tier == "sota" {
+        1
+    } else {
+        current_depth + 1
+    }
+}
+
+fn delegate_caller(t: &Task, self_name: &str, _max_depth: u32, dispatched: &[String]) -> Option<String> {
+    if t.depth < 1 || t.chain.len() >= 16 {
         return None;
     }
     let caller = t.chain.last()?.trim().trim_start_matches('@');
@@ -1900,11 +1929,14 @@ fn escalation_target(
 }
 
 /// Self-organizing Fan-Out / Fan-In Barrier (mirrors web/spec/fanout_join.ts).
+/// Activity-aware: renews `last_activity_at` whenever any sibling settles or a
+/// child heartbeat is observed, waking on idle timeout or hard cap.
 #[derive(Debug, Clone)]
 struct JoinGroup {
     expected: std::collections::HashSet<i64>,
     settled: Vec<(i64, String, String)>, // (child_id, from, summary)
     created_at: Instant,
+    last_activity_at: Instant,
     reply_to: i64,
     depth: i32,
     chain: Vec<String>,
@@ -1952,15 +1984,30 @@ impl JoinBarrier {
             expected.insert(cid);
             self.child_to_group.insert(cid, parent_id);
         }
+        let now = Instant::now();
         self.groups.insert(parent_id, JoinGroup {
             expected,
             settled: Vec::new(),
-            created_at: Instant::now(),
+            created_at: now,
+            last_activity_at: now,
             reply_to,
             depth,
             chain,
             released: false,
         });
+    }
+
+    fn touch_active_children(&mut self, active_child_ids: &std::collections::HashSet<i64>) {
+        let now = Instant::now();
+        for g in self.groups.values_mut() {
+            if g.released { continue; }
+            let any_active = g.expected.iter().any(|cid| {
+                !g.settled.iter().any(|(sid, _, _)| sid == cid) && active_child_ids.contains(cid)
+            });
+            if any_active {
+                g.last_activity_at = now;
+            }
+        }
     }
 
     fn ingest_callback(&mut self, child_id: i64, from: &str, body: &str) -> JoinAction {
@@ -1973,6 +2020,7 @@ impl JoinBarrier {
         if g.released {
             return JoinAction::IgnoreLate;
         }
+        g.last_activity_at = Instant::now();
         if !g.settled.iter().any(|(id, _, _)| *id == child_id) {
             g.settled.push((child_id, from.to_string(), one_line(body, 500)));
         }
@@ -1990,10 +2038,10 @@ impl JoinBarrier {
         }
     }
 
-    fn collect_timed_out(&mut self, timeout: Duration) -> Vec<(i64, String, i64, i32, Vec<String>)> {
+    fn collect_timed_out(&mut self, idle_timeout: Duration, hard_cap: Duration) -> Vec<(i64, String, i64, i32, Vec<String>)> {
         let mut out = Vec::new();
         for (&gid, g) in self.groups.iter_mut() {
-            if !g.released && g.created_at.elapsed() >= timeout {
+            if !g.released && (g.last_activity_at.elapsed() >= idle_timeout || g.created_at.elapsed() >= hard_cap) {
                 g.released = true;
                 let body = Self::format_release(gid, g, true);
                 out.push((gid, body, g.reply_to, g.depth, g.chain.clone()));
@@ -2042,7 +2090,7 @@ fn check_dispatch(
     if index >= cfg.max_dispatch_per_turn {
         return Err(format!("per-turn dispatch cap reached ({})", cfg.max_dispatch_per_turn));
     }
-    let next_depth = depth + 1;
+    let next_depth = dispatch_next_depth(cfg, depth);
     if next_depth > cfg.max_dispatch_depth as i32 || next_depth > 12 {
         return Err(format!("depth {} exceeds budget {}", next_depth, cfg.max_dispatch_depth.min(12)));
     }
@@ -2481,13 +2529,14 @@ fn process_task(
                 Ok(()) => {
                     let to = d.to.trim().to_string();
                     let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
+                    let next_depth = dispatch_next_depth(cfg, t.depth);
                     match retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id,
-                                        t.depth + 1, &chain_csv(&next_chain), log) {
+                                        next_depth, &chain_csv(&next_chain), log) {
                         Some(id) => {
                             dispatched_targets.push(to.clone());
                             dispatched_ids.push(id);
-                            log.log(&format!("dispatched #{} -> {} (depth {})", id, to, t.depth + 1));
-                            notes.push(format!("dispatched {} (depth {}, message #{})", to, t.depth + 1, id));
+                            log.log(&format!("dispatched #{} -> {} (depth {})", id, to, next_depth));
+                            notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
                         }
                         None => notes.push(format!("dispatch to {} failed to send", to)),
                     }
@@ -2570,11 +2619,12 @@ fn process_task(
                         if summary.is_empty() { String::new() } else { format!("\n\nSummary:\n{}", summary) }
                     );
                     let cb_to = format!("@{}", caller);
+                    let cb_depth = callback_depth(t.depth);
                     if let Some(cb_id) = retry_send_ex(
                         c, &cfg.name, &cb_to, &cb_body, "msg", rid,
-                        t.depth + 1, &chain_csv(&next_chain), log,
+                        cb_depth, &chain_csv(&next_chain), log,
                     ) {
-                        log.log(&format!("callback #{} -> {} for report #{} (depth {})", cb_id, cb_to, rid, t.depth + 1));
+                        log.log(&format!("callback #{} -> {} for report #{} (depth {})", cb_id, cb_to, rid, cb_depth));
                     }
                 }
             }
@@ -2715,12 +2765,18 @@ fn main() {
         workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w, join_w)));
     }
 
+    unsafe { signal(SIGUSR1, handle_sigusr1); }
     let exe_path = self_exe_path();
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
     let mut last_update_check = Instant::now();
     let mut first_started: Option<Instant> = None;
     loop {
+        if !update_pending && DRAIN_SIGNAL.load(Ordering::SeqCst) {
+            update_pending = true;
+            let cur = active.load(Ordering::SeqCst);
+            log.log(&format!("SIGUSR1 drain requested — stopping new claims; waiting for {} active slot(s) to finish", cur));
+        }
         if let (Some(path), Some(fp)) = (exe_path.as_deref(), start_bin_fp) {
             if !update_pending && last_update_check.elapsed() >= Duration::from_secs(15) {
                 last_update_check = Instant::now();
@@ -2728,17 +2784,17 @@ fn main() {
                     update_pending = true;
                     let cur = active.load(Ordering::SeqCst);
                     if cur > 0 {
-                        log.log(&format!("binary updated on disk ({}) — will auto-restart when all {} active slot(s) finish (still accepting new tasks)",
+                        log.log(&format!("binary updated on disk ({}) — draining {} active slot(s) (no new tasks will be claimed)",
                                          path.display(), cur));
                     } else {
                         log.log(&format!("binary updated on disk ({}) — idle, exiting for auto-restart", path.display()));
                     }
                 }
             }
-            if update_pending && active.load(Ordering::SeqCst) == 0 {
-                log.log("all slots idle; exiting cleanly for supervisor auto-update restart");
-                break;
-            }
+        }
+        if update_pending && active.load(Ordering::SeqCst) == 0 {
+            log.log("all slots idle; exiting cleanly for supervisor auto-update restart");
+            break;
         }
         let done = turns.load(Ordering::SeqCst);
         let idle_since = *last_activity.lock().unwrap();
@@ -2764,25 +2820,30 @@ fn main() {
         // Always long-poll (bounded to <=15s so presence stays fresh inside the
         // 45s online window): claimed tasks are leased and skipped by the server,
         // so a saturated agent wakes immediately when a control or shutdown arrives.
-        let poll_wait = cfg.wait_ms.clamp(0, 15000) as c_int;
+        let poll_wait = if update_pending { 1000 } else { cfg.wait_ms.clamp(0, 15000) } as c_int;
         let rc = unsafe { mbp_poll(c, cname.as_ptr(), poll_wait, want, &mut msgs, &mut n) };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
         if rc != 0 { log.log(&format!("poll failed: {}", last_err(c))); thread::sleep(Duration::from_secs(1)); continue; }
-        if n <= 0 || msgs.is_null() { continue; }
         let mut dispatched = 0usize;
-        // Release any fan-in barrier that exceeded join_timeout_secs (invTimeoutWakesOnce).
-        let timed_out_joins = join_barrier.lock().unwrap().collect_timed_out(Duration::from_secs(cfg.join_timeout_secs));
-        for (gid, jbody, jreply, jdepth, jchain) in timed_out_joins {
-            if active.load(Ordering::SeqCst) < cfg.concurrency as usize {
-                active.fetch_add(1, Ordering::SeqCst);
-                let token = Arc::new(CancelHandle::new());
-                cancels.lock().unwrap().insert(gid, Arc::clone(&token));
-                threads_map.lock().unwrap().insert(gid, jreply);
-                log.log(&format!("fan-in join barrier timed out for parent #{}; waking coordinator", gid));
-                let _ = tx.send(Task { id: gid, from: "relay-join".into(), kind: "msg".into(), body: jbody, reply_to: jreply, depth: jdepth, chain: jchain, cancel: token });
-                dispatched += 1;
+        // Release any fan-in barrier that exceeded idle join_timeout_secs or 2h hard cap (even when mailbox is quiet).
+        if !update_pending {
+            let timed_out_joins = join_barrier.lock().unwrap().collect_timed_out(
+                Duration::from_secs(cfg.join_timeout_secs),
+                Duration::from_secs(7200),
+            );
+            for (gid, jbody, jreply, jdepth, jchain) in timed_out_joins {
+                if active.load(Ordering::SeqCst) < cfg.concurrency as usize {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let token = Arc::new(CancelHandle::new());
+                    cancels.lock().unwrap().insert(gid, Arc::clone(&token));
+                    threads_map.lock().unwrap().insert(gid, jreply);
+                    log.log(&format!("fan-in join barrier timed out for parent #{}; waking coordinator", gid));
+                    let _ = tx.send(Task { id: gid, from: "relay-join".into(), kind: "msg".into(), body: jbody, reply_to: jreply, depth: jdepth, chain: jchain, cancel: token });
+                    dispatched += 1;
+                }
             }
         }
+        if n <= 0 || msgs.is_null() { continue; }
         for i in 0..n as usize {
             let (id, from, kind, body, reply_to, depth, chain) = unsafe {
                 let m = &*msgs.add(i);
@@ -2858,6 +2919,10 @@ fn main() {
                     None => log.log(&format!("control #{}: unrecognized body {:?}", id, body)),
                 }
                 consume(c, &cfg, id, &mut log);
+                continue;
+            }
+            if update_pending {
+                // Draining for binary update or SIGUSR1: leave new work queued for the restarted process.
                 continue;
             }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
@@ -3286,9 +3351,19 @@ mod tests {
         t.depth = 1;
         t.chain = vec!["lead".into()];
         assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
-        // Skip when exceeding depth budget.
+        // Depth-5 leaf subtask still unwinds callback to its caller (bounded by chain length < 16).
         t.depth = 5;
         t.chain = vec!["e2e".into()];
+        assert_eq!(delegate_caller(&t, "se", 5, &[]), Some("e2e".into()));
+        assert_eq!(callback_depth(5), 4);
+        assert_eq!(callback_depth(1), 1);
+        // SOTA arbitrator resets downstream delegation depth to 1 so deep reviews can dispatch remediation.
+        let mut sota_cfg = Config::default();
+        sota_cfg.agent_tier = "sota".into();
+        assert_eq!(dispatch_next_depth(&sota_cfg, 5), 1);
+        assert_eq!(dispatch_next_depth(&Config::default(), 3), 4);
+        // Chain length cap (16) still guarantees termination.
+        t.chain = (0..16).map(|i| format!("a{}", i)).collect();
         assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
         assert_eq!(Config::default().max_dispatch_depth, 5);
     }
@@ -3612,7 +3687,11 @@ mod tests {
         // invTimeoutWakesOnce: timeout releases partial progress once, then ignores late child.
         let mut jb2 = JoinBarrier::default();
         jb2.register_fanout(300, &[401, 402], 300, 1, vec!["flowkit".into()]);
-        let timed = jb2.collect_timed_out(Duration::from_secs(0));
+        // Activity-aware renewal: active child heartbeat renews idle window so long builds don't time out early.
+        let active_set: std::collections::HashSet<i64> = [401].into_iter().collect();
+        jb2.touch_active_children(&active_set);
+        assert!(jb2.collect_timed_out(Duration::from_secs(60), Duration::from_secs(7200)).is_empty());
+        let timed = jb2.collect_timed_out(Duration::from_secs(0), Duration::from_secs(7200));
         assert_eq!(timed.len(), 1);
         assert!(timed[0].1.contains("timed out"));
         assert_eq!(jb2.ingest_callback(401, "se", "late"), JoinAction::IgnoreLate);
