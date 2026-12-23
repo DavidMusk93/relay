@@ -745,6 +745,9 @@ fn binary_update_ready(path: &Path, start_fp: (u64, u64, u128), settle: Duration
 }
 
 fn should_trigger_for_mentions(self_name: &str, body: &str) -> bool {
+    if parse_callback_subtask_id(body).is_some() {
+        return true;
+    }
     let mentions = extract_mentions(body);
     if mentions.is_empty() { return true; }
     if mentions.iter().any(|m| m == "all" || m == "everyone" || m == self_name) {
@@ -1859,7 +1862,11 @@ enum JoinAction {
 }
 
 fn parse_callback_subtask_id(body: &str) -> Option<i64> {
-    let rest = body.trim().strip_prefix("Delegated subtask #")?;
+    let mut s = body.trim();
+    if let Some(rest) = s.strip_prefix('@') {
+        s = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).trim_start();
+    }
+    let rest = s.strip_prefix("Delegated subtask #")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<i64>().ok()
 }
@@ -2483,7 +2490,8 @@ fn process_task(
                     let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
                     let summary = one_line(result.output.trim(), 600);
                     let cb_body = format!(
-                        "Delegated subtask #{} finished (report #{}, status={}) by @{}.{}\n\nContinue from this result.",
+                        "@{} Delegated subtask #{} finished (report #{}, status={}) by {}.{}\n\nContinue from this result.",
+                        caller,
                         t.id,
                         rid,
                         outcome,
@@ -3489,7 +3497,9 @@ mod tests {
     #[test]
     fn fanout_join_barrier_holds_until_all_settle_and_ignores_late_callbacks() {
         assert_eq!(parse_callback_subtask_id("Delegated subtask #10901 finished (report #10905, status=ok)"), Some(10901));
+        assert_eq!(parse_callback_subtask_id("@gpt Delegated subtask #11045 finished (report #11067, status=ok) by opencode."), Some(11045));
         assert_eq!(parse_callback_subtask_id("normal message"), None);
+        assert!(should_trigger_for_mentions("gpt", "Delegated subtask #11045 finished (report #11067, status=ok) by @opencode."));
 
         let mut jb = JoinBarrier::default();
         jb.register_fanout(100, &[201, 202], 100, 1, vec!["flowkit".into()]);
