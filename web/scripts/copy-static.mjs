@@ -27,7 +27,7 @@ const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
 // inside dist/lib/markdown.js) so CDN/browser caches cannot serve a mismatched
 // module export after a deploy.
 let appJs = readFileSync(join(dist, 'app.js'), 'utf8');
-for (const mod of ['text.js', 'markdown.js', 'report.js', 'charts.js', 'trace.js']) {
+for (const mod of readdirSync(join(dist, 'lib')).filter(f => f.endsWith('.js'))) {
   const v = hashOf(join(dist, 'lib', mod));
   appJs = appJs.replaceAll(`'./lib/${mod}'`, `'./lib/${mod}?v=${v}'`);
   appJs = appJs.replaceAll(`"./lib/${mod}"`, `"./lib/${mod}?v=${v}"`);

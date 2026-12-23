@@ -2551,6 +2551,25 @@ fn worker_loop(
     unsafe { mbp_free(client.0) };
 }
 
+fn preflight_missing_tools(cfg: &Config) -> Vec<String> {
+    let mut missing = Vec::new();
+    for raw in cfg.tools_hint.split(|c: char| c == ',' || c.is_whitespace()) {
+        let name = raw.trim();
+        if name.is_empty() || !name.ends_with("-lint") {
+            continue;
+        }
+        if !runner_in_path(name) && !missing.iter().any(|m| m == name) {
+            missing.push(name.to_string());
+        }
+    }
+    for core in ["nmem", "codebase-memory-mcp"] {
+        if !runner_in_path(core) && !missing.iter().any(|m| m == core) {
+            missing.push(core.to_string());
+        }
+    }
+    missing
+}
+
 fn main() {
     let cfg = parse_args();
     let mut log = Logger::new(&cfg.log_file);
@@ -2560,6 +2579,12 @@ fn main() {
     if !runner_in_path(bin) {
         log.log(&format!("preflight failed: runner '{}' not found in PATH; refusing to register", bin));
         std::process::exit(1);
+    }
+    let missing_tools = preflight_missing_tools(&cfg);
+    if missing_tools.is_empty() {
+        log.log(&format!("preflight ok: runner={} lint+core tools present in PATH", bin));
+    } else {
+        log.log(&format!("preflight warn: runner={} missing tools in PATH: {}", bin, missing_tools.join(", ")));
     }
     log.log(&format!("start: name={} harness={} runner={} model={} server={} reply_to={} slots={} turn_timeout={}s turn_silence_kill={}s turn_cap={}s",
                      cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency,
@@ -3454,6 +3479,11 @@ mod tests {
         assert!(lint_report_style("Done.\n\n如有任何问题随时告诉我。").is_some());
         assert!(lint_report_style("Happy to help! Here is the fix.").is_some());
         assert!(lint_report_style("已完成 MR !1644 合并，单测 71/71 通过。").is_none());
+
+        let mut pf_cfg = Config::default();
+        pf_cfg.tools_hint = "nonexistent-fake-lint, md-lint".into();
+        let miss = preflight_missing_tools(&pf_cfg);
+        assert!(miss.iter().any(|m| m == "nonexistent-fake-lint"), "must flag missing lint binary: {:?}", miss);
     }
 
     #[test]

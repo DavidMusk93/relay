@@ -1004,4 +1004,42 @@ mod tests {
         assert!(is_clean(&wt.path), "shared infra symlinks must keep git worktree clean");
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn reused_diverged_worktree_scopes_diff_and_lint_to_current_turn_only() {
+        let base = temp_dir("reused-diverged");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // Turn 1: create task worktree with an earlier commit on a feature branch.
+        let wt1 = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 777).unwrap();
+        git_output(&wt1.path, &["checkout", "-b", "feat-diverged"]).unwrap();
+        fs::write(Path::new(&wt1.path).join("legacy.md"), "# Legacy\nold branch content\n").unwrap();
+        git_output(&wt1.path, &["add", "legacy.md"]).unwrap();
+        git_output(&wt1.path, &["commit", "-m", "earlier branch commit"]).unwrap();
+
+        // Base repo advances on main with a different commit so branches diverge.
+        fs::write(repo.join("main_only.txt"), "main\n").unwrap();
+        git_output(repo.to_str().unwrap(), &["add", "main_only.txt"]).unwrap();
+        git_output(repo.to_str().unwrap(), &["commit", "-m", "main advance"]).unwrap();
+
+        // Turn 2: reuse existing task-777 worktree (reused=true, dirty so rebase skipped).
+        fs::write(Path::new(&wt1.path).join("dirty_marker.txt"), "wip\n").unwrap();
+        let wt2 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 777, 0).unwrap();
+        assert!(wt2.reused);
+
+        // Turn 2 commits only `turn2.txt` — diff must NOT sweep `legacy.md` from Turn 1.
+        fs::remove_file(Path::new(&wt2.path).join("dirty_marker.txt")).unwrap();
+        fs::write(Path::new(&wt2.path).join("turn2.txt"), "new\n").unwrap();
+        git_output(&wt2.path, &["add", "turn2.txt"]).unwrap();
+        git_output(&wt2.path, &["commit", "-m", "turn 2 change"]).unwrap();
+
+        let diff = collect_diff(&wt2, 16 * 1024).expect("turn 2 diff expected");
+        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["turn2.txt"], "reused worktree diff must not include legacy branch files: {:?}", paths);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

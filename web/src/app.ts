@@ -3,6 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } fro
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from './lib/view.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1891,42 +1892,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
     renderLiveBand();
   }
-  function cleanTargets(m: any): string[] {
-    const to = Array.isArray(m && m.to) ? m.to : [];
-    const out: string[] = [];
-    for (const raw of to) {
-      const s = String(raw || '').trim();
-      if (!s || s.startsWith('#')) continue;
-      const name = s.replace(/^@/, '');
-      if (name && !out.includes(name)) out.push(name);
-    }
-    return out;
-  }
   function chainBadge(m: any) {
-    if (!m || !m.depth) return '';
-    const hops: string[] = [];
-    const pushHop = (x: string) => {
-      const s = String(x || '').trim().replace(/^@/, '');
-      if (s && hops[hops.length - 1] !== s) hops.push(s);
-    };
-    const ch = Array.isArray(m.chain) ? m.chain.filter(Boolean) : [];
-    for (const c of ch) pushHop(c);
-    if (m.from) pushHop(m.from);
-    const targets = cleanTargets(m);
-    if (targets.length) pushHop(targets.join(', '));
-    const label = hops.length >= 2 ? hops.join(' → ') : `handoff d${m.depth}`;
+    const label = handoffChainLabel(m);
+    if (!label) return '';
     return `<span class="kind chain" title="Self-orchestration handoff depth ${esc(m.depth)}">${esc(label)}</span>`;
-  }
-  function subjectOf(m: any): { name: string; assignedBy: string; extraTargets: string[] } {
-    const targets = cleanTargets(m);
-    if ((m && (m.kind === 'task' || m.kind === 'review')) && targets.length > 0) {
-      return {
-        name: targets[0],
-        assignedBy: m.from && m.from !== targets[0] ? String(m.from) : '',
-        extraTargets: targets.slice(1),
-      };
-    }
-    return { name: String((m && m.from) || ''), assignedBy: '', extraTargets: [] };
   }
   function headIdentity(m: any): string {
     const s = subjectOf(m);
@@ -2364,11 +2333,8 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const item = (th, bucket) => {
       const r = th.root;
       const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
-      const liveAgents = [...th.progress.keys()];
-      const agent = liveAgents[0] || cleanTargets(r)[0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
-      const agentDisplay = liveAgents.length > 1
-        ? liveAgents.map(a => '@' + a).join(' · ')
-        : (agent ? '@' + agent : '#' + workId);
+      const firstRep = (th.replies.find((x: any) => x.kind === 'report') || {}).from || '';
+      const { primary: agent, display: agentDisplay } = queueAgentDisplay([...th.progress.keys()], r, firstRep, workId);
       const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       const msgCount = 1 + th.replies.length;
       const rTone = recencyTone(last.ts);
