@@ -1166,11 +1166,11 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
             // Headless: codex-cli uses --dangerously-bypass-approvals-and-sandbox; traex uses -y.
             if is_codex_cli {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
-                if !cfg.thinking.is_empty() {
-                    cmd.arg("-c").arg(format!("model_reasoning_effort={}", cfg.thinking));
-                }
             } else {
                 cmd.arg("-y");
+            }
+            if !cfg.thinking.is_empty() {
+                cmd.arg("-c").arg(format!("model_reasoning_effort={}", cfg.thinking));
             }
             if !cfg.model.is_empty() { cmd.arg("-m").arg(&cfg.model); }
             if let Some(sid) = resume_sid {
