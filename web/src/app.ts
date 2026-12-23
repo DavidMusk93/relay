@@ -27,61 +27,85 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   function reportNotes(notes, id = 0, hasDiff = false) {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
     if (!lines.length) return '';
-    const pills = [];
+    const primary = [];
+    const secondary = [];
     const rest = [];
     for (const raw of lines) {
       const s = String(raw).trim();
+      if (/^docs:\s*\d+\s+attached$/i.test(s)) continue;
       const sm = s.match(/^session:\s*(.+)$/i);
       if (sm) {
-        pills.push(`<span class="meta-pill session-pill" title="Thread-bound persistent session">session · ${esc(sm[1])}</span>`);
+        secondary.push(`<span class="meta-pill session-pill" title="Thread-bound persistent session">session · ${esc(sm[1])}</span>`);
         continue;
       }
       const dm = s.match(/^diff:\s*(\d+)\s*file\(s\)\s*\(\+(\d+)\s*-(\d+)\)$/i);
       if (dm) {
         const [, fc, adds, dels] = dm;
         if (hasDiff && id) {
-          pills.push(`<button type="button" class="meta-pill diff-pill" data-open-diff="${esc(id)}" title="Open interactive Code Diff drawer">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></button>`);
+          primary.push(`<button type="button" class="meta-pill diff-pill" data-open-diff="${esc(id)}" title="Open interactive Code Diff drawer">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></button>`);
         } else {
-          pills.push(`<span class="meta-pill diff-pill-static" title="Diff stats">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></span>`);
+          primary.push(`<span class="meta-pill diff-pill-static" title="Diff stats">diff · ${esc(fc)} files <span class="add">+${esc(adds)}</span> <span class="del">−${esc(dels)}</span></span>`);
         }
         continue;
       }
       const wr = s.match(/^worktree retained \(([^)]+)\):\s*(.+)$/i);
       if (wr) {
-        pills.push(`<button type="button" class="meta-pill wt-pill" data-copy-path="${esc(wr[2].trim())}" title="Click to copy worktree path">worktree · ${esc(wr[1])} · ${esc(wr[2].trim())}</button>`);
+        secondary.push(`<button type="button" class="meta-pill wt-pill" data-copy-path="${esc(wr[2].trim())}" title="Click to copy worktree path">worktree · ${esc(wr[1])} · ${esc(wr[2].trim())}</button>`);
         continue;
       }
       if (/^worktree removed \(clean\)/i.test(s)) {
-        pills.push(`<span class="meta-pill wt-clean">worktree · clean (reclaimed)</span>`);
+        secondary.push(`<span class="meta-pill wt-clean">worktree · clean</span>`);
         continue;
       }
       const fm = s.match(/^followup:\s*(.+)$/i);
       if (fm) {
-        pills.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(fm[1])}</span>`);
+        primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(fm[1])}</span>`);
+        continue;
+      }
+      const gm = s.match(/^gate:\s*(.+)$/i);
+      if (gm) {
+        const fail = /\bfail/i.test(gm[1]);
+        primary.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Deterministic execution-path gate">gate · ${esc(gm[1])}</span>`);
+        continue;
+      }
+      const em = s.match(/^escalated(?:\s+review)?\s*->\s*(.+)$/i);
+      if (em) {
+        primary.push(`<span class="meta-pill esc-pill" title="Escalated to SOTA reviewer">escalated → ${esc(em[1])}</span>`);
+        continue;
+      }
+      const fan = s.match(/^fanout:\s*(.+)$/i);
+      if (fan) {
+        primary.push(`<span class="meta-pill fanout-pill" title="Parallel fan-out / fan-in join barrier">${esc(fan[1])}</span>`);
         continue;
       }
       const lm = s.match(/^lint:\s*(.+)$/i);
       if (lm) {
         const rawLint = lm[1].trim();
         const fail = /\b(fail|error)\b/i.test(rawLint);
-        // Compact noisy raw JSON error payloads inside lint notes.
         const cleanLint = rawLint.includes('{"schema_version"')
           ? rawLint.replace(/\s*\(\{.*$/, ' (error)')
           : rawLint;
-        pills.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="${esc(rawLint)}">lint · ${esc(cleanLint)}</span>`);
+        primary.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="${esc(rawLint)}">lint · ${esc(cleanLint)}</span>`);
         continue;
       }
       const tm = s.match(/^tools:\s*nmem=(\d+)\s+cbm=(\d+)\s+grep=(\d+)\s+total=(\d+)/i);
       if (tm) {
         const [, nm, cb, gr, tot] = tm;
         const grepHeavy = Number(gr) >= 4 && Number(nm) === 0 && Number(cb) === 0;
-        pills.push(`<span class="meta-pill tools-pill${grepHeavy ? ' grep-heavy' : ''}" title="Tool routing breakdown (nmem / codebase-memory-mcp / grep / total)">tools · nmem ${esc(nm)} · cbm ${esc(cb)} · grep ${esc(gr)} / ${esc(tot)}</span>`);
+        const pill = `<span class="meta-pill tools-pill${grepHeavy ? ' grep-heavy' : ''}" title="Tool routing breakdown (nmem / codebase-memory-mcp / grep / total)">tools · nmem ${esc(nm)} · cbm ${esc(cb)} · grep ${esc(gr)} / ${esc(tot)}</span>`;
+        if (grepHeavy) primary.push(pill);
+        else secondary.push(pill);
         continue;
       }
       rest.push(s);
     }
     let html = '';
-    if (pills.length) html += `<div class="meta-pills">${pills.join('')}</div>`;
+    if (primary.length || secondary.length) {
+      const diag = secondary.length
+        ? `<details class="meta-details"><summary>Details (${secondary.length})</summary><div class="meta-details-pills">${secondary.join('')}</div></details>`
+        : '';
+      html += `<div class="meta-pills">${primary.join('')}${diag}</div>`;
+    }
     if (rest.length) html += `<div class="report-notes">${fmtBody(rest.map(n => '- ' + n).join('\n'))}</div>`;
     return html;
   }
@@ -635,7 +659,10 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
   }
   function closeDocReader() {
     const ov = document.getElementById('docOverlay');
-    if (ov) ov.remove();
+    if (ov) {
+      if ((ov as any)._onKey) document.removeEventListener('keydown', (ov as any)._onKey);
+      ov.remove();
+    }
     document.body.classList.remove('doc-open');
   }
   const docFetchCache = new Map<string, { content: string; source: string }>();
@@ -715,6 +742,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <button type="button" class="ghost sm" id="docCloseBtn" aria-label="Close reader">Close</button>
       </div>
       ${refsHtml}
+      <div class="doc-progress" aria-hidden="true"><i id="docProgBar"></i></div>
       <div class="doc-drawer-body">
         <aside class="doc-toc-col" id="docTocCol" aria-label="Table of contents"></aside>
         <div class="doc-main-col">
@@ -726,6 +754,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
             <div class="doc-rendered body" id="docRendered"></div>
             <pre class="doc-source hide" id="docSource"><code></code></pre>
           </article>
+          <button type="button" class="doc-top-btn hide" id="docTopBtn" title="Back to top">↑ Top</button>
         </div>
       </div>
     </div>`;
@@ -744,9 +773,45 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const titleEl = overlay.querySelector('#docTitle') as HTMLElement;
     const metaReadEl = overlay.querySelector('#docMetaRead') as HTMLElement;
     const copyPathBtn = overlay.querySelector('#docCopyPathBtn') as HTMLButtonElement;
+    const progBar = overlay.querySelector('#docProgBar') as HTMLElement;
+    const topBtn = overlay.querySelector('#docTopBtn') as HTMLButtonElement;
     let currentMd = reportMd;
     let currentMode: 'render' | 'source' = 'render';
     let renderSeq = 0;
+
+    const updateScrollUi = () => {
+      const maxScroll = Math.max(0, mainCol.scrollHeight - mainCol.clientHeight);
+      const pct = maxScroll > 0 ? Math.min(100, Math.round((mainCol.scrollTop / maxScroll) * 100)) : 0;
+      progBar.style.width = pct + '%';
+      topBtn.classList.toggle('hide', mainCol.scrollTop < 320);
+      const tocBtns = [...tocCol.querySelectorAll('[data-doc-jump]')];
+      if (!tocBtns.length) return;
+      let activeId = '';
+      for (const h of [...article.querySelectorAll('h1, h2, h3, h4')] as HTMLElement[]) {
+        if (h.offsetTop <= mainCol.scrollTop + 64) activeId = h.id;
+      }
+      if (!activeId && tocBtns[0]) activeId = tocBtns[0].getAttribute('data-doc-jump') || '';
+      for (const b of tocBtns) {
+        b.classList.toggle('active', b.getAttribute('data-doc-jump') === activeId);
+      }
+    };
+    mainCol.addEventListener('scroll', updateScrollUi, { passive: true });
+    topBtn.onclick = () => mainCol.scrollTo({ top: 0, behavior: 'smooth' });
+
+    const onKey = (ev: KeyboardEvent) => {
+      const tag = (ev.target as HTMLElement | null)?.tagName || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === 's' || ev.key === 'S') {
+        ev.preventDefault();
+        const next = currentMode === 'render' ? 'source' : 'render';
+        (overlay.querySelector(`[data-doc-mode="${next}"]`) as HTMLButtonElement | null)?.click();
+      } else if (ev.key === 'c' || ev.key === 'C') {
+        ev.preventDefault();
+        (overlay.querySelector('#docCopyBtn') as HTMLButtonElement | null)?.click();
+      }
+    };
+    (overlay as any)._onKey = onKey;
+    document.addEventListener('keydown', onKey);
 
     const paintMarkdown = (md: string, kicker: string, headingTitle: string, pathForCopy: string) => {
       currentMd = md;
@@ -781,6 +846,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
 
       mainCol.scrollTop = 0;
+      updateScrollUi();
       overlay.querySelectorAll('[data-doc-jump]').forEach(btn => {
         (btn as HTMLButtonElement).onclick = () => {
           const id = btn.getAttribute('data-doc-jump') || '';
