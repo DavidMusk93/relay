@@ -1,8 +1,8 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
 import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=669b85f3';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=65f12ce8';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
+import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js?v=3945fdf1';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=29ace0df';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -205,7 +205,7 @@ function outcomeBar(trace) {
     const checks = s.checks.slice(0, 4).map(c => {
         const cls = c.ok === true ? 'ok' : c.ok === false ? 'fail' : '';
         const icon = c.ok === true ? '✓' : c.ok === false ? '✗' : '·';
-        return `<span class="outcome-chk ${cls}" title="${esc(c.cmd)}">${icon} ${esc(oneLine(c.cmd, 28))}${c.dur ? ` ${esc(c.dur)}` : ''}</span>`;
+        return `<span class="outcome-chk ${cls}" title="${esc(c.cmd)}">${icon} ${esc(oneLine(c.cmd, 120))}${c.dur ? ` ${esc(c.dur)}` : ''}</span>`;
     }).join('');
     return `<div class="outcome-bar">${checks}${files}${moreFiles}</div>`;
 }
@@ -980,12 +980,12 @@ function openDocReader(msgId, initialPath) {
             btn.classList.toggle('on', btn.getAttribute('data-doc-tab') === activeKey);
         });
         if (activeKey === '__report__') {
-            paintMarkdown(reportMd, `${msg?.kind || 'doc'} · #${msgId} · ${msg ? relTime(msg.ts) : ''}`, plainTitle(reportMd, 88) || `Message #${msgId}`, '');
+            paintMarkdown(reportMd, `${msg?.kind || 'doc'} · #${msgId} · ${msg ? relTime(msg.ts) : ''}`, plainTitle(reportMd, 200) || `Message #${msgId}`, '');
             return;
         }
         const embedded = attachedMap.get(activeKey);
         if (embedded) {
-            paintMarkdown(embedded.content, activeKey, plainTitle(embedded.content, 96) || activeKey.split('/').pop() || activeKey, activeKey);
+            paintMarkdown(embedded.content, activeKey, plainTitle(embedded.content, 200) || activeKey.split('/').pop() || activeKey, activeKey);
             return;
         }
         // Fetch live from agent host via /api/doc (handles all historical & existing repo docs!).
@@ -1005,7 +1005,7 @@ function openDocReader(msgId, initialPath) {
             if (mySeq !== renderSeq)
                 return;
             attachedMap.set(activeKey, fetched);
-            paintMarkdown(fetched.content, `${activeKey}${fetched.source ? ` · ${fetched.source}` : ''}`, plainTitle(fetched.content, 96) || activeKey.split('/').pop() || activeKey, activeKey);
+            paintMarkdown(fetched.content, `${activeKey}${fetched.source ? ` · ${fetched.source}` : ''}`, plainTitle(fetched.content, 200) || activeKey.split('/').pop() || activeKey, activeKey);
         }
         catch (e) {
             if (mySeq !== renderSeq)
@@ -1634,7 +1634,7 @@ function setReply(m, focus = true) {
     }
     else {
         replyTo = m;
-        $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${String(m.body || '').slice(0, 64)}`;
+        $('replyTxt').textContent = `Replying to #${m.id} (${m.from}): ${oneLine(m.body || '', 260)}`;
         $('replyBar').classList.add('show');
     }
     updateHint();
@@ -2666,7 +2666,7 @@ function renderBoard(unreadNow, force) {
         const unread = unreadNow.has(r.id);
         return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
         <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
-        <div class="bc-title">${esc(plainTitle(r.body, 130))}</div>
+        <div class="bc-title">${esc(plainTitle(r.body, 260))}</div>
         <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${statusChip(status)}</div>
       </button>`;
     };
@@ -2828,7 +2828,7 @@ function renderQueueRail(unreadNow) {
                 : '';
             const stg = s ? s.stage : 'Running';
             stageChip = `<span class="qr-stage">${esc(stg)}${dur ? ' · ' + esc(dur) : ''}</span>`;
-            const act = s && s.currentAction ? oneLine(s.currentAction, 42) : '';
+            const act = s && s.currentAction ? oneLine(s.currentAction, 180) : '';
             sub = act || (dur ? `running ${dur}` : 'running…');
         }
         const isSel = focusRoot === r.id;
@@ -2850,7 +2850,7 @@ function renderQueueRail(unreadNow) {
           ${freqChip}
           ${dismissBtn}
         </div>
-        <div class="qr-text">${esc(plainTitle(r.body, 72))}</div>
+        <div class="qr-text">${esc(plainTitle(r.body, 220))}</div>
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
@@ -2866,7 +2866,7 @@ function renderQueueRail(unreadNow) {
             : '';
         const stg = s ? s.stage : 'Running';
         const stageChip = `<span class="qr-stage">${esc(stg)}${dur ? ' · ' + esc(dur) : ''}</span>`;
-        const act = s && s.currentAction ? oneLine(s.currentAction, 42) : '';
+        const act = s && s.currentAction ? oneLine(s.currentAction, 180) : '';
         const sub = act || (dur ? `running ${dur}` : 'running…');
         const isSel = focusRoot === workId;
         const isDerived = workId !== rootId;
@@ -2882,7 +2882,7 @@ function renderQueueRail(unreadNow) {
           <div class="spacer"></div>
           <span class="qr-chip time tone-fresh">${esc(relTime(workMsg.ts))}</span>
         </div>
-        <div class="qr-text">${esc(plainTitle(workMsg.body, 72))}</div>
+        <div class="qr-text">${esc(plainTitle(workMsg.body, 220))}</div>
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
@@ -3207,7 +3207,7 @@ function renderTimeline(force) {
             <span class="kind probe">probe</span>
             <span class="probe-agent">${esc(agent || '—')}</span>
             <span class="probe-verdict ${verdict === 'answered' ? 'ok' : ''}">${esc(verdict)}</span>
-            <span class="probe-text">${esc(oneLine(r.body, 110))}</span>
+            <span class="probe-text">${esc(oneLine(r.body, 360))}</span>
             <div class="spacer"></div>
             <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
             <button type="button" class="act" data-reply="${esc(r.id)}">Reply</button>
@@ -3242,7 +3242,7 @@ function renderTimeline(force) {
         const foldPrompt = isFocusedHere && r.kind !== 'report' && (!!rootRuns || hasReport) && String(r.body || '').length > 220;
         const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
         const bodyHtml = foldPrompt
-            ? `<details class="prompt-fold"><summary><span class="pf-lbl">Prompt</span><span class="pf-preview">${esc(oneLine(r.body, 110))}</span></summary><div class="body" id="body-${esc(r.id)}">${bodyInner}</div></details>`
+            ? `<details class="prompt-fold"><summary><span class="pf-lbl">Prompt</span><span class="pf-preview">${esc(oneLine(r.body, 400))}</span></summary><div class="body" id="body-${esc(r.id)}">${bodyInner}</div></details>`
             : `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
         return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
@@ -3872,11 +3872,11 @@ function paletteRows(q) {
             continue;
         const last = th.replies[th.replies.length - 1];
         const agent = [...th.progress.keys()][0] || (last ? last.from : '') || th.root.from || '';
-        let snip = oneLine(th.root.body, 90);
+        let snip = oneLine(th.root.body, 240);
         if (bodyMatch) {
             const hit = texts.find(t => t.toLowerCase().includes(query));
             const at = hit.toLowerCase().indexOf(query);
-            snip = oneLine(hit.slice(Math.max(0, at - 24), at + 100), 110);
+            snip = oneLine(hit.slice(Math.max(0, at - 40), at + 220), 260);
         }
         const status = statusOf(th);
         rows.push({ kind: 'task', label: `#${th.root.id} · ${snip}`, sub: `${agent ? '@' + agent + ' · ' : ''}${status}`,

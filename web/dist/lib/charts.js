@@ -240,7 +240,8 @@ function renderSingleBarSvg(spec, colorIndices) {
     const barGap = 4;
     const barW = nSeries <= 2 ? 32 : nSeries <= 4 ? 22 : 16;
     const groupContentW = nSeries * barW + (nSeries - 1) * barGap;
-    const dispLabels = labels.map(l => (l.length > 16 ? l.slice(0, 15) + '…' : l));
+    const maxLabelChars = nGroups <= 3 ? 28 : nGroups <= 5 ? 22 : 16;
+    const dispLabels = labels.map(l => (l.length > maxLabelChars ? l.slice(0, maxLabelChars - 1) + '…' : l));
     const maxLabelW = Math.max(24, ...dispLabels.map(l => estTextW(l, 10.5)));
     const minGroupW = Math.max(groupContentW + 20, Math.min(110, maxLabelW + 14));
     const plotW = Math.max(180, Math.min(640, nGroups * minGroupW));
@@ -311,9 +312,10 @@ export function renderLineSvg(spec, hidden = new Set()) {
     const maxYTickW = Math.max(24, ...yTicks.map(t => estTextW(t, 10.5)));
     const n = Math.max(2, labels.length);
     const plotW = Math.max(220, Math.min(640, (n - 1) * 68));
-    const dispLabels = labels.map(l => (l.length > 14 ? l.slice(0, 13) + '…' : l));
     const step = Math.max(1, Math.ceil(labels.length / 8));
     const shownIdx = labels.map((_, i) => i).filter(i => i % step === 0 || i === labels.length - 1);
+    const maxLabelChars = shownIdx.length <= 4 ? 24 : 16;
+    const dispLabels = labels.map(l => (l.length > maxLabelChars ? l.slice(0, maxLabelChars - 1) + '…' : l));
     let minStepPx = plotW;
     for (let k = 1; k < shownIdx.length; k++) {
         const dx = ((shownIdx[k] - shownIdx[k - 1]) / (n - 1)) * plotW;

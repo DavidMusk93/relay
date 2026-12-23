@@ -127,7 +127,7 @@ export function summarizeActivity(events: TraceEvent[]): ActivitySummary {
     if (e.kind !== 'tool') continue;
     const name = String(e.name || '').toLowerCase();
     const detail = String(e.detail || '').trim();
-    currentAction = detail ? `${e.name || 'tool'} · ${detail.slice(0, 72)}` : (e.name || 'tool');
+    currentAction = detail ? `${e.name || 'tool'} · ${detail.slice(0, 320)}` : (e.name || 'tool');
 
     if (name === 'write' || name === 'edit' || name === 'file_change' || (e.diff && e.diff.length)) {
       stage = 'Editing';
@@ -145,7 +145,7 @@ export function summarizeActivity(events: TraceEvent[]): ActivitySummary {
       const res = e.result || '';
       const ok = res ? !/failed|err|exit\s+[1-9]/i.test(res) : null;
       const dur = (res.match(/(\d+(?:\.\d+)?(?:ms|s))/) || [])[1] || '';
-      checks.push({ cmd: detail.slice(0, 56), ok, dur });
+      checks.push({ cmd: detail.slice(0, 200), ok, dur });
     } else if (name === 'read' || name === 'grep' || name === 'glob' || name === 'search' || name.includes('mcp')) {
       stage = 'Exploring';
     } else {

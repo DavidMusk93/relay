@@ -81,3 +81,10 @@ test('run recorder uses light-harmonized palette in :root and unconstrained heig
   assert.match(css, /\.run\.open\s+\.run-body\s*\{\s*max-height:\s*none;/, '.run.open .run-body must allow unconstrained height');
   assert.ok(!/\.run-body\s*\{\s*max-height:\s*340px;/.test(css), '.run-body must not stay hardcoded to 340px');
 });
+
+test('boundary-adaptive text containers do not impose narrow fixed ch/px ceilings', () => {
+  assert.ok(!/\.sem-act\s*\{[^}]*max-width:\s*\d+ch/.test(css), '.sem-act must adapt to container width instead of fixed ch');
+  assert.ok(!/\.probe-row\s+\.probe-text\s*\{[^}]*max-width:\s*\d+ch/.test(css), '.probe-text must adapt to container width instead of fixed ch');
+  assert.match(css, /\.body-shell\s*\{[^}]*clamp\(/, '.body-shell queue rail should scale fluidly with viewport');
+  assert.match(css, /\.qr-text\s*\{[^}]*-webkit-line-clamp:\s*2/, '.qr-text should use adaptive 2-line clamp');
+});
