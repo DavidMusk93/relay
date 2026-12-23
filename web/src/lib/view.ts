@@ -86,3 +86,54 @@ export function queueAgentDisplay(
     : (primary ? '@' + primary : '#' + workId);
   return { primary, display };
 }
+
+/**
+ * Choose which replies to render for a thread:
+ * - In Focus View or when expanded (or <= 4 replies): show all replies chronologically.
+ * - In folded Feed View (> 4 replies): always retain ALL live replies, the latest
+ *   agent `report`, and the last 2 replies, ordered chronologically so neither
+ *   active runs nor the latest execution output are ever hidden behind `slice(-2)`.
+ */
+export function selectVisibleReplies<T extends MsgLike>(
+  replies: T[],
+  isLive: (id: number) => boolean,
+  expanded: boolean,
+): T[] {
+  const ordered = [...replies].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+  if (expanded || ordered.length <= 4) return ordered;
+  const keep = new Set<number>();
+  for (const r of ordered) {
+    const id = Number(r.id || 0);
+    if (id && isLive(id)) keep.add(id);
+  }
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    if (ordered[i].kind === 'report') {
+      keep.add(Number(ordered[i].id || 0));
+      break;
+    }
+  }
+  for (const r of ordered.slice(-2)) keep.add(Number(r.id || 0));
+  return ordered.filter(r => keep.has(Number(r.id || 0)));
+}
+
+/**
+ * Build a structural key for all active runs in a thread, keyed by (targetId, agent)
+ * and whether execution events have arrived yet (0 = compact bar, 1 = full run-body).
+ * Prevents concurrent same-agent runs from colliding and guarantees compact -> full
+ * DOM upgrade as soon as the first execution event streams in.
+ */
+export function progressStructKey(
+  progressByTarget: Map<number, Map<string, any>> | undefined,
+  traces: Map<string, { lines?: string[] }>,
+): string {
+  if (!progressByTarget || !progressByTarget.size) return '';
+  const items: string[] = [];
+  progressByTarget.forEach((agentMap, targetId) => {
+    agentMap.forEach((_pm, agent) => {
+      const tr = traces.get(`${targetId}:${agent}`);
+      const hasEvents = tr && Array.isArray(tr.lines) && tr.lines.length > 0 ? 1 : 0;
+      items.push(`${targetId}:${agent}:${hasEvents}`);
+    });
+  });
+  return items.sort().join(',');
+}

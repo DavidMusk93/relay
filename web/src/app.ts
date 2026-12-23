@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } fro
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey } from './lib/view.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1012,6 +1012,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from '.
       html = reportChip(f.chip);
       html += outcomeBar(f.trace);
       html += diffCard(f.diff, c.id, c.from || '');
+      html += docsStrip(f.docs, c.id, f.narrative);
       if (f.narrative) html += `<div class="reply-body ${longC ? 'clamp' : ''}" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
       html += reportTrace(f.trace, c.id, f.narrative);
       html += reportNotes(f.notes, c.id, !!f.diff);
@@ -2421,7 +2422,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from '.
     const fullList = buildThreads();
     rebuildTraces();
     const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
-    const structKey = activeRoom + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${[...th.progress.entries()].map(([a, p]) => a + '@' + (p.reply_to || 0)).sort().join(',')}`).join(';');
+    const structKey = activeRoom + '|' + focusRoot + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${progressStructKey(th.progressByTarget, traces)}`).join(';');
     const sc = $('feedScroll');
     if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
     if (!force && scrolling) { pendingRender = true; return; }
@@ -2483,18 +2484,8 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from '.
         const m = th.progressByTarget && th.progressByTarget.get(cid);
         return !!(m && m.size > 0);
       };
-      // Keep replies with actively running agents at the bottom of the thread
-      // (and never fold them away behind `manyReplies`).
-      unique.sort((a, b) => {
-        const al = isReplyLive(a.id) ? 1 : 0;
-        const bl = isReplyLive(b.id) ? 1 : 0;
-        if (al !== bl) return al - bl;
-        return a.id - b.id;
-      });
-      /* A long incident thread (many replies) folds to its newest reply: the
-         feed stays scannable and the root stays visible. */
-      const manyReplies = unique.length > 4 && !expandedReplies.has(r.id);
-      const visible = expandedReplies.has(r.id) ? unique : (manyReplies ? unique.slice(-2) : unique.slice(-15));
+      const expandAll = expandedReplies.has(r.id) || focusRoot === r.id;
+      const visible: any[] = selectVisibleReplies<any>(unique, isReplyLive, expandAll);
       const hidden = unique.length - visible.length;
       const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
@@ -2766,48 +2757,62 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay } from '.
 
   /* live-only patch: update run bodies without rebuilding the feed */
   function patchRuns(list) {
+    let needFullRender = false;
     list.forEach(th => {
-      th.progress.forEach((pm, agent) => {
-        const targetId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
-        const key = targetId + ':' + agent;
-        const sec = document.querySelector(`[data-run="${CSS.escape(key)}"]`);
-        const tr = traces.get(key);
-        if (!sec || !tr) return;
-        const body = sec.querySelector('.run-body');
-        if (!body) return;
-        const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
-        const evs = parsedEvents(tr);
-        const sig = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '') + '|' + (tr.secs || '') + '|' + filter;
-        if (tr.renderKey === sig) return;
-        tr.renderKey = sig;
-        const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
-        const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
-        const phaseEl = sec.querySelector('.phase');
-        if (phaseEl) phaseEl.textContent = phase;
-        const chips = sec.querySelectorAll('.chip');
-        if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
-        if (!evs.length) return;
-        const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
-        if (rebuild) {
-          body.innerHTML = eventsHtml(key, filter === 'all' ? evs : evs.filter(e => filter === 'tools' ? e.kind === 'tool' : filter === 'text' ? e.kind === 'text' : e.kind === 'warn'));
-        }
-        if (rebuild) {
-          evs.forEach((e, i) => {
-            if (e.kind !== 'tool') return;
-            const row: any = body.querySelector(`[data-ev="${CSS.escape(key + '#' + i)}"]`);
-            if (!row || row.getAttribute('data-static')) return;
-            const k = row.getAttribute('data-ev');
-            if (evOpen.has(k)) { row.classList.add('open'); row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.add('show')); }
-            row.onclick = () => {
-              evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
-              row.classList.toggle('open');
-              row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
-            };
-          });
-        }
-        if (nearBottom || follow) body.scrollTop = body.scrollHeight;
+      if (!th.progressByTarget) return;
+      th.progressByTarget.forEach((agentMap, targetId) => {
+        agentMap.forEach((_pm, agent) => {
+          const key = targetId + ':' + agent;
+          const tr = traces.get(key);
+          if (!tr) return;
+          const evs = parsedEvents(tr);
+          const sec = document.querySelector(`[data-run="${CSS.escape(key)}"]`);
+          const body = sec ? sec.querySelector('.run-body') : null;
+          if (!sec || !body) {
+            if (evs.length > 0) needFullRender = true;
+            return;
+          }
+          const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+          const sig = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '') + '|' + (tr.secs || '') + '|' + filter;
+          if (tr.renderKey === sig) return;
+          tr.renderKey = sig;
+          const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
+          const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
+          const phaseEl = sec.querySelector('.phase');
+          if (phaseEl) phaseEl.textContent = phase;
+          const chips = sec.querySelectorAll('.chip');
+          if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
+          const toolCount = evs.filter(e => e.kind === 'tool').length;
+          if (chips[1]) chips[1].textContent = `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`;
+          if (!evs.length) return;
+          const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
+          if (rebuild) {
+            body.innerHTML = eventsHtml(key, filter === 'all' ? evs : evs.filter(e => filter === 'tools' ? e.kind === 'tool' : filter === 'text' ? e.kind === 'text' : e.kind === 'warn'));
+          }
+          if (rebuild) {
+            evs.forEach((e, i) => {
+              if (e.kind !== 'tool') return;
+              const row: any = body.querySelector(`[data-ev="${CSS.escape(key + '#' + i)}"]`);
+              if (!row || row.getAttribute('data-static')) return;
+              const k = row.getAttribute('data-ev');
+              if (evOpen.has(k)) { row.classList.add('open'); row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.add('show')); }
+              row.onclick = () => {
+                evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
+                row.classList.toggle('open');
+                row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
+              };
+            });
+          }
+          const foot = sec.querySelector('.run-foot');
+          if (foot) foot.outerHTML = runFootHtml(evs, tr.secs, true);
+          if (nearBottom || follow) body.scrollTop = body.scrollHeight;
+        });
       });
     });
+    if (needFullRender) {
+      lastStructKey = '';
+      renderTimeline(true);
+    }
   }
 
   function updateJump() {
