@@ -1489,7 +1489,9 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
         th.replies.push(m);
       }
     });
-    // Ephemeral live progress comes exclusively from relayd's in-memory table.
+    // Ephemeral live progress comes from relayd's in-memory table,
+    // augmented by Raft-authoritative `state === 'running'` tasks so restarts
+    // or quiet intervals between heartbeats never drop active jobs from the UI.
     const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
     liveList.forEach((lp: any) => {
       const tid = Number(lp.task_id || 0);
@@ -1501,6 +1503,20 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       th.progress.set(lp.from, synthetic);
       if (!th.progressByTarget.has(tid)) th.progressByTarget.set(tid, new Map());
       th.progressByTarget.get(tid).set(lp.from, synthetic);
+    });
+    msgs.forEach((m: any) => {
+      if (m.state !== 'running') return;
+      const tid = Number(m.id || 0);
+      if (!tid) return;
+      const r = rootOf(m);
+      if (!r || !threads.has(r.id)) return;
+      const th = threads.get(r.id);
+      if (th.progressByTarget.has(tid)) return;
+      const ag = String(m.claimed_by || subjectOf(m).name || m.from || '');
+      if (!ag) return;
+      const synthetic = { id: 0, from: ag, kind: 'progress', body: `#${tid} · running`, ts: m.ts, reply_to: tid };
+      if (!th.progress.has(ag)) th.progress.set(ag, synthetic);
+      th.progressByTarget.set(tid, new Map([[ag, synthetic]]));
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
       .sort((a, b) => {
@@ -1717,8 +1733,15 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
   let threadWindow = THREAD_WINDOW;
   let scrolling = false, pendingRender = false, scrollTimer = null;
   function openTask(id) {
-    const numId = Number(id) || 0;
+    let numId = Number(id) || 0;
     if (!numId) { focusTask(0); return; }
+    // If the user clicked a report message id, focus the task it replied to.
+    const msgs = state.messages || [];
+    const targetMsg = msgs.find((m: any) => Number(m.id) === numId);
+    if (targetMsg && targetMsg.kind === 'report' && targetMsg.reply_to) {
+      const parent = msgs.find((m: any) => Number(m.id) === Number(targetMsg.reply_to));
+      if (parent) numId = Number(parent.id);
+    }
     bumpThreadHeat(numId);
     trackUx('open_task');
     if (view === 'board') setView('feed');
@@ -1738,6 +1761,8 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
   function focusTask(id) {
     focusRoot = Number(id) || 0;
     focusId = focusRoot;
+    scrolling = false;
+    pendingRender = false;
     if (focusRoot) setMobileTab('chat');
     document.body.classList.toggle('focused', !!focusRoot);
     $('focusBar').hidden = !focusRoot;
@@ -1763,7 +1788,25 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     }
     updateHint();
     lastStructKey = '';
-    renderTimeline(false);
+    lastQueueKey = '';
+    stickBottom = false;
+    follow = false;
+    renderTimeline(true);
+    // Deterministic scroll positioning on navigation:
+    // - Dedicated sub-jobs & compact tasks (<=3 replies): start at top so header,
+    //   Execution Lineage DAG, prompt, and live run panel are immediately in view.
+    // - Long multi-reply parent threads (>3 replies): land at bottom where the
+    //   latest report and live runs are anchored.
+    const sc = $('feedScroll');
+    if (sc && focusRoot) {
+      const focusedTh = buildThreads().find(t => t.root.id === focusRoot);
+      const isLongThread = !!(focusedTh && focusedTh.replies.length > 3);
+      requestAnimationFrame(() => {
+        sc.scrollTop = isLongThread ? sc.scrollHeight : 0;
+        follow = isLongThread;
+        updateJump();
+      });
+    }
     updateFocusBar();
   }
   async function compactSession(agent, taskId) {
@@ -1878,6 +1921,24 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       const tr = traces.get(stopId + ':' + agent) || traces.get(taskId + ':' + agent);
       const arr = map.get(agent) || [];
       arr.push({ taskId, stopId, status: tr ? tr.status : '' });
+      map.set(agent, arr);
+    }
+    // Include Raft-authoritative running tasks that haven't sent a heartbeat since
+    // relayd restart so the slot counter and Live Band never undercount.
+    for (const m of (state.messages || [])) {
+      if (m.state !== 'running') continue;
+      const stopId = Number(m.id || 0);
+      if (!stopId) continue;
+      const agent = String(m.claimed_by || subjectOf(m).name || m.from || '');
+      if (!agent) continue;
+      const key = `${agent}:${stopId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const r = rootOf(m);
+      const taskId = r ? r.id : stopId;
+      const tr = traces.get(stopId + ':' + agent) || traces.get(taskId + ':' + agent);
+      const arr = map.get(agent) || [];
+      arr.push({ taskId, stopId, status: tr ? tr.status : 'running' });
       map.set(agent, arr);
     }
     // Fallback if live_progress is absent (legacy state snapshots).
@@ -2059,20 +2120,20 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     // Live runs with no trace events yet stay a compact 1-line status bar
     // instead of an empty dark recorder box.
     if (live && !events.length) {
-      const focusTarget = rootId || String(key).split(':')[0];
+      const focusTarget = String(key).split(':')[0] || rootId;
       return `<section class="run live compact" data-run="${esc(key)}">
         <header class="run-head">
           <span class="tick"></span>
           <span class="agent">${esc(agent)}</span>
           <span class="phase">${esc(phase)}</span>
-          <button type="button" class="run-open" data-focus-root="${esc(focusTarget)}" title="Focus this task">#${esc(String(key).split(':')[0])}</button>
+          <button type="button" class="run-open" data-focus-root="${esc(focusTarget)}" title="Open #${esc(focusTarget)} in its own dedicated job view">#${esc(String(key).split(':')[0])}</button>
           <div class="spacer"></div>
           <span class="chips">${secs ? `<span class="chip">${secs}s</span>` : ''}</span>
           <button type="button" class="run-stop stop-btn" data-stop-id="${esc(stopId || String(key).split(':')[0])}" title="Interrupt this runner">Stop</button>
         </header>
       </section>`;
     }
-    const focusTarget = rootId || String(key).split(':')[0];
+    const focusTarget = String(key).split(':')[0] || rootId;
     return semSummaryHtml(events, live) + `<section class="run ${live ? 'live' : 'done'} ${expanded ? 'open' : ''}" data-run="${esc(key)}">
       <header class="run-head">
         <span class="tick"></span>

@@ -149,6 +149,18 @@ test('buildTaskGraph resolves upstream ancestors, current+siblings, and downstre
   assert.equal(g76.current.status, 'live');
   assert.deepEqual(g76.siblings.map(n => n.id), [11080]);
   assert.deepEqual(g76.downstream, []);
+
+  // Raft-authoritative `state: "running"` must stay live even when ephemeral live_progress is empty.
+  const msgsRunning = [
+    { id: 4135, kind: 'task', from: 'lead', to: ['#byte-devops'], reply_to: 0, body: 'root' },
+    { id: 11104, kind: 'task', from: 'gpt', to: ['@se'], reply_to: 4135, depth: 1, state: 'running', body: 'se task' },
+  ];
+  const g104 = buildTaskGraph(msgsRunning, [], 11104);
+  assert.ok(g104);
+  assert.equal(g104.current.status, 'live');
+  const sub104 = extractSubJobThread(msgsRunning, [], 11104);
+  assert.ok(sub104);
+  assert.equal(sub104.progressByTarget.has(11104), true);
 });
 
 test('progressStructKey tracks concurrent same-agent runs and detects compact -> full event transition', () => {

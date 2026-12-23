@@ -188,6 +188,19 @@ export function extractSubJobThread(
     if (!progressByTarget.has(tid)) progressByTarget.set(tid, new Map());
     progressByTarget.get(tid)!.set(lp.from, synthetic);
   }
+  // Preserve Raft-authoritative running tasks even if in-memory live_progress
+  // has not received a heartbeat yet (e.g. right after relayd restart).
+  const subtreeMsgs = [focusMsg, ...replies];
+  for (const m of subtreeMsgs) {
+    if (m.state !== 'running') continue;
+    const tid = Number(m.id);
+    if (progressByTarget.has(tid)) continue;
+    const ag = String(m.claimed_by || subjectOf(m).name || m.from || '');
+    if (!ag) continue;
+    const synthetic = { id: 0, from: ag, kind: 'progress', body: `#${tid} · running`, ts: m.ts, reply_to: tid };
+    if (!progress.has(ag)) progress.set(ag, synthetic);
+    progressByTarget.set(tid, new Map([[ag, synthetic]]));
+  }
 
   return {
     root: focusMsg,
@@ -290,7 +303,7 @@ export function buildTaskGraph(
 
   const statusOfNode = (m: any): 'live' | 'done' | 'failed' | 'open' => {
     const id = Number(m.id);
-    if (liveTargets.has(id)) return 'live';
+    if (liveTargets.has(id) || m.state === 'running') return 'live';
     const kids = childrenByParent.get(id) || [];
     const reports = kids.filter(k => k.kind === 'report');
     if (reports.length) {
@@ -300,7 +313,7 @@ export function buildTaskGraph(
       return 'done';
     }
     // Check if any direct child execution is live.
-    if (kids.some(k => liveTargets.has(Number(k.id)))) return 'live';
+    if (kids.some(k => liveTargets.has(Number(k.id)) || k.state === 'running')) return 'live';
     return 'open';
   };
 
