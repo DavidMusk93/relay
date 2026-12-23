@@ -370,12 +370,40 @@ fn retry_send(c: *mut MbpClient, from: &str, to: &str, body: &str, kind: &str, r
     }
     None
 }
-/// Lease length for a claim: long enough to cover the hard cap of a turn, so a
-/// healthy worker never loses its own task, short enough that a killed worker
-/// hands the task back within a bounded time.
-fn claim_lease_ms(cfg: &Config) -> i64 {
-    let cap = cfg.turn_cap_secs.max(300);
-    ((cap + 120) * 1000).min(86_400_000) as i64
+/// Short heartbeat-backed lease (3 minutes): long enough to survive brief
+/// network hiccups, short enough that a crashed or restarted worker hands the
+/// task back automatically within <=3 minutes instead of creating an 8-hour zombie.
+const LEASE_MS: i64 = 180_000;
+const LEASE_RENEW_INTERVAL_SECS: u64 = 60;
+
+fn claim_lease_ms(_cfg: &Config) -> i64 {
+    LEASE_MS
+}
+
+fn maybe_renew_lease(c: *mut MbpClient, agent: &str, task_id: i64) {
+    if task_id <= 0 || agent.is_empty() {
+        return;
+    }
+    static LAST_RENEW: std::sync::OnceLock<Mutex<std::collections::HashMap<i64, Instant>>> = std::sync::OnceLock::new();
+    let map = LAST_RENEW.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let should_renew = {
+        let mut g = map.lock().unwrap();
+        let now = Instant::now();
+        match g.get(&task_id) {
+            Some(prev) if now.duration_since(*prev).as_secs() < LEASE_RENEW_INTERVAL_SECS => false,
+            _ => {
+                g.insert(task_id, now);
+                if g.len() > 256 {
+                    g.retain(|_, ts| now.duration_since(*ts).as_secs() < 600);
+                }
+                true
+            }
+        }
+    };
+    if should_renew {
+        let cname = cstr(agent);
+        unsafe { let _ = mbp_claim(c, cname.as_ptr(), task_id, LEASE_MS); }
+    }
 }
 
 /// Take the execution lease. 1 = ours, 0 = someone else owns it (skip, do not
@@ -662,6 +690,7 @@ fn report_json_with_diff(
 fn post_progress(c: *mut MbpClient, from: &str, to: &str, body: &str, reply_to: i64) {
     let cfrom = cstr(from); let cto = cstr(to); let cbody = cstr(body); let ckind = cstr("progress");
     unsafe { let _ = mbp_send(c, cfrom.as_ptr(), cto.as_ptr(), cbody.as_ptr(), ckind.as_ptr(), reply_to); }
+    maybe_renew_lease(c, from, reply_to);
 }
 
 fn full_preamble(cfg: &Config) -> String {
@@ -3012,14 +3041,11 @@ mod tests {
     }
 
     #[test]
-    fn claim_lease_covers_the_hard_cap_and_stays_bounded() {
+    fn claim_lease_uses_short_heartbeat_backed_window() {
         let mut cfg = Config::default();
-        cfg.turn_cap_secs = 3600;
-        assert_eq!(claim_lease_ms(&cfg), 3_720_000, "one hour cap + two minutes");
-        cfg.turn_cap_secs = 10;
-        assert_eq!(claim_lease_ms(&cfg), 420_000, "a short cap still gets a sane lease");
-        cfg.turn_cap_secs = 200_000;
-        assert_eq!(claim_lease_ms(&cfg), 86_400_000, "never beyond a day");
+        cfg.turn_cap_secs = 28_800;
+        assert_eq!(claim_lease_ms(&cfg), 180_000, "3-min heartbeat lease prevents 8-hour zombie locks");
+        assert!(LEASE_RENEW_INTERVAL_SECS * 1000 < LEASE_MS as u64, "renewal must fire well before lease expiry");
     }
 
     #[test]

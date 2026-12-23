@@ -572,9 +572,13 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         long long lease = j_int(j_get(cmd, "lease_until"), 0);
         message_t *msg = find_msg(m, id);
         if (msg && *agent && sl_has(&msg->recipients, agent)) {
+            int is_renew = msg->state && !strcmp(msg->state, "running")
+                && msg->owner && !strcmp(msg->owner, agent);
             int claimable = !msg->state || !strcmp(msg->state, "queued")
                 || (!strcmp(msg->state, "running") && msg->lease_until_ms < now);
-            if (claimable) {
+            if (is_renew) {
+                if (lease > msg->lease_until_ms) msg->lease_until_ms = lease;
+            } else if (claimable) {
                 free(msg->state); msg->state = xstrdup("running");
                 free(msg->owner); msg->owner = xstrdup(agent);
                 msg->lease_until_ms = lease;

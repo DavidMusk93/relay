@@ -2580,25 +2580,13 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
           : n.status === 'failed'
             ? `<span class="dg-pill err">✗ failed</span>`
             : `<span class="dg-pill open">○ queued</span>`;
-      const roleTag = n.isRoot && role !== 'cur'
-        ? '<span class="dg-role">root</span>'
-        : role === 'cur'
-          ? '<span class="dg-role cur">here</span>'
-          : role === 'sib'
-            ? '<span class="dg-role">sibling</span>'
-            : '';
-      const subLine = role === 'cur' || role === 'down'
-        ? `<div class="dg-sum">${esc(oneLine(n.summary, role === 'cur' ? 68 : 44))}</div>`
-        : '';
       return `<button type="button" class="dg-card role-${role} st-${esc(n.status)}" data-open="${esc(n.id)}" data-dg-node="${esc(n.id)}" data-dg-role="${role}" data-dg-st="${esc(n.status)}" title="#${esc(n.id)} · @${esc(n.agent)} · ${esc(n.kind)} (${esc(n.status)}): ${esc(n.summary)}">
         <div class="dg-card-top">
           <span class="dg-sigil" style="background:${hue(n.agent)}">${esc(initials(n.agent))}</span>
           <span class="dg-id">#${esc(n.id)}</span>
           <span class="dg-ag">@${esc(n.agent)}</span>
-          ${roleTag}
         </div>
-        ${subLine}
-        <div class="dg-card-foot">${badge}<span class="dg-kind">${esc(n.kind)}</span></div>
+        <div class="dg-card-foot">${badge}</div>
       </button>`;
     };
 
