@@ -744,8 +744,11 @@ fn binary_update_ready(path: &Path, start_fp: (u64, u64, u128), settle: Duration
     }
 }
 
-fn should_trigger_for_mentions(self_name: &str, body: &str) -> bool {
-    if parse_callback_subtask_id(body).is_some() {
+fn should_trigger_for_mentions(self_name: &str, body: &str, depth: i32) -> bool {
+    // Delegated dispatches / escalations / callbacks (depth > 0) are explicitly
+    // addressed via `to: ["@agent"]` by relayd; body text frequently references
+    // collaborating agents (@flowkit, @e2e, etc.) and must never be skipped.
+    if depth > 0 || parse_callback_subtask_id(body).is_some() {
         return true;
     }
     let mentions = extract_mentions(body);
@@ -2804,7 +2807,7 @@ fn main() {
                 }
                 continue;
             }
-            if !should_trigger_for_mentions(&cfg.name, &body) {
+            if !should_trigger_for_mentions(&cfg.name, &body, depth) {
                 // The mailbox narrows a broadcast to the agents it names, so
                 // this is a legacy or malformed message: leave it queued for
                 // whoever it names instead of consuming it for them.
@@ -3136,10 +3139,13 @@ mod tests {
     #[test]
     fn mention_routing_triggers_only_mentioned_agents() {
         assert_eq!(extract_mentions("hey @pi-go and @pi-od!"), vec!["pi-go", "pi-od"]);
-        assert!(should_trigger_for_mentions("pi-go", "@pi-go fix css"));
-        assert!(!should_trigger_for_mentions("agy-dev", "@pi-go fix css"));
-        assert!(should_trigger_for_mentions("agy-dev", "@all status check"));
-        assert!(should_trigger_for_mentions("agy-dev", "no mentions means broadcast"));
+        assert!(should_trigger_for_mentions("pi-go", "@pi-go fix css", 0));
+        assert!(!should_trigger_for_mentions("agy-dev", "@pi-go fix css", 0));
+        assert!(should_trigger_for_mentions("agy-dev", "@all status check", 0));
+        assert!(should_trigger_for_mentions("agy-dev", "no mentions means broadcast", 0));
+        // #11100 regression: delegated task (depth >= 1) addressed to @fd whose body
+        // references collaborator agents (@flowkit, @opencode, @e2e) must trigger @fd.
+        assert!(should_trigger_for_mentions("fd", "同 @flowkit 回放，接收 @opencode 与 @e2e 回执", 1));
     }
 
     fn dispatch_cfg() -> Config {
@@ -3515,7 +3521,7 @@ mod tests {
         assert_eq!(parse_callback_subtask_id("Delegated subtask #10901 finished (report #10905, status=ok)"), Some(10901));
         assert_eq!(parse_callback_subtask_id("@gpt Delegated subtask #11045 finished (report #11067, status=ok) by opencode."), Some(11045));
         assert_eq!(parse_callback_subtask_id("normal message"), None);
-        assert!(should_trigger_for_mentions("gpt", "Delegated subtask #11045 finished (report #11067, status=ok) by @opencode."));
+        assert!(should_trigger_for_mentions("gpt", "Delegated subtask #11045 finished (report #11067, status=ok) by @opencode.", 2));
 
         let mut jb = JoinBarrier::default();
         jb.register_fanout(100, &[201, 202], 100, 1, vec!["flowkit".into()]);
