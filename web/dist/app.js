@@ -4,7 +4,7 @@ import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, 
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight } from './lib/view.js?v=3945fdf1';
-import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=29ace0df';
+import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=c9d3131c';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1865,6 +1865,7 @@ function rebuildTraces() {
             cur.lastId = Number(lp.seq || 0);
         traces.set(key, cur);
         seen.add(key);
+        browserCache.putTrace(key, cur);
     });
     msgs.forEach(m => {
         if (m.kind !== 'report' || !m.reply_to)
@@ -1873,12 +1874,19 @@ function rebuildTraces() {
         if (!root)
             return;
         const targetId = m.reply_to || root.id;
-        const tr = traces.get(targetId + ':' + m.from);
-        if (tr && (!tr.lastId || m.id > tr.lastId))
+        const key = targetId + ':' + m.from;
+        const tr = traces.get(key);
+        if (tr && (!tr.lastId || m.id > tr.lastId)) {
             tr.closed = true;
+            browserCache.putTrace(key, tr);
+        }
     });
-    traces.forEach((tr, k) => { if (!seen.has(k))
-        tr.closed = true; });
+    traces.forEach((tr, k) => {
+        if (!seen.has(k) && !tr.closed) {
+            tr.closed = true;
+            browserCache.putTrace(k, tr);
+        }
+    });
 }
 /* ---------- rendering ---------- */
 async function stopTask(agent, taskId) {
@@ -4223,18 +4231,23 @@ stickBottom = !hashTask();
 // against the server's index.html on tab focus and every 60s, so already-open
 // mobile/desktop tabs show a one-tap Reload pill instead of staying stale.
 const loadedScript = document.querySelector('script[type="module"][src*="app.js"]');
-const loadedHash = loadedScript ? ((loadedScript.getAttribute('src') || '').match(/v=([a-f0-9]+)/) || [])[1] || '' : '';
+const loadedStyle = document.querySelector('link[rel="stylesheet"][href*="style.css"]');
+const loadedJsHash = loadedScript ? ((loadedScript.getAttribute('src') || '').match(/v=([a-f0-9]+)/) || [])[1] || '' : '';
+const loadedCssHash = loadedStyle ? ((loadedStyle.getAttribute('href') || '').match(/v=([a-f0-9]+)/) || [])[1] || '' : '';
+const loadedHash = `${loadedCssHash}:${loadedJsHash}`;
 let updateNotified = false;
 async function checkUiUpdate() {
-    if (!loadedHash || updateNotified)
+    if ((!loadedJsHash && !loadedCssHash) || updateNotified)
         return;
     try {
         const r = await fetch((base || '') + '/', { cache: 'no-store', credentials: 'same-origin' });
         if (!r.ok)
             return;
         const html = await r.text();
-        const next = (html.match(/app\.js\?v=([a-f0-9]+)/) || [])[1] || '';
-        if (next && next !== loadedHash) {
+        const nextJs = (html.match(/app\.js\?v=([a-f0-9]+)/) || [])[1] || '';
+        const nextCss = (html.match(/style\.css\?v=([a-f0-9]+)/) || [])[1] || '';
+        const next = `${nextCss}:${nextJs}`;
+        if ((nextJs || nextCss) && next !== loadedHash) {
             updateNotified = true;
             const bar = document.querySelector('.top-row');
             if (bar && !document.getElementById('reloadUiBtn')) {
@@ -4251,15 +4264,35 @@ async function checkUiUpdate() {
     }
     catch (e) { }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden)
-    checkUiUpdate(); });
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden)
+        browserCache.flushNow();
+    else
+        checkUiUpdate();
+});
+window.addEventListener('pagehide', () => browserCache.flushNow());
 setInterval(checkUiUpdate, 60000);
 fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(st => {
     if (st.authenticated) {
         showApp();
-        browserCache.hydrate().then(({ messages }) => {
+        browserCache.hydrate().then(({ messages, traces: cachedTraces }) => {
+            for (const ct of (cachedTraces || [])) {
+                if (!traces.has(ct.key)) {
+                    traces.set(ct.key, {
+                        lines: [...ct.lines],
+                        agent: ct.agent,
+                        taskId: ct.taskId,
+                        rootId: ct.rootId,
+                        status: ct.status,
+                        secs: ct.secs,
+                        lastId: ct.lastId,
+                        closed: ct.closed,
+                        live: !ct.closed,
+                    });
+                }
+            }
             if (messages.length && !(state.messages || []).length) {
                 state = { ...state, messages };
                 renderTimeline(true);

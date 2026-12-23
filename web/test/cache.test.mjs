@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isCacheableMessage, mergeMessagesWithCache, RelayBrowserCache } from '../dist/lib/cache.js';
+import { merge } from '../dist/lib/trace.js';
 
 test('isCacheableMessage excludes ephemeral progress/control and body_cut previews', () => {
   assert.equal(isCacheableMessage({ id: 100, kind: 'report', body: 'full' }), true);
@@ -28,9 +29,30 @@ test('mergeMessagesWithCache preserves cached history and upgrades body_cut prev
 test('RelayBrowserCache works cleanly in non-IndexedDB environments (in-memory fallback)', async () => {
   const cache = new RelayBrowserCache();
   const h = await cache.hydrate();
-  assert.deepEqual(h, { messages: [], docs: 0 });
+  assert.deepEqual(h, { messages: [], docs: 0, traces: [] });
   cache.putMessages([{ id: 300, kind: 'report', body: 'ok', state: 'done' }]);
   assert.equal(cache.msgMem.get(300).body, 'ok');
   cache.putDoc('doc:a.md', '# A', 'repo');
   assert.equal(cache.getDoc('doc:a.md').content, '# A');
+
+  // Agent execution trace persistence + differential tail merge across reloads
+  cache.putTrace('11300:gpt', {
+    agent: 'gpt', taskId: 11300, rootId: 11290,
+    lines: ['+1s > bash cargo test', '+4s ok · 3.1s', '+5s > read src/main.rs'],
+    status: 'working', secs: 5, lastId: 1, closed: false,
+  });
+  const saved = cache.traceMem.get('11300:gpt');
+  assert.ok(saved, 'trace must be persisted in traceMem');
+  assert.equal(saved.lines.length, 3);
+
+  // Simulated reload: server only returns latest tail window; merging onto cached trace preserves full history
+  const serverTail = ['+5s > read src/main.rs', '+8s > bash git diff'];
+  const merged = merge(saved.lines, serverTail);
+  assert.deepEqual(merged, [
+    '+1s > bash cargo test',
+    '+4s ok · 3.1s',
+    '+5s > read src/main.rs',
+    '+8s > bash git diff',
+  ]);
+  cache.flushNow();
 });

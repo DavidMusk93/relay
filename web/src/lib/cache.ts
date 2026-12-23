@@ -10,11 +10,27 @@ export type CachedDoc = {
   ts: number;
 };
 
+export type CachedTrace = {
+  key: string;
+  agent: string;
+  taskId: number;
+  rootId: number;
+  lines: string[];
+  status: string;
+  secs: number;
+  lastId: number;
+  closed: boolean;
+  updatedAt: number;
+};
+
 const DB_NAME = 'relay-cache-v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MSGS = 'messages';
 const STORE_DOCS = 'docs';
+const STORE_TRACES = 'traces';
 const MAX_CACHED_MSGS = 600;
+const MAX_CACHED_TRACES = 120;
+const MAX_TRACE_LINES = 2000;
 
 export function isCacheableMessage(m: any): boolean {
   if (!m || !m.id) return false;
@@ -53,8 +69,11 @@ export class RelayBrowserCache {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   readonly msgMem = new Map<number, any>();
   readonly docMem = new Map<string, CachedDoc>();
+  readonly traceMem = new Map<string, CachedTrace>();
   private dirtyMsgs = new Map<number, any>();
+  private dirtyTraces = new Map<string, CachedTrace>();
   private flushTimer: any = null;
+  private traceFlushTimer: any = null;
 
   private open(): Promise<IDBDatabase | null> {
     if (this.dbPromise) return this.dbPromise;
@@ -73,6 +92,9 @@ export class RelayBrowserCache {
           if (!db.objectStoreNames.contains(STORE_DOCS)) {
             db.createObjectStore(STORE_DOCS, { keyPath: 'key' });
           }
+          if (!db.objectStoreNames.contains(STORE_TRACES)) {
+            db.createObjectStore(STORE_TRACES, { keyPath: 'key' });
+          }
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => resolve(null);
@@ -83,9 +105,9 @@ export class RelayBrowserCache {
     return this.dbPromise;
   }
 
-  async hydrate(): Promise<{ messages: any[]; docs: number }> {
+  async hydrate(): Promise<{ messages: any[]; docs: number; traces: CachedTrace[] }> {
     const db = await this.open();
-    if (!db) return { messages: [], docs: 0 };
+    if (!db) return { messages: [], docs: 0, traces: [] };
     const messages = await new Promise<any[]>((resolve) => {
       try {
         const tx = db.transaction(STORE_MSGS, 'readonly');
@@ -102,6 +124,15 @@ export class RelayBrowserCache {
         req.onerror = () => resolve([]);
       } catch { resolve([]); }
     });
+    const tracesRaw = await new Promise<CachedTrace[]>((resolve) => {
+      try {
+        if (!db.objectStoreNames.contains(STORE_TRACES)) { resolve([]); return; }
+        const tx = db.transaction(STORE_TRACES, 'readonly');
+        const req = tx.objectStore(STORE_TRACES).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      } catch { resolve([]); }
+    });
     messages.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
     const recent = messages.slice(-MAX_CACHED_MSGS);
     for (const m of recent) {
@@ -110,7 +141,12 @@ export class RelayBrowserCache {
     for (const d of docs) {
       if (d && d.key && typeof d.content === 'string') this.docMem.set(d.key, d);
     }
-    return { messages: recent, docs: docs.length };
+    tracesRaw.sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+    const recentTraces = tracesRaw.slice(-MAX_CACHED_TRACES);
+    for (const t of recentTraces) {
+      if (t && t.key && Array.isArray(t.lines)) this.traceMem.set(t.key, t);
+    }
+    return { messages: recent, docs: docs.length, traces: recentTraces };
   }
 
   putMessages(msgs: any[]) {
@@ -163,5 +199,72 @@ export class RelayBrowserCache {
         tx.objectStore(STORE_DOCS).put(entry);
       } catch {}
     });
+  }
+
+  putTrace(key: string, tr: any) {
+    if (!key || !tr || !Array.isArray(tr.lines) || !tr.lines.length) return;
+    const lines = tr.lines.length > MAX_TRACE_LINES ? tr.lines.slice(-MAX_TRACE_LINES) : tr.lines;
+    const prev = this.traceMem.get(key);
+    const secs = Number(tr.secs || 0);
+    const status = String(tr.status || '');
+    const lastId = Number(tr.lastId || 0);
+    const closed = !!tr.closed;
+    if (
+      prev &&
+      prev.lines.length === lines.length &&
+      prev.lines[prev.lines.length - 1] === lines[lines.length - 1] &&
+      prev.secs === secs &&
+      prev.status === status &&
+      prev.lastId === lastId &&
+      prev.closed === closed
+    ) {
+      return;
+    }
+    const entry: CachedTrace = {
+      key,
+      agent: String(tr.agent || ''),
+      taskId: Number(tr.taskId || 0),
+      rootId: Number(tr.rootId || 0),
+      lines: [...lines],
+      status,
+      secs,
+      lastId,
+      closed,
+      updatedAt: Date.now(),
+    };
+    this.traceMem.set(key, entry);
+    this.dirtyTraces.set(key, entry);
+    if (this.traceMem.size > MAX_CACHED_TRACES + 20) {
+      const sorted = [...this.traceMem.values()].sort((a, b) => a.updatedAt - b.updatedAt);
+      for (const drop of sorted.slice(0, sorted.length - MAX_CACHED_TRACES)) {
+        this.traceMem.delete(drop.key);
+      }
+    }
+    if (!this.traceFlushTimer) {
+      this.traceFlushTimer = setTimeout(() => {
+        this.traceFlushTimer = null;
+        void this.flushTraces();
+      }, 700);
+    }
+  }
+
+  private async flushTraces() {
+    if (!this.dirtyTraces.size) return;
+    const batch = [...this.dirtyTraces.values()];
+    this.dirtyTraces.clear();
+    const db = await this.open();
+    if (!db || !db.objectStoreNames.contains(STORE_TRACES)) return;
+    try {
+      const tx = db.transaction(STORE_TRACES, 'readwrite');
+      const st = tx.objectStore(STORE_TRACES);
+      for (const t of batch) st.put(t);
+    } catch {}
+  }
+
+  flushNow() {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+    if (this.traceFlushTimer) { clearTimeout(this.traceFlushTimer); this.traceFlushTimer = null; }
+    void this.flushMessages();
+    void this.flushTraces();
   }
 }
