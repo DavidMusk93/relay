@@ -20,6 +20,7 @@ pub struct TaskWorktree {
     pub repo: String,
     pub path: String,
     pub base_oid: String,
+    pub turn_start_oid: String,
     pub target_ref: String,
     pub reused: bool,
 }
@@ -227,10 +228,14 @@ pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Resu
                 let _ = git_output(&wt_str, &["rebase", "--abort"]);
             }
         }
+        let turn_start_oid = git_output(&wt_str, &["rev-parse", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| base_oid.clone());
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: wt_str,
             base_oid,
+            turn_start_oid,
             target_ref,
             reused: true,
         });
@@ -241,6 +246,7 @@ pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Resu
     Ok(TaskWorktree {
         repo: repo.to_string(),
         path: wt_str,
+        turn_start_oid: base_oid.clone(),
         base_oid,
         target_ref,
         reused: false,
@@ -276,10 +282,14 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
             }
         }
         link_shared_infra(repo, &task_str);
+        let turn_start_oid = git_output(&task_str, &["rev-parse", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| base_oid.clone());
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
             base_oid,
+            turn_start_oid,
             target_ref,
             reused: true,
         });
@@ -296,6 +306,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
                 return Ok(TaskWorktree {
                     repo: repo.to_string(),
                     path: slot_str,
+                    turn_start_oid: base_oid.clone(),
                     base_oid,
                     target_ref,
                     reused: true,
@@ -310,6 +321,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
         return Ok(TaskWorktree {
             repo: repo.to_string(),
             path: task_str,
+            turn_start_oid: base_oid.clone(),
             base_oid,
             target_ref,
             reused: false,
@@ -322,6 +334,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
     Ok(TaskWorktree {
         repo: repo.to_string(),
         path: slot_str,
+        turn_start_oid: base_oid.clone(),
         base_oid,
         target_ref,
         reused: false,
@@ -506,10 +519,16 @@ pub fn collect_docs(
     out
 }
 
-/// Resolve the cleanest diff anchor for a task worktree: prefer
-/// `merge-base(base_ref, HEAD)` so warm/rebased worktrees only show this task's
-/// changes instead of upstream drift (`-52,013` / `+299,210`).
+/// Resolve the cleanest diff anchor for a task worktree:
+/// - For reused worktrees (`task-<root>`), anchor to `turn_start_oid` (the HEAD
+///   right before THIS turn began) so diverged feature branches never sweep
+///   hundreds of historical files into `collect_diff()` or `run_post_lint()`.
+/// - Otherwise prefer `merge-base(base_ref, HEAD)` so warm/rebased worktrees
+///   only show this task's changes instead of upstream drift.
 fn diff_anchor(wt: &TaskWorktree) -> String {
+    if wt.reused && !wt.turn_start_oid.trim().is_empty() {
+        return wt.turn_start_oid.clone();
+    }
     let tref = wt.target_ref.trim();
     if !tref.is_empty() && tref != "HEAD" {
         if let Ok(mb) = git_output(&wt.path, &["merge-base", tref, "HEAD"]) {

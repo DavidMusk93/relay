@@ -1744,6 +1744,25 @@ fn gate_repair_prompt(failures: &[String], attempt: u32, max_retries: u32) -> St
     )
 }
 
+/// Preserve the substantive report produced on the primary turn when a short
+/// gate-repair turn follows (prevents "Both gate failures are fixed" from
+/// overwriting the actual task report).
+fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
+    let p = primary.trim();
+    let r = repair.trim();
+    if p.is_empty() {
+        return r.to_string();
+    }
+    if r.is_empty() || r == p {
+        return p.to_string();
+    }
+    if r.len() * 2 < p.len() {
+        format!("{}\n\n---\n**Gate repair:** {}", p, r)
+    } else {
+        r.to_string()
+    }
+}
+
 /// Decide whether a failed/degraded task should self-escalate to a configured
 /// SOTA/specialist agent (enforces invNoSelfOrSotaEscalation & invBoundedEscalationDepth).
 fn escalation_target(
@@ -2188,6 +2207,7 @@ fn process_task(
     let mut rl_attempts: u32 = 0;
     let mut gate_retries: u32 = 0;
     let mut gate_notes: Vec<String> = Vec::new();
+    let mut primary_output = String::new();
     let mut active_prompt = prompt.clone();
     let result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
@@ -2230,6 +2250,9 @@ fn process_task(
         // Execution-path gate (mirrors web/spec/execution_gate.ts): intercept
         // deterministic lint / empty-report failures before releasing status=ok.
         if res.succeeded && !res.cancelled && !res.timed_out {
+            if primary_output.is_empty() && !res.output.trim().is_empty() {
+                primary_output = res.output.clone();
+            }
             let verdict = evaluate_execution_gate(&task_cfg, task_wt.as_ref(), &res);
             gate_notes = verdict.notes;
             if !verdict.passed {
@@ -2247,9 +2270,17 @@ fn process_task(
                     continue;
                 }
                 let mut degraded = res;
+                if gate_retries > 0 {
+                    degraded.output = merge_gate_repair_output(&primary_output, &degraded.output);
+                }
                 degraded.succeeded = false;
                 degraded.error_detail = format!("execution gate failed: {}", verdict.failures.join("; "));
                 break degraded;
+            }
+            if gate_retries > 0 {
+                let mut merged = res;
+                merged.output = merge_gate_repair_output(&primary_output, &merged.output);
+                break merged;
             }
         }
         break res;
@@ -3151,6 +3182,7 @@ mod tests {
             repo: "/repo/base".into(),
             path: "/tmp/tasks/task-99".into(),
             base_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            turn_start_oid: "0123456789abcdef0123456789abcdef01234567".into(),
             target_ref: "origin/main".into(),
             reused: false,
         };
@@ -3369,6 +3401,12 @@ mod tests {
         let mut sota_cfg = cfg.clone();
         sota_cfg.agent_tier = "sota".into();
         assert_eq!(escalation_target(&sota_cfg, &task, &["fd".into()], &failed), None);
+
+        let primary = "## Baton E2E Acceptance Matrix\n\nAll 12 query-selection-cache cases matched TLA+ invariants.";
+        let repair = "Both gate failures are fixed.";
+        let merged = merge_gate_repair_output(primary, repair);
+        assert!(merged.contains("Baton E2E Acceptance Matrix"), "{}", merged);
+        assert!(merged.contains("**Gate repair:** Both gate failures are fixed."), "{}", merged);
     }
 
     #[test]
