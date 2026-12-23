@@ -2462,6 +2462,176 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     });
   }
 
+  function nodeTelemetry(n: any): { phase: string; secs: number; dur: string } {
+    const tr = traces.get(`${n.id}:${n.agent}`);
+    const secs = tr && tr.secs ? Number(tr.secs) : 0;
+    const dur = secs >= 3600
+      ? `${Math.floor(secs / 3600)}h${Math.floor((secs % 3600) / 60)}m`
+      : secs >= 60 ? `${Math.floor(secs / 60)}m${secs % 60 ? (secs % 60) + 's' : ''}` : secs > 0 ? `${secs}s` : '';
+    if (n.status === 'live') {
+      const evs = tr ? parsedEvents(tr) : [];
+      const sum = evs.length ? summarizeActivity(evs) : null;
+      const ph = String((sum && sum.stage) || (tr && tr.status ? phaseOf(tr.status) : 'running'));
+      return { phase: ph, secs, dur };
+    }
+    return {
+      phase: n.status === 'done' ? 'done' : n.status === 'failed' ? 'failed' : 'queued',
+      secs: 0,
+      dur: '',
+    };
+  }
+
+  function renderDepGraphHtml(taskId: number): { html: string; sig: string } {
+    const g = buildTaskGraph(state.messages || [], state.live_progress || [], taskId);
+    if (!g) return { html: '', sig: '' };
+    const allNodes = [...g.upstream, g.current, ...g.siblings, ...g.downstream];
+    let liveN = 0, doneN = 0, failN = 0, openN = 0;
+    const sigParts: string[] = [];
+    for (const n of allNodes) {
+      if (n.status === 'live') liveN++;
+      else if (n.status === 'done') doneN++;
+      else if (n.status === 'failed') failN++;
+      else openN++;
+      const tel = nodeTelemetry(n);
+      sigParts.push(`${n.id}:${n.status}:${tel.phase}:${tel.dur}`);
+    }
+    const card = (n: any, role: 'up' | 'cur' | 'sib' | 'down') => {
+      const tel = nodeTelemetry(n);
+      const badge = n.status === 'live'
+        ? `<span class="dg-pill live"><span class="dot busy"></span>${esc(tel.phase)}${tel.dur ? ` · ${esc(tel.dur)}` : ''}</span>`
+        : n.status === 'done'
+          ? `<span class="dg-pill ok">✓ done</span>`
+          : n.status === 'failed'
+            ? `<span class="dg-pill err">✗ failed</span>`
+            : `<span class="dg-pill open">○ queued</span>`;
+      const roleTag = n.isRoot && role !== 'cur'
+        ? '<span class="dg-role">root</span>'
+        : role === 'cur'
+          ? '<span class="dg-role cur">here</span>'
+          : role === 'sib'
+            ? '<span class="dg-role">sibling</span>'
+            : '';
+      const subLine = role === 'cur' || role === 'down'
+        ? `<div class="dg-sum">${esc(oneLine(n.summary, role === 'cur' ? 68 : 44))}</div>`
+        : '';
+      return `<button type="button" class="dg-card role-${role} st-${esc(n.status)}" data-open="${esc(n.id)}" data-dg-node="${esc(n.id)}" data-dg-role="${role}" data-dg-st="${esc(n.status)}" title="#${esc(n.id)} · @${esc(n.agent)} · ${esc(n.kind)} (${esc(n.status)}): ${esc(n.summary)}">
+        <div class="dg-card-top">
+          <span class="dg-sigil" style="background:${hue(n.agent)}">${esc(initials(n.agent))}</span>
+          <span class="dg-id">#${esc(n.id)}</span>
+          <span class="dg-ag">@${esc(n.agent)}</span>
+          ${roleTag}
+        </div>
+        ${subLine}
+        <div class="dg-card-foot">${badge}<span class="dg-kind">${esc(n.kind)}</span></div>
+      </button>`;
+    };
+
+    const upTier = g.upstream.length
+      ? `<div class="dg-tier dg-tier-up"><span class="dg-tier-lbl">From</span><div class="dg-tier-nodes">${g.upstream.map((n, i) => (i ? '<span class="dg-step-arr" aria-hidden="true">→</span>' : '') + card(n, 'up')).join('')}</div></div>`
+      : '';
+    const midTier = `<div class="dg-tier dg-tier-mid"><span class="dg-tier-lbl">Here</span><div class="dg-tier-nodes">${card(g.current, 'cur')}${g.siblings.map(n => card(n, 'sib')).join('')}</div></div>`;
+    const downTier = g.downstream.length
+      ? `<div class="dg-tier dg-tier-down"><span class="dg-tier-lbl">Spawned</span><div class="dg-tier-nodes">${g.downstream.map(n => card(n, 'down')).join('')}</div></div>`
+      : '';
+    const stats = [
+      liveN ? `<span class="dg-stat live"><span class="dot busy"></span>${liveN} live</span>` : '',
+      doneN ? `<span class="dg-stat ok">✓ ${doneN} done</span>` : '',
+      failN ? `<span class="dg-stat err">✗ ${failN} failed</span>` : '',
+      openN ? `<span class="dg-stat open">○ ${openN} queued</span>` : '',
+    ].filter(Boolean).join('');
+
+    const html = `<nav class="dep-graph" data-dep-graph="${esc(taskId)}" data-dep-sig="${esc(sigParts.join('|'))}" aria-label="Task dependency graph">
+      <div class="dg-head">
+        <span class="dg-title">Execution Lineage</span>
+        <div class="dg-stats">${stats}</div>
+      </div>
+      <div class="dg-stage">
+        <svg class="dg-svg" aria-hidden="true"></svg>
+        <div class="dg-tiers">${upTier}${midTier}${downTier}</div>
+      </div>
+    </nav>`;
+    return { html, sig: sigParts.join('|') };
+  }
+
+  function drawDepGraphEdges(nav: Element) {
+    const stage = nav.querySelector('.dg-stage') as HTMLElement | null;
+    const svg = nav.querySelector('.dg-svg') as SVGSVGElement | null;
+    if (!stage || !svg) return;
+    const sr = stage.getBoundingClientRect();
+    if (sr.width < 20 || sr.height < 20) return;
+    svg.setAttribute('viewBox', `0 0 ${Math.round(sr.width)} ${Math.round(sr.height)}`);
+    svg.setAttribute('width', String(Math.round(sr.width)));
+    svg.setAttribute('height', String(Math.round(sr.height)));
+
+    const cur = stage.querySelector('.dg-card[data-dg-role="cur"]') as HTMLElement | null;
+    if (!cur) return;
+    const ups = [...stage.querySelectorAll('.dg-card[data-dg-role="up"]')] as HTMLElement[];
+    const sibs = [...stage.querySelectorAll('.dg-card[data-dg-role="sib"]')] as HTMLElement[];
+    const downs = [...stage.querySelectorAll('.dg-card[data-dg-role="down"]')] as HTMLElement[];
+
+    const pt = (el: HTMLElement, side: 'top' | 'bottom') => {
+      const r = el.getBoundingClientRect();
+      return {
+        x: Math.round(r.left - sr.left + r.width / 2),
+        y: Math.round(side === 'top' ? r.top - sr.top : r.bottom - sr.top),
+      };
+    };
+    const curve = (a: { x: number; y: number }, b: { x: number; y: number }, cls: string) => {
+      const dy = Math.max(18, Math.abs(b.y - a.y) * 0.52);
+      const d = `M ${a.x} ${a.y} C ${a.x} ${a.y + dy}, ${b.x} ${b.y - dy}, ${b.x} ${b.y}`;
+      return `<path class="dg-edge ${cls}" d="${d}" />`;
+    };
+
+    const paths: string[] = [];
+    const parentEl = ups.length ? ups[ups.length - 1] : null;
+    if (parentEl) {
+      const pOut = pt(parentEl, 'bottom');
+      const curSt = cur.getAttribute('data-dg-st') || 'open';
+      paths.push(curve(pOut, pt(cur, 'top'), `st-${curSt} to-cur`));
+      for (const s of sibs) {
+        const sst = s.getAttribute('data-dg-st') || 'open';
+        paths.push(curve(pOut, pt(s, 'top'), `st-${sst} to-sib`));
+      }
+    }
+    const cOut = pt(cur, 'bottom');
+    for (const d of downs) {
+      const dst = d.getAttribute('data-dg-st') || 'open';
+      paths.push(curve(cOut, pt(d, 'top'), `st-${dst} to-down`));
+    }
+    svg.innerHTML = paths.join('');
+  }
+
+  function mountDepGraphs(rootEl: Element) {
+    const graphs = [...rootEl.querySelectorAll('.dep-graph')];
+    if (!graphs.length) return;
+    requestAnimationFrame(() => {
+      for (const nav of graphs) drawDepGraphEdges(nav);
+    });
+  }
+
+  function patchDepGraphs() {
+    document.querySelectorAll('.dep-graph[data-dep-graph]').forEach(nav => {
+      const tid = Number(nav.getAttribute('data-dep-graph') || 0);
+      if (!tid) return;
+      const prevSig = nav.getAttribute('data-dep-sig') || '';
+      const next = renderDepGraphHtml(tid);
+      if (!next.html || next.sig === prevSig) return;
+      const tmp = document.createElement('div');
+      tmp.innerHTML = next.html;
+      const fresh = tmp.firstElementChild;
+      if (fresh && nav.parentElement) {
+        nav.replaceWith(fresh);
+        fresh.querySelectorAll('[data-open]').forEach((b: any) => {
+          b.onclick = () => openTask(Number(b.getAttribute('data-open')));
+        });
+        requestAnimationFrame(() => drawDepGraphEdges(fresh));
+      }
+    });
+  }
+  window.addEventListener('resize', () => {
+    document.querySelectorAll('.dep-graph').forEach(drawDepGraphEdges);
+  }, { passive: true });
+
   function renderTimeline(force) {
     const rt0 = performance.now();
     const unreadNow = refreshUnread(collectThreads());
@@ -2580,25 +2750,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
           </div>
         </article>`;
       }
-      const renderDepGraph = (taskId: number): string => {
-        const g = buildTaskGraph(state.messages || [], state.live_progress || [], taskId);
-        if (!g) return '';
-        const stGlyph = (st: string) => st === 'live' ? '<span class="dot busy"></span>' : st === 'done' ? '<span class="dg-st ok">✓</span>' : st === 'failed' ? '<span class="dg-st err">✗</span>' : '<span class="dg-st open">○</span>';
-        const nodeBtn = (n: any, roleCls = '') =>
-          `<button type="button" class="dg-node ${roleCls} st-${esc(n.status)}" data-open="${esc(n.id)}" title="#${esc(n.id)} (${esc(n.kind)} · @${esc(n.agent)} · ${esc(n.status)}): ${esc(n.summary)}">${stGlyph(n.status)}<span class="dg-id">#${esc(n.id)}</span><span class="dg-ag">@${esc(n.agent)}</span>${n.isRoot && !n.isCurrent ? '<span class="dg-tag">root</span>' : ''}</button>`;
-        const upHtml = g.upstream.length
-          ? `<div class="dg-row dg-up"><span class="dg-lbl">From</span><div class="dg-chain">${g.upstream.map((n, idx) => (idx ? '<span class="dg-arr">→</span>' : '') + nodeBtn(n)).join('')}</div></div>`
-          : '';
-        const sibHtml = g.siblings.length
-          ? `<span class="dg-sib-sep">siblings</span>${g.siblings.map(n => nodeBtn(n, 'dg-sib')).join('')}`
-          : '';
-        const curHtml = `<div class="dg-row dg-cur"><span class="dg-lbl">Here</span><div class="dg-chain">${nodeBtn(g.current, 'is-cur')}${sibHtml}</div></div>`;
-        const downHtml = g.downstream.length
-          ? `<div class="dg-row dg-down"><span class="dg-lbl">Spawned</span><div class="dg-chain">${g.downstream.map(n => nodeBtn(n)).join('')}</div></div>`
-          : '';
-        return `<nav class="dep-graph" aria-label="Task dependency graph">${upHtml}${curHtml}${downHtml}</nav>`;
-      };
-      const depGraphHtml = focusRoot === r.id ? renderDepGraph(r.id) : '';
+      const depGraphHtml = focusRoot === r.id ? renderDepGraphHtml(r.id).html : '';
       const liveSubChips: string[] = [];
       if (th.progressByTarget) {
         th.progressByTarget.forEach((agentMap, tid) => {
@@ -2658,6 +2810,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
       if (el) el.onclick = () => { threadWindow += THREAD_WINDOW; lastStructKey = ''; renderTimeline(false); };
     }
     bindTimeline();
+    mountDepGraphs($('timeline'));
     computeRunning(fullList); renderAgents();
     const stick = stickBottom || (follow && atBottom);
     const settling = stick && firstLoad;
@@ -2900,7 +3053,9 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
     if (needFullRender) {
       lastStructKey = '';
       renderTimeline(true);
+      return;
     }
+    patchDepGraphs();
   }
 
   function updateJump() {
