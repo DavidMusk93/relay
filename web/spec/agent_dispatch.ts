@@ -10,7 +10,7 @@
  */
 
 let depth = 0;
-let maxDepth = 3;
+let maxDepth = 5;
 let dispatchedInTurn = 0;
 let maxPerTurn = 3;
 let headerLeakedIntoBody = false;

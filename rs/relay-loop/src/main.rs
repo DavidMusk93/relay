@@ -130,7 +130,7 @@ impl Default for Config {
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or capped backoff (2s->5s->10s->30s->60s) with a deadline. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
-            concurrency: 1, allow_dispatch: true, max_dispatch_depth: 3, max_dispatch_per_turn: 2,
+            concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 2,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -1636,6 +1636,25 @@ fn parse_dispatches(output: &str) -> Vec<Dispatch> {
 
 /// Guardrails that make agent-to-agent dispatch safe: a target, no self-send,
 /// a depth budget, a chain without repeats, and a per-turn count.
+/// When a delegated subtask (`depth >= 1`) finishes, return its upstream caller
+/// so relay-loop wakes it automatically instead of stranding the workflow.
+fn delegate_caller(t: &Task, self_name: &str, max_depth: u32, dispatched: &[String]) -> Option<String> {
+    if t.depth < 1 || t.depth + 1 > max_depth.min(8) as i32 {
+        return None;
+    }
+    let caller = t.chain.last()?.trim().trim_start_matches('@');
+    if caller.is_empty()
+        || caller == self_name
+        || matches!(caller, "lead" | "system" | "agy-dev")
+    {
+        return None;
+    }
+    if dispatched.iter().any(|d| d.trim_start_matches('@') == caller) {
+        return None;
+    }
+    Some(caller.to_string())
+}
+
 fn check_dispatch(
     d: &Dispatch,
     self_name: &str,
@@ -2022,9 +2041,10 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
             }
         }
     }
+    let mut dispatched_targets: Vec<String> = Vec::new();
+    let mut next_chain = t.chain.clone();
+    if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
     if cfg.allow_dispatch && !result.output.trim().is_empty() {
-        let mut next_chain = t.chain.clone();
-        if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
         for (i, d) in parse_dispatches(&result.output).into_iter().enumerate() {
             match check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, cfg) {
                 Ok(()) => {
@@ -2033,6 +2053,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
                     match retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id,
                                         t.depth + 1, &chain_csv(&next_chain), log) {
                         Some(id) => {
+                            dispatched_targets.push(to.clone());
                             log.log(&format!("dispatched #{} -> {} (depth {})", id, to, t.depth + 1));
                             notes.push(format!("dispatched {} (depth {}, message #{})", to, t.depth + 1, id));
                         }
@@ -2054,6 +2075,27 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));
+            if cfg.allow_dispatch && !result.cancelled {
+                if let Some(caller) = delegate_caller(t, &cfg.name, cfg.max_dispatch_depth, &dispatched_targets) {
+                    let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
+                    let summary = one_line(result.output.trim(), 600);
+                    let cb_body = format!(
+                        "Delegated subtask #{} finished (report #{}, status={}) by @{}.{}\n\nContinue from this result.",
+                        t.id,
+                        rid,
+                        outcome,
+                        cfg.name,
+                        if summary.is_empty() { String::new() } else { format!("\n\nSummary:\n{}", summary) }
+                    );
+                    let cb_to = format!("@{}", caller);
+                    if let Some(cb_id) = retry_send_ex(
+                        c, &cfg.name, &cb_to, &cb_body, "msg", rid,
+                        t.depth + 1, &chain_csv(&next_chain), log,
+                    ) {
+                        log.log(&format!("callback #{} -> {} for report #{} (depth {})", cb_id, cb_to, rid, t.depth + 1));
+                    }
+                }
+            }
             finish_task(c, &cfg.name, t.id, true, log);
             true
         }
@@ -2672,6 +2714,29 @@ mod tests {
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 3, &chain, 0, &cfg).unwrap_err().contains("depth"));
         // per-turn cap
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 0, &chain, 2, &cfg).unwrap_err().contains("cap"));
+    }
+
+    #[test]
+    fn delegate_caller_wakes_upstream_agent_within_depth_budget() {
+        let mut t = Task {
+            id: 10621, from: "e2e".into(), kind: "task".into(), body: "merge".into(),
+            reply_to: 10594, depth: 1,
+            chain: vec!["e2e".into()], cancel: Arc::new(CancelHandle::new()),
+        };
+        assert_eq!(delegate_caller(&t, "se", 5, &[]), Some("e2e".into()));
+        // Skip if already explicitly dispatched to caller.
+        assert_eq!(delegate_caller(&t, "se", 5, &["@e2e".into()]), None);
+        // Skip at root depth 0 or when caller is human/system.
+        t.depth = 0;
+        assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
+        t.depth = 1;
+        t.chain = vec!["lead".into()];
+        assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
+        // Skip when exceeding depth budget.
+        t.depth = 5;
+        t.chain = vec!["e2e".into()];
+        assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
+        assert_eq!(Config::default().max_dispatch_depth, 5);
     }
 
     #[test]
