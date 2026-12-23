@@ -1917,11 +1917,26 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     const label = hops.length >= 2 ? hops.join(' → ') : `handoff d${m.depth}`;
     return `<span class="kind chain" title="Self-orchestration handoff depth ${esc(m.depth)}">${esc(label)}</span>`;
   }
-  function targetBadge(m: any) {
-    if (!m || m.kind === 'report' || m.depth) return '';
+  function subjectOf(m: any): { name: string; assignedBy: string; extraTargets: string[] } {
     const targets = cleanTargets(m);
-    if (!targets.length) return '';
-    return `<span class="to-arrow" title="Addressed to">→ ${targets.map(t => `<span class="to-ag">@${esc(t)}</span>`).join(', ')}</span>`;
+    if ((m && (m.kind === 'task' || m.kind === 'review')) && targets.length > 0) {
+      return {
+        name: targets[0],
+        assignedBy: m.from && m.from !== targets[0] ? String(m.from) : '',
+        extraTargets: targets.slice(1),
+      };
+    }
+    return { name: String((m && m.from) || ''), assignedBy: '', extraTargets: [] };
+  }
+  function headIdentity(m: any): string {
+    const s = subjectOf(m);
+    const extra = s.extraTargets.length
+      ? `<span class="to-arrow">+ ${s.extraTargets.map(t => `<span class="to-ag">@${esc(t)}</span>`).join(', ')}</span>`
+      : '';
+    const by = (s.assignedBy && !m.depth)
+      ? `<span class="from-by" title="Dispatched by ${esc(s.assignedBy)}">by ${esc(s.assignedBy)}</span>`
+      : '';
+    return `<span class="who" data-at="${esc(s.name)}"><span class="sigil" style="background:${hue(s.name)}">${esc(initials(s.name))}</span>${esc(s.name)}</span>${extra}${by}`;
   }
 
   function renderLiveBand() {
@@ -2350,7 +2365,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const r = th.root;
       const workId = bucket === 'live' ? activeWorkingId(th) : r.id;
       const liveAgents = [...th.progress.keys()];
-      const agent = liveAgents[0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
+      const agent = liveAgents[0] || cleanTargets(r)[0] || (th.replies.find((x: any) => x.kind === 'report') || {}).from || r.from || '';
       const agentDisplay = liveAgents.length > 1
         ? liveAgents.map(a => '@' + a).join(' · ')
         : (agent ? '@' + agent : '#' + workId);
@@ -2488,7 +2503,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       const rootRuns = renderRunsFor(r.id);
       const long = String(r.body || '').length > 6000;
       const status = statusOf(th);
-      const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
+      const agent = [...th.progress.keys()][0] || cleanTargets(r)[0] || (th.replies.find(x => x.kind === 'report') || {}).from || '';
       const hasReport = th.replies.some(x => x.kind === 'report');
       const seen = new Set();
       const unique = th.replies.filter(c => {
@@ -2524,8 +2539,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         const replyAgent = (c.kind === 'report' && c.from && c.from !== 'lead' && c.from !== 'system') ? c.from : '';
         return `<div class="reply" data-msg-id="${esc(c.id)}">
           <div class="entry-head">
-            <span class="who" data-at="${esc(c.from)}"><span class="sigil" style="background:${hue(c.from)}">${esc(initials(c.from))}</span>${esc(c.from)}</span>
-            ${targetBadge(c)}
+            ${headIdentity(c)}
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
             ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · </span>${idBadge(c.id)}
@@ -2560,13 +2574,13 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
       }
       const isUnread = unreadNow.has(r.id);
       const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
+      const rootSubj = subjectOf(r).name;
       return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
-        style="--node:${hue(r.from)}">
+        style="--node:${hue(rootSubj)}">
         <div class="entry-main">
           <div class="entry-head">
-            <span class="who" data-at="${esc(r.from)}"><span class="sigil" style="background:${hue(r.from)}">${esc(initials(r.from))}</span>${esc(r.from)}</span>
-            ${targetBadge(r)}
+            ${headIdentity(r)}
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
             ${statusChip(status)}
             ${isUnread ? `<span class="kind new">new</span>` : ''}
