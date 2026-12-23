@@ -692,7 +692,7 @@ static void sb_message_preview(sb *b, const message_t *msg) {
     /* A task prompt can be huge and only needs a preview in the feed; a report
      * is a structured document the feed renders whole (bounded by the loop), so
      * a bigger preview keeps it parseable. */
-    size_t limit = !strcmp(msg->kind, "report") ? 98304u : STATE_BODY_PREVIEW;
+    size_t limit = !strcmp(msg->kind, "report") ? 524288u : STATE_BODY_PREVIEW;
     if (full <= limit) { sb_message(b, msg); return; }
     size_t cut = limit;
     while (cut > 0 && ((unsigned char)msg->body[cut] & 0xC0) == 0x80) cut--;
@@ -1354,6 +1354,33 @@ static void handle_send(hctx *x, const jval *b) {
         send_json(x->c, 200, "{\"ok\":true,\"ephemeral\":true}");
         metric_record(m, M_SEND, now_ms() - t0, 0);
         return;
+    }
+    /* Idempotent dedup for retried agent reports: guarantees exactly-once
+     * delivery when retry_send() retries after a transport timeout or failover. */
+    if (!strcmp(kind, "report") && reply_to > 0) {
+        long long dup_id = 0;
+        pthread_mutex_lock(&m->mu);
+        int start = m->n_msgs > 256 ? m->n_msgs - 256 : 0;
+        for (int i = m->n_msgs - 1; i >= start; i--) {
+            const message_t *prev = m->msgs[i];
+            if (prev->reply_to == reply_to &&
+                !strcmp(prev->kind, "report") &&
+                !strcmp(prev->from, from) &&
+                !strcmp(prev->body, body)) {
+                dup_id = prev->id;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&m->mu);
+        if (dup_id > 0) {
+            sl_free(&to);
+            sl_free(&chain);
+            sb out; sb_init(&out);
+            sb_printf(&out, "{\"ok\":true,\"id\":%lld,\"dedup\":true}", dup_id);
+            send_json(x->c, 200, out.s); sb_free(&out);
+            metric_record(m, M_SEND, now_ms() - t0, 0);
+            return;
+        }
     }
     sb cmd; sb_init(&cmd);
     sb_puts(&cmd, "{\"op\":\"send\",\"from\":"); sb_json_str(&cmd, from, strlen(from));

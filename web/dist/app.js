@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
 import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=4599c364';
-import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=ae5a5172';
+import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=17f099ab';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=9ca3837a';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph } from './lib/view.js?v=f3f861a2';
@@ -1117,6 +1117,7 @@ let paletteItems = [];
 let paletteSel = 0;
 let alertsOn = false;
 let lastUnreadCount = 0;
+let lastNotifiedReportId = -1;
 let follow = true;
 /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
  * with the reader mid-feed must not yank the view. */
@@ -2592,30 +2593,46 @@ function refreshUnread(threads) {
     }
     return unread;
 }
-/* One desktop notification per new agent report, only when the operator asked
- * for alerts and the tab is not in front of them. */
-function notifyNewUnread(unread) {
-    const grew = unread.size > lastUnreadCount;
-    lastUnreadCount = unread.size;
-    if (!grew || !alertsOn || !document.hidden)
+/* Web Notification push for every newly completed agent report: shows clean
+ * narrative summary (never raw JSON) and clicking routes directly to the
+ * completed job URL (#task-<targetId>). */
+function notifyCompletedReports(msgs) {
+    const reports = (msgs || []).filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead');
+    if (lastNotifiedReportId < 0) {
+        lastNotifiedReportId = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
         return;
-    if (typeof Notification === 'undefined' || Notification.permission !== 'granted')
-        return;
-    let newestId = 0;
-    for (const id of unread.keys())
-        if (id > newestId)
-            newestId = id;
-    const th = collectThreads().find(t => t.root.id === newestId);
-    if (!th)
-        return;
-    const last = th.replies[th.replies.length - 1];
-    const title = `@${last ? last.from : 'agent'} · #${newestId}`;
-    const body = oneLine(last ? last.body : th.root.body, 160);
-    try {
-        const n = new Notification(title, { body, tag: 'relay-' + newestId });
-        n.onclick = () => { window.focus(); selectRoom('all'); focusTask(newestId); n.close(); };
     }
-    catch (e) { }
+    const fresh = reports.filter(m => Number(m.id || 0) > lastNotifiedReportId);
+    if (!fresh.length)
+        return;
+    lastNotifiedReportId = fresh.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), lastNotifiedReportId);
+    if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted')
+        return;
+    // Cap burst to latest 3 notifications to avoid OS flood on reconnect.
+    for (const rep of fresh.slice(-3)) {
+        const targetId = Number(rep.reply_to || rep.id);
+        // Skip if user is actively looking at this exact job in a visible foreground tab.
+        if (!document.hidden && focusRoot === targetId)
+            continue;
+        const f = reportParts(rep.body);
+        const parsed = parseReport(rep.body);
+        const failed = isTimeout(rep.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
+        const title = `${failed ? '✗' : '✓'} @${rep.from} · #${targetId}`;
+        const summary = plainTitle(f.narrative || f.chip || rep.body, 140);
+        const body = oneLine(summary, 140) || `Report #${rep.id} ready`;
+        try {
+            const n = new Notification(title, { body, tag: 'relay-report-' + rep.id });
+            n.onclick = () => {
+                window.focus();
+                openTask(targetId);
+                n.close();
+            };
+        }
+        catch (e) { }
+    }
+}
+function notifyNewUnread(_unread) {
+    notifyCompletedReports(state.messages || []);
 }
 function markTaskRead(id) {
     const th = collectThreads().find(t => t.root.id === Number(id));

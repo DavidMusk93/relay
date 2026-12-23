@@ -39,3 +39,18 @@ test('reportParts preserves attached markdown docs', () => {
   assert.equal(p.docs[0].path, 'docs/reports/a.md');
   assert.equal(p.docs[0].content, '# Report A\n\nOK');
 });
+
+test('parseReport recovers narrative, status, and chip from byte-truncated report JSON', () => {
+  const full = JSON.stringify({
+    v: 1,
+    status: 'error',
+    chip: 'failed: lint',
+    narrative: '## Summary\n\n- Fixed `foo.cc` with **PASS**.',
+    trace: ['+1s > bash test', '+2s < ok '.repeat(200)],
+    notes: ['session: t1'],
+  });
+  const truncated = full.slice(0, 180);
+  const parts = reportParts(truncated);
+  assert.equal(parts.chip, 'failed: lint');
+  assert.equal(parts.narrative, '## Summary\n\n- Fixed `foo.cc` with **PASS**.');
+});

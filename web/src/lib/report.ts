@@ -42,13 +42,55 @@ export type ReportParts = {
   docs: DocAttachment[];
 };
 
+function extractJsonStringField(src: string, key: string): string | null {
+  const needle = `"${key}"`;
+  let idx = src.indexOf(needle);
+  while (idx >= 0) {
+    let p = idx + needle.length;
+    while (p < src.length && (src[p] === ' ' || src[p] === '\t' || src[p] === '\n' || src[p] === '\r')) p++;
+    if (src[p] === ':') {
+      p++;
+      while (p < src.length && (src[p] === ' ' || src[p] === '\t' || src[p] === '\n' || src[p] === '\r')) p++;
+      if (src[p] === '"') {
+        let q = p + 1;
+        while (q < src.length) {
+          const ch = src[q];
+          if (ch === '\\') { q += 2; continue; }
+          if (ch === '"') {
+            try { return JSON.parse(src.slice(p, q + 1)); } catch { return null; }
+          }
+          q++;
+        }
+        // Unterminated string at truncation boundary: salvage prefix up to last safe char.
+        let end = src.length;
+        if (end > p + 1 && src[end - 1] === '\\') end--;
+        try { return JSON.parse(src.slice(p, end) + '"'); } catch { return src.slice(p + 1, end); }
+      }
+    }
+    idx = src.indexOf(needle, idx + needle.length);
+  }
+  return null;
+}
+
+function recoverTruncatedReport(s: string): ReportData | null {
+  if (!/"v"\s*:\s*1\b/.test(s.slice(0, 64))) return null;
+  const narrative = extractJsonStringField(s, 'narrative');
+  if (narrative === null) return null;
+  const status = extractJsonStringField(s, 'status') || 'ok';
+  const chip = extractJsonStringField(s, 'chip') || '';
+  return { v: 1, status, chip, narrative, trace: [], notes: [] };
+}
+
 export function parseReport(raw: unknown): ReportData | null {
   const s = String(raw ?? '').trim();
   if (!s.startsWith('{')) return null;
   try {
     const v = JSON.parse(s);
     if (v && typeof v === 'object' && typeof v.narrative === 'string') return v as ReportData;
-  } catch (e) {}
+  } catch (e) {
+    const recovered = recoverTruncatedReport(s);
+    if (recovered) return recovered;
+  }
   return null;
 }
 
