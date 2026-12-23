@@ -457,13 +457,65 @@
   .tok-kw  { color: #7c3aed; font-weight: 500; }
   .tok-ty  { color: #0b5fff; }
   .tok-key { color: #0369a1; }
+  .tok-var { color: #0f766e; }
+  .tok-mac { color: #be185d; font-weight: 500; }
+  .tok-op  { color: #c026d3; font-weight: 600; }
   @media (prefers-color-scheme: dark) {
     .tok-str { color: #6ee7b7; }
     .tok-num { color: #fcd34d; }
     .tok-kw  { color: #c4b5fd; }
     .tok-ty  { color: #93c5fd; }
     .tok-key { color: #7dd3fc; }
+    .tok-var { color: #5eead4; }
+    .tok-mac { color: #f472b6; }
+    .tok-op  { color: #e879f9; }
   }
+
+  /* Language visual signatures & expression framing */
+  .code[data-lang] { border-top: 2px solid var(--lang-tint, var(--line-2)); }
+  .code[data-lang] figcaption > span:first-child { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); font-weight: 700; }
+  .code[data-lang] figcaption > span:first-child::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lang-tint, var(--faint)); flex: 0 0 7px; }
+  .code[data-lang="rust"]    { --lang-tint: #ea580c; }
+  .code[data-lang="c"]       { --lang-tint: #2563eb; }
+  .code[data-lang="js"]      { --lang-tint: #ca8a04; }
+  .code[data-lang="py"]      { --lang-tint: #10b981; }
+  .code[data-lang="go"]      { --lang-tint: #06b6d4; }
+  .code[data-lang="sh"]      { --lang-tint: #64748b; }
+  .code[data-lang="sql"]     { --lang-tint: #8b5cf6; }
+  .code[data-lang="json"]    { --lang-tint: #0284c7; }
+  .code[data-lang="kv"]      { --lang-tint: #0d9488; }
+  .code[data-lang="tla"]     { --lang-tint: #db2777; }
+  .code[data-lang="diff"]    { --lang-tint: #16a34a; }
+  .code[data-lang="log"]     { --lang-tint: #d97706; }
+  .code[data-lang="diagram"] { --lang-tint: #0ea5e9; background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 14px 14px; }
+
+  /* Lint / diagnostic log blocks */
+  .log-scroll { overflow-x: auto; overflow-y: visible; scrollbar-width: thin; }
+  .code.log.code-fold .log-scroll { max-height: 290px; overflow-x: auto; overflow-y: hidden; }
+  .log-lines { font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 6px 0; min-width: max-content; }
+  .log-line { padding: 1px 12px 1px 10px; white-space: pre; border-left: 2.5px solid transparent; }
+  .log-line.log-err  { background: var(--danger-soft); border-left-color: var(--danger); }
+  .log-line.log-warn { background: var(--warn-soft); border-left-color: var(--warn); }
+  .log-line.log-ok   { background: var(--ok-soft); border-left-color: var(--ok); }
+  .log-line.log-info { background: var(--accent-soft); border-left-color: var(--accent); color: var(--ink-2); }
+  .log-tok-err  { color: var(--danger); font-weight: 700; }
+  .log-tok-warn { color: var(--warn); font-weight: 700; }
+  .log-tok-ok   { color: var(--ok); font-weight: 700; }
+
+  /* Inline semantic lint/status pills & table verdict cells */
+  .md-lint {
+    display: inline-flex; align-items: center; padding: 0 6px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .03em; line-height: 1.55;
+    vertical-align: baseline; white-space: nowrap;
+  }
+  .md-lint.lint-ok   { color: var(--ok); background: var(--ok-soft); box-shadow: inset 0 0 0 1px rgba(16, 185, 129, .24); }
+  .md-lint.lint-err  { color: var(--danger); background: var(--danger-soft); box-shadow: inset 0 0 0 1px rgba(239, 68, 68, .28); }
+  .md-lint.lint-warn { color: var(--warn); background: var(--warn-soft); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .28); }
+  .md-lint.lint-info { color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px rgba(59, 130, 246, .24); }
+  .md-table td.td-ok   { background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+  .md-table td.td-err  { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
+  .md-table td.td-warn { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+  .body h2, .reply-body h2 { border-left: 3px solid var(--accent); padding-left: 9px; }
   .view-note {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     margin-bottom: 10px; padding: 7px 12px; border-radius: 9px;

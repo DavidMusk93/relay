@@ -175,3 +175,48 @@ test('YAML frontmatter renders as clean document metadata pills', () => {
   assert.match(html, /<span class="fm-k">doc_id<\/span><span class="fm-v">cube-roadmap<\/span>/);
   assert.match(html, /<h1[^>]*>Roadmap/);
 });
+
+test('inline lint badges, table verdict tinting, TLA+ syntax, and lint/log diagnostic blocks', () => {
+  const md = [
+    'Gate result: [PASS] unit, WARN flaky retry, [P0] blocker. Inline `ERROR` stays code.',
+    '',
+    '| Check | Verdict |',
+    '| --- | --- |',
+    '| TLA+ | PASS |',
+    '| CI | FAIL |',
+    '| Bench | WARN |',
+    '',
+    '```tla',
+    '\\* spec comment',
+    'MODULE Gate',
+    'Init == x \\in {0, 1}',
+    '```',
+    '',
+    '```lint',
+    'error[E0308]: src/main.rs:42:5 mismatched types',
+    'warning: unused variable',
+    'PASS 12/12 tests (exit=0)',
+    '```',
+  ].join('\n');
+  const html = fmtBody(md);
+  // Inline lint badges outside inline code.
+  assert.match(html, /<span class="md-lint lint-ok">PASS<\/span>/);
+  assert.match(html, /<span class="md-lint lint-warn">WARN<\/span>/);
+  assert.match(html, /<span class="md-lint lint-err">P0<\/span>/);
+  assert.match(html, /<code>ERROR<\/code>/);
+  // Table semantic verdict cells.
+  assert.match(html, /<td class="td-ok"><span class="md-lint lint-ok">PASS<\/span><\/td>/);
+  assert.match(html, /<td class="td-err"><span class="md-lint lint-err">FAIL<\/span><\/td>/);
+  assert.match(html, /<td class="td-warn"><span class="md-lint lint-warn">WARN<\/span><\/td>/);
+  // TLA+ language signature + highlighting.
+  assert.match(html, /data-lang="tla"/);
+  assert.match(html, /<span class="tok-kw">MODULE<\/span>/);
+  assert.match(html, /<span class="tok-op">==<\/span>/);
+  // Lint/log diagnostic block with line severity + summary counts.
+  assert.match(html, /class="code log" data-lang="log"/);
+  assert.match(html, /<span class="md-lint lint-err">1 err<\/span>/);
+  assert.match(html, /<span class="md-lint lint-warn">1 warn<\/span>/);
+  assert.match(html, /<span class="md-lint lint-ok">1 ok<\/span>/);
+  assert.match(html, /class="log-line log-err"/);
+  assert.match(html, /<span class="tok-key">src\/main\.rs:42:5<\/span>/);
+});

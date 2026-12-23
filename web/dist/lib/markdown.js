@@ -6,12 +6,36 @@ let codeSeq = 0;
 let secSeq = 0;
 const MD_REPO_BASE = 'https://code.byted.org/';
 const CALLOUT_LABELS = {
-    NOTE: 'Note',
-    TIP: 'Tip',
-    IMPORTANT: 'Important',
-    WARNING: 'Warning',
-    CAUTION: 'Caution',
+    NOTE: 'ℹ Note',
+    TIP: '✓ Tip',
+    IMPORTANT: '◆ Important',
+    WARNING: '▲ Warning',
+    CAUTION: '✕ Caution',
 };
+const LINT_OK_RE = /^(?:PASS|PASSED|OK|VERIFIED)$/i;
+const LINT_ERR_RE = /^(?:FAIL|FAILED|ERROR|ERR|BLOCKED|CRITICAL|P0)$/i;
+const LINT_WARN_RE = /^(?:WARN|WARNING|SKIP|SKIPPED|FLAKY|TODO|FIXME|P1)$/i;
+function lintClassFor(token) {
+    if (LINT_OK_RE.test(token))
+        return 'lint-ok';
+    if (LINT_ERR_RE.test(token))
+        return 'lint-err';
+    if (LINT_WARN_RE.test(token))
+        return 'lint-warn';
+    return 'lint-info';
+}
+function applyLintBadges(html) {
+    // Only transform plain text segments outside HTML tags and placeholders.
+    return html.split(/(<[^>]+>|\u0000\d+\u0000|\u0001\d+\u0001)/g).map((part, idx) => {
+        if (idx % 2 === 1 || !part)
+            return part;
+        // 1. Bracketed badges: [PASS], [FAIL], [WARN], [ERROR], [LINT], [P0], etc.
+        let s = part.replace(/\[(PASS|PASSED|OK|VERIFIED|FAIL|FAILED|ERROR|ERR|BLOCKED|CRITICAL|WARN|WARNING|SKIP|SKIPPED|FLAKY|TODO|FIXME|INFO|LINT|WIP|P0|P1|P2)\]/gi, (_m, tok) => `<span class="md-lint ${lintClassFor(tok)}">${tok.toUpperCase()}</span>`);
+        // 2. Standalone ALL-CAPS engineering verdict/severity tokens at safe boundaries.
+        s = s.replace(/(^|[\s(,:;|/—–-])(PASS|PASSED|VERIFIED|FAIL|FAILED|ERROR|BLOCKED|CRITICAL|WARN|WARNING|SKIPPED|FLAKY|TODO|FIXME|LINT|P0|P1|P2)(?=$|[\s),.:;!?|/—–-])/g, (_m, pre, tok) => `${pre}<span class="md-lint ${lintClassFor(tok)}">${tok}</span>`);
+        return s;
+    }).join('');
+}
 export const mdInline = (seg) => {
     // 1. Protect inline code first so URLs, links, and formatting inside it stay literal.
     const codes = [];
@@ -42,6 +66,8 @@ export const mdInline = (seg) => {
     out = out.replace(/\bhttps?:\/\/[^\s<>"')]+/g, url => `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
     out = out.replace(/(^|[\s(])([\w.-]+\/[\w./-]+)!(\d+)\b/g, (_m, pre, proj, iid) => `${pre}<a class="md-link" href="${MD_REPO_BASE}${proj}/-/merge_requests/${iid}" target="_blank" rel="noopener noreferrer">${proj}!${iid}</a>`);
     out = out.replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
+    // 4b. Semantic lint/status color badges on plain text outside tags/links/code.
+    out = applyLintBadges(out);
     // 5. Restore protected links and inline code chips.
     out = out.replace(/\u0001(\d+)\u0001/g, (_m, i) => links[Number(i)] || '');
     out = out.replace(/\u0000(\d+)\u0000/g, (_m, i) => {
@@ -80,10 +106,28 @@ function mdTableAligns(line) {
         return '';
     });
 }
+function tableCellClass(cell) {
+    const plain = cell.replace(/[*~`]/g, '').trim();
+    if (/^(?:PASS|PASSED|OK|VERIFIED|✓|✔|通过)$/.test(plain))
+        return 'td-ok';
+    if (/^(?:FAIL|FAILED|ERROR|BLOCKED|CRITICAL|P0|✗|✘|失败|阻断)$/.test(plain))
+        return 'td-err';
+    if (/^(?:WARN|WARNING|SKIP|SKIPPED|FLAKY|P1|警告)$/.test(plain))
+        return 'td-warn';
+    return '';
+}
 export function mdTableHtml(header, rows, aligns = []) {
-    const attr = (i) => (aligns[i] ? ` style="text-align:${aligns[i]}"` : '');
+    const attr = (i, cls = '') => {
+        const c = cls ? ` class="${cls}"` : '';
+        const s = aligns[i] ? ` style="text-align:${aligns[i]}"` : '';
+        return c + s;
+    };
     const th = header.map((c, i) => `<th${attr(i)}>${mdInline(c)}</th>`).join('');
-    const tb = rows.map(r => `<tr>${header.map((_, i) => `<td${attr(i)}>${mdInline(r[i] || '')}</td>`).join('')}</tr>`).join('');
+    const tb = rows.map(r => `<tr>${header.map((_, i) => {
+        const cell = r[i] || '';
+        const cls = tableCellClass(cell);
+        return `<td${attr(i, cls)}>${mdInline(cell)}</td>`;
+    }).join('')}</tr>`).join('');
     const chartBtn = autoChartButtonForTable(header, rows);
     const meta = `<span class="md-table-meta">${rows.length} ${rows.length === 1 ? 'row' : 'rows'}</span>`;
     const bar = chartBtn ? `<div class="rc-auto-bar">${meta}${chartBtn}</div>` : '';
@@ -434,13 +478,14 @@ export function renderDiff(code) {
     return { html: `<div class="diff-table">${rows.join('')}</div>`, adds, dels };
 }
 const LANG_KEYWORDS = {
-    c: new Set(['if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue', 'return', 'struct', 'union', 'enum', 'typedef', 'static', 'const', 'extern', 'inline', 'sizeof', 'void', 'int', 'long', 'short', 'char', 'unsigned', 'signed', 'float', 'double', 'bool', 'true', 'false', 'NULL', 'include', 'define']),
+    c: new Set(['if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue', 'return', 'struct', 'union', 'enum', 'typedef', 'static', 'const', 'constexpr', 'consteval', 'extern', 'inline', 'sizeof', 'void', 'int', 'long', 'short', 'char', 'unsigned', 'signed', 'float', 'double', 'bool', 'true', 'false', 'NULL', 'nullptr', 'auto', 'class', 'namespace', 'template', 'typename', 'public', 'private', 'protected', 'virtual', 'override', 'final', 'noexcept', 'using', 'new', 'delete', 'concept', 'requires', 'co_await', 'co_yield', 'co_return', 'include', 'define']),
     rust: new Set(['fn', 'let', 'mut', 'const', 'static', 'pub', 'use', 'mod', 'struct', 'enum', 'trait', 'impl', 'where', 'for', 'in', 'while', 'loop', 'if', 'else', 'match', 'return', 'break', 'continue', 'async', 'await', 'move', 'ref', 'type', 'as', 'unsafe', 'extern', 'crate', 'super', 'self', 'Self', 'true', 'false', 'Some', 'None', 'Ok', 'Err']),
     js: new Set(['const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue', 'new', 'class', 'extends', 'import', 'export', 'from', 'as', 'try', 'catch', 'finally', 'throw', 'async', 'await', 'typeof', 'instanceof', 'in', 'of', 'true', 'false', 'null', 'undefined', 'interface', 'type', 'enum', 'implements', 'public', 'private', 'readonly']),
     py: new Set(['def', 'class', 'return', 'if', 'elif', 'else', 'for', 'while', 'break', 'continue', 'pass', 'import', 'from', 'as', 'try', 'except', 'finally', 'raise', 'with', 'yield', 'lambda', 'and', 'or', 'not', 'in', 'is', 'True', 'False', 'None', 'async', 'await', 'global', 'nonlocal']),
-    sh: new Set(['if', 'then', 'elif', 'else', 'fi', 'for', 'in', 'do', 'done', 'while', 'until', 'case', 'esac', 'function', 'return', 'exit', 'export', 'local', 'set', 'unset', 'echo', 'printf', 'cd', 'ls', 'grep', 'rg', 'sed', 'awk', 'curl', 'ssh', 'scp', 'git', 'make', 'cargo', 'npm', 'systemctl', 'true', 'false']),
+    sh: new Set(['if', 'then', 'elif', 'else', 'fi', 'for', 'in', 'do', 'done', 'while', 'until', 'case', 'esac', 'function', 'return', 'exit', 'export', 'local', 'set', 'unset', 'echo', 'printf', 'cd', 'ls', 'grep', 'rg', 'sed', 'awk', 'curl', 'ssh', 'scp', 'git', 'make', 'cargo', 'npm', 'systemctl', 'timeout', 'true', 'false']),
     sql: new Set(['SELECT', 'FROM', 'WHERE', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'DROP', 'ALTER', 'INDEX', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'ON', 'GROUP', 'BY', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET', 'AS', 'AND', 'OR', 'NOT', 'NULL', 'IS', 'IN', 'EXISTS', 'DISTINCT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'UNION', 'ALL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END']),
     go: new Set(['package', 'import', 'func', 'var', 'const', 'type', 'struct', 'interface', 'map', 'chan', 'go', 'defer', 'return', 'if', 'else', 'for', 'range', 'switch', 'case', 'default', 'select', 'break', 'continue', 'fallthrough', 'true', 'false', 'nil', 'make', 'new', 'len', 'cap', 'append']),
+    tla: new Set(['MODULE', 'EXTENDS', 'VARIABLES', 'VARIABLE', 'CONSTANTS', 'CONSTANT', 'ASSUME', 'THEOREM', 'LEMMA', 'PROPOSITION', 'COROLLARY', 'PROOF', 'QED', 'BY', 'DEF', 'DEFS', 'LET', 'IN', 'IF', 'THEN', 'ELSE', 'CASE', 'OTHER', 'CHOOSE', 'EXCEPT', 'UNCHANGED', 'ENABLED', 'DOMAIN', 'SUBSET', 'UNION', 'TRUE', 'FALSE', 'Init', 'Next', 'Spec', 'Invariant', 'Liveness', 'Fairness', 'WF', 'SF']),
 };
 function normLang(lang) {
     const l = lang.toLowerCase();
@@ -448,7 +493,7 @@ function normLang(lang) {
         return 'js';
     if (/^(rs|rust)$/.test(l))
         return 'rust';
-    if (/^(c|h|cc|cpp|cxx|hpp|zig)$/.test(l))
+    if (/^(c|h|cc|cpp|cxx|hpp|c\+\+|zig)$/.test(l))
         return 'c';
     if (/^(py|python)$/.test(l))
         return 'py';
@@ -458,11 +503,62 @@ function normLang(lang) {
         return 'sql';
     if (/^(go|golang)$/.test(l))
         return 'go';
+    if (/^(tla|tla\+|tlaplus)$/.test(l))
+        return 'tla';
     if (/^(json|jsonc)$/.test(l))
         return 'json';
     if (/^(yaml|yml|toml|ini|conf)$/.test(l))
         return 'kv';
+    if (/^(log|lint|ci|output|diag|diagnostics)$/.test(l))
+        return 'log';
     return '';
+}
+function classifyLogLine(line) {
+    if (/(?:^|\b)(?:error(?:\[[A-Z0-9]+\])?:|ERROR\b|FATAL\b|PANIC\b|FAIL(?:ED)?\b|exit=[1-9]\d*|exit code [1-9]\d*|assertion failed)|^\s*[✗✘✖]\s/i.test(line))
+        return 'err';
+    if (/(?:^|\b)(?:warning(?:\[[^\]]+\])?:|WARN(?:ING)?\b|SKIP(?:PED)?\b|FLAKY\b|DEPRECATED\b|TODO\b|FIXME\b)/i.test(line))
+        return 'warn';
+    if (/(?:^|\b)(?:PASS(?:ED)?\b|OK\b|0 errors\b|exit=0\b|exit code 0\b|test result: ok)|^\s*[✓✔]\s/i.test(line))
+        return 'ok';
+    if (/^\s*(?:-->|info:|INFO\b|NOTE\b|note:|help:|hint:)/i.test(line))
+        return 'info';
+    return '';
+}
+function isLintOrLogBlock(lang, code) {
+    if (/^(log|lint|ci|output|diag|diagnostics)$/i.test(lang))
+        return true;
+    if (lang && !/^(text|txt)$/i.test(lang))
+        return false;
+    let hits = 0;
+    for (const line of code.split('\n').slice(0, 80)) {
+        const cls = classifyLogLine(line);
+        if (cls === 'err' || cls === 'warn' || cls === 'ok')
+            hits++;
+        if (hits >= 2)
+            return true;
+    }
+    return false;
+}
+function renderLogBlock(code) {
+    let errs = 0, warns = 0, oks = 0;
+    const rows = code.split('\n').map(line => {
+        const cls = classifyLogLine(line);
+        if (cls === 'err')
+            errs++;
+        else if (cls === 'warn')
+            warns++;
+        else if (cls === 'ok')
+            oks++;
+        let inner = esc(line);
+        // Highlight file:line(:col) references inside diagnostic lines.
+        inner = inner.replace(/(\b[\w./-]+\.(?:rs|ts|tsx|js|mjs|py|c|cc|cpp|h|hpp|go|sql|tla|md|json|toml|ya?ml):(\d+)(?::\d+)?)/g, '<span class="tok-key">$1</span>');
+        // Highlight key lint severity keywords.
+        inner = inner.replace(/\b(ERROR|FATAL|FAIL|FAILED|PANIC|error(?:\[[A-Z0-9]+\])?)\b/g, '<span class="log-tok-err">$1</span>');
+        inner = inner.replace(/\b(WARN|WARNING|SKIP|SKIPPED|FLAKY|warning)\b/g, '<span class="log-tok-warn">$1</span>');
+        inner = inner.replace(/\b(PASS|PASSED|OK|ok)\b/g, '<span class="log-tok-ok">$1</span>');
+        return `<div class="log-line${cls ? ' log-' + cls : ''}">${inner || ' '}</div>`;
+    });
+    return { html: `<div class="log-lines">${rows.join('')}</div>`, errs, warns, oks };
 }
 function highlightCode(code, lang) {
     const kind = normLang(lang);
@@ -479,18 +575,56 @@ function highlightCode(code, lang) {
             return m;
         });
     }
+    if (kind === 'kv') {
+        return code.split('\n').map(line => {
+            const sec = line.match(/^(\s*)(\[[^\]\n]+\])(.*)$/);
+            if (sec)
+                return `${esc(sec[1])}<span class="tok-ty">${esc(sec[2])}</span>${esc(sec[3])}`;
+            const kv = line.match(/^(\s*-?\s*)([A-Za-z0-9_.-]+)(\s*[:=]\s*)(.*)$/);
+            if (kv) {
+                const val = kv[4];
+                let vHtml = esc(val);
+                if (/^#/.test(val.trim()))
+                    vHtml = `<span class="tok-com">${esc(val)}</span>`;
+                else if (/^(true|false|null|yes|no)$/i.test(val.trim()))
+                    vHtml = `<span class="tok-kw">${esc(val)}</span>`;
+                else if (/^-?\d+(?:\.\d+)?$/.test(val.trim()))
+                    vHtml = `<span class="tok-num">${esc(val)}</span>`;
+                else if (/^["'].*["']$/.test(val.trim()))
+                    vHtml = `<span class="tok-str">${esc(val)}</span>`;
+                return `${esc(kv[1])}<span class="tok-key">${esc(kv[2])}</span>${esc(kv[3])}${vHtml}`;
+            }
+            if (/^\s*#/.test(line))
+                return `<span class="tok-com">${esc(line)}</span>`;
+            return esc(line);
+        }).join('\n');
+    }
     const kw = LANG_KEYWORDS[kind];
-    const tokenRe = kind === 'sh' || kind === 'py' || kind === 'kv'
-        ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_-]*\b)/g
-        : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    const tokenRe = kind === 'sh' || kind === 'py'
+        ? /(#[^\n]*|\$\{[A-Za-z0-9_:-]+\}|\$[A-Za-z_][A-Za-z0-9_]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_-]*\b)/g
+        : kind === 'tla'
+            ? /(\\\*[^\n]*|\(\*[\s\S]*?\*\)|"(?:\\.|[^"\\])*"|\\(?:in|notin|subseteq|union|cap|cup|forall|exists|A|E)\b|\/\\|\\\/|=>|~>|\[\]|<>|==|:=|\b\d+\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+            : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|--[^\n]*|^\s*#[a-z]+|#\[[^\]]+\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*!?)/gm;
     let out = '';
     let last = 0;
     let m;
     while ((m = tokenRe.exec(code)) !== null) {
         out += esc(code.slice(last, m.index));
         const tok = m[0];
-        if (tok.startsWith('//') || tok.startsWith('/*') || (tok.startsWith('#') && (kind === 'sh' || kind === 'py' || kind === 'kv')) || (tok.startsWith('--') && kind === 'sql')) {
+        if (tok.startsWith('//') || tok.startsWith('/*') || tok.startsWith('\\*') || tok.startsWith('(*') || (tok.startsWith('#') && (kind === 'sh' || kind === 'py')) || (tok.startsWith('--') && kind === 'sql')) {
             out += `<span class="tok-com">${esc(tok)}</span>`;
+        }
+        else if (kind === 'sh' && tok.startsWith('$')) {
+            out += `<span class="tok-var">${esc(tok)}</span>`;
+        }
+        else if (kind === 'c' && /^\s*#[a-z]+/.test(tok)) {
+            out += `<span class="tok-kw">${esc(tok)}</span>`;
+        }
+        else if (kind === 'rust' && (tok.startsWith('#[') || tok.endsWith('!'))) {
+            out += `<span class="tok-mac">${esc(tok)}</span>`;
+        }
+        else if (kind === 'tla' && (/^(\\|\/\\|\\\/|=>|~>|\[\]|<>|==|:=)/.test(tok))) {
+            out += `<span class="tok-op">${esc(tok)}</span>`;
         }
         else if (tok[0] === '"' || tok[0] === '\'' || tok[0] === '`') {
             out += `<span class="tok-str">${esc(tok)}</span>`;
@@ -501,7 +635,7 @@ function highlightCode(code, lang) {
         else if (kw && (kw.has(tok) || (kind === 'sql' && kw.has(tok.toUpperCase())))) {
             out += `<span class="tok-kw">${esc(tok)}</span>`;
         }
-        else if (/^[A-Z][A-Za-z0-9_]+$/.test(tok) && kind !== 'sql' && kind !== 'kv') {
+        else if (/^[A-Z][A-Za-z0-9_]+$/.test(tok) && kind !== 'sql') {
             out += `<span class="tok-ty">${esc(tok)}</span>`;
         }
         else {
@@ -566,15 +700,29 @@ export function fmtBody(raw) {
             if (/^(diff|patch)$/i.test(lang)) {
                 const { html: diffHtml, adds, dels } = renderDiff(code);
                 const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-                html += `<figure class="code diff${longCode ? ' code-fold' : ''}"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+                html += `<figure class="code diff${longCode ? ' code-fold' : ''}" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+            }
+            else if (!isAsciiDiagram(lang, code) && isLintOrLogBlock(lang, code)) {
+                const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
+                const pills = [];
+                if (errs)
+                    pills.push(`<span class="md-lint lint-err">${errs} err</span>`);
+                if (warns)
+                    pills.push(`<span class="md-lint lint-warn">${warns} warn</span>`);
+                if (oks)
+                    pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
+                const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
+                const label = lang || 'lint';
+                html += `<figure class="code log${longCode ? ' code-fold' : ''}" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div>${longCode ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
             }
             else {
                 const diagram = isAsciiDiagram(lang, code);
                 const cls = `code${diagram ? ' diagram' : ''}${longCode && !diagram ? ' code-fold' : ''}`;
                 const label = diagram ? 'diagram' : (lang || 'code');
+                const langKind = diagram ? 'diagram' : (normLang(lang) || 'plain');
                 const body = diagram ? esc(code) : highlightCode(code, lang);
                 const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-                html += `<figure class="${cls}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+                html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div>${longCode && !diagram ? `<button type="button" class="code-expand" data-code-expand="${lines.length}">Expand ${lines.length} lines</button>` : ''}<button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
             }
         }
         else if (seg.trim()) {
