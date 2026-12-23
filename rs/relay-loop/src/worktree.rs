@@ -355,6 +355,108 @@ pub struct DiffSummary {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocAttachment {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Extract unique relative `.md` file paths referenced in report narrative text.
+pub fn extract_md_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>')
+    }) {
+        let p = raw.trim().trim_start_matches("./");
+        if p.is_empty() || !p.ends_with(".md") || p.starts_with('/') || p.contains("..") {
+            continue;
+        }
+        if !p.contains('/') && !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            continue;
+        }
+        if !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')) {
+            continue;
+        }
+        if seen.insert(p.to_string()) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// Collect real Markdown document contents referenced in the narrative or changed
+/// by the task diff, strictly bounded to files inside `wt.path` (or `wt.repo`).
+pub fn collect_docs(
+    wt: &TaskWorktree,
+    narrative: &str,
+    diff_files: &[DiffFile],
+    max_docs: usize,
+    max_per_doc: usize,
+    max_total: usize,
+) -> Vec<DocAttachment> {
+    let mut candidates = extract_md_paths(narrative);
+    for f in diff_files {
+        let p = f.path.trim().trim_start_matches("./");
+        if p.ends_with(".md") && !p.starts_with('/') && !p.contains("..") && !candidates.iter().any(|c| c == p) {
+            candidates.push(p.to_string());
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for r in [&wt.path, &wt.repo] {
+        if let Ok(canon) = Path::new(r).canonicalize() {
+            if !roots.iter().any(|x| x == &canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for rel in candidates {
+        if out.len() >= max_docs || total_bytes >= max_total {
+            break;
+        }
+        let mut found: Option<String> = None;
+        for root in &roots {
+            let candidate = root.join(&rel);
+            let Ok(canon) = candidate.canonicalize() else { continue };
+            if !canon.starts_with(root) || !canon.is_file() {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&canon) {
+                if bytes.contains(&0) {
+                    continue;
+                }
+                if let Ok(s) = String::from_utf8(bytes) {
+                    found = Some(s);
+                    break;
+                }
+            }
+        }
+        let Some(raw) = found else { continue };
+        let budget = max_per_doc.min(max_total.saturating_sub(total_bytes));
+        if budget == 0 {
+            break;
+        }
+        let (content, truncated) = if raw.len() > budget {
+            let mut end = budget;
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(nl) = raw[..end].rfind('\n') {
+                end = nl;
+            }
+            (raw[..end].to_string(), true)
+        } else {
+            (raw, false)
+        };
+        total_bytes += content.len();
+        out.push(DocAttachment { path: rel, content, truncated });
+    }
+    out
+}
+
 /// Resolve the cleanest diff anchor for a task worktree: prefer
 /// `merge-base(base_ref, HEAD)` so warm/rebased worktrees only show this task's
 /// changes instead of upstream drift (`-52,013` / `+299,210`).
@@ -770,6 +872,44 @@ mod tests {
         fs::create_dir_all(&not_repo).unwrap();
         let err = prepare(not_repo.to_str().unwrap(), "", root.to_str().unwrap(), 9).unwrap_err();
         assert!(err.contains("failed"), "unexpected error: {}", err);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_docs_reads_referenced_and_changed_md_and_blocks_traversal() {
+        let base = temp_dir("collect-docs");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let outside = base.join("secret.md");
+        fs::write(&outside, "# Secret\nshould never load\n").unwrap();
+
+        let wt = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 42).unwrap();
+        let doc_a = Path::new(&wt.path).join("docs/reports/a.md");
+        let doc_b = Path::new(&wt.path).join("docs/b.md");
+        fs::create_dir_all(doc_a.parent().unwrap()).unwrap();
+        fs::write(&doc_a, "# Report A\n\nAll green.\n").unwrap();
+        fs::write(&doc_b, "# Doc B\n\nChanged file.\n").unwrap();
+
+        let narrative = "See `docs/reports/a.md` and `../secret.md` and `/etc/passwd.md`.";
+        let diff_files = vec![DiffFile { path: "docs/b.md".to_string(), adds: 3, dels: 0 }];
+        let docs = collect_docs(&wt, narrative, &diff_files, 8, 64 * 1024, 256 * 1024);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].path, "docs/reports/a.md");
+        assert!(docs[0].content.contains("Report A"));
+        assert!(!docs[0].truncated);
+        assert_eq!(docs[1].path, "docs/b.md");
+        assert!(docs[1].content.contains("Doc B"));
+
+        // Per-doc truncation respects UTF-8 boundaries cleanly.
+        let big = format!("# Big\n{}", "line of content\n".repeat(30));
+        fs::write(&doc_a, &big).unwrap();
+        let trunc = collect_docs(&wt, "`docs/reports/a.md`", &[], 1, 80, 200);
+        assert_eq!(trunc.len(), 1);
+        assert!(trunc[0].truncated);
+        assert!(trunc[0].content.len() <= 80);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

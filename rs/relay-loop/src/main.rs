@@ -555,10 +555,16 @@ fn tool_usage_note(trace: &str) -> Option<String> {
 /// did, `narrative` is the agent's own text, `trace` is the tail of its
 /// execution trace and `notes` are the loop's dispatch/limits notes.
 fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
-    report_json_with_diff(name, result, notes, None)
+    report_json_with_diff(name, result, notes, None, &[])
 }
 
-fn report_json_with_diff(name: &str, result: &RunResult, notes: &[String], diff: Option<&worktree::DiffSummary>) -> String {
+fn report_json_with_diff(
+    name: &str,
+    result: &RunResult,
+    notes: &[String],
+    diff: Option<&worktree::DiffSummary>,
+    docs: &[worktree::DocAttachment],
+) -> String {
     let output = result.output.trim();
     let (status, chip, narrative): (&str, String, String) = if result.cancelled {
         if output.is_empty() {
@@ -624,6 +630,17 @@ fn report_json_with_diff(name: &str, result: &RunResult, notes: &[String], diff:
         out.push_str("],\"patch\":");
         out.push_str(&json_string(&d.patch));
         out.push('}');
+    }
+    if !docs.is_empty() {
+        out.push_str(",\"docs\":[");
+        for (i, doc) in docs.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!("{{\"path\":{},\"content\":{},\"truncated\":{}}}",
+                json_string(&doc.path),
+                json_string(&doc.content),
+                if doc.truncated { "true" } else { "false" }));
+        }
+        out.push(']');
     }
     out.push('}');
     out
@@ -2023,6 +2040,16 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     if let Some(d) = diff_summary.as_ref() {
         notes.push(format!("diff: {} file(s) (+{} -{})", d.files.len(), d.adds, d.dels));
     }
+    let docs_attached: Vec<worktree::DocAttachment> = task_wt
+        .as_ref()
+        .map(|wt| {
+            let dfiles = diff_summary.as_ref().map(|d| d.files.as_slice()).unwrap_or(&[]);
+            worktree::collect_docs(wt, &result.output, dfiles, 8, 64 * 1024, 256 * 1024)
+        })
+        .unwrap_or_default();
+    if !docs_attached.is_empty() {
+        notes.push(format!("docs: {} attached", docs_attached.len()));
+    }
     if let Some(wt) = task_wt.as_ref() {
         match worktree::finalize(wt) {
             Ok(disp) => {
@@ -2073,7 +2100,7 @@ fn process_task(cfg: &Config, c: *mut MbpClient, t: &Task, slot: u32, log: &mut 
     if let Some(note) = tool_usage_note(&result.trace_tail) {
         notes.push(note);
     }
-    let reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref());
+    let reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));

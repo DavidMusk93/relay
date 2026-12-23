@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReport, isTimeout } from '../dist/lib/report.js';
+import { parseReport, reportParts, isTimeout } from '../dist/lib/report.js';
 
 test('parseReport reads the structured report body', () => {
   const body = JSON.stringify({ v: 1, status: 'ok', narrative: 'done', trace: ['+1s x'], notes: [] });
@@ -22,4 +22,20 @@ test('isTimeout reads the status field', () => {
   assert.equal(isTimeout(JSON.stringify({ status: 'timeout', narrative: '' })), true);
   assert.equal(isTimeout(JSON.stringify({ status: 'ok', narrative: 'x' })), false);
   assert.equal(isTimeout('plain text'), false);
+});
+
+test('reportParts preserves attached markdown docs', () => {
+  const body = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative: 'See docs/reports/a.md',
+    docs: [
+      { path: 'docs/reports/a.md', content: '# Report A\n\nOK', truncated: false },
+      { path: 'bad', content: 123 },
+    ],
+  });
+  const p = reportParts(body);
+  assert.equal(p.docs.length, 1);
+  assert.equal(p.docs[0].path, 'docs/reports/a.md');
+  assert.equal(p.docs[0].content, '# Report A\n\nOK');
 });

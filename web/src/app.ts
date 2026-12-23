@@ -409,7 +409,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     }
     const docBtn = t.closest('[data-open-doc]') as HTMLElement | null;
     if (docBtn) {
-      openDocReader(Number(docBtn.getAttribute('data-open-doc')));
+      openDocReader(Number(docBtn.getAttribute('data-open-doc')), docBtn.getAttribute('data-doc-path') || undefined);
       return;
     }
     const revBtn = t.closest('[data-request-review]') as HTMLElement | null;
@@ -624,27 +624,42 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     if (ov) ov.remove();
     document.body.classList.remove('doc-open');
   }
-  function openDocReader(msgId: number) {
+  function openDocReader(msgId: number, initialPath?: string) {
     const msg = (state.messages || []).find((m: any) => m.id === msgId);
     if (!msg) { toast('Report not loaded'); return; }
     closeDocReader();
     const isRep = msg.kind === 'report';
     const fields = isRep ? reportFields(msg.body) : null;
-    const mdText = (fields && fields.narrative) ? fields.narrative : String(msg.body || '');
-    const mdPaths = extractMdPaths(mdText);
-    const title = plainTitle(mdText, 88) || `Message #${msgId}`;
-    const wordCount = mdText.trim().split(/\s+/).filter(Boolean).length;
-    const readMin = Math.max(1, Math.ceil(wordCount / 220));
+    const reportMd = (fields && fields.narrative) ? fields.narrative : String(msg.body || '');
+    const attachedDocs = (fields && Array.isArray(fields.docs)) ? fields.docs : [];
+    const attachedMap = new Map<string, any>();
+    for (const d of attachedDocs) attachedMap.set(d.path, d);
+
+    const refPaths = extractMdPaths(reportMd);
+    const missingPaths = refPaths.filter(p => !attachedMap.has(p));
+    let activeKey = (initialPath && attachedMap.has(initialPath)) ? initialPath : '__report__';
 
     const overlay = document.createElement('div');
     overlay.id = 'docOverlay';
     overlay.className = 'diff-overlay doc-overlay';
     overlay.onclick = (e) => { if (e.target === overlay) closeDocReader(); };
 
-    const refsHtml = mdPaths.length
-      ? `<div class="doc-refs" aria-label="Referenced Markdown documents"><span class="doc-refs-lbl">Docs</span>${mdPaths.map(p =>
-          `<button type="button" class="doc-ref-chip" data-copy-path="${esc(p)}" title="Click to copy ${esc(p)}">${esc(p.split('/').pop() || p)}</button>`
-        ).join('')}</div>`
+    const tabBtns = [
+      `<button type="button" class="doc-tab" data-doc-tab="__report__">Report</button>`,
+      ...attachedDocs.map(d => {
+        const base = d.path.split('/').pop() || d.path;
+        return `<button type="button" class="doc-tab" data-doc-tab="${esc(d.path)}" title="${esc(d.path)}">${esc(base)}${d.truncated ? ' <span class="doc-tab-trunc">partial</span>' : ''}</button>`;
+      }),
+    ].join('');
+
+    const missingHtml = missingPaths.length
+      ? `<span class="doc-missing-lbl">Not attached:</span>` + missingPaths.map(p =>
+          `<button type="button" class="doc-ref-chip missing" data-copy-path="${esc(p)}" title="Historical report without embedded file content — click to copy path">${esc(p.split('/').pop() || p)}</button>`
+        ).join('')
+      : '';
+
+    const refsHtml = (attachedDocs.length || missingPaths.length)
+      ? `<div class="doc-refs" aria-label="Documents">${tabBtns}${missingHtml}</div>`
       : '';
 
     overlay.innerHTML = `<div class="diff-drawer doc-drawer" role="dialog" aria-modal="true" aria-label="Document Reader #${esc(msgId)}">
@@ -652,7 +667,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <span class="title">Doc</span>
         ${idBadge(msgId)}
         <span class="doc-meta-pill">${esc(msg.from || 'agent')}</span>
-        <span class="doc-meta-muted">${readMin} min read · ${mdText.length.toLocaleString()} chars</span>
+        <span class="doc-meta-muted" id="docMetaRead">–</span>
         <div class="spacer"></div>
         <div class="doc-mode-seg" role="group" aria-label="View mode">
           <button type="button" class="on" data-doc-mode="render">Rendered</button>
@@ -668,11 +683,11 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
         <div class="doc-main-col">
           <article class="doc-article" id="docArticle">
             <header class="doc-article-hd">
-              <div class="doc-article-kicker">${esc(msg.kind || 'doc')} · #${esc(msgId)} · ${esc(relTime(msg.ts))}</div>
-              <h1 class="doc-article-title">${esc(title)}</h1>
+              <div class="doc-article-kicker" id="docKicker"></div>
+              <h1 class="doc-article-title" id="docTitle"></h1>
             </header>
-            <div class="doc-rendered body" id="docRendered">${fmtBody(mdText)}</div>
-            <pre class="doc-source hide" id="docSource"><code>${esc(mdText)}</code></pre>
+            <div class="doc-rendered body" id="docRendered"></div>
+            <pre class="doc-source hide" id="docSource"><code></code></pre>
           </article>
         </div>
       </div>
@@ -684,30 +699,102 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 
     const article = overlay.querySelector('#docRendered') as HTMLElement;
     const sourceEl = overlay.querySelector('#docSource') as HTMLElement;
+    const sourceCode = sourceEl.querySelector('code') as HTMLElement;
     const tocCol = overlay.querySelector('#docTocCol') as HTMLElement;
+    const bodyGrid = overlay.querySelector('.doc-drawer-body') as HTMLElement;
     const mainCol = overlay.querySelector('.doc-main-col') as HTMLElement;
+    const kickerEl = overlay.querySelector('#docKicker') as HTMLElement;
+    const titleEl = overlay.querySelector('#docTitle') as HTMLElement;
+    const metaReadEl = overlay.querySelector('#docMetaRead') as HTMLElement;
+    let currentMd = reportMd;
+    let currentMode: 'render' | 'source' = 'render';
 
-    // Build live outline from rendered headings inside the article.
-    const heads = [...article.querySelectorAll('h1, h2, h3, h4')];
-    if (heads.length >= 2) {
-      const items = heads.map((h, idx) => {
-        if (!h.id) h.id = `doc-h-${msgId}-${idx}`;
-        const lvl = Number(h.tagName.slice(1));
-        const label = (h.textContent || '').replace(/#$/, '').trim();
-        return `<button type="button" class="doc-toc-item lvl-${lvl}" data-doc-jump="${esc(h.id)}">${esc(label)}</button>`;
-      }).join('');
-      tocCol.innerHTML = `<div class="doc-toc-title">Contents</div><nav class="doc-toc-nav">${items}</nav>`;
-    } else {
-      tocCol.classList.add('empty');
-      overlay.querySelector('.doc-drawer-body')?.classList.add('no-toc');
-    }
+    const renderActive = () => {
+      const doc = activeKey === '__report__' ? null : attachedMap.get(activeKey);
+      currentMd = doc ? doc.content : reportMd;
+      const wordCount = currentMd.trim().split(/\s+/).filter(Boolean).length;
+      const readMin = Math.max(1, Math.ceil(wordCount / 220));
+      metaReadEl.textContent = `${readMin} min read · ${currentMd.length.toLocaleString()} chars${doc && doc.truncated ? ' · truncated' : ''}`;
+      kickerEl.textContent = doc
+        ? `attached file · ${doc.path}`
+        : `${msg.kind || 'doc'} · #${msgId} · ${relTime(msg.ts)}`;
+      titleEl.textContent = doc
+        ? (plainTitle(doc.content, 96) || doc.path.split('/').pop() || doc.path)
+        : (plainTitle(reportMd, 88) || `Message #${msgId}`);
 
-    // Wire drawer controls.
+      article.innerHTML = fmtBody(currentMd);
+      sourceCode.textContent = currentMd;
+      article.classList.toggle('hide', currentMode === 'source');
+      sourceEl.classList.toggle('hide', currentMode !== 'source');
+
+      overlay.querySelectorAll('[data-doc-tab]').forEach(btn => {
+        btn.classList.toggle('on', btn.getAttribute('data-doc-tab') === activeKey);
+      });
+
+      const heads = [...article.querySelectorAll('h1, h2, h3, h4')];
+      if (heads.length >= 2) {
+        const items = heads.map((h, idx) => {
+          if (!h.id) h.id = `doc-h-${msgId}-${idx}`;
+          const lvl = Number(h.tagName.slice(1));
+          const label = (h.textContent || '').replace(/#$/, '').trim();
+          return `<button type="button" class="doc-toc-item lvl-${lvl}" data-doc-jump="${esc(h.id)}">${esc(label)}</button>`;
+        }).join('');
+        tocCol.innerHTML = `<div class="doc-toc-title">Contents</div><nav class="doc-toc-nav">${items}</nav>`;
+        tocCol.classList.remove('empty');
+        bodyGrid.classList.remove('no-toc');
+      } else {
+        tocCol.innerHTML = '';
+        tocCol.classList.add('empty');
+        bodyGrid.classList.add('no-toc');
+      }
+
+      mainCol.scrollTop = 0;
+      overlay.querySelectorAll('[data-doc-jump]').forEach(btn => {
+        (btn as HTMLButtonElement).onclick = () => {
+          const id = btn.getAttribute('data-doc-jump') || '';
+          const target = overlay.querySelector(`#${CSS.escape(id)}`) as HTMLElement | null;
+          if (!target) return;
+          mainCol.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: 'smooth' });
+          target.classList.add('sec-flash');
+          setTimeout(() => target.classList.remove('sec-flash'), 900);
+        };
+      });
+      overlay.querySelectorAll('.copy-code').forEach(b => {
+        (b as HTMLButtonElement).onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || '');
+            const prev = b.textContent;
+            b.textContent = 'Copied ✓';
+            setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
+            toast('Code copied');
+          } catch {}
+        };
+      });
+      overlay.querySelectorAll('[data-code-expand]').forEach(b => {
+        (b as HTMLButtonElement).onclick = () => {
+          const fig = b.closest('figure.code');
+          if (!fig) return;
+          const total = b.getAttribute('data-code-expand') || '';
+          const folded = fig.classList.toggle('code-fold');
+          b.textContent = folded ? `Expand ${total} lines` : 'Collapse';
+        };
+      });
+    };
+
+    renderActive();
+
+    overlay.querySelectorAll('[data-doc-tab]').forEach(btn => {
+      (btn as HTMLButtonElement).onclick = () => {
+        activeKey = btn.getAttribute('data-doc-tab') || '__report__';
+        renderActive();
+        trackUx('doc_reader_switch');
+      };
+    });
     (overlay.querySelector('#docCloseBtn') as HTMLButtonElement).onclick = () => closeDocReader();
     (overlay.querySelector('#docPrintBtn') as HTMLButtonElement).onclick = () => { window.print(); trackUx('doc_reader_print'); };
     (overlay.querySelector('#docCopyBtn') as HTMLButtonElement).onclick = async () => {
       try {
-        await navigator.clipboard.writeText(mdText);
+        await navigator.clipboard.writeText(currentMd);
         const btn = overlay.querySelector('#docCopyBtn') as HTMLButtonElement;
         btn.textContent = 'Copied ✓';
         setTimeout(() => { btn.textContent = 'Copy MD'; }, 1400);
@@ -716,49 +803,28 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
     };
     overlay.querySelectorAll('[data-doc-mode]').forEach(btn => {
       (btn as HTMLButtonElement).onclick = () => {
-        const mode = btn.getAttribute('data-doc-mode');
+        currentMode = (btn.getAttribute('data-doc-mode') === 'source') ? 'source' : 'render';
         overlay.querySelectorAll('[data-doc-mode]').forEach(b => b.classList.toggle('on', b === btn));
-        article.classList.toggle('hide', mode === 'source');
-        sourceEl.classList.toggle('hide', mode !== 'source');
-        trackUx('doc_reader_mode_' + mode);
+        article.classList.toggle('hide', currentMode === 'source');
+        sourceEl.classList.toggle('hide', currentMode !== 'source');
+        trackUx('doc_reader_mode_' + currentMode);
       };
     });
-    overlay.querySelectorAll('[data-doc-jump]').forEach(btn => {
-      (btn as HTMLButtonElement).onclick = () => {
-        const id = btn.getAttribute('data-doc-jump') || '';
-        const target = overlay.querySelector(`#${CSS.escape(id)}`) as HTMLElement | null;
-        if (!target) return;
-        mainCol.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: 'smooth' });
-        target.classList.add('sec-flash');
-        setTimeout(() => target.classList.remove('sec-flash'), 900);
-      };
-    });
-    overlay.querySelectorAll('.copy-code').forEach(b => {
-      (b as HTMLButtonElement).onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(codeStore.get(b.getAttribute('data-code')) || '');
-          const prev = b.textContent;
-          b.textContent = 'Copied ✓';
-          setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
-          toast('Code copied');
-        } catch {}
-      };
-    });
-    overlay.querySelectorAll('[data-code-expand]').forEach(b => {
-      (b as HTMLButtonElement).onclick = () => {
-        const fig = b.closest('figure.code');
-        if (!fig) return;
-        const total = b.getAttribute('data-code-expand') || '';
-        const folded = fig.classList.toggle('code-fold');
-        b.textContent = folded ? `Expand ${total} lines` : 'Collapse';
-      };
-    });
+  }
+  function docsStrip(docs: any[], id: number) {
+    if (!Array.isArray(docs) || !docs.length) return '';
+    const chips = docs.map((d: any) => {
+      const base = String(d.path || '').split('/').pop() || d.path;
+      return `<button type="button" class="doc-strip-chip" data-open-doc="${esc(id)}" data-doc-path="${esc(d.path)}" title="Open rendered Markdown: ${esc(d.path)}">${esc(base)}${d.truncated ? ' · partial' : ''}</button>`;
+    }).join('');
+    return `<div class="docs-strip" aria-label="Attached Markdown documents"><span class="docs-strip-lbl">${docs.length} ${docs.length === 1 ? 'doc' : 'docs'}</span>${chips}</div>`;
   }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
     html += outcomeBar(f.trace);
     html += diffCard(f.diff, id, '');
+    html += docsStrip(f.docs, id);
     if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id, f.narrative);
     html += reportNotes(f.notes, id, !!f.diff);

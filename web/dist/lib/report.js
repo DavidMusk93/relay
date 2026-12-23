@@ -19,10 +19,13 @@ export function reportParts(raw) {
             trace: Array.isArray(r.trace) ? r.trace : [],
             notes: Array.isArray(r.notes) ? r.notes : [],
             diff: (r.diff && Array.isArray(r.diff.files) && r.diff.files.length > 0) ? r.diff : null,
+            docs: Array.isArray(r.docs)
+                ? r.docs.filter((d) => !!d && typeof d.path === 'string' && typeof d.content === 'string')
+                : [],
         };
     }
     let s = String(raw ?? '');
-    const out = { chip: '', narrative: '', trace: [], notes: [], diff: null };
+    const out = { chip: '', narrative: '', trace: [], notes: [], diff: null, docs: [] };
     const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
     const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
     if (bracketed) {

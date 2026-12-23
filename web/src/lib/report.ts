@@ -16,6 +16,12 @@ export type DiffData = {
   patch: string;
 };
 
+export type DocAttachment = {
+  path: string;
+  content: string;
+  truncated?: boolean;
+};
+
 export type ReportData = {
   v?: number;
   status?: string;
@@ -24,6 +30,7 @@ export type ReportData = {
   trace?: string[];
   notes?: string[];
   diff?: DiffData;
+  docs?: DocAttachment[];
 };
 
 export type ReportParts = {
@@ -32,6 +39,7 @@ export type ReportParts = {
   trace: string[];
   notes: string[];
   diff: DiffData | null;
+  docs: DocAttachment[];
 };
 
 export function parseReport(raw: unknown): ReportData | null {
@@ -53,10 +61,13 @@ export function reportParts(raw: unknown): ReportParts {
       trace: Array.isArray(r.trace) ? r.trace : [],
       notes: Array.isArray(r.notes) ? r.notes : [],
       diff: (r.diff && Array.isArray(r.diff.files) && r.diff.files.length > 0) ? r.diff : null,
+      docs: Array.isArray(r.docs)
+        ? r.docs.filter((d): d is DocAttachment => !!d && typeof d.path === 'string' && typeof d.content === 'string')
+        : [],
     };
   }
   let s = String(raw ?? '');
-  const out: ReportParts = { chip: '', narrative: '', trace: [], notes: [], diff: null };
+  const out: ReportParts = { chip: '', narrative: '', trace: [], notes: [], diff: null, docs: [] };
   const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
   const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
   if (bracketed) { out.chip = bracketed[1]; s = s.slice(bracketed[0].length); }
