@@ -938,7 +938,9 @@ fn extract_successor_id(text: &str) -> Option<String> {
         let line = raw.trim().replace('`', "");
         let low = line.to_ascii_lowercase();
         let Some(pos) = low.find("successor_id:") else { continue };
-        let val = line[pos + "successor_id:".len()..].trim().trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')'));
+        let val = line[pos + "successor_id:".len()..]
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '。' | '，' | '；' | '：' | '）' | '、'));
         if val.is_empty() { continue; }
         let vlow = val.to_ascii_lowercase();
         if matches!(vlow.as_str(), "none" | "null" | "n/a" | "na" | "-") {
@@ -2599,6 +2601,9 @@ mod tests {
         assert_eq!(extract_successor_id("+6007s >> successor_id: phase-2-rss\n"), Some("phase-2-rss".into()));
         assert_eq!(extract_successor_id("successor_id: none"), None);
         assert_eq!(extract_successor_id("successor_id: pending\nsuccessor_id: none"), None);
+        assert_eq!(extract_successor_id("交付保持不变，`successor_id: none`。"), None);
+        assert_eq!(extract_successor_id("successor_id: none，"), None);
+        assert_eq!(extract_successor_id("successor_id: phase-2-rss。"), Some("phase-2-rss".into()));
     }
 
     #[test]
