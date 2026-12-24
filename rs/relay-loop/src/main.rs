@@ -3561,13 +3561,13 @@ fn process_task(
                  Do NOT grind heavy implementation yourself (preserve SOTA budget); \
                  diagnose the exact root cause / missing gate and emit a crisp `relay-dispatch` \
                  to the best execution agent (@opencode or repo specialist) with concrete next steps.\n\n\
-                 Original request:\n{}\n\nLast output:\n{}",
+                 ### Original request\n\n{}\n\n### Last output\n\n{}",
                 cfg.name,
                 task_cfg.agent_tier,
                 t.id,
                 one_line(reason, 220),
-                one_line(&t.body, 600),
-                one_line(result.output.trim(), 600),
+                t.body.trim(),
+                result.output.trim(),
             );
             if let Some(eid) = retry_send_ex(
                 c, &cfg.name, &esc_to, &esc_body, "review", t.id,

@@ -705,6 +705,20 @@ export function lintRenderedMarkdown(html: string): string[] {
   if (/\{&quot;v&quot;:\s*1\b[^<]{0,160}&quot;narrative&quot;\s*:/.test(withoutCode)) {
     errs.push('leaked raw report JSON envelope in rendered HTML');
   }
+  const paraMatches = withoutCode.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi);
+  for (const pm of paraMatches) {
+    const plain = pm[1].replace(/<[^>]+>/g, '');
+    if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(plain)) {
+      errs.push('flattened markdown table inside <p>');
+    }
+  }
+  const codeMatches = html.matchAll(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi);
+  for (const cm of codeMatches) {
+    const plain = cm[1].replace(/<[^>]+>/g, '').trim();
+    if (/^relay-(?:contract|dispatch|approve|ask|decision|chart)\s+/i.test(plain)) {
+      errs.push('flattened relay directive leaked into raw code block');
+    }
+  }
   return errs;
 }
 
@@ -806,8 +820,61 @@ function renderContractCard(code: string): string | null {
   </section>`;
 }
 
+/**
+ * Self-heal historical flattened Markdown produced by legacy single-line
+ * escalations (e.g. #18661 where `one_line()` collapsed newlines inside
+ * ```relay-contract ...``` blocks and pipe tables `| a | b | | --- | --- |`).
+ */
+function normalizeFlattenedMarkdown(src: string): string {
+  // 0. Unwrap any embedded report JSON envelope line (e.g. after `Last output:\n{"v":1,...}` in review escalations).
+  const unwrappedLines = src.split('\n').map(line =>
+    /^\s*\{"v"\s*:\s*1\b/.test(line) ? unwrapNestedReportJson(line) : line
+  ).join('\n');
+  // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
+  let out = unwrappedLines.replace(
+    /```(relay-(?:contract|dispatch|approve|ask|decision|chart))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim,
+    (_m, lang: string, body: string) => {
+      let inner = body.trim();
+      if (/^relay-contract$/i.test(lang)) {
+        inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
+      } else {
+        inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
+      }
+      return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
+    },
+  );
+  // 2. Restore flattened pipe tables outside fenced code blocks: `| H1 | H2 | | --- | --- | | V1 | V2 |`
+  const segs = out.split(/```/);
+  for (let i = 0; i < segs.length; i += 2) {
+    segs[i] = segs[i].split('\n').map((line) => {
+      let l = line;
+      if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(l)) {
+        // Split inline prefix before first table pipe if present, then split `| |` row boundaries.
+        const firstPipe = l.indexOf('|');
+        const pre = firstPipe > 0 ? l.slice(0, firstPipe).trim() : '';
+        const tblRaw = (firstPipe > 0 ? l.slice(firstPipe) : l).trim();
+        let rows = tblRaw.replace(/\|\s+\|/g, '|\n|').split('\n').map(r => r.trim()).filter(Boolean);
+        // If the last row was truncated mid-cell (no trailing pipe), close it cleanly.
+        if (rows.length >= 2) {
+          const last = rows[rows.length - 1];
+          if (last.startsWith('|') && !last.endsWith('|')) {
+            rows[rows.length - 1] = last + ' |';
+          }
+          // Balance dangling odd backtick on truncated row.
+          rows = rows.map(r => ((r.match(/`/g) || []).length % 2 === 1 ? r.replace(/(\s*\|)$/, '`$1') : r));
+          l = (pre ? pre + '\n\n' : '\n') + rows.join('\n') + '\n';
+        }
+      } else if ((l.match(/`/g) || []).length % 2 === 1 && /(?:…|\.\.\.)\s*$/.test(l)) {
+        l = l.replace(/(…|\.\.\.)\s*$/, '`$1');
+      }
+      return l;
+    }).join('\n');
+  }
+  return segs.join('```');
+}
+
 export function fmtBody(raw: unknown): string {
-  const unwrapped = unwrapNestedReportJson(String(raw ?? ''));
+  const unwrapped = normalizeFlattenedMarkdown(unwrapNestedReportJson(String(raw ?? '')));
   const { fmHtml, rest: afterFm } = splitFrontmatter(unwrapped);
   const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
   const parts = rest.split(/```/);

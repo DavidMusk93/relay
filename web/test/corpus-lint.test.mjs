@@ -35,6 +35,10 @@ const CORPUS = [
     name: '#18573 interactive approval gate in relay-contract and standalone relay-approve card',
     md: `\`\`\`relay-approve\nitem: approval\nagent: opencode\ntarget: fdbd:dc02:24:b2a::23 (/data24)\nscope: 旁路只读回放 106 块冻结 HDD 数据\nrisks: 共享生产主机 load ~104，需隔离端口与独立临时目录\nconstraints: 隔离端口、独立目录、低峰窗口\n\`\`\`\n\n\`\`\`relay-contract\n- [x] host-owner-identity (env: ByteBox) — 已核对\n- [ ] approval (env: operator/资源所有者) — 待人工审批\n\`\`\``,
   },
+  {
+    name: '#18661 flattened review escalation with inline relay-contract and pipe table',
+    md: `SOTA review & dynamic dispatch requested by @opencode (tier=standard, task #17623, reason: 1 open relay-contract acceptance item(s) with no relay-dispatch).\n\nLast output:\n**#17103 结果：候选源无多块合并触发入口。** \`\`\`relay-contract - [ ] multi-block-merge (env: 候选 FringeDB) — 未触发 - [x] source-evidence (env: d2) — 已落盘 \`\`\` | 项 | 证据 | | --- | --- | | 回执 | \`/data00/.tmp/tide/receipt.json\` | | 审计脚本 | \`/data00/.tmp/tide/exp-…`,
+  },
 ];
 
 test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 errors', () => {
@@ -56,6 +60,9 @@ test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 e
     const r18573 = fmtBody(CORPUS.find(c => c.name.startsWith('#18573')).md);
     assert.ok(r18573.includes('approve-card'), '#18573 must render standalone relay-approve card');
     assert.ok((r18573.match(/data-approve-gate/g) || []).length === 2, '#18573 must render both standalone and contract approval gates');
+    const r18661 = fmtBody(CORPUS.find(c => c.name.startsWith('#18661')).md);
+    assert.ok(r18661.includes('contract-card'), '#18661 must heal flattened relay-contract into contract-card');
+    assert.ok(r18661.includes('<table>'), '#18661 must heal flattened pipe table into <table>');
     assert.deepEqual(observed, [], 'runtime renderLintObserver should see 0 issues on clean corpus');
   } finally {
     setRenderLintObserver(null);
@@ -68,6 +75,10 @@ test('lintRenderedMarkdown flags leaked raw report JSON outside code blocks', ()
   assert.ok(errs.some(e => e.includes('leaked raw report JSON')), `expected lint error, got: ${errs}`);
   const fenced = '<pre><code>{&quot;v&quot;:1,&quot;status&quot;:&quot;ok&quot;,&quot;narrative&quot;:&quot;hello&quot;}</code></pre>';
   assert.deepEqual(lintRenderedMarkdown(fenced), [], 'fenced code examples must not false-positive');
+  const flatTableErrs = lintRenderedMarkdown('<p>| 项 | 证据 | | --- | --- | | 回执 | ok |</p>');
+  assert.ok(flatTableErrs.some(e => e.includes('flattened markdown table')), `expected flattened table lint error, got: ${flatTableErrs}`);
+  const flatDirectiveErrs = lintRenderedMarkdown('<pre><code>relay-contract - [ ] foo</code></pre>');
+  assert.ok(flatDirectiveErrs.some(e => e.includes('flattened relay directive')), `expected flattened directive lint error, got: ${flatDirectiveErrs}`);
 });
 
 test('healChartSvg automatically expands viewBox when a label clips bottom edge', () => {
