@@ -1,9 +1,9 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=e6697c3c';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=4c3945cd';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=6a865c3d';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=c95593d3';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d309051e';
@@ -1723,7 +1723,10 @@ function insertMention(name) {
     bodyEl.focus();
     syncInput();
 }
+let sending = false;
 async function send() {
+    if (sending)
+        return;
     const body = bodyEl.value;
     if (!body.trim())
         return;
@@ -1731,56 +1734,57 @@ async function send() {
         $('err').textContent = 'Message exceeds 2 MiB.';
         return;
     }
-    // Slash commands in the composer for keyboard-first control.
-    const trimmed = body.trim();
-    if (trimmed.startsWith('/')) {
-        const sp = trimmed.indexOf(' ');
-        const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
-        const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
-        const th = focusRoot
-            ? collectThreads().find(t => t.root.id === focusRoot)
-            : (replyTo ? threadOfMessage(replyTo.id) : null);
-        const tid = th ? th.root.id : 0;
-        const agent = tid ? focusedThreadAgent(tid) : '';
-        if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
-            if (!tid) {
-                toast(`Focus or reply to a task before using /${cmd}`);
-                return;
-            }
-            bodyEl.value = '';
-            hideMention();
-            syncInput();
-            if (cmd === 'stop') {
-                const pm = th && agent ? th.progress.get(agent) : null;
-                const sid = (pm && pm.reply_to) ? pm.reply_to : tid;
-                if (agent)
-                    await stopTask(agent, sid);
-                else
-                    toast('No active agent on this task');
-            }
-            else if (cmd === 'steer') {
-                if (!rest) {
-                    toast('Usage: /steer <new instruction>');
-                    return;
-                }
-                await steerTask(agent, tid, rest);
-            }
-            else if (cmd === 'compact') {
-                await compactSession(agent, tid);
-            }
-            else if (cmd === 'rerun') {
-                await rerunTask(tid, agent);
-            }
-            else {
-                await postStatus(tid, cmd, agent);
-            }
-            return;
-        }
-    }
-    const ct = composerTarget(body);
+    sending = true;
     $('c-send').disabled = true;
     $('err').textContent = '';
     try {
+        // Slash commands in the composer for keyboard-first control.
+        const trimmed = body.trim();
+        if (trimmed.startsWith('/')) {
+            const sp = trimmed.indexOf(' ');
+            const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
+            const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
+            const th = focusRoot
+                ? collectThreads().find(t => t.root.id === focusRoot)
+                : (replyTo ? threadOfMessage(replyTo.id) : null);
+            const tid = th ? th.root.id : 0;
+            const agent = tid ? focusedThreadAgent(tid) : '';
+            if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
+                if (!tid) {
+                    toast(`Focus or reply to a task before using /${cmd}`);
+                    return;
+                }
+                if (cmd === 'steer' && !rest) {
+                    toast('Usage: /steer <new instruction>');
+                    return;
+                }
+                bodyEl.value = '';
+                hideMention();
+                syncInput();
+                if (cmd === 'stop') {
+                    const pm = th && agent ? th.progress.get(agent) : null;
+                    const sid = (pm && pm.reply_to) ? pm.reply_to : tid;
+                    if (agent)
+                        await stopTask(agent, sid);
+                    else
+                        toast('No active agent on this task');
+                }
+                else if (cmd === 'steer') {
+                    await steerTask(agent, tid, rest);
+                }
+                else if (cmd === 'compact') {
+                    await compactSession(agent, tid);
+                }
+                else if (cmd === 'rerun') {
+                    await rerunTask(tid, agent);
+                }
+                else {
+                    await postStatus(tid, cmd, agent);
+                }
+                return;
+            }
+        }
+        const ct = composerTarget(body);
         await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
         trackUx('send');
         bodyEl.value = '';
@@ -1794,6 +1798,10 @@ async function send() {
     }
     catch (e) {
         $('err').textContent = e.message;
+        syncInput();
+    }
+    finally {
+        sending = false;
         syncInput();
     }
 }
@@ -3481,9 +3489,9 @@ function renderTimeline(force) {
         const hasReport = th.replies.some(x => x.kind === 'report');
         const seen = new Set();
         const unique = th.replies.filter(c => {
-            if (c.kind !== 'report')
+            if (c.kind === 'control' || c.kind === 'status')
                 return true;
-            const k = c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
+            const k = c.kind + '\u0000' + c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
             if (seen.has(k))
                 return false;
             seen.add(k);

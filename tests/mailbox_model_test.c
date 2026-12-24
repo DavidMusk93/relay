@@ -52,6 +52,9 @@ int main(void) {
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@all everybody\",\"ts\":22}",
         /* naming a known agent that is not in this channel reaches nobody */
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@carol please look\",\"ts\":23}",
+        /* human identities are not runnable agents: no queue and no agent stub */
+        "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@lead\"],\"kind\":\"task\",\"body\":\"@lead notify\",\"ts\":30}",
+        "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@alice @lead check\",\"ts\":31}",
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
@@ -90,6 +93,14 @@ int main(void) {
           && strstr(sa, "\"recipients\":[\"alice\"]") != NULL, "@all keeps the broadcast");
     CHECK(strstr(sa, "\"body\":\"@carol please look\",\"chain\":[]") != NULL
           && strstr(sa, "\"recipients\":[]") != NULL, "a named agent outside the channel is nobody, not everybody");
+    CHECK(strstr(sa, "\"name\":\"lead\"") == NULL, "lead must not be materialized as an agent stub");
+    CHECK(strstr(sa, "\"recipients\":[\"lead\"") == NULL, "lead must never appear as a work recipient");
+    CHECK(strstr(sa, "\"body\":\"@lead notify\"") != NULL
+          && strstr(sa, "\"body\":\"@lead notify\",\"chain\":[]") != NULL,
+          "direct @lead task must still be recorded");
+    CHECK(strstr(sa, "\"body\":\"@alice @lead check\",\"chain\":[]") != NULL
+          && strstr(sa, "\"recipients\":[\"alice\"]") != NULL,
+          "@lead must not narrow or receive a broadcast; only @alice is addressed");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");

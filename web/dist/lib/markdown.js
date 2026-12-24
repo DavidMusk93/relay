@@ -73,7 +73,13 @@ export const mdInline = (seg) => {
     // 4. Bare URLs, MR shorthand (group/repo!iid), and @mentions / #channels.
     out = out.replace(/\bhttps?:\/\/[^\s<>"')]+/g, url => `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
     out = out.replace(/(^|[\s(])([\w.-]+\/[\w./-]+)!(\d+)\b/g, (_m, pre, proj, iid) => `${pre}<a class="md-link" href="${MD_REPO_BASE}${proj}/-/merge_requests/${iid}" target="_blank" rel="noopener noreferrer">${proj}!${iid}</a>`);
-    out = out.replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+)/g, '$1<span class="mention" data-m="$2">$2</span>');
+    out = out.replace(/(^|[\s(])(@[A-Za-z0-9._-]+|#[A-Za-z0-9._-]+)/g, (_m, pre, token) => {
+        const name = String(token).slice(1);
+        // lead/system are human/system identities, not runnable agents: keep them plain text.
+        if (token.startsWith('@') && (name === 'lead' || name === 'system'))
+            return pre + token;
+        return `${pre}<span class="mention" data-m="${token}">${token}</span>`;
+    });
     // 4b. Semantic lint/status color badges on plain text outside tags/links/code.
     out = applyLintBadges(out);
     // 5. Restore protected links and inline code chips.

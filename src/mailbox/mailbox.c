@@ -227,6 +227,11 @@ static void sb_strlist(sb *b, const strlist *l) {
 }
 
 /* ---------------- model helpers (mu held) ---------------- */
+/* Human/system identities are not runnable agents: never queue work to them
+ * and never materialize an agent stub for them. */
+static int is_human_identity(const char *name) {
+    return name && (!strcmp(name, "lead") || !strcmp(name, "system"));
+}
 static agent_t *find_agent(mailbox *m, const char *name) {
     for (int i = 0; i < m->n_agents; i++) if (!strcmp(m->agents[i].name, name)) return &m->agents[i];
     return NULL;
@@ -512,6 +517,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 if (g) {
                     for (int k = 0; k < g->members.n; k++) {
                         if (!strcmp(g->members.v[k], from)) continue;
+                        if (is_human_identity(g->members.v[k])) continue;
                         agent_t *a = find_agent(m, g->members.v[k]);
                         if (a && a->closed && !is_shutdown) continue;
                         add_recipient(&msg->recipients, g->members.v[k]);
@@ -520,6 +526,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                     for (int ai = 0; ai < m->n_agents; ai++) {
                         agent_t *a = &m->agents[ai];
                         if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                        if (is_human_identity(a->name)) continue;
                         if (sl_has(&a->groups, t + 1)) add_recipient(&msg->recipients, a->name);
                     }
                 }
@@ -529,6 +536,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 for (int ai = 0; ai < m->n_agents; ai++) {
                     agent_t *a = &m->agents[ai];
                     if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                    if (is_human_identity(a->name)) continue;
                     if (sl_has(&a->topics, topic)) add_recipient(&msg->recipients, a->name);
                 }
             } else if (!strcmp(t, "*") || !strcmp(t, "all")) {
@@ -536,10 +544,12 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 for (int ai = 0; ai < m->n_agents; ai++) {
                     agent_t *a = &m->agents[ai];
                     if (!strcmp(a->name, from) || (a->closed && !is_shutdown)) continue;
+                    if (is_human_identity(a->name)) continue;
                     add_recipient(&msg->recipients, a->name);
                 }
             } else {
                 const char *name = t[0] == '@' ? t + 1 : t;
+                if (is_human_identity(name)) continue;
                 agent_t *a = find_agent(m, name);
                 if (a && a->closed && !is_shutdown) continue;
                 add_recipient(&msg->recipients, name);
@@ -566,7 +576,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                         memcpy(name, p + 1, n); name[n] = 0;
                         if (!strcmp(name, "all") || !strcmp(name, "everyone")) { all_named = 1; break; }
                         agent_t *known = find_agent(m, name);
-                        if (known && !sl_has(&named, name)) sl_push(&named, name);
+                        if (known && !is_human_identity(name) && !sl_has(&named, name)) sl_push(&named, name);
                     }
                 } else {
                     q = p + 1;
@@ -582,6 +592,14 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 msg->recipients = kept;
             }
             sl_free(&named);
+        }
+        {
+            strlist kept = {0};
+            for (int i = 0; i < msg->recipients.n; i++) {
+                if (!is_human_identity(msg->recipients.v[i])) sl_push(&kept, msg->recipients.v[i]);
+            }
+            sl_free(&msg->recipients);
+            msg->recipients = kept;
         }
         if (m->n_msgs == m->cap_msgs) {
             m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
@@ -1673,7 +1691,7 @@ static void handle_pulse(hctx *x) {
     int ae = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
-        if (a->closed) continue;
+        if (a->closed || is_human_identity(a->name)) continue;
         int online = a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS;
         if (!online) continue;
         if (ae++) sb_putc(&out, ',');
@@ -1736,9 +1754,11 @@ static void handle_state(hctx *x) {
     pthread_mutex_lock(&m->mu);
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
+    int sae = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
-        if (i) sb_putc(&out, ',');
+        if (is_human_identity(a->name)) continue;
+        if (sae++) sb_putc(&out, ',');
         sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
         sb_puts(&out, ",\"harness\":"); sb_json_str(&out, a->harness ? a->harness : "", strlen(a->harness ? a->harness : ""));
         sb_puts(&out, ",\"caps\":"); sb_strlist(&out, &a->caps);
@@ -1936,9 +1956,11 @@ static void handle_metrics(hctx *x) {
     pthread_mutex_lock(&m->mu);
     memcpy(copy, m->metrics, sizeof(copy));
     long long now = now_ms();
-    n_agents = m->n_agents;
+    n_agents = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
+        if (is_human_identity(a->name)) continue;
+        n_agents++;
         if (a->closed) n_closed++;
         else if (a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS) n_online++;
         queued_total += a->qn;
@@ -1982,9 +2004,11 @@ static void handle_agents(hctx *x) {
     mailbox *m = x->m;
     sb out; sb_init(&out); sb_puts(&out, "{\"agents\":[");
     pthread_mutex_lock(&m->mu);
+    int ae = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
-        if (i) sb_putc(&out, ',');
+        if (is_human_identity(a->name)) continue;
+        if (ae++) sb_putc(&out, ',');
         sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
         sb_puts(&out, ",\"harness\":"); sb_json_str(&out, a->harness ? a->harness : "", strlen(a->harness ? a->harness : ""));
         sb_puts(&out, ",\"caps\":"); sb_strlist(&out, &a->caps);

@@ -26,7 +26,8 @@ export function cleanTargets(m: MsgLike | null | undefined): string[] {
     const s = String(raw || '').trim();
     if (!s || s.startsWith('#')) continue;
     const name = s.replace(/^@/, '');
-    if (name && !out.includes(name)) out.push(name);
+    // Human/system identities are not runnable agents; never surface them as targets.
+    if (name && name !== 'lead' && name !== 'system' && !out.includes(name)) out.push(name);
   }
   return out;
 }

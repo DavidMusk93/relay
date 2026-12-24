@@ -23,6 +23,7 @@ test('cleanTargets extracts unique @agent recipients and ignores #channels', () 
   assert.deepEqual(cleanTargets({ to: ['#byte-devops', '@opencode', '@fd', '@opencode'] }), ['opencode', 'fd']);
   assert.deepEqual(cleanTargets({ to: ['#byte-devops'] }), []);
   assert.deepEqual(cleanTargets({}), []);
+  assert.deepEqual(cleanTargets({ to: ['@fd', '@lead', '@se', '@system'] }), ['fd', 'se']);
 });
 
 test('subjectOf uses target agent (to) for task/review and author (from) for report/msg', () => {
