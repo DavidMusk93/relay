@@ -513,12 +513,9 @@ fn drain_action(
         return DrainAction::Claim;
     }
     let deadline_passed = drain_elapsed.map(|elapsed| elapsed >= max_auto_drain).unwrap_or(false);
-    // Behaviour extracted from the previous `should_release_auto_drain`: a
-    // binary-update drain releases claims once the deadline passes. The
-    // regression test pins the contract that this must never happen.
-    if !drain_is_sigusr1 && deadline_passed {
-        return DrainAction::Claim;
-    }
+    // A binary update is one-way: the image on disk is already the replacement,
+    // so this process never claims again. The 180s deadline only escalates a
+    // stuck drain; it must not reopen claiming on the outdated image.
     if !drain_is_sigusr1 && deadline_passed && !overdue_logged {
         return DrainAction::PausedOverdue;
     }
@@ -5588,6 +5585,7 @@ fn main() {
             ));
         }
         if drain_step == DrainAction::Claim {
+            // Not draining: drop a stale marker left by an earlier drain.
             let _ = fs::remove_file(&drain_marker);
         }
         if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
