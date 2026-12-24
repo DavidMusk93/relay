@@ -91,3 +91,9 @@ test('mobile task view prevents queue card vertical collapse, focus-bar squishin
   assert.match(css, /\.focus-bar\s*\{[^}]*flex-wrap:\s*wrap/, '.focus-bar must wrap cleanly on mobile');
   assert.match(css, /\.dg-card,\.dg-card\.role-cur\{flex:0 0 auto;width:fit-content/, 'mobile DAG cards must stay fit-content so SVG bus edges stay aligned');
 });
+
+test('desktop typography scales fluidly with viewport width via clamp() tokens', () => {
+  assert.match(css, /--fs-body:\s*clamp\(/, 'must define fluid --fs-body clamp token');
+  assert.match(css, /--fs-code:\s*clamp\(/, 'must define fluid --fs-code clamp token');
+  assert.match(css, /\.reply-body\s*\{\s*font-size:\s*var\(--fs-body\)/, '.reply-body must use fluid --fs-body');
+});
