@@ -6162,6 +6162,75 @@ mod tests {
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &[]).is_empty());
     }
 
+    // Replays of reports that reached L1 review while a loop without the typed
+    // coverage gate was running. The case data lives in
+    // `fixtures/coverage_replay.rs`, so adding the next real report is a data
+    // edit and the gate is measured against mailbox history, not a synthetic
+    // report invented next to the implementation.
+    include!("../fixtures/coverage_replay.rs");
+
+    #[test]
+    fn coverage_replay_fixtures_cover_every_open_item() {
+        for case in COVERAGE_REPLAYS {
+            assert!(
+                case.body.len() >= case.min_body_len,
+                "report #{}: fixture body looks truncated ({} < {} bytes)",
+                case.report, case.body.len(), case.min_body_len
+            );
+            let items = parse_contract_items(case.body);
+            let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+            assert!(
+                !open.is_empty(),
+                "report #{}: a replay must carry at least one open contract item",
+                case.report
+            );
+            for (id, state, _) in case.tasks {
+                assert!(
+                    matches!(*state, "queued" | "running"),
+                    "report #{}: task #{} is '{}', which never carries coverage",
+                    case.report, id, state
+                );
+            }
+            let active: Vec<ActiveThreadTask> = case
+                .tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                })
+                .collect();
+            let mut readback = ThreadReadback::new(case.report, LookupState::Available);
+            readback.active_tasks = active;
+            readback.pages_fetched = 1;
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &readback, None, None),
+                CoverageVerdict::Covered(case.covered_by.to_vec()),
+                "report #{}: open items [{}] must be covered by {:?}",
+                case.report,
+                open.join(", "),
+                case.covered_by
+            );
+            // Negative control 1: without the carriers the same report escalates.
+            let mut bare = ThreadReadback::new(case.report, LookupState::Available);
+            bare.pages_fetched = 1;
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &bare, None, None),
+                CoverageVerdict::Uncovered,
+                "report #{}: must still escalate when no active task carries its open items",
+                case.report
+            );
+            // Negative control 2: an unavailable lookup is never coverage.
+            let unavailable = ThreadReadback::new(case.report, LookupState::Unavailable);
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &unavailable, None, None),
+                CoverageVerdict::LookupUnavailable,
+                "report #{}: an unavailable readback must not suppress escalation",
+                case.report
+            );
+        }
+    }
+
     #[test]
     fn coverage_reference_validity_rejects_invalid_untyped_and_stale() {
         let owners = coverage_test_owners();

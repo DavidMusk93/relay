@@ -539,6 +539,18 @@ items never fabricate coverage: coverage never closes an open acceptance item,
 and escalation for an un-dispatched successor or environment-scope gap still
 runs.
 
+### Coverage replay fixtures
+
+An escalation that turns out to be a false one is replayed as a fixture, so the
+gate is measured against mailbox history instead of a report written next to the
+implementation. `rs/relay-loop/fixtures/coverage_replay.rs` holds the sanitised
+`relay-contract` block of each such report plus the sibling tasks the paginated
+readback returned; `coverage_replay_fixtures_cover_every_open_item` replays every
+case three ways — carriers present (`Covered`), carriers removed (`Uncovered`)
+and lookup unavailable (`LookupUnavailable`) — so a gate that suppresses
+unconditionally fails as loudly as one that never suppresses. Adding a case is a
+data edit; the inventory lives in `rs/relay-loop/fixtures/coverage-replay.md`.
+
 ## Structured feedback ledger
 
 The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP
