@@ -3293,26 +3293,6 @@ fn json_i64_before(text: &str, key: &str, end: usize) -> Option<i64> {
     digits.parse().ok()
 }
 
-/// First integer value for `"key" :` in a message object, tolerating
-/// whitespace around the colon.
-fn json_number_field(text: &str, key: &str) -> Option<i64> {
-    let pat = format!("\"{}\"", key);
-    let mut offset = 0usize;
-    while let Some(rel) = text[offset..].find(&pat) {
-        let key_end = offset + rel + pat.len();
-        let after_key = &text[key_end..];
-        if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
-            let value = after_colon.trim_start();
-            let digits: String = value.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
-            if let Ok(number) = digits.parse::<i64>() {
-                return Some(number);
-            }
-        }
-        offset = key_end;
-    }
-    None
-}
-
 fn json_bool_before(text: &str, key: &str, end: usize) -> Option<bool> {
     let start = json_value_start_before(text, key, end)?;
     let rest = &text[start..];
@@ -3405,7 +3385,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let has_more = json_bool_before(json_text, "has_more", bracket);
     let rest = &json_text[bracket + 1..];
     for (message_index, chunk) in split_message_objects(rest).into_iter().enumerate() {
-        let Some(id) = json_number_field(chunk, "id") else { continue; };
+        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
         // The root is always the first message; replies bound the `before`
         // cursor for the next page.
         if message_index > 0 && Some(id) != root {
@@ -3613,10 +3593,6 @@ where
     ServerReadback::Incomplete(readback)
 }
 
-fn fetch_server_readback(cfg: &Config, base: &str, thread_id: i64, current_msg_id: i64) -> ServerReadback {
-    read_server_pages(base, thread_id, current_msg_id, |url| fetch_http_body(cfg, url))
-}
-
 /// Query every configured server until one yields a complete readback. An
 /// `unavailable` server falls through to the next URL; the first reachable
 /// server that reports a structurally `incomplete` readback stops the lookup
@@ -3647,13 +3623,17 @@ where
 }
 
 fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> ThreadReadback {
-    let unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
-    if thread_id <= 0
-        || cfg.server.trim().is_empty()
+    let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
+    if thread_id <= 0 {
+        unavailable.detail = Some("thread id not positive".into());
+        return unavailable;
+    }
+    if cfg.server.trim().is_empty()
         || cfg.ca.trim().is_empty()
         || cfg.cert.trim().is_empty()
         || cfg.key.trim().is_empty()
     {
+        unavailable.detail = Some("missing server, ca, cert or key configuration".into());
         return unavailable;
     }
     let urls = parse_server_urls(&cfg.server);
@@ -4292,7 +4272,7 @@ fn parse_thread_lead_directives(json_text: &str, current_msg_id: i64) -> Vec<(i6
     let Some(bracket) = find_messages_array(json_text) else { return out; };
     let rest = &json_text[bracket + 1..];
     for chunk in split_message_objects(rest) {
-        let Some(id) = json_number_field(chunk, "id") else { continue; };
+        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
         if id == current_msg_id { continue; }
         let from = runner::json_str_field(chunk, "from").unwrap_or_default();
         if from != "lead" { continue; }
@@ -4932,7 +4912,12 @@ fn process_task(
                         ));
                         incomplete_without_dispatch = false;
                     }
-                    CoverageVerdict::Uncovered => {}
+                    CoverageVerdict::Uncovered => {
+                        log.log(&format!(
+                            "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
+                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
+                    }
                     CoverageVerdict::LookupUnavailable => {
                         defer_review_for_lookup_unavailable = true;
                         deferred_lookup_unavailable = Some((
@@ -4957,6 +4942,11 @@ fn process_task(
                 log.log(&format!(
                     "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
                     t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                ));
+            } else if readback.lookup_state == LookupState::Available {
+                log.log(&format!(
+                    "task #{}: thread #{} lookup complete — pages read: {}",
+                    t.id, readback_root, readback.pages_fetched
                 ));
             }
         }
@@ -5021,7 +5011,7 @@ fn process_task(
         if incomplete_without_dispatch {
             if let Some((root, pages, detail)) = deferred_lookup_unavailable.as_ref() {
                 notes.push(format!(
-                    "followup: incomplete (escalation deferred — thread #{} lookup unavailable{}; keeping existing queue without a new review, pages read: {})",
+                    "escalation deferred: followup: incomplete (thread #{} lookup unavailable{}; keeping existing queue without a new review, pages read: {})",
                     root, detail, pages
                 ));
                 log.log(&format!(

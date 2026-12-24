@@ -213,7 +213,7 @@ fn json_str_field_from(line: &str, key: &str, from: usize) -> Option<String> {
     read_json_string(bytes, &mut i)
 }
 
-fn json_number_field(line: &str, key: &str) -> Option<i64> {
+pub(crate) fn json_number_field(line: &str, key: &str) -> Option<i64> {
     let at = find_key(line, key)?;
     let bytes = line.as_bytes();
     let mut i = at + key.len() + 2;

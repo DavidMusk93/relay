@@ -213,25 +213,37 @@ test('contract-first monotonic ledger: local_ci closing never closes daily_ci; e
   assert.ok(ct2.title.includes('perm_approval'), 'perm_approval still remains open');
 });
 
-test('lookup-unavailable deferral keeps the todo open via the followup: incomplete convention', () => {
+
+test('lookup-unavailable deferral keeps a settled follow-up open only when the report carries followup: incomplete', () => {
   const nowSec = Math.floor(Date.now() / 1000);
-  const msgs = [
-    { id: 23941, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, ts: nowSec - 3600, body: '@e2e 复现 differential-performance 覆盖核验' },
+  const deferralNote = 'escalation deferred: followup: incomplete (thread #23941 lookup unavailable (http status 503); keeping existing queue without a new review, pages read: 0)';
+  const baseMessages = [
     {
-      id: 23942, kind: 'report', from: 'e2e', reply_to: 23941, ts: nowSec - 60,
-      body: JSON.stringify({
-        v: 1, status: 'ok',
-        narrative: 'clean incomplete report.\n```relay-contract\n- [ ] differential-performance (environment=源端冻结语料) — 未闭合\n```',
-        notes: [
-          'followup: incomplete (escalation deferred — thread #23941 lookup unavailable (http status 503); keeping existing queue without a new review, pages read: 0)',
-        ],
-      }),
+      id: 23941, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, ts: nowSec - 3600,
+      body: '@e2e 完成 differential-performance 覆盖核验\n- 保留源端冻结语料\n- 核对开放引用 #17105/#17894/#18920/#18532\n- 不改动生产配置',
+    },
+    {
+      id: 23942, kind: 'report', from: 'e2e', reply_to: 23941, ts: nowSec - 1200,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: 'first pass complete', notes: [] }),
+    },
+    {
+      id: 23943, kind: 'task', from: 'lead', to: ['@opencode'], reply_to: 23942, state: 'done', ts: nowSec - 600,
+      body: '@opencode 对照 #23941 原始需求做逐条回归对比，并输出 relay-contract 清单。',
     },
   ];
-  const todos = extractAutoTodos(msgs, [], new Set());
-  const contractTodo = todos.find(t => t.id === '23941:contract');
-  assert.ok(contractTodo, 'open relay-contract item creates a contract todo');
-  const merged = mergeTrackedTodos(todos, {}, msgs, [], new Set());
-  const settled = merged.find(t => t.id === '23941:contract');
-  assert.equal(settled.lifecycle, 'open', 'deferred lookup escalation must keep the contract todo open');
+  const report = (notes) => ({
+    id: 23944, kind: 'report', from: 'opencode', reply_to: 23943, ts: nowSec - 60,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: 'follow-up settled', notes }),
+  });
+
+  const withDeferral = [...baseMessages, report([deferralNote])];
+  const todosWith = extractAutoTodos(withDeferral, [], new Set());
+  assert.ok(todosWith.some(t => t.id === '23941:context_drift'), 'follow-up task must create a resolvable context_drift todo');
+  const open = mergeTrackedTodos(todosWith, {}, withDeferral, [], new Set());
+  assert.equal(open.find(t => t.id === '23941:context_drift').lifecycle, 'open', 'deferral note must keep the settled follow-up open');
+
+  const withoutDeferral = [...baseMessages, report([])];
+  const todosWithout = extractAutoTodos(withoutDeferral, [], new Set());
+  const done = mergeTrackedTodos(todosWithout, {}, withoutDeferral, [], new Set());
+  assert.equal(done.find(t => t.id === '23941:context_drift').lifecycle, 'done', 'without the deferral note the settled follow-up closes');
 });
