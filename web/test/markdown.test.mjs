@@ -237,3 +237,10 @@ test('collapses repetitive intermediate --- turn blurbs and passes markdown+char
   assert.match(html, /<h4>已完成<\/h4>/);
   assert.deepEqual(lintRenderedMarkdown(html), [], 'rendered markdown and embedded chart must pass all lint checks');
 });
+
+test('lead/system mentions stay plain text and are not actionable mention chips', () => {
+  const html = fmtBody('@lead @system @velox please check');
+  assert.doesNotMatch(html, /data-m="@lead"/);
+  assert.doesNotMatch(html, /data-m="@system"/);
+  assert.match(html, /data-m="@velox"/);
+});

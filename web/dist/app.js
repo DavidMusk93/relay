@@ -1,13 +1,14 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=e6697c3c';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=4c3945cd';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=6a865c3d';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=c95593d3';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d309051e';
-import { planOrderedNotifications } from './lib/notify.js?v=acdcc72a';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims } from './lib/notify.js?v=950a2317';
+import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1304,7 +1305,7 @@ function showLogin(msg) {
     $('app').classList.add('hide');
     $('login').classList.add('show');
     if (timer) {
-        clearInterval(timer);
+        clearTimeout(timer);
         timer = null;
     }
     $('loginMsg').textContent = msg || '';
@@ -1336,7 +1337,10 @@ function scheduleNext() {
         $('offlineBar').classList.toggle('show', failing);
         if (failing)
             $('offlineTxt').textContent = `Reconnecting… (${metrics.pollsErr} failed polls)`;
-        pollDelay = failing ? Math.min(pollDelay * 2, 10000) : 1500;
+        // A hidden tab polls slowly on purpose: desktop notifications are the only
+        // consumer of a background poll, so 20s keeps them timely while cutting
+        // the poll rate by >10x against the foreground cadence.
+        pollDelay = nextPollDelay(document.hidden, failing, pollDelay);
         if (authenticated)
             scheduleNext();
     }, pollDelay);
@@ -1719,7 +1723,10 @@ function insertMention(name) {
     bodyEl.focus();
     syncInput();
 }
+let sending = false;
 async function send() {
+    if (sending)
+        return;
     const body = bodyEl.value;
     if (!body.trim())
         return;
@@ -1727,56 +1734,57 @@ async function send() {
         $('err').textContent = 'Message exceeds 2 MiB.';
         return;
     }
-    // Slash commands in the composer for keyboard-first control.
-    const trimmed = body.trim();
-    if (trimmed.startsWith('/')) {
-        const sp = trimmed.indexOf(' ');
-        const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
-        const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
-        const th = focusRoot
-            ? collectThreads().find(t => t.root.id === focusRoot)
-            : (replyTo ? threadOfMessage(replyTo.id) : null);
-        const tid = th ? th.root.id : 0;
-        const agent = tid ? focusedThreadAgent(tid) : '';
-        if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
-            if (!tid) {
-                toast(`Focus or reply to a task before using /${cmd}`);
-                return;
-            }
-            bodyEl.value = '';
-            hideMention();
-            syncInput();
-            if (cmd === 'stop') {
-                const pm = th && agent ? th.progress.get(agent) : null;
-                const sid = (pm && pm.reply_to) ? pm.reply_to : tid;
-                if (agent)
-                    await stopTask(agent, sid);
-                else
-                    toast('No active agent on this task');
-            }
-            else if (cmd === 'steer') {
-                if (!rest) {
-                    toast('Usage: /steer <new instruction>');
-                    return;
-                }
-                await steerTask(agent, tid, rest);
-            }
-            else if (cmd === 'compact') {
-                await compactSession(agent, tid);
-            }
-            else if (cmd === 'rerun') {
-                await rerunTask(tid, agent);
-            }
-            else {
-                await postStatus(tid, cmd, agent);
-            }
-            return;
-        }
-    }
-    const ct = composerTarget(body);
+    sending = true;
     $('c-send').disabled = true;
     $('err').textContent = '';
     try {
+        // Slash commands in the composer for keyboard-first control.
+        const trimmed = body.trim();
+        if (trimmed.startsWith('/')) {
+            const sp = trimmed.indexOf(' ');
+            const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
+            const rest = sp >= 0 ? trimmed.slice(sp + 1).trim() : '';
+            const th = focusRoot
+                ? collectThreads().find(t => t.root.id === focusRoot)
+                : (replyTo ? threadOfMessage(replyTo.id) : null);
+            const tid = th ? th.root.id : 0;
+            const agent = tid ? focusedThreadAgent(tid) : '';
+            if (['stop', 'steer', 'compact', 'done', 'review', 'open', 'rerun'].includes(cmd)) {
+                if (!tid) {
+                    toast(`Focus or reply to a task before using /${cmd}`);
+                    return;
+                }
+                if (cmd === 'steer' && !rest) {
+                    toast('Usage: /steer <new instruction>');
+                    return;
+                }
+                bodyEl.value = '';
+                hideMention();
+                syncInput();
+                if (cmd === 'stop') {
+                    const pm = th && agent ? th.progress.get(agent) : null;
+                    const sid = (pm && pm.reply_to) ? pm.reply_to : tid;
+                    if (agent)
+                        await stopTask(agent, sid);
+                    else
+                        toast('No active agent on this task');
+                }
+                else if (cmd === 'steer') {
+                    await steerTask(agent, tid, rest);
+                }
+                else if (cmd === 'compact') {
+                    await compactSession(agent, tid);
+                }
+                else if (cmd === 'rerun') {
+                    await rerunTask(tid, agent);
+                }
+                else {
+                    await postStatus(tid, cmd, agent);
+                }
+                return;
+            }
+        }
+        const ct = composerTarget(body);
         await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
         trackUx('send');
         bodyEl.value = '';
@@ -1790,6 +1798,10 @@ async function send() {
     }
     catch (e) {
         $('err').textContent = e.message;
+        syncInput();
+    }
+    finally {
+        sending = false;
         syncInput();
     }
 }
@@ -2682,6 +2694,7 @@ function refreshUnread(threads) {
 const tabInstanceId = Math.random().toString(36).slice(2, 10);
 const notifiedIds = new Set();
 const notifiedJobs = new Map();
+const notifiedContent = new Map();
 const notifyChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relay-notify-dedup') : null;
 if (notifyChannel) {
     notifyChannel.onmessage = (ev) => {
@@ -2692,49 +2705,66 @@ if (notifyChannel) {
             notifiedIds.add(Number(d.reportId));
         if (d.jobKey)
             notifiedJobs.set(String(d.jobKey), Number(d.ts || Date.now()));
+        if (d.contentKey)
+            notifiedContent.set(String(d.contentKey), Number(d.ts || Date.now()));
     };
 }
 function loadPersistedNotified() {
     const raw = store.get('notifiedIds', {});
     return (raw && typeof raw === 'object') ? raw : {};
 }
-function claimNotificationOnce(reportId, jobKey, now) {
+function claimNotificationOnce(reportId, jobKey, contentKey, now) {
     if (notifiedIds.has(reportId))
         return false;
+    if (contentClaimLive(notifiedContent.get(contentKey) || 0, now, NOTIFY_JOB_COOLDOWN_MS))
+        return false;
     const lastJobTs = notifiedJobs.get(jobKey) || 0;
-    if (now - lastJobTs < 60000)
+    if (now - lastJobTs < NOTIFY_JOB_COOLDOWN_MS)
         return false;
     const persisted = loadPersistedNotified();
     if (persisted[String(reportId)]) {
         notifiedIds.add(reportId);
         return false;
     }
+    // A content claim is a hint with a window: it stops the same body notifying
+    // twice, but it must age out (>= 2 cooldowns) so a thread that genuinely
+    // repeats a headline later is not suppressed forever.
+    if (contentClaimLive(persisted['c:' + contentKey], now, NOTIFY_JOB_COOLDOWN_MS)) {
+        notifiedContent.set(contentKey, Number(persisted['c:' + contentKey]));
+        return false;
+    }
     const persistedJobTs = Number(persisted['job:' + jobKey] || 0);
-    if (persistedJobTs > 0 && now - persistedJobTs < 60000) {
+    if (persistedJobTs > 0 && now - persistedJobTs < NOTIFY_JOB_COOLDOWN_MS) {
         notifiedJobs.set(jobKey, persistedJobTs);
         return false;
     }
-    // Mark in-memory, localStorage (pruned), and broadcast to sibling tabs immediately.
+    // Mark in-memory, localStorage (expired claims released), and broadcast to
+    // sibling tabs immediately.
     notifiedIds.add(reportId);
     notifiedJobs.set(jobKey, now);
+    notifiedContent.set(contentKey, now);
+    // Bound the in-memory sets: the pruned localStorage map is the durable
+    // dedup layer, so dropping the in-memory view only costs one lookup.
+    if (notifiedContent.size > 500)
+        notifiedContent.clear();
+    if (notifiedIds.size > 500)
+        notifiedIds.clear();
     persisted[String(reportId)] = now;
     persisted['job:' + jobKey] = now;
-    const keys = Object.keys(persisted);
-    if (keys.length > 240) {
-        keys.sort((a, b) => Number(persisted[a] || 0) - Number(persisted[b] || 0));
-        for (const k of keys.slice(0, keys.length - 200))
-            delete persisted[k];
-    }
-    store.set('notifiedIds', persisted);
+    persisted['c:' + contentKey] = now;
+    store.set('notifiedIds', prunePersistedClaims(persisted, now, { jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS }));
     if (notifyChannel) {
         try {
-            notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, ts: now });
+            notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, contentKey, ts: now });
         }
         catch { }
     }
     return true;
 }
 let notifyQueue = Promise.resolve();
+/* One live OS notification per thread: a newer report for the same thread
+ * replaces the previous bubble instead of stacking a second one. */
+const liveNotifications = new Map();
 function runNotifyCriticalSection(msgs) {
     const savedHigh = Number(store.get('lastNotifiedReportId', -1));
     const effectiveHigh = Math.max(lastNotifiedReportId, Number.isFinite(savedHigh) ? savedHigh : -1);
@@ -2744,10 +2774,14 @@ function runNotifyCriticalSection(msgs) {
         highWater: effectiveHigh,
         now,
         maxAgeMs: NOTIFY_MAX_AGE_MS,
+        jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS,
         notifiedIds,
         notifiedJobs,
+        notifiedContent,
         persisted,
-        activeFocusRoot: focusRoot || 0,
+        // Notifications are the "you were away" signal: while the tab is in the
+        // foreground the feed already shows the report, so pushing a popup for it
+        // is pure noise.
         isVisible: !document.hidden,
     });
     if (plan.nextHighWater > lastNotifiedReportId) {
@@ -2760,7 +2794,7 @@ function runNotifyCriticalSection(msgs) {
         return;
     // Claim all planned items atomically inside the lock before staggered OS delivery
     // so sibling tabs immediately see them as claimed and never duplicate.
-    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, now));
+    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, item.contentKey, now));
     if (!claimed.length)
         return;
     // Deliver strictly in ascending Raft ID order with 120ms spacing so the OS
@@ -2774,7 +2808,17 @@ function runNotifyCriticalSection(msgs) {
             const summary = plainTitle(f.narrative || f.chip || item.body, 140);
             const body = oneLine(summary, 140) || `Report #${item.id} ready`;
             try {
-                const n = new Notification(title, { body, tag: 'relay-job-' + item.targetId, renotify: false });
+                const prev = liveNotifications.get(item.tag);
+                if (prev) {
+                    try {
+                        prev.close();
+                    }
+                    catch (e) { }
+                }
+                const n = new Notification(title, { body, tag: item.tag, renotify: false });
+                liveNotifications.set(item.tag, n);
+                n.onclose = () => { if (liveNotifications.get(item.tag) === n)
+                    liveNotifications.delete(item.tag); };
                 n.onclick = () => {
                     window.focus();
                     openTask(item.targetId);
@@ -2789,10 +2833,11 @@ function runNotifyCriticalSection(msgs) {
             setTimeout(fire, idx * 120);
     });
 }
-/* Web Notification push for every newly completed agent report:
+/* Web Notification push for newly completed agent reports:
+ * - Background only: the planner returns nothing while the tab is visible.
  * - Cross-tab serialized via Web Locks API (`navigator.locks`) + BroadcastChannel + localStorage
  * - Strictly ordered by ascending Raft message ID with 120ms OS-order pacing
- * - Deduplicated by report ID and per-job key (60s cooldown + in-batch latest-only) */
+ * - Deduplicated by report ID, by content identity, and per-thread cooldown */
 function notifyCompletedReports(msgs) {
     const snap = Array.isArray(msgs) ? msgs.slice() : [];
     const locks = (typeof navigator !== 'undefined' && navigator.locks) ? navigator.locks : null;
@@ -3444,9 +3489,9 @@ function renderTimeline(force) {
         const hasReport = th.replies.some(x => x.kind === 'report');
         const seen = new Set();
         const unique = th.replies.filter(c => {
-            if (c.kind !== 'report')
+            if (c.kind === 'control' || c.kind === 'status')
                 return true;
-            const k = c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
+            const k = c.kind + '\u0000' + c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
             if (seen.has(k))
                 return false;
             seen.add(k);
@@ -4829,7 +4874,7 @@ function renderState(s) {
 }
 let pendingReload = false;
 async function load() {
-    if (!authenticated || document.hidden)
+    if (!authenticated)
         return;
     if (busy) {
         pendingReload = true;
@@ -4847,7 +4892,7 @@ async function load() {
     }
     finally {
         busy = false;
-        if (pendingReload && authenticated && !document.hidden) {
+        if (pendingReload && authenticated) {
             pendingReload = false;
             void load();
         }
@@ -4945,9 +4990,24 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         browserCache.flushNow();
         uxTelemetry.flush();
+        return;
     }
-    else
-        checkUiUpdate();
+    checkUiUpdate();
+    // Foreground again: a hidden tab polls every 20s, so a pending background
+    // timer must be cancelled (not inherited) before the immediate refresh —
+    // keeping it would run one stale 20s tick and race the refresh with a second
+    // concurrent load of /state.
+    const resume = foregroundResume(authenticated, !!timer);
+    if (resume.cancelPending) {
+        clearTimeout(timer);
+        timer = null;
+    }
+    pollDelay = resume.delayMs;
+    if (!resume.reschedule)
+        return;
+    scheduleNext();
+    if (resume.immediateLoad)
+        void load();
 });
 window.addEventListener('pagehide', () => { browserCache.flushNow(); uxTelemetry.flush(); });
 setInterval(checkUiUpdate, 60000);

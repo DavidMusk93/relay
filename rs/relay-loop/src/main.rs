@@ -927,6 +927,10 @@ fn binary_update_ready(path: &Path, start_fp: (u64, u64, u128), settle: Duration
     }
 }
 
+fn is_direct_recipient(agent: &str, recipients: &[String]) -> bool {
+    recipients.len() == 1 && recipients[0] == agent
+}
+
 fn should_trigger_for_mentions(self_name: &str, body: &str, depth: i32) -> bool {
     // Delegated dispatches / escalations / callbacks (depth > 0) are explicitly
     // addressed via `to: ["@agent"]` by relayd; body text frequently references
@@ -2730,6 +2734,7 @@ struct PolledMsg {
     reply_to: i64,
     depth: i32,
     chain: Vec<String>,
+    recipients: Vec<String>,
     absorbed_ids: Vec<i64>,
 }
 
@@ -5448,6 +5453,7 @@ fn main() {
                 reply_to: m.reply_to,
                 depth: m.depth as i32,
                 chain: cstr_or(m.chain).split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
+                recipients: cstr_or(m.recipients).split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
                 absorbed_ids: Vec::new(),
             }
         }).collect();
@@ -5458,7 +5464,7 @@ fn main() {
         };
         let mut skipped_for_drain = false;
         for pm in polled_batch {
-            let PolledMsg { id, from, kind, body, reply_to, depth, chain, absorbed_ids } = pm;
+            let PolledMsg { id, from, kind, body, reply_to, depth, chain, recipients, absorbed_ids } = pm;
             if drain_claim_paused && kind != "shutdown" && kind != "control" {
                 // Bounded drain active: leave regular work queued without spamming poll logs.
                 skipped_for_drain = true;
@@ -5467,8 +5473,10 @@ fn main() {
             if !absorbed_ids.is_empty() {
                 log.log(&format!("coalesced {} same-thread callback(s) {:?} into #{}", absorbed_ids.len(), absorbed_ids, id));
             }
-            log.log(&format!("message #{} from={} kind={} reply_to={} depth={} bytes={}",
-                             id, from, kind, reply_to, depth, body.len()));
+            if kind == "shutdown" || kind == "control" {
+                log.log(&format!("message #{} from={} kind={} reply_to={} depth={} bytes={}",
+                                 id, from, kind, reply_to, depth, body.len()));
+            }
             if kind == "shutdown" {
                 log.log(&format!("shutdown message #{} received; exiting", id));
                 consume(c, &cfg, id, &mut log);
@@ -5544,6 +5552,17 @@ fn main() {
                 continue;
             }
             if !should_trigger_for_mentions(&cfg.name, &body, depth) {
+                let direct = is_direct_recipient(&cfg.name, &recipients);
+                if direct {
+                    // Explicitly addressed to this agent, but the body names a
+                    // different agent: consume it instead of leaving a poison
+                    // queue entry that every poll returns forever.
+                    if !note_skip(&skipped, id) {
+                        log.log(&format!("skip direct message #{} (body mentions another agent); consuming to clear queue", id));
+                    }
+                    consume(c, &cfg, id, &mut log);
+                    continue;
+                }
                 // The mailbox narrows a broadcast to the agents it names, so
                 // this is a legacy or malformed message: leave it queued for
                 // whoever it names instead of consuming it for them.
@@ -5618,6 +5637,8 @@ fn main() {
             for aid in &absorbed_ids {
                 consume(c, &cfg, *aid, &mut log);
             }
+            log.log(&format!("message #{} from={} kind={} reply_to={} depth={} bytes={}",
+                             id, from, kind, reply_to, depth, body.len()));
             active.fetch_add(1, Ordering::SeqCst);
             let token = Arc::new(CancelHandle::new());
             cancels.lock().unwrap().insert(id, Arc::clone(&token));
@@ -7355,10 +7376,10 @@ mod tests {
 
         // Callback coalescing invariant test (mirrors web/spec/callback_coalesce.ts)
         let batch = vec![
-            PolledMsg { id: 15301, from: "fd".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13432 finished (report #15300, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![] },
-            PolledMsg { id: 15305, from: "velox".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13395 finished (report #15304, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![] },
-            PolledMsg { id: 15309, from: "gw".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13409 finished (report #15308, status=ok)".into(), reply_to: 10725, depth: 1, chain: vec![], absorbed_ids: vec![] },
-            PolledMsg { id: 15343, from: "lead".into(), kind: "task".into(), body: "@gpt follow up daily CI".into(), reply_to: 10777, depth: 0, chain: vec![], absorbed_ids: vec![] },
+            PolledMsg { id: 15301, from: "fd".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13432 finished (report #15300, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![], recipients: Vec::new() },
+            PolledMsg { id: 15305, from: "velox".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13395 finished (report #15304, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![], recipients: Vec::new() },
+            PolledMsg { id: 15309, from: "gw".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13409 finished (report #15308, status=ok)".into(), reply_to: 10725, depth: 1, chain: vec![], absorbed_ids: vec![], recipients: Vec::new() },
+            PolledMsg { id: 15343, from: "lead".into(), kind: "task".into(), body: "@gpt follow up daily CI".into(), reply_to: 10777, depth: 0, chain: vec![], absorbed_ids: vec![], recipients: Vec::new() },
         ];
         let coalesced = coalesce_same_thread_callbacks(batch, "gpt", |_id, rep| rep);
         assert_eq!(coalesced.len(), 3, "same-thread callbacks #15301+#15305 must coalesce into 1; other thread & regular task stay separate");
@@ -7637,5 +7658,12 @@ mod tests {
         });
         assert_eq!(result.lookup_state, LookupState::Unavailable);
         assert_eq!(result.pages_fetched, 1);
+    }
+
+    #[test]
+    fn direct_recipient_requires_single_named_agent() {
+        assert!(is_direct_recipient("opencode", &["opencode".to_string()]));
+        assert!(!is_direct_recipient("opencode", &["opencode".to_string(), "se".to_string()]));
+        assert!(!is_direct_recipient("opencode", &[]));
     }
 }

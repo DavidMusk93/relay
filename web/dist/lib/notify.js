@@ -1,14 +1,103 @@
 /**
- * Pure deterministic planner for desktop report notifications:
- * 1. Strictly orders candidates by Raft message ID ascending (monotonic order).
- * 2. Deduplicates by report ID (never re-notifies <= highWater or already-notified IDs).
- * 3. Deduplicates by jobKey (`from:targetId`) both against recent history (60s window)
- *    and within the same batch (retaining the latest report for a job while preserving order).
- * 4. Enforces recency cutoff (`maxAgeMs`, default 5m) so cached/historical reports never fire.
+ * Notifications are a "you were away" signal, not a live ticker:
+ *
+ * 1. Nothing is delivered while the tab is visible. The operator is already
+ *    looking at the board, so a popup only repeats what the feed shows
+ *    (this is what made the old policy feel duplicated and unnecessary).
+ * 2. Strictly ordered by ascending Raft message ID.
+ * 3. One notification per thread (`relay-job-<target>`, replaced in place)
+ *    and at most one per thread per `jobCooldownMs` (default 10 min).
+ * 4. Same logical report never notifies twice: deduplicated by report ID and
+ *    by content identity (`from`, target, 240 normalised body chars hashed),
+ *    so a re-published report with a fresh message ID is still one event. A
+ *    content claim expires after `contentClaimTtlMs` (>= 2 x cooldown), so a
+ *    genuine later repeat of the same headline is not suppressed forever.
+ * 5. Recency cutoff (`maxAgeMs`, default 5 min) so cached or historical
+ *    reports hydrated from browser storage never fire.
  */
+/** One notification per thread per away-window; the OS notification itself is
+ * replaced in place by tag, so a cooldown is what stops the "ping per report"
+ * repetition the operator reported. */
+export const NOTIFY_JOB_COOLDOWN_MS = 10 * 60 * 1000;
+/**
+ * Content claims are a hint, not a tombstone. Two reports can legitimately open
+ * with the same words (`Status: done`), and a thread can repeat a headline later
+ * in the day, so a claim must age out instead of suppressing that thread and
+ * content prefix forever. The window is never shorter than two cooldown windows
+ * so it always covers the cooldown doubling. */
+export const NOTIFY_CONTENT_TTL_MS = 20 * 60 * 1000;
+/** Content-claim lifetime for a given cooldown: at least `2 x cooldown`. */
+export function contentClaimTtlMs(jobCooldownMs) {
+    const cooldown = Number(jobCooldownMs) > 0 ? Number(jobCooldownMs) : NOTIFY_JOB_COOLDOWN_MS;
+    return Math.max(NOTIFY_CONTENT_TTL_MS, cooldown * 2);
+}
+/** Whether a stored content claim is still inside its live window. */
+export function contentClaimLive(claimedAt, now, jobCooldownMs) {
+    const ts = Number(claimedAt) || 0;
+    if (!(ts > 0))
+        return false;
+    // A claim stamped in the future (clock skew) is treated as live, so skew can
+    // only ever suppress a popup, never resurrect a delivered one.
+    return now - ts < contentClaimTtlMs(jobCooldownMs);
+}
+/**
+ * Drop expired claims from the persisted dedup map, then bound its size.
+ * Message-id claims stay until they are evicted by size: a Raft id is unique, so
+ * replaying it is always a duplicate, while content and job claims carry a
+ * window and must be released when it ends.
+ */
+export function prunePersistedClaims(persisted, now, opts) {
+    const jobCooldownMs = opts?.jobCooldownMs ?? NOTIFY_JOB_COOLDOWN_MS;
+    const maxEntries = Number(opts?.maxEntries) > 0 ? Number(opts.maxEntries) : 240;
+    const ttl = contentClaimTtlMs(jobCooldownMs);
+    const live = [];
+    for (const key of Object.keys(persisted || {})) {
+        const ts = Number(persisted[key] || 0);
+        if (!(ts > 0))
+            continue;
+        if (key.startsWith('c:')) {
+            if (!contentClaimLive(ts, now, jobCooldownMs))
+                continue;
+        }
+        else if (key.startsWith('job:')) {
+            if (now - ts >= ttl)
+                continue;
+        }
+        live.push([key, ts]);
+    }
+    live.sort((a, b) => a[1] - b[1]);
+    const survivors = live.length > maxEntries ? live.slice(live.length - maxEntries) : live;
+    const next = {};
+    for (const [key, ts] of survivors)
+        next[key] = ts;
+    return next;
+}
+/** Stable OS notification identity: one slot per thread, replaced on update. */
+export function notificationTag(targetId) {
+    return 'relay-job-' + targetId;
+}
+/** FNV-1a 32-bit; only used to keep the persisted dedup map small. */
+function shortHash(s) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16);
+}
+/**
+ * Content identity of one report: `from` + target thread + a digest of the
+ * body head. Whitespace is normalised so a re-serialised report body hashes
+ * the same as the original.
+ */
+export function notificationContentKey(from, targetId, body) {
+    const norm = String(body || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    return `${from}:${targetId}:${shortHash(norm)}`;
+}
 export function planOrderedNotifications(msgs, opts) {
-    const jobCooldownMs = opts.jobCooldownMs ?? 60000;
+    const jobCooldownMs = opts.jobCooldownMs ?? NOTIFY_JOB_COOLDOWN_MS;
     const maxBurst = opts.maxBurst ?? 3;
+    const notifiedContent = opts.notifiedContent ?? new Map();
     const reports = (msgs || [])
         .filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead' && Number(m.id || 0) > 0)
         .sort((a, b) => Number(a.id) - Number(b.id));
@@ -20,7 +109,13 @@ export function planOrderedNotifications(msgs, opts) {
         return { toDeliver: [], nextHighWater: maxSeen };
     }
     const nextHighWater = Math.max(opts.highWater, maxSeen);
+    // A visible tab consumes the backlog too: the feed already shows it, and the
+    // next hidden poll must not resurrect those reports as fresh push events.
+    if (opts.isVisible) {
+        return { toDeliver: [], nextHighWater };
+    }
     const seenInBatch = new Set();
+    const seenContent = new Set();
     const eligible = [];
     for (const rep of reports) {
         const id = Number(rep.id || 0);
@@ -33,8 +128,12 @@ export function planOrderedNotifications(msgs, opts) {
         if (!(ts > 0 && opts.now - ts <= opts.maxAgeMs))
             continue;
         const targetId = Number(rep.reply_to || id);
-        if (opts.isVisible && opts.activeFocusRoot === targetId)
+        const contentKey = notificationContentKey(String(rep.from), targetId, String(rep.body ?? ''));
+        if (seenContent.has(contentKey) ||
+            contentClaimLive(notifiedContent.get(contentKey) || 0, opts.now, jobCooldownMs) ||
+            contentClaimLive(opts.persisted['c:' + contentKey], opts.now, jobCooldownMs))
             continue;
+        seenContent.add(contentKey);
         const jobKey = `${rep.from}:${targetId}`;
         const lastJobTs = Math.max(opts.notifiedJobs.get(jobKey) || 0, Number(opts.persisted['job:' + jobKey] || 0));
         if (lastJobTs > 0 && opts.now - lastJobTs < jobCooldownMs)
@@ -46,6 +145,8 @@ export function planOrderedNotifications(msgs, opts) {
             ts,
             body: String(rep.body ?? ''),
             jobKey,
+            contentKey,
+            tag: notificationTag(targetId),
         });
     }
     // Within the same batch, if multiple reports exist for the same jobKey,

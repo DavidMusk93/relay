@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full local CI: fetch pinned toolchains, run tests, Fil-C gate, Zig release, and Markdown check.
+# Full local CI: fetch pinned toolchains, run tests plus the web build and spec gates, Fil-C, Zig release, and Markdown check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if ! command -v md-lint >/dev/null 2>&1; then
@@ -9,7 +9,9 @@ fi
 scripts/toolchain.sh fetch
 make test
 make web-test
+make web-build-check
+make spec-check
 make verify-filc
 make release
 make docs-check
-echo "CI PASS: test + web-test + verify-filc + release + docs-check"
+echo "CI PASS: test + web-test + web-build-check + spec-check + verify-filc + release + docs-check"
