@@ -1460,4 +1460,17 @@ mod tests {
         assert_eq!(st.last_error, "429 Too Many Requests: retry after 30s");
         assert!(st.trace.iter().any(|l| l.contains("turn failed: 429 Too Many Requests")));
     }
+
+    #[test]
+    fn trace_tag_grammar_and_assistant_filter() {
+        assert_eq!(trace_tag_and_body("+12s >> hello world"), Some((">>", "hello world")));
+        assert_eq!(trace_tag_and_body("+12s | stdout line"), Some(("|", "stdout line")));
+        assert_eq!(trace_tag_and_body("+12s"), None);
+        assert_eq!(trace_tag_and_body("+12s >>"), None);
+        assert!(is_priority_trace_line("+1s >> assistant text"));
+        assert!(is_priority_trace_line("+1s !! warning text"));
+        assert!(!is_priority_trace_line("+1s | tool stdout"));
+        let trace = "+1s >> first\n+2s | tool echo\n+3s <- ok\n+4s -> tool start\n+5s !! warn\n+6s >> second";
+        assert_eq!(assistant_trace_text(trace), "first\nsecond");
+    }
 }

@@ -663,7 +663,7 @@ fn json_string(s: &str) -> String {
 fn tool_usage_note(trace: &str) -> Option<String> {
     let (mut nmem, mut cbm, mut grep, mut total) = (0usize, 0usize, 0usize, 0usize);
     for line in trace.lines() {
-        let Some((_, rest)) = line.split_once("-> ") else { continue };
+        let Some(("->", rest)) = runner::trace_tag_and_body(line) else { continue };
         total += 1;
         let low = rest.to_ascii_lowercase();
         let (tool, detail) = low.split_once(" · ").unwrap_or((low.as_str(), ""));
@@ -799,7 +799,7 @@ fn report_json_with_diff(
         .map(|l| l.trim_end())
         .filter(|l| !l.is_empty())
         .map(|l| {
-            let cap = if l.contains(" >> ") { 1224 } else { 400 };
+            let cap = if matches!(runner::trace_tag_and_body(l), Some((">>", _))) { 1224 } else { 400 };
             if l.chars().count() > cap { l.chars().take(cap).collect::<String>() } else { l.to_string() }
         })
         .collect();
@@ -1167,20 +1167,32 @@ enum SuccessorDeclaration {
 fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
     let mut found = SuccessorDeclaration::Undeclared;
     for raw in text.lines() {
-        let line = raw.trim().replace('`', "").replace("**", "").replace('：', ":");
+        let line = raw
+            .trim()
+            .replace(['`', '"', '“', '”'], "")
+            .replace("**", "")
+            .replace('：', ":");
         let low = line.to_ascii_lowercase();
         let Some(pos) = low.find("successor_id:") else { continue };
         let val = line[pos + "successor_id:".len()..]
             .trim()
-            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '。' | '，' | '；' | '：' | '）' | '、' | '*' | ']' | '】' | '」'))
-            .trim_start_matches(|c: char| matches!(c, '(' | '（' | '[' | '【' | '「' | '—' | '–' | '*' | '…'));
-        if val.is_empty() { continue; }
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '}' | '。' | '，' | '；' | '：' | '）' | '、' | '*' | ']' | '】' | '」' | '』'))
+            .trim_start_matches(|c: char| matches!(c, '(' | '（' | '[' | '【' | '「' | '『' | '—' | '–' | '*' | '…' | '-'))
+            .trim();
+        if val.is_empty() {
+            // The key is present but carries no value after decoration strip
+            // (`successor_id: —`, `successor_id: ()`): treat it as terminal
+            // none rather than falling back to historical trace lines.
+            found = SuccessorDeclaration::ExplicitNone;
+            continue;
+        }
         let vlow = val.to_ascii_lowercase();
         let head = vlow
             .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '—' | '–' | ':' | '：' | ',' | '，'))
             .next()
             .unwrap_or("");
-        if matches!(head, "none" | "null" | "n/a" | "na" | "-" | "无" | "暂无") {
+        let cjk_none = ["无", "暂无", "无需", "没有"].iter().any(|prefix| val.starts_with(prefix));
+        if matches!(head, "none" | "null" | "n/a" | "na" | "-" | "nil" | "no" | "nothing") || cjk_none {
             found = SuccessorDeclaration::ExplicitNone;
         } else {
             // Keep a long successor list up to 512 chars without cutting a
@@ -1188,11 +1200,16 @@ fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
             let mut kept: String = val.chars().take(512).collect();
             if val.chars().count() > 512 {
                 while let Some(last) = kept.chars().last() {
-                    if last.is_whitespace() || matches!(last, ',' | ';') { break; }
+                    if last.is_whitespace() || matches!(last, ',' | ';' | '，' | '；' | '、') { break; }
                     kept.pop();
                 }
-                while kept.chars().last().map(|c| c.is_whitespace() || matches!(c, ',' | ';')).unwrap_or(false) {
+                while kept.chars().last().map(|c| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '、')).unwrap_or(false) {
                     kept.pop();
+                }
+                if kept.is_empty() {
+                    // Never turn a genuine long successor into terminal none
+                    // through truncation; keep the bounded prefix (fail closed).
+                    kept = val.chars().take(512).collect();
                 }
             }
             if kept.is_empty() {
@@ -1215,12 +1232,12 @@ fn extract_successor_id(text: &str) -> Option<String> {
     }
 }
 
-/// Resolve the incomplete successor for a finished turn. The final assistant
+/// Resolve the incomplete successor for a finished turn. The assistant
 /// output is authoritative: an explicit `successor_id: none` is terminal and
-/// never falls back to the trace. Only when the final output omits the field
-/// do assistant-authored trace lines (`>>`) participate; tool stdout and
-/// other non-assistant trace lines are ignored so echoed historical messages
-/// cannot trigger incomplete routing or escalation (#23683 / #23679).
+/// never falls back to the trace. Only when the output omits the field do
+/// assistant-authored trace lines (`>>`) participate; tool stdout and other
+/// non-assistant trace lines are ignored so echoed historical messages cannot
+/// trigger incomplete routing or escalation (#23683 / #23679).
 fn resolve_incomplete_successor(output: &str, trace_tail: &str) -> Option<String> {
     match parse_successor_declaration(output) {
         SuccessorDeclaration::Incomplete(successor) => Some(successor),
@@ -5916,6 +5933,23 @@ mod tests {
         assert_eq!(parse_successor_declaration("successor_id: *none*"), ExplicitNone);
         assert_eq!(parse_successor_declaration("successor_id: （无）"), ExplicitNone);
         assert_eq!(parse_successor_declaration("successor_id: —（无）"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: ( none )"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: * none *"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: — none"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: -- none"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: “无”"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: 无后续"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: 无需跟进"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: nil"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: nothing"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: —"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: ()"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("{\"successor_id\":\"none\"}"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("{\"successor_id\":\"#13416\"}"), Incomplete("#13416".into()));
+        // A long successor with no ASCII separator must stay incomplete, not
+        // collapse to terminal none through truncation.
+        let long_cjk = format!("successor_id: {}", "后继任务".repeat(150));
+        assert_eq!(extract_successor_id(&long_cjk).map(|v| v.chars().count()), Some(512));
 
         // #23679 shape: final output omits successor_id and tool stdout echoes
         // an old mailbox message; the echo must not become the current successor.
@@ -5925,6 +5959,15 @@ mod tests {
         // Explicit none is terminal even when the trace carries a declaration.
         assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none", "+500s >> successor_id: #13416"), None);
         assert_eq!(resolve_incomplete_successor("successor_id: none", "+100s | successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("successor_id: ()", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("successor_id: 无后续", "+500s >> successor_id: #13416"), None);
+        // Non-assistant trace tags and untagged lines never declare a successor.
+        for tag in ["|", "<-", "->", "±", "::", "!!"] {
+            let trace = format!("+100s {} successor_id: #13416", tag);
+            assert_eq!(resolve_incomplete_successor("report complete", &trace), None, "tag {tag}");
+        }
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s runner started"), None);
         // A real assistant >> incomplete successor still routes when output omits the field.
         assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: #13416"), Some("#13416".into()));
         assert_eq!(resolve_incomplete_successor("report complete", "+100s | successor_id: none\n+200s >> successor_id: #13416"), Some("#13416".into()));

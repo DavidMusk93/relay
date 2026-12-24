@@ -487,18 +487,20 @@ or partial tokens fail closed), and every referenced id must name a `queued` or
 cutting a token; a missing carrier, an unparseable successor value, or an
 unknown task state retains the original escalation route.
 
-Final assistant output declares `successor_id` in three states: missing (no
-field), explicit `none` (`none`, `null`, `n/a`, `na`, `-`, including bracketed,
-starred, dash-prefixed, or CJK spellings such as `(none)` and `（无）`), or an
-incomplete successor value. An explicit `none` is terminal and never falls back
-to the trace tail. Only when the final output omits the field may
-assistant-authored trace lines (`+<secs>s >> ...`) declare a successor; tool
-stdout (`|`), tool-result (`<-`), tool-start (`->`), diff, usage, and lifecycle
-trace lines are ignored because they may echo historical mailbox messages. A
-real assistant `>>` incomplete successor still triggers incomplete routing and
-escalation. Plain-line runners that route tool stdout through the assistant
-channel cannot be distinguished by this filter; structured JSON flavours tag
-tool output with `|` and `<-`.
+The assistant output declares `successor_id` in three states: missing (no
+field), explicit `none` (`none`, `null`, `n/a`, `na`, `nil`, `no`, `nothing`,
+`-`, including bracketed, starred, dash-prefixed, or CJK spellings such as
+`(none)`, `（无）`, and `无后续`), or an incomplete successor value. An explicit
+`none` is terminal and never falls back to the trace tail. Only when the output
+omits the field may assistant-authored trace lines (`+<secs>s >> ...`) declare a
+successor; tool stdout (`|`), tool-result (`<-`), tool-start (`->`), diff,
+usage (`::`), warning (`!!`), and untagged lifecycle trace lines are ignored
+because they may echo historical mailbox messages. A real assistant `>>`
+incomplete successor still triggers incomplete routing and escalation. Plain-line
+runners that route tool stdout through the assistant channel cannot be
+distinguished by this filter; structured JSON flavours tag tool output with `|`
+and `<-`. Runners that accumulate text across turns apply last-declaration-wins
+over the accumulated output; trace fallback is not turn-scoped.
 
 Partial coverage, missing coverage, invalid or untyped references, contract or
 scope mismatches, environment mismatches, and review/msg-only or terminal
