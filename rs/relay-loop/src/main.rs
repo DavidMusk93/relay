@@ -2304,6 +2304,33 @@ enum JoinAction {
     IgnoreLate,
 }
 
+/// Build a clean multi-line markdown excerpt for delegation callback summaries,
+/// preserving line breaks (so headings/lists/tables never get smashed into one `# ` line)
+/// and avoiding unclosed fenced code blocks.
+fn markdown_summary_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    let mut lines_taken = 0usize;
+    for line in raw.trim().lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence { continue; }
+        if t.is_empty() && out.is_empty() { continue; }
+        let next_len = out.chars().count() + line.chars().count() + 1;
+        if next_len > max_chars || lines_taken >= 8 {
+            if !out.is_empty() { out.push_str("\n…"); }
+            break;
+        }
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str(line.trim_end());
+        lines_taken += 1;
+    }
+    out.trim().to_string()
+}
+
 fn parse_callback_subtask_id(body: &str) -> Option<i64> {
     let mut s = body.trim();
     if let Some(rest) = s.strip_prefix('@') {
@@ -3151,7 +3178,7 @@ fn process_task(
             if cfg.allow_dispatch && !result.cancelled {
                 if let Some(caller) = delegate_caller(t, &cfg.name, cfg.max_dispatch_depth, &dispatched_targets) {
                     let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
-                    let summary = one_line(result.output.trim(), 600);
+                    let summary = markdown_summary_excerpt(result.output.trim(), 600);
                     let cb_body = format!(
                         "@{} Delegated subtask #{} finished (report #{}, status={}) by {}.{}\n\nContinue from this result.",
                         caller,

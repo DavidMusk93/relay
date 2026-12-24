@@ -268,7 +268,7 @@ function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
     rotateX ? 14 : lastLabelW / 2 + 8 - groupW / 2,
   ));
   const padT = 14;
-  const padB = rotateX ? Math.min(84, Math.ceil(maxLabelW * Math.sin(rotRad) + 22)) : 28;
+  const padB = rotateX ? Math.min(124, Math.ceil(maxLabelW * Math.sin(rotRad) + 32)) : 32;
   const plotH = 142;
   const H = padT + plotH + padB;
   const W = Math.round(padL + plotW + padR);
@@ -352,7 +352,7 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   const padL = Math.ceil(Math.max(46, maxYTickW + 14, rotateX ? firstW * Math.cos(rotRad) + 12 : firstW / 2 + 8));
   const padR = Math.ceil(Math.max(14, rotateX ? 14 : lastW / 2 + 8));
   const padT = 14;
-  const padB = rotateX ? Math.min(82, Math.ceil(maxShownW * Math.sin(rotRad) + 22)) : 28;
+  const padB = rotateX ? Math.min(124, Math.ceil(maxShownW * Math.sin(rotRad) + 32)) : 32;
   const plotH = 142;
   const H = padT + plotH + padB;
   const W = Math.round(padL + plotW + padR);

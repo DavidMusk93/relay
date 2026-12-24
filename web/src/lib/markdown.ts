@@ -260,8 +260,9 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
     const ol = line.match(/^(\s*)\d+[.)]\s+(.*)$/);
     const hr = /^\s*(-{3,}|\*{3,})\s*$/.test(line);
     const bold = line.match(/^\*\*([^*]+)\*\*:?\s*$/);
+    const isFlattenedHeading = !!(h && (h[2].trim().length > 140 || /\s+#{2,6}\s+|\|\s*---/.test(h[2])));
 
-    if (h) {
+    if (h && !isFlattenedHeading) {
       flush(); closeAllLists();
       const level = h[1].length;
       const text = h[2].trim();
@@ -272,7 +273,13 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
       } else {
         out.push(`<h${level}>${mdInline(text)}</h${level}>`);
       }
-    } else if (bold) {
+    } else if (isFlattenedHeading && h) {
+      // Flattened single-line markdown (e.g. legacy callback summary starting with `# ... ## ... | --- |`):
+      // never wrap a giant prose/table blob in <h1>; render cleanly as compact paragraph(s).
+      flush(); closeAllLists();
+      const cleaned = h[2].trim().replace(/\s+#{1,6}\s+/g, ' · ').replace(/\s*\|\s*---(?:\s*\|\s*---)*\s*\|\s*/g, ' ');
+      out.push(`<p>${mdInline(cleaned)}</p>`);
+    } else if (bold && bold[1].trim().length <= 80) {
       flush(); closeAllLists();
       out.push(`<h4>${mdInline(bold[1])}</h4>`);
     } else if (ul || ol) {
@@ -704,6 +711,12 @@ export function lintRenderedMarkdown(html: string): string[] {
   const svgs = html.match(/<svg\b[^>]*class="rc-svg"[\s\S]*?<\/svg>/g) || [];
   for (const svg of svgs) {
     for (const e of lintChartSvg(svg)) errs.push('chart: ' + e);
+  }
+  const headingMatches = html.matchAll(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/g);
+  for (const hm of headingMatches) {
+    const plain = hm[2].replace(/<button[\s\S]*?<\/button>/g, '').replace(/<[^>]+>/g, '').trim();
+    if (plain.length > 140) errs.push(`oversized heading <h${hm[1]}> (${plain.length} chars)`);
+    if (/\s+#{2,6}\s+|\|\s*---/.test(plain)) errs.push(`flattened markdown block inside <h${hm[1]}>`);
   }
   return errs;
 }
