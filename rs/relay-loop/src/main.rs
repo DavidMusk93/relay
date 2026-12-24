@@ -550,7 +550,67 @@ fn proc_diag(pid: u32) -> String {
         }).count();
         parts.push(format!("sock {}", socks));
     }
+    // Descendant tree: a harness spawns one shell per tool call, so runaway
+    // tools (`git log --all -S` on a large repo) are grandchildren, not the
+    // runner itself. Anonymous RSS is the part that can OOM a swap-less host.
+    let tree = descendant_pids(pid as i32);
+    if !tree.is_empty() {
+        parts.push(format!("tree {} procs {} MiB anon", tree.len(), anon_mb(&tree)));
+    }
     if parts.is_empty() { String::new() } else { format!(" · pid {} {}", pid, parts.join(" ")) }
+}
+
+/// Every live descendant of `root`, discovered by one /proc scan of parent pids.
+/// Used because a harness may start each tool shell in a new session, which puts
+/// it outside the runner's process group.
+fn descendant_pids(root: i32) -> Vec<i32> {
+    if root <= 0 { return Vec::new(); }
+    let mut edges: Vec<(i32, i32)> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let pid = match name.to_str().and_then(|s| s.parse::<i32>().ok()) {
+                Some(p) if p > 0 && p != root => p,
+                _ => continue,
+            };
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                if let Some((_, after)) = stat.rsplit_once(')') {
+                    let ppid = after.split_whitespace().nth(1).and_then(|s| s.parse::<i32>().ok());
+                    if let Some(ppid) = ppid { edges.push((pid, ppid)); }
+                }
+            }
+        }
+    }
+    let mut out: Vec<i32> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in &edges {
+            if *ppid == parent && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+/// Anonymous (non-file-backed) RSS of a pid set in MiB. Packfile-backed mmap of
+/// a runaway `git` is reclaimable; anonymous growth is what can OOM the host.
+fn anon_mb(pids: &[i32]) -> u64 {
+    pids.iter().filter_map(|pid| fs::read_to_string(format!("/proc/{}/status", pid)).ok())
+        .filter_map(|s| s.lines().find(|l| l.starts_with("RssAnon:"))
+            .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())))
+        .sum::<u64>() / 1024
+}
+
+/// True when the pid exists and is not a zombie (kill(pid, 0) reports zombies).
+fn pid_running(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        Ok(stat) => stat.rsplit_once(')')
+            .map(|(_, after)| !after.trim_start().starts_with('Z'))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 #[derive(Clone)]
@@ -1389,6 +1449,10 @@ struct CancelHandle {
     requested: AtomicBool,
     fenced: AtomicBool,
     pgid: AtomicI32,
+    /// Descendants recorded while the runner was alive. A harness that `setsid`s
+    /// its tool shells leaves them out of `-pgid`, and once the runner exits they
+    /// are reparented away from the tree, so they are sampled during the turn.
+    tree: Mutex<Vec<i32>>,
 }
 
 impl CancelHandle {
@@ -1397,10 +1461,12 @@ impl CancelHandle {
             requested: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             pgid: AtomicI32::new(0),
+            tree: Mutex::new(Vec::new()),
         }
     }
 
     fn set_pgid(&self, pgid: i32) {
+        if let Ok(mut t) = self.tree.lock() { t.clear(); }
         self.pgid.store(pgid, Ordering::SeqCst);
         if self.is_requested() && pgid > 0 {
             unsafe { kill(-pgid, SIGTERM) };
@@ -1409,6 +1475,22 @@ impl CancelHandle {
 
     fn clear_pgid(&self) {
         self.pgid.store(0, Ordering::SeqCst);
+        if let Ok(mut t) = self.tree.lock() { t.clear(); }
+    }
+
+    /// Sample live descendants of the runner so cleanup can still reach them
+    /// after the runner exits. Cheap: one /proc scan, called a few Hz at most.
+    fn note_descendants(&self) {
+        let root = self.pgid.load(Ordering::SeqCst);
+        if root <= 0 { return; }
+        let live = descendant_pids(root);
+        if live.is_empty() { return; }
+        if let Ok(mut tree) = self.tree.lock() {
+            for pid in live {
+                if !tree.contains(&pid) { tree.push(pid); }
+            }
+            if tree.len() > 256 { let drop = tree.len() - 256; tree.drain(..drop); }
+        }
     }
 
     fn request_stop(&self) {
@@ -1439,9 +1521,21 @@ impl CancelHandle {
 
     fn kill_group(&self, sig: i32) {
         let pgid = self.pgid.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe { kill(-pgid, sig) };
+        if pgid <= 0 { return; }
+        // Signal the recorded/derived descendants explicitly before the group:
+        // a harness that starts each tool shell with `setsid()` moves it to a new
+        // session, so `kill(-pgid)` alone misses runaway tool subprocesses.
+        let mut targets: Vec<i32> = self.tree.lock().map(|t| t.clone()).unwrap_or_default();
+        for pid in descendant_pids(pgid) {
+            if !targets.contains(&pid) { targets.push(pid); }
         }
+        for pid in &targets {
+            // SAFETY: kill(2) with a pid we read from /proc and a signal number
+            // from the constants above; ESRCH for a already-dead pid is harmless.
+            unsafe { kill(*pid, sig) };
+        }
+        // SAFETY: kill(2) on the negated runner pgid we set in pre_exec.
+        unsafe { kill(-pgid, sig) };
     }
 }
 
@@ -1616,6 +1710,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let mut cancelled = false;
     let mut interrupt_sent: Option<Instant> = None;
     let mut stop_for_timeout = false;
+    let mut last_tree_sample = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -1715,6 +1810,13 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
                         last_sent_at = Instant::now();
                         post_progress(c, &cfg.name, &cfg.reply_to, &body, msg_id);
                     }
+                }
+                // Sample the runner's descendant tree a few Hz: a harness that
+                // `setsid()`s each tool shell puts it outside `-pgid`, and once
+                // the runner exits it is reparented away from the tree.
+                if last_tree_sample.elapsed() >= Duration::from_secs(2) {
+                    last_tree_sample = Instant::now();
+                    cancel.note_descendants();
                 }
                 thread::sleep(Duration::from_millis(POLL_TICK_MS));
             }
@@ -6293,6 +6395,52 @@ mod tests {
             "process group stop took too long: {:?}",
             elapsed
         );
+    }
+
+    /// A harness that starts each tool shell with `setsid()` moves it out of the
+    /// runner's process group. `kill(-pgid)` then misses it, so a runaway tool
+    /// subprocess (e.g. `git log --all -S` on a large repo) survives the turn.
+    #[test]
+    fn escaped_setsid_tool_subprocess_is_killed_after_runner_exits() {
+        let dir = std::env::temp_dir().join(format!("relay-loop-escape-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let pidfile = dir.join("tool.pid");
+        let cancel = Arc::new(CancelHandle::new());
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("setsid sleep 60 & echo $! > {}; wait", pidfile.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: setpgid(0, 0) in the forked child is async-signal-safe and only
+        // moves the child into its own group, mirroring build_command's pre_exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        cancel.set_pgid(child.id() as i32);
+        thread::sleep(Duration::from_millis(300));
+        let tool_pid: i32 = fs::read_to_string(&pidfile)
+            .expect("tool pid file")
+            .trim()
+            .parse()
+            .expect("tool pid");
+        cancel.note_descendants();
+        // Turn-end cleanup, exactly as run_cli performs it.
+        cancel.kill_group(SIGTERM);
+        thread::sleep(Duration::from_millis(120));
+        cancel.kill_group(SIGKILL);
+        let _ = child.wait();
+        thread::sleep(Duration::from_millis(120));
+        let alive = pid_running(tool_pid);
+        if alive {
+            // SAFETY: best-effort cleanup of the tool pid the child reported.
+            unsafe { kill(tool_pid, SIGKILL) };
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!alive, "setsid'd tool subprocess {} survived turn cleanup", tool_pid);
     }
 
     #[test]
