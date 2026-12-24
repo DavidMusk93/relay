@@ -286,6 +286,17 @@
   .todo-card.prio-P0 { border-left-color: var(--danger); }
   .todo-card.prio-P1 { border-left-color: var(--warn); }
   .todo-card.prio-P2 { border-left-color: var(--accent); }
+  .todo-card.st-running { border-left-color: var(--accent); background: linear-gradient(135deg, var(--accent-soft) 0%, var(--surface) 60%); }
+  .todo-card.st-queued { border-left-color: var(--warn); }
+  .todo-card.st-done { border-left-color: var(--ok); opacity: .72; background: var(--surface-2); }
+  .todo-card.st-done .todo-title { text-decoration: line-through; color: var(--muted); }
+  .todo-card.st-failed { border-left-color: var(--danger); }
+  .todo-state { font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }
+  .todo-state.running { background: var(--accent-soft); color: var(--accent); }
+  .todo-state.queued { background: var(--warn-soft); color: var(--warn); }
+  .todo-state.done { background: var(--ok-soft); color: var(--ok); }
+  .todo-state.failed { background: var(--danger-soft); color: var(--danger); }
+  .focus-todo-row.st-done .ft-ev { text-decoration: line-through; opacity: .65; }
   .todo-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .todo-cat { font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
   .todo-card.prio-P0 .todo-cat { background: var(--danger-soft); color: var(--danger); }

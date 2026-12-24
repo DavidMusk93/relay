@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAutoTodos } from '../dist/lib/todo.js';
+import { extractAutoTodos, mergeTrackedTodos } from '../dist/lib/todo.js';
 
 test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/harness todos', () => {
   const msgs = [
@@ -47,7 +47,30 @@ test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/ha
   const afterDismiss = extractAutoTodos(msgs, [], new Set(['20001:permission']));
   assert.ok(!afterDismiss.some(t => t.category === 'permission'));
 
-  // Actively running threads are skipped so we don't nag mid-flight
+  // Actively running root task is skipped so we don't nag mid-flight
   const whileLive = extractAutoTodos(msgs, [{ task_id: 20001, from: 'flowkit', body: '#20001 · 10s · working' }], new Set());
   assert.equal(whileLive.length, 0);
+});
+
+test('mergeTrackedTodos tracks queued -> running -> done (strikethrough) lifecycle without vanishing', () => {
+  const tracked = {
+    '10725:e2e': {
+      id: '10725:e2e', taskId: 13089, rootId: 10725, agent: 'flowkit',
+      category: 'e2e', label: 'E2E验证', priority: 'P1',
+      title: '#10725 E2E', evidence: 'ev', suggestedPrompt: '@flowkit run e2e', ts: Date.now(),
+    },
+  };
+  // Queued state
+  const q = mergeTrackedTodos([], tracked, [{ id: 13089, kind: 'task', state: 'queued' }], []);
+  assert.equal(q[0].lifecycle, 'queued');
+  assert.equal(q[0].dispatchedTaskId, 13089);
+  // Running state via live_progress
+  const r = mergeTrackedTodos([], tracked, [{ id: 13089, kind: 'task', state: 'running' }], [{ task_id: 13089, from: 'flowkit' }]);
+  assert.equal(r[0].lifecycle, 'running');
+  // Done state via ok report -> stays visible as struck-through done
+  const d = mergeTrackedTodos([], tracked, [
+    { id: 13089, kind: 'task', state: 'done' },
+    { id: 13150, kind: 'report', reply_to: 13089, body: JSON.stringify({ v: 1, status: 'ok', narrative: 'passed' }) },
+  ], []);
+  assert.equal(d[0].lifecycle, 'done');
 });

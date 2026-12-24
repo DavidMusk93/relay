@@ -187,3 +187,82 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
     const prioRank = { P0: 0, P1: 1, P2: 2 };
     return todos.sort((a, b) => (prioRank[a.priority] - prioRank[b.priority]) || (b.ts - a.ts));
 }
+/**
+ * Reconcile extracted todos with user-dispatched `tracked` todos so clicking
+ * Follow-up NEVER makes a todo vanish: instead it tracks `queued -> running -> done (strikethrough) | failed`
+ * with a direct `#taskId` link until completed or explicitly dismissed.
+ */
+export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, dismissed = new Set()) {
+    const list = Array.isArray(messages) ? messages : [];
+    const lps = Array.isArray(liveProgress) ? liveProgress : [];
+    const byId = new Map();
+    for (const m of list)
+        if (m && m.id)
+            byId.set(Number(m.id), m);
+    const resolveState = (taskId) => {
+        if (!taskId)
+            return 'open';
+        const isLive = lps.some(lp => Number(lp?.task_id) === taskId);
+        if (isLive)
+            return 'running';
+        const taskMsg = byId.get(taskId);
+        if (taskMsg) {
+            if (taskMsg.state === 'running')
+                return 'running';
+            if (taskMsg.state === 'queued')
+                return 'queued';
+        }
+        const rep = [...list].reverse().find(m => m && m.kind === 'report' && Number(m.reply_to) === taskId);
+        if (rep) {
+            const p = parseReportPayload(rep.body);
+            return p.status === 'ok' ? 'done' : 'failed';
+        }
+        if (taskMsg && taskMsg.state === 'done')
+            return 'done';
+        if (taskMsg && taskMsg.state === 'failed')
+            return 'failed';
+        return 'queued';
+    };
+    const outMap = new Map();
+    for (const item of extracted) {
+        outMap.set(item.id, { ...item, lifecycle: 'open' });
+    }
+    const now = Date.now();
+    for (const [id, rec] of Object.entries(tracked || {})) {
+        if (!rec || dismissed.has(id))
+            continue;
+        // Age out old completed records after 24h
+        const lifecycle = resolveState(Number(rec.taskId || 0));
+        if (lifecycle === 'done' && rec.ts && (now - rec.ts) > 24 * 3600000)
+            continue;
+        const base = outMap.get(id);
+        outMap.set(id, {
+            ...(base || {
+                id: rec.id,
+                rootId: rec.rootId,
+                refMsgId: rec.taskId,
+                category: rec.category,
+                label: rec.label,
+                priority: rec.priority,
+                agent: rec.agent,
+                title: rec.title,
+                evidence: rec.evidence,
+                suggestedPrompt: rec.suggestedPrompt,
+                ts: rec.ts,
+            }),
+            lifecycle,
+            dispatchedTaskId: rec.taskId,
+        });
+    }
+    const stateRank = { running: 0, queued: 1, failed: 2, open: 3, done: 4 };
+    const prioRank = { P0: 0, P1: 1, P2: 2 };
+    return [...outMap.values()].sort((a, b) => {
+        const sa = stateRank[a.lifecycle || 'open'];
+        const sb = stateRank[b.lifecycle || 'open'];
+        if (sa !== sb)
+            return sa - sb;
+        if (prioRank[a.priority] !== prioRank[b.priority])
+            return prioRank[a.priority] - prioRank[b.priority];
+        return b.ts - a.ts;
+    });
+}

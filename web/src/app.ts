@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
-import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
+import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1112,6 +1112,8 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
   }
   const dismissedTodos = new Set<string>(Array.isArray(store.get('dismissedTodos', [])) ? store.get('dismissedTodos', []) : []);
   const saveDismissedTodos = () => store.set('dismissedTodos', [...dismissedTodos].slice(-300));
+  const trackedTodos: Record<string, TrackedTodoRecord> = { ...(store.get('trackedTodos', {}) || {}) };
+  const saveTrackedTodos = () => store.set('trackedTodos', trackedTodos);
   let latestAutoTodos: AutoTodoItem[] = [];
   alertsOn = store.get('alerts', false);
   view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
@@ -2386,22 +2388,24 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
       qBadge.hidden = cnt === 0;
       qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
     }
-    const autoTodos = extractAutoTodos(state.messages || [], state.live_progress || [], dismissedTodos);
+    const rawAutoTodos = extractAutoTodos(state.messages || [], state.live_progress || [], dismissedTodos);
+    const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, state.messages || [], state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
+    const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
     const tBadge = $('qrTodoBadge');
     if (tBadge) {
-      tBadge.textContent = String(autoTodos.length);
-      tBadge.hidden = autoTodos.length === 0;
+      tBadge.textContent = String(openTodoCount);
+      tBadge.hidden = openTodoCount === 0;
     }
     const orderedIds = queueTab === 'active'
       ? activeJobs.map(j => j.workId)
       : queueTab === 'needs'
         ? needs.map(th => th.root.id)
         : queueTab === 'todos'
-          ? autoTodos.map(t => t.rootId)
+          ? autoTodos.map(t => t.dispatchedTaskId || t.rootId)
           : [...activeJobs.map(j => j.workId), ...needs.map(th => th.root.id), ...recent.slice(0, 30).map(th => th.root.id)];
     queueIds = orderedIds;
-    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + autoTodos.map(t => t.id + ':' + t.refMsgId).join(',') + '|' +
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + autoTodos.map(t => `${t.id}:${t.lifecycle}:${t.dispatchedTaskId || 0}:${t.refMsgId}`).join(',') + '|' +
       activeJobs.map(j => `L:${j.workId}:${j.rootId}:${j.agents.join('+')}`).join(',') + '|' +
       [...needs, ...recent.slice(0, 30)].map(th => {
         const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
@@ -2520,9 +2524,25 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
       </button>`;
     };
 
-    const todoCardHtml = (t: AutoTodoItem) => `<div class="todo-card prio-${esc(t.priority)}" data-todo-id="${esc(t.id)}">
+    const todoStatePill = (t: AutoTodoItem) => {
+      const lc = t.lifecycle || 'open';
+      if (lc === 'open') return '';
+      const txt = lc === 'running' ? `● running #${t.dispatchedTaskId}`
+        : lc === 'queued' ? `◔ queued #${t.dispatchedTaskId}`
+          : lc === 'done' ? `✓ done #${t.dispatchedTaskId}`
+            : `✗ failed #${t.dispatchedTaskId}`;
+      return `<span class="todo-state ${esc(lc)}">${txt}</span>`;
+    };
+    const todoCardHtml = (t: AutoTodoItem) => {
+      const lc = t.lifecycle || 'open';
+      const targetId = t.dispatchedTaskId || t.rootId;
+      const actBtn = (lc === 'open' || lc === 'failed')
+        ? `<button type="button" class="todo-btn primary" data-todo-act="${esc(t.id)}">${lc === 'failed' ? 'Retry' : (t.category === 'context_drift' ? '回归对比' : 'Follow up')}</button>`
+        : '';
+      return `<div class="todo-card prio-${esc(t.priority)} st-${esc(lc)}" data-todo-id="${esc(t.id)}">
       <div class="todo-top">
         <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
+        ${todoStatePill(t)}
         <span class="mono muted" style="font-size:10px">@${esc(t.agent)}</span>
         <div class="spacer"></div>
         <span class="qr-dismiss" data-todo-dismiss="${esc(t.id)}" title="Dismiss todo">×</span>
@@ -2530,10 +2550,11 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
       <div class="todo-title">${esc(t.title)}</div>
       <div class="todo-ev">${esc(t.evidence)}</div>
       <div class="todo-acts">
-        <button type="button" class="todo-btn" data-qr-open="${esc(t.rootId)}">Open #${esc(t.rootId)}</button>
-        <button type="button" class="todo-btn primary" data-todo-act="${esc(t.id)}">${t.category === 'context_drift' ? '回归对比' : 'Follow up'}</button>
+        <button type="button" class="todo-btn" data-qr-open="${esc(targetId)}">Open #${esc(targetId)}</button>
+        ${actBtn}
       </div>
     </div>`;
+    };
     let html = '';
     if (queueTab === 'all') {
       if (activeJobs.length) html += `<div class="qr-sec"><span>Active</span><span>${activeJobs.length}</span></div>` + activeJobs.map(activeItem).join('');
@@ -2550,7 +2571,10 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
     listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {
       ev.stopPropagation(); ev.preventDefault();
       const tid = x.getAttribute('data-todo-dismiss') || '';
-      if (tid) { dismissedTodos.add(tid); saveDismissedTodos(); }
+      if (tid) {
+        dismissedTodos.add(tid); saveDismissedTodos();
+        delete trackedTodos[tid]; saveTrackedTodos();
+      }
       trackUx('todo_dismiss', { id: tid });
       lastQueueKey = ''; renderQueueRail(refreshUnread(collectThreads()));
       lastStructKey = ''; renderTimeline(false);
@@ -2570,14 +2594,27 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
             reply_to: todo.rootId,
           }),
         });
-        dismissedTodos.add(todo.id);
-        saveDismissedTodos();
-        trackUx('todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent });
-        toast(`Dispatched #${res && res.id ? res.id : ''} → @${todo.agent}`);
+        const newId = Number(res && res.id || 0);
+        // Keep todo visible in tracked lifecycle (queued -> running -> done strikethrough) instead of vanishing.
+        trackedTodos[todo.id] = {
+          id: todo.id,
+          taskId: newId,
+          rootId: todo.rootId,
+          agent: todo.agent,
+          category: todo.category,
+          label: todo.label,
+          priority: todo.priority,
+          title: todo.title,
+          evidence: todo.evidence,
+          suggestedPrompt: todo.suggestedPrompt,
+          ts: Date.now(),
+        };
+        saveTrackedTodos();
+        trackUx('todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent, taskId: newId });
+        toast(`Dispatched #${newId} → @${todo.agent}`);
         lastQueueKey = '';
         lastStructKey = '';
         await load();
-        openTask(todo.rootId);
       } catch (e: any) {
         if (btn) { btn.disabled = false; btn.textContent = origTxt; }
         toast(e && e.message ? e.message : 'Dispatch failed');
@@ -2891,13 +2928,22 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
       const focusTodos = focusRoot === r.id ? latestAutoTodos.filter(t => t.rootId === r.id) : [];
       const focusTodosHtml = focusTodos.length
         ? `<div class="focus-todos" aria-label="Auto-discovered todos">
-            <div class="focus-todos-hd"><span>Auto-Todo &amp; Context Radar (${focusTodos.length})</span></div>
-            ${focusTodos.map(t => `<div class="focus-todo-row">
-              <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
-              <span class="ft-ev" title="${esc(t.evidence)}">${esc(t.evidence)}</span>
-              <button type="button" class="todo-btn primary" data-ftodo-act="${esc(t.id)}">${t.category === 'context_drift' ? '回归对比' : 'Follow up'}</button>
-              <button type="button" class="todo-btn" data-ftodo-dismiss="${esc(t.id)}" title="Dismiss">×</button>
-            </div>`).join('')}
+            <div class="focus-todos-hd"><span>Auto-Todo &amp; Context Radar (${focusTodos.filter(t => t.lifecycle !== 'done').length}/${focusTodos.length})</span></div>
+            ${focusTodos.map(t => {
+              const lc = t.lifecycle || 'open';
+              const stPill = lc === 'open' ? ''
+                : `<span class="todo-state ${esc(lc)}">${lc === 'running' ? '● running' : lc === 'queued' ? '◔ queued' : lc === 'done' ? '✓ done' : '✗ failed'} #${t.dispatchedTaskId}</span>`;
+              const act = (lc === 'open' || lc === 'failed')
+                ? `<button type="button" class="todo-btn primary" data-ftodo-act="${esc(t.id)}">${lc === 'failed' ? 'Retry' : (t.category === 'context_drift' ? '回归对比' : 'Follow up')}</button>`
+                : (t.dispatchedTaskId ? `<button type="button" class="todo-btn" data-open="${t.dispatchedTaskId}">Open #${t.dispatchedTaskId}</button>` : '');
+              return `<div class="focus-todo-row st-${esc(lc)}">
+                <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
+                ${stPill}
+                <span class="ft-ev" title="${esc(t.evidence)}">${esc(t.evidence)}</span>
+                ${act}
+                <button type="button" class="todo-btn" data-ftodo-dismiss="${esc(t.id)}" title="Dismiss">×</button>
+              </div>`;
+            }).join('')}
           </div>`
         : '';
       const liveSubChips: string[] = [];
@@ -2981,10 +3027,23 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
             reply_to: todo.rootId,
           }),
         });
-        dismissedTodos.add(todo.id);
-        saveDismissedTodos();
-        trackUx('focus_todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent });
-        toast(`Dispatched #${res && res.id ? res.id : ''} → @${todo.agent}`);
+        const newId = Number(res && res.id || 0);
+        trackedTodos[todo.id] = {
+          id: todo.id,
+          taskId: newId,
+          rootId: todo.rootId,
+          agent: todo.agent,
+          category: todo.category,
+          label: todo.label,
+          priority: todo.priority,
+          title: todo.title,
+          evidence: todo.evidence,
+          suggestedPrompt: todo.suggestedPrompt,
+          ts: Date.now(),
+        };
+        saveTrackedTodos();
+        trackUx('focus_todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent, taskId: newId });
+        toast(`Dispatched #${newId} → @${todo.agent}`);
         lastQueueKey = '';
         lastStructKey = '';
         await load();
@@ -2995,7 +3054,10 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
     });
     $('timeline').querySelectorAll('[data-ftodo-dismiss]').forEach((b: any) => b.onclick = () => {
       const tid = b.getAttribute('data-ftodo-dismiss') || '';
-      if (tid) { dismissedTodos.add(tid); saveDismissedTodos(); }
+      if (tid) {
+        dismissedTodos.add(tid); saveDismissedTodos();
+        delete trackedTodos[tid]; saveTrackedTodos();
+      }
       trackUx('focus_todo_dismiss', { id: tid });
       lastQueueKey = ''; renderQueueRail(refreshUnread(collectThreads()));
       lastStructKey = ''; renderTimeline(true);
