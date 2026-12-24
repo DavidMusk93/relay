@@ -410,6 +410,10 @@ fn maybe_renew_lease(c: *mut MbpClient, agent: &str, task_id: i64) {
 
 /// Take the execution lease. 1 = ours, 0 = someone else owns it (skip, do not
 /// run), -1 = transport/API failure (retry briefly, then skip).
+fn has_active_thread_session(threads: &std::collections::HashMap<i64, i64>, thread_root: i64) -> bool {
+    thread_root > 0 && threads.values().any(|&r| r == thread_root)
+}
+
 fn claim_task(c: *mut MbpClient, name: &str, id: i64, lease_ms: i64, log: &mut Logger) -> bool {
     let cname = cstr(name);
     for attempt in 1..=5 {
@@ -3428,6 +3432,17 @@ fn main() {
                     continue;
                 }
             }
+            // Serialize tasks sharing the same thread_root within this agent so two
+            // concurrent slots never collide on the same Codex/Claude/Agy session lock
+            // ("thread-store conflict: already has an active writer") or worktree.
+            let msg_root = resolve_thread_root(&cfg, id, reply_to);
+            if has_active_thread_session(&threads_map.lock().unwrap(), msg_root) {
+                in_flight.lock().unwrap().remove(&id);
+                if !note_skip(&skipped, id) {
+                    log.log(&format!("defer message #{} (thread t{} already active in another slot)", id, msg_root));
+                }
+                continue;
+            }
             // Execution permission is the lease, not the queue entry: the log
             // serializes claims, so a redelivered or replayed message can never
             // run twice. Losing the race is a normal, silent outcome.
@@ -3438,7 +3453,7 @@ fn main() {
             active.fetch_add(1, Ordering::SeqCst);
             let token = Arc::new(CancelHandle::new());
             cancels.lock().unwrap().insert(id, Arc::clone(&token));
-            threads_map.lock().unwrap().insert(id, reply_to);
+            threads_map.lock().unwrap().insert(id, msg_root);
             if let Err(e) = tx.send(Task { id, from, kind, body, reply_to, depth, chain, cancel: token }) {
                 log.log(&format!("worker channel closed: {}", e));
                 active.fetch_sub(1, Ordering::SeqCst);
@@ -4255,5 +4270,9 @@ mod tests {
         assert!(is_lease_renewed(1));
         assert!(!is_lease_renewed(0));
         assert!(!is_lease_renewed(-1));
+        let mut active_threads = std::collections::HashMap::new();
+        active_threads.insert(13089, 10725);
+        assert!(has_active_thread_session(&active_threads, 10725));
+        assert!(!has_active_thread_session(&active_threads, 4135));
     }
 }

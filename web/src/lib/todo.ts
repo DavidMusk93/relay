@@ -111,13 +111,15 @@ export function extractAutoTodos(
     if (Number(m.id) !== rid) threads.get(rid)!.replies.push(m);
   }
 
-  const liveRoots = new Set<number>();
+  const liveRootTasks = new Set<number>();
   for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
     const tid = Number(lp?.task_id || 0);
     if (!tid) continue;
     const m = byId.get(tid);
     const r = m ? rootOf(m) : null;
-    if (r && r.id) liveRoots.add(Number(r.id));
+    // Only suppress todos when the root task itself is still running;
+    // clicking one follow-up todo on a thread must not hide remaining sibling todos.
+    if (r && Number(r.id) === tid) liveRootTasks.add(tid);
   }
 
   const todos: AutoTodoItem[] = [];
@@ -150,8 +152,7 @@ export function extractAutoTodos(
   };
 
   threads.forEach(({ root, replies }, rootId) => {
-    // Skip threads that are actively running right now (don't nag mid-flight).
-    if (liveRoots.has(rootId)) return;
+    if (liveRootTasks.has(rootId)) return;
     const reports = replies.filter(m => m.kind === 'report');
     if (!reports.length) return;
 
