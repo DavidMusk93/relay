@@ -3264,6 +3264,7 @@ const THREAD_READBACK_PAGE_LIMIT: usize = 400;
 /// readback must adopt `root` instead of trusting the local session anchor
 /// (#22591 / #23693 / #23695).
 struct ThreadPage {
+    has_messages: bool,
     root: Option<i64>,
     has_more: Option<bool>,
     active_tasks: Vec<ActiveThreadTask>,
@@ -3271,18 +3272,35 @@ struct ThreadPage {
     oldest_reply_id: Option<i64>,
 }
 
+/// Index of the first value byte for `"key" :` within `text[..end]`, tolerating
+/// whitespace around the colon.
+fn json_value_start_before(text: &str, key: &str, end: usize) -> Option<usize> {
+    let pat = format!("\"{}\"", key);
+    let limit = end.min(text.len());
+    let mut offset = 0usize;
+    while offset < limit {
+        let rel = text[offset..limit].find(&pat)?;
+        let key_end = offset + rel + pat.len();
+        let after_key = &text[key_end..limit];
+        if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
+            let value = after_colon.trim_start();
+            return Some(key_end + (after_key.len() - value.len()));
+        }
+        offset = key_end;
+    }
+    None
+}
+
 fn json_i64_before(text: &str, key: &str, end: usize) -> Option<i64> {
-    let pat = format!("\"{}\":", key);
-    let pos = text[..end].find(&pat)?;
-    let rest = text[pos + pat.len()..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let start = json_value_start_before(text, key, end)?;
+    let rest = &text[start..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
     digits.parse().ok()
 }
 
 fn json_bool_before(text: &str, key: &str, end: usize) -> Option<bool> {
-    let pat = format!("\"{}\":", key);
-    let pos = text[..end].find(&pat)?;
-    let rest = text[pos + pat.len()..].trim_start();
+    let start = json_value_start_before(text, key, end)?;
+    let rest = &text[start..];
     if rest.starts_with("true") {
         Some(true)
     } else if rest.starts_with("false") {
@@ -3292,28 +3310,87 @@ fn json_bool_before(text: &str, key: &str, end: usize) -> Option<bool> {
     }
 }
 
+/// Locate the `[` that opens the top-level `messages` array, tolerating
+/// whitespace around the key and colon. Returns `None` when the response has no
+/// `messages` array at all (non-JSON or an error envelope).
+fn find_messages_array(json_text: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = json_text[offset..].find("\"messages\"") {
+        let key_end = offset + rel + "\"messages\"".len();
+        let after_key = &json_text[key_end..];
+        if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
+            let value = after_colon.trim_start();
+            if value.starts_with('[') {
+                return Some(key_end + after_key.len() - value.len());
+            }
+        }
+        offset = key_end;
+    }
+    None
+}
+
+/// Split the JSON objects directly inside the top-level `messages` array.
+/// Tracks strings and brace depth so arbitrary whitespace between objects and
+/// nested objects inside a message cannot corrupt the element boundaries.
+fn split_message_objects(rest: &str) -> Vec<&str> {
+    let bytes = rest.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(begin) = start.take() {
+                            out.push(&rest[begin..=i]);
+                        }
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
     let mut review_count: usize = 0;
     let mut oldest_reply_id: Option<i64> = None;
-    let Some(pos) = json_text.find("\"messages\":[") else {
-        return ThreadPage { root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+    let Some(bracket) = find_messages_array(json_text) else {
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
     };
-    let root = json_i64_before(json_text, "root", pos);
-    let has_more = json_bool_before(json_text, "has_more", pos);
-    let rest = &json_text[pos + 12..];
-    let mut cursor = 0usize;
-    let bytes = rest.as_bytes();
-    let mut message_index = 0usize;
-    while cursor < bytes.len() {
-        let Some(id_off) = rest[cursor..].find("\"id\":") else { break; };
-        let start = cursor + id_off;
-        let next_start = rest[start + 5..].find(",{\"id\":").map(|o| start + 5 + o).unwrap_or(rest.len());
-        let chunk = &rest[start..next_start];
-        cursor = next_start;
-
-        let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Ok(id) = id_str.parse::<i64>() else { message_index += 1; continue; };
+    let root = json_i64_before(json_text, "root", bracket);
+    let has_more = json_bool_before(json_text, "has_more", bracket);
+    let rest = &json_text[bracket + 1..];
+    for (message_index, chunk) in split_message_objects(rest).into_iter().enumerate() {
+        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
         // The root is always the first message; replies bound the `before`
         // cursor for the next page.
         if message_index > 0 && Some(id) != root {
@@ -3322,7 +3399,6 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
                 _ => id,
             });
         }
-        message_index += 1;
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
         if kind == "review" {
             review_count += 1;
@@ -3334,7 +3410,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         active_tasks.push(ActiveThreadTask { id, state, body });
     }
-    ThreadPage { root, has_more, active_tasks, review_count, oldest_reply_id }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -3346,13 +3422,50 @@ fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveT
     parse_thread_active_work_and_reviews(json_text, current_msg_id).0
 }
 
-/// Paginated thread readback. `complete` is true only when every `has_more`
-/// page was fetched with a stable authoritative root.
+/// Observable outcome of the mailbox thread lookup. Transport/HTTP/parse
+/// failures are `Unavailable` and must never be interpreted as "no active
+/// tasks"; a valid response whose pagination cannot complete is `Incomplete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupState {
+    Available,
+    Incomplete,
+    Unavailable,
+}
+
+/// Paginated thread readback. `lookup_state` is the single source of truth for
+/// whether every `has_more` page was fetched with a stable authoritative root;
+/// `detail` carries the concrete transport/HTTP/schema cause for logs.
 struct ThreadReadback {
     root: i64,
-    complete: bool,
+    lookup_state: LookupState,
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
+    pages_fetched: usize,
+    detail: Option<String>,
+}
+
+impl ThreadReadback {
+    fn new(root: i64, lookup_state: LookupState) -> Self {
+        ThreadReadback {
+            root,
+            lookup_state,
+            active_tasks: Vec::new(),
+            review_count: 0,
+            pages_fetched: 0,
+            detail: None,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.lookup_state == LookupState::Available && self.pages_fetched > 0
+    }
+
+    fn detail_suffix(&self) -> String {
+        match &self.detail {
+            Some(detail) if !detail.is_empty() => format!(" ({})", detail),
+            _ => String::new(),
+        }
+    }
 }
 
 /// Merge one parsed page into the accumulated readback. Returns false when a
@@ -3373,82 +3486,163 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
     true
 }
 
-fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> ThreadReadback {
-    let failed = ThreadReadback { root: thread_id, complete: false, active_tasks: Vec::new(), review_count: 0 };
-    if thread_id <= 0
-        || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
-    {
-        return failed;
-    }
-    let urls = parse_server_urls(&cfg.server);
-    for base in &urls {
-        let mut root = thread_id;
-        let mut before: Option<i64> = None;
-        let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
-        let mut review_count: usize = 0;
-        let mut first_page = true;
-        for _ in 0..MAX_THREAD_READBACK_PAGES {
-            let url = match before {
-                Some(cursor) => format!(
-                    "{}/v1/messages/{}?limit={}&before={}",
-                    base.trim_end_matches('/'), root, THREAD_READBACK_PAGE_LIMIT, cursor
-                ),
-                None => format!(
-                    "{}/v1/messages/{}?limit={}",
-                    base.trim_end_matches('/'), root, THREAD_READBACK_PAGE_LIMIT
-                ),
-            };
-            let Ok(o) = Command::new("curl")
-                .args(["--noproxy", "*", "-sS", "-m", "3",
-                       "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-                .output()
-            else { break; };
-            if !o.status.success() { break; }
-            let text = String::from_utf8_lossy(&o.stdout);
-            let page = parse_thread_page(&text, current_msg_id);
-            let Some(has_more) = page.has_more else { break; };
-            let mut readback = ThreadReadback {
-                root, complete: false, active_tasks, review_count,
-            };
-            if !merge_thread_page(&mut readback, &page, first_page) {
-                return ThreadReadback {
-                    root: readback.root, complete: false,
-                    active_tasks: readback.active_tasks, review_count: readback.review_count,
-                };
-            }
-            root = readback.root;
-            active_tasks = readback.active_tasks;
-            review_count = readback.review_count;
-            first_page = false;
-            if !has_more {
-                return ThreadReadback { root, complete: true, active_tasks, review_count };
-            }
-            let Some(oldest) = page.oldest_reply_id else { break; };
-            if before == Some(oldest) { break; }
-            before = Some(oldest);
-        }
-        // A reachable server returned an incomplete readback: fail closed
-        // instead of falling through to another URL.
-        if !first_page {
-            return ThreadReadback { root, complete: false, active_tasks, review_count };
-        }
-    }
-    failed
+enum ServerReadback {
+    Complete(ThreadReadback),
+    Incomplete(ThreadReadback),
+    Unavailable(ThreadReadback),
 }
 
-/// Test and replay adapter over the paginated readback. Kept `cfg(test)` so
-/// the production binary has no unused wrapper while the native fixture
-/// harness can call the same signature on baseline and candidate revisions.
-#[cfg(test)]
-fn fetch_thread_active_work_and_reviews(cfg: &Config, thread_root: i64, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
-    let readback = fetch_thread_readback(cfg, thread_root, current_msg_id);
-    if readback.complete {
-        (readback.active_tasks, readback.review_count)
-    } else {
-        // Fail closed: an incomplete readback cannot prove coverage, so expose
-        // no active carriers while preserving any observed review count.
-        (Vec::new(), readback.review_count)
+/// Fetch one mailbox URL. Returns `Err` for any curl/transport failure; the
+/// caller maps non-200 status and non-JSON or message-less bodies to
+/// `LookupState::Unavailable`.
+fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
+    let o = Command::new("curl")
+        .args([
+            "--noproxy", "*", "-sS", "-m", "3", "-w", "\n%{http_code}",
+            "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, url,
+        ])
+        .output()
+        .map_err(|_| ())?;
+    if !o.status.success() {
+        return Err(());
     }
+    let raw = String::from_utf8_lossy(&o.stdout);
+    let (body, status_text) = raw.rsplit_once('\n').ok_or(())?;
+    let status = status_text.trim().parse::<u16>().map_err(|_| ())?;
+    Ok((status, body.to_string()))
+}
+
+/// Read every page of one mailbox server. Transport failures, non-200 status,
+/// non-JSON bodies, and JSON without a `messages` array are `Unavailable` so
+/// the caller can retry another server or defer coverage escalation. A valid
+/// response whose root/has_more or pagination is structurally incomplete is
+/// `Incomplete` and fails closed.
+fn read_server_pages<F>(
+    base: &str,
+    thread_id: i64,
+    current_msg_id: i64,
+    mut fetch: F,
+) -> ServerReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let mut readback = ThreadReadback::new(thread_id, LookupState::Incomplete);
+    let mut before: Option<i64> = None;
+    let mut first_page = true;
+    for _ in 0..MAX_THREAD_READBACK_PAGES {
+        let url = match before {
+            Some(cursor) => format!(
+                "{}/v1/messages/{}?limit={}&before={}",
+                base.trim_end_matches('/'),
+                readback.root,
+                THREAD_READBACK_PAGE_LIMIT,
+                cursor
+            ),
+            None => format!(
+                "{}/v1/messages/{}?limit={}",
+                base.trim_end_matches('/'),
+                readback.root,
+                THREAD_READBACK_PAGE_LIMIT
+            ),
+        };
+        let (status, body) = match fetch(&url) {
+            Ok(pair) => pair,
+            Err(()) => {
+                readback.lookup_state = LookupState::Unavailable;
+                readback.detail = Some("transport error".into());
+                return ServerReadback::Unavailable(readback);
+            }
+        };
+        if status != 200 {
+            readback.lookup_state = LookupState::Unavailable;
+            readback.detail = Some(format!("http status {}", status));
+            return ServerReadback::Unavailable(readback);
+        }
+        let page = parse_thread_page(&body, current_msg_id);
+        if !page.has_messages {
+            readback.lookup_state = LookupState::Unavailable;
+            readback.detail = Some("response missing messages array".into());
+            return ServerReadback::Unavailable(readback);
+        }
+        let Some(has_more) = page.has_more else {
+            readback.lookup_state = LookupState::Incomplete;
+            readback.detail = Some("missing has_more".into());
+            return ServerReadback::Incomplete(readback);
+        };
+        if page.root.is_none() || !merge_thread_page(&mut readback, &page, first_page) {
+            readback.lookup_state = LookupState::Incomplete;
+            readback.detail = Some(if page.root.is_none() { "missing root".into() } else { "root mismatch".into() });
+            return ServerReadback::Incomplete(readback);
+        }
+        readback.pages_fetched += 1;
+        first_page = false;
+        if !has_more {
+            readback.lookup_state = LookupState::Available;
+            readback.detail = None;
+            return ServerReadback::Complete(readback);
+        }
+        let Some(oldest) = page.oldest_reply_id else {
+            readback.lookup_state = LookupState::Incomplete;
+            readback.detail = Some("missing pagination cursor".into());
+            return ServerReadback::Incomplete(readback);
+        };
+        if before == Some(oldest) {
+            readback.lookup_state = LookupState::Incomplete;
+            readback.detail = Some("repeated pagination cursor".into());
+            return ServerReadback::Incomplete(readback);
+        }
+        before = Some(oldest);
+    }
+    readback.lookup_state = LookupState::Incomplete;
+    readback.detail = Some(format!("page cap reached ({})", MAX_THREAD_READBACK_PAGES));
+    ServerReadback::Incomplete(readback)
+}
+
+/// Query every configured server until one yields a complete readback. An
+/// `unavailable` server falls through to the next URL; the first reachable
+/// server that reports a structurally `incomplete` readback stops the lookup
+/// (fail closed) instead of falling through. If all servers are unavailable,
+/// retain the attempt that read the most pages.
+fn read_thread_pages<F>(
+    urls: &[String],
+    thread_id: i64,
+    current_msg_id: i64,
+    mut fetch: F,
+) -> ThreadReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
+    for base in urls {
+        match read_server_pages(base, thread_id, current_msg_id, &mut fetch) {
+            ServerReadback::Complete(readback) => return readback,
+            ServerReadback::Incomplete(readback) => return readback,
+            ServerReadback::Unavailable(readback) => {
+                if readback.pages_fetched > unavailable.pages_fetched {
+                    unavailable = readback;
+                }
+            }
+        }
+    }
+    unavailable
+}
+
+fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> ThreadReadback {
+    let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
+    if thread_id <= 0 {
+        unavailable.detail = Some("thread id not positive".into());
+        return unavailable;
+    }
+    if cfg.server.trim().is_empty()
+        || cfg.ca.trim().is_empty()
+        || cfg.cert.trim().is_empty()
+        || cfg.key.trim().is_empty()
+    {
+        unavailable.detail = Some("missing server, ca, cert or key configuration".into());
+        return unavailable;
+    }
+    let urls = parse_server_urls(&cfg.server);
+    read_thread_pages(&urls, thread_id, current_msg_id, |url| fetch_http_body(cfg, url))
 }
 
 fn env_bucket(text: &str) -> Option<&'static str> {
@@ -4035,24 +4229,55 @@ fn acceptance_coverage_suppresses_escalation(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoverageVerdict {
+    Covered(Vec<i64>),
+    Uncovered,
+    LookupUnavailable,
+    ReadbackIncomplete,
+}
+
+/// Three-state coverage decision for one paginated thread lookup. A transport
+/// or parse failure is `LookupUnavailable` and must not create a new review;
+/// only a complete readback can prove coverage or confirmed non-coverage.
+fn evaluate_acceptance_coverage(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> CoverageVerdict {
+    match readback.lookup_state {
+        LookupState::Unavailable => CoverageVerdict::LookupUnavailable,
+        LookupState::Incomplete => CoverageVerdict::ReadbackIncomplete,
+        LookupState::Available => {
+            // A readback with zero fetched pages is never evidence of an empty
+            // thread; fail closed instead of confirming non-coverage.
+            if !readback.is_complete() {
+                return CoverageVerdict::ReadbackIncomplete;
+            }
+            let covered = acceptance_coverage_suppresses_escalation(
+                contract_items,
+                &readback.active_tasks,
+                incomplete_successor,
+                env_scope_gap,
+            );
+            if covered.is_empty() {
+                CoverageVerdict::Uncovered
+            } else {
+                CoverageVerdict::Covered(covered)
+            }
+        }
+    }
+}
+
 /// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
 /// JSON response, excluding control/progress/shutdown messages and `current_msg_id`.
 fn parse_thread_lead_directives(json_text: &str, current_msg_id: i64) -> Vec<(i64, String)> {
     let mut out: Vec<(i64, String)> = Vec::new();
-    let Some(pos) = json_text.find("\"messages\":[") else { return out; };
-    let rest = &json_text[pos + 12..];
-    // Split message objects cleanly at `},{"id":` boundaries
-    let mut cursor = 0usize;
-    let bytes = rest.as_bytes();
-    while cursor < bytes.len() {
-        let Some(id_off) = rest[cursor..].find("\"id\":") else { break; };
-        let start = cursor + id_off;
-        let next_start = rest[start + 5..].find(",{\"id\":").map(|o| start + 5 + o).unwrap_or(rest.len());
-        let chunk = &rest[start..next_start];
-        cursor = next_start;
-
-        let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Ok(id) = id_str.parse::<i64>() else { continue; };
+    let Some(bracket) = find_messages_array(json_text) else { return out; };
+    let rest = &json_text[bracket + 1..];
+    for chunk in split_message_objects(rest) {
+        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
         if id == current_msg_id { continue; }
         let from = runner::json_str_field(chunk, "from").unwrap_or_default();
         if from != "lead" { continue; }
@@ -4645,14 +4870,23 @@ fn process_task(
         // (1) Cap total auto-reviews per thread at MAX_THREAD_AUTO_REVIEWS (3) to eliminate 200-msg churn.
         // (2) Suppress escalation when every open contract item is genuinely covered by an active sibling `task`.
         let mut thread_review_budget_exhausted = false;
+        let mut defer_review_for_lookup_unavailable = false;
+        let mut deferred_lookup_unavailable: Option<(i64, usize, String)> = None;
         if incomplete_without_dispatch || !result.succeeded {
             // Read the whole thread from the mailbox-authoritative root instead of
             // trusting the local session anchor (#22591 / #23693 / #23695). A
-            // truncated or failed readback fails closed and never proves coverage.
+            // transport/parse failure is lookup-unavailable: it can never prove
+            // coverage or fabricate "no active tasks" (#23941), so a clean
+            // incomplete report defers auto-escalation without a new review while
+            // genuine execution failures still route to a reviewer.
             let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
-            if readback.complete && review_count >= MAX_THREAD_AUTO_REVIEWS {
+            let clean_incomplete = result.succeeded
+                && !result.timed_out
+                && !result.cancelled
+                && result.error_detail.is_empty();
+            if readback.is_complete() && review_count >= MAX_THREAD_AUTO_REVIEWS {
                 thread_review_budget_exhausted = true;
                 notes.push(format!(
                     "escalation halted: thread #{} reached auto-review budget ({}/{})",
@@ -4663,31 +4897,61 @@ fn process_task(
                     t.id, readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
                 incomplete_without_dispatch = false;
-            } else if incomplete_without_dispatch && readback.complete
-                && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty()
-            {
-                let covered_by = acceptance_coverage_suppresses_escalation(
+            } else if incomplete_without_dispatch && clean_incomplete {
+                let verdict = evaluate_acceptance_coverage(
                     &contract_items,
-                    &readback.active_tasks,
+                    &readback,
                     incomplete_successor.as_deref(),
                     env_scope_gap,
                 );
-                if !covered_by.is_empty() {
-                    let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
-                    notes.push(format!(
-                        "escalation skipped: thread #{} obligations covered by active task(s) {}",
-                        readback_root, summary.join(", ")
-                    ));
-                    log.log(&format!(
-                        "task #{}: skipping auto-escalation — thread #{} obligations covered by active task(s) {}",
-                        t.id, readback_root, summary.join(", ")
-                    ));
-                    incomplete_without_dispatch = false;
+                match verdict {
+                    CoverageVerdict::Covered(covered_by) => {
+                        let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
+                        notes.push(format!(
+                            "escalation skipped: thread #{} obligations covered by active task(s) {}",
+                            readback_root, summary.join(", ")
+                        ));
+                        log.log(&format!(
+                            "task #{}: skipping auto-escalation — thread #{} obligations covered by active task(s) {}",
+                            t.id, readback_root, summary.join(", ")
+                        ));
+                        incomplete_without_dispatch = false;
+                    }
+                    CoverageVerdict::Uncovered => {
+                        log.log(&format!(
+                            "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
+                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
+                    }
+                    CoverageVerdict::LookupUnavailable => {
+                        defer_review_for_lookup_unavailable = true;
+                        deferred_lookup_unavailable = Some((
+                            readback_root,
+                            readback.pages_fetched,
+                            readback.detail_suffix(),
+                        ));
+                    }
+                    CoverageVerdict::ReadbackIncomplete => {
+                        log.log(&format!(
+                            "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
+                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
+                    }
                 }
-            } else if !readback.complete {
+            } else if readback.lookup_state == LookupState::Unavailable {
                 log.log(&format!(
-                    "task #{}: thread #{} readback incomplete — retaining escalation route",
-                    t.id, readback_root
+                    "task #{}: thread #{} lookup unavailable{} — retaining escalation route for execution failure (pages read: {})",
+                    t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                ));
+            } else if readback.lookup_state == LookupState::Incomplete {
+                log.log(&format!(
+                    "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
+                    t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                ));
+            } else if readback.lookup_state == LookupState::Available {
+                log.log(&format!(
+                    "task #{}: thread #{} lookup complete — pages read: {}",
+                    t.id, readback_root, readback.pages_fetched
                 ));
             }
         }
@@ -4749,35 +5013,47 @@ fn process_task(
                 }
             }
         }
-        if !thread_review_budget_exhausted {
-        if let Some(reviewer) = escalation_target_tiered(
-            &task_cfg,
-            t,
-            &next_chain,
-            &result,
-            incomplete_without_dispatch,
-            open_contract_items,
-            env_scope_gap.is_some(),
-        ) {
-            let esc_to = format!("@{}", reviewer);
-            let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
-                && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
-            let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
-            let reason = if let Some(ref succ) = incomplete_successor {
-                format!("incomplete (successor={}) with no relay-dispatch", one_line(succ, 120))
-            } else if open_contract_items > 0 {
-                format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
-            } else if !result.error_detail.is_empty() {
-                result.error_detail.clone()
-            } else if result.timed_out {
-                "turn timed out".into()
-            } else {
-                "execution failed".into()
-            };
-            dispatched_targets.push(esc_to.clone());
-            notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
-            pending_review = Some((esc_to, review_tier_label, reason));
+        if incomplete_without_dispatch {
+            if let Some((root, pages, detail)) = deferred_lookup_unavailable.as_ref() {
+                notes.push(format!(
+                    "escalation deferred: followup: incomplete (thread #{} lookup unavailable{}; keeping existing queue without a new review, pages read: {})",
+                    root, detail, pages
+                ));
+                log.log(&format!(
+                    "task #{}: thread #{} lookup unavailable{} — keeping existing queue without a new review (pages read: {})",
+                    t.id, root, detail, pages
+                ));
+            }
         }
+        if !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable {
+            if let Some(reviewer) = escalation_target_tiered(
+                &task_cfg,
+                t,
+                &next_chain,
+                &result,
+                incomplete_without_dispatch,
+                open_contract_items,
+                env_scope_gap.is_some(),
+            ) {
+                let esc_to = format!("@{}", reviewer);
+                let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
+                    && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
+                let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
+                let reason = if let Some(ref succ) = incomplete_successor {
+                    format!("incomplete (successor={}) with no relay-dispatch", one_line(succ, 120))
+                } else if open_contract_items > 0 {
+                    format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
+                } else if !result.error_detail.is_empty() {
+                    result.error_detail.clone()
+                } else if result.timed_out {
+                    "turn timed out".into()
+                } else {
+                    "execution failed".into()
+                };
+                dispatched_targets.push(esc_to.clone());
+                notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
+                pending_review = Some((esc_to, review_tier_label, reason));
+            }
         }
     }
 
@@ -7212,7 +7488,7 @@ mod tests {
         assert!(extracted.as_deref().and_then(successor_hash_ids).is_some());
         // Paginated merge adopts the first root, dedups tasks across pages, and
         // fails closed when a later page reports a different root.
-        let mut readback = ThreadReadback { root: 0, complete: false, active_tasks: Vec::new(), review_count: 0 };
+        let mut readback = ThreadReadback::new(0, LookupState::Available);
         assert!(merge_thread_page(&mut readback, &page, true));
         assert_eq!(readback.root, 10777);
         assert_eq!(readback.review_count, 1);
@@ -7221,6 +7497,167 @@ mod tests {
         assert_eq!(readback.active_tasks.len(), 1);
         let mismatch = parse_thread_page(r#"{"root":999,"has_more":false,"messages":[{"id":999,"kind":"msg","state":"done","body":"other"}]}"#, 22589);
         assert!(!merge_thread_page(&mut readback, &mismatch, false));
+    }
+
+    #[test]
+    fn thread_lookup_three_state_and_pagination_boundaries() {
+        let page1 = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":30001,"kind":"task","state":"running","body":"carrier-page1"},{"id":30000,"kind":"msg","state":"done","body":"oldest"}]}"#;
+        let page2 = r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":17105,"kind":"task","state":"running","body":"carrier-page2"}]}"#;
+
+        // Transport failure, HTTP 503, non-JSON, and missing messages are all
+        // Unavailable and never fabricate "no active tasks".
+        let unavailable_cases: Vec<Result<(u16, String), ()>> = vec![
+            Err(()),
+            Ok((503, "service unavailable".into())),
+            Ok((200, "not json".into())),
+            Ok((200, r#"{"root":10777}"#.into())),
+        ];
+        for case in unavailable_cases {
+            let result = read_server_pages("https://mailbox.example.com", 10777, 22589, |_| case.clone());
+            match result {
+                ServerReadback::Unavailable(readback) => {
+                    assert_eq!(readback.lookup_state, LookupState::Unavailable);
+                    assert!(!readback.is_complete());
+                    assert!(readback.active_tasks.is_empty());
+                }
+                _ => panic!("expected unavailable readback"),
+            }
+        }
+
+        // A valid messages array with missing structural fields is Incomplete
+        // (fail closed), while whitespace around the key is tolerated.
+        let missing_has_more = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |_| Ok((200, missing_has_more.into()))) {
+            ServerReadback::Incomplete(readback) => assert_eq!(readback.lookup_state, LookupState::Incomplete),
+            _ => panic!("expected incomplete readback for missing has_more"),
+        }
+        let spaced = r#"{"root": 10777, "has_more": false, "messages": [ { "id": 10777, "from": "lead", "kind": "msg", "state": "done", "body": "root" } , { "id": 18920, "kind": "task", "state": "running", "body": "carrier" } ]}"#;
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |_| Ok((200, spaced.into()))) {
+            ServerReadback::Complete(readback) => {
+                assert!(readback.is_complete());
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+                assert_eq!(readback.active_tasks[0].id, 18920);
+            }
+            _ => panic!("expected complete readback with whitespace-tolerant messages key"),
+        }
+        let spaced_dirs = parse_thread_lead_directives(spaced, 22589);
+        assert_eq!(spaced_dirs, vec![(10777, "root".to_string())]);
+
+        // Pagination follows the oldest reply cursor across pages.
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |url| {
+            if url.contains("before=30000") {
+                Ok((200, page2.into()))
+            } else {
+                Ok((200, page1.into()))
+            }
+        }) {
+            ServerReadback::Complete(readback) => {
+                assert_eq!(readback.pages_fetched, 2);
+                let ids: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
+                assert_eq!(ids, vec![30001, 17105]);
+            }
+            _ => panic!("expected complete two-page readback"),
+        }
+
+        // A later-page transport failure keeps partial evidence and is
+        // Unavailable; a root mismatch or repeated cursor is Incomplete.
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |url| {
+            if url.contains("before=") {
+                Ok((503, "down".into()))
+            } else {
+                Ok((200, page1.into()))
+            }
+        }) {
+            ServerReadback::Unavailable(readback) => {
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+            }
+            _ => panic!("expected unavailable on page 2"),
+        }
+        let wrong_root = r#"{"root":999,"has_more":false,"messages":[{"id":999,"kind":"msg","state":"done","body":"other"}]}"#;
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |url| {
+            if url.contains("before=") {
+                Ok((200, wrong_root.into()))
+            } else {
+                Ok((200, page1.into()))
+            }
+        }) {
+            ServerReadback::Incomplete(readback) => assert_eq!(readback.pages_fetched, 1),
+            _ => panic!("expected incomplete on root mismatch"),
+        }
+        let repeated_cursor = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":30000,"kind":"msg","state":"done","body":"oldest"}]}"#;
+        match read_server_pages("https://mailbox.example.com", 10777, 22589, |_| Ok((200, repeated_cursor.into()))) {
+            ServerReadback::Incomplete(readback) => assert_eq!(readback.pages_fetched, 2),
+            _ => panic!("expected incomplete on repeated cursor"),
+        }
+
+        // Three-state coverage verdict: covered, uncovered, unavailable, incomplete.
+        let items = parse_contract_items("```relay-contract\n- [ ] offline-guards (contract_id=c1 environment=local scope=offline-guards) — pending\n```\n");
+        let mut covered = ThreadReadback::new(10777, LookupState::Available);
+        covered.pages_fetched = 1;
+        covered.active_tasks.push(ActiveThreadTask {
+            id: 22584,
+            state: "running".into(),
+            body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(),
+        });
+        assert_eq!(evaluate_acceptance_coverage(&items, &covered, None, None), CoverageVerdict::Covered(vec![22584]));
+        let mut empty = ThreadReadback::new(10777, LookupState::Available);
+        empty.pages_fetched = 1;
+        assert_eq!(evaluate_acceptance_coverage(&items, &empty, None, None), CoverageVerdict::Uncovered);
+        // Zero fetched pages can never prove an empty thread.
+        let zero_pages = ThreadReadback::new(10777, LookupState::Available);
+        assert!(!zero_pages.is_complete());
+        assert_eq!(evaluate_acceptance_coverage(&items, &zero_pages, None, None), CoverageVerdict::ReadbackIncomplete);
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(evaluate_acceptance_coverage(&items, &unavailable, None, None), CoverageVerdict::LookupUnavailable);
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(evaluate_acceptance_coverage(&items, &incomplete, None, None), CoverageVerdict::ReadbackIncomplete);
+    }
+
+    #[test]
+    fn thread_readback_retries_unavailable_servers_and_stops_on_incomplete() {
+        let urls = vec!["https://a.example.com".to_string(), "https://b.example.com".to_string()];
+        let page = r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":18920,"kind":"task","state":"running","body":"carrier"}]}"#;
+        let mut calls = 0usize;
+        let result = read_thread_pages(&urls, 10777, 22589, |url| {
+            calls += 1;
+            if url.starts_with("https://a.") {
+                Ok((503, "down".into()))
+            } else {
+                Ok((200, page.into()))
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(result.is_complete());
+        assert_eq!(result.pages_fetched, 1);
+        assert_eq!(result.active_tasks.len(), 1);
+
+        // First reachable server with a structurally incomplete page stops the
+        // lookup instead of falling through to another server.
+        let mut calls = 0usize;
+        let incomplete_page = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
+        let result = read_thread_pages(&urls, 10777, 22589, |_url| {
+            calls += 1;
+            Ok((200, incomplete_page.into()))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(result.lookup_state, LookupState::Incomplete);
+        assert!(!result.is_complete());
+
+        // All unavailable retains the attempt that read the most pages.
+        let two_pages = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":30000,"kind":"msg","state":"done","body":"oldest"}]}"#;
+        let result = read_thread_pages(&urls, 10777, 22589, |url| {
+            if url.starts_with("https://a.") {
+                Ok((503, "down".into()))
+            } else if url.contains("before=") {
+                Ok((503, "down".into()))
+            } else {
+                Ok((200, two_pages.into()))
+            }
+        });
+        assert_eq!(result.lookup_state, LookupState::Unavailable);
+        assert_eq!(result.pages_fetched, 1);
     }
 
     #[test]
