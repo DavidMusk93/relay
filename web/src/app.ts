@@ -7,6 +7,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
+import { planOrderedNotifications } from './lib/notify.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -2363,63 +2364,70 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     }
     return true;
   }
-  /* Web Notification push for every newly completed agent report: shows clean
-   * narrative summary (never raw JSON) and clicking routes directly to the
-   * completed job URL (#task-<targetId>). Strictly gated by recency (<=5m),
-   * persisted high-water mark, per-report/per-job dedup, and BroadcastChannel
-   * cross-tab coordination so multi-tab / reconnect never fires duplicates. */
-  function notifyCompletedReports(msgs: any[]) {
-    const reports = (msgs || []).filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead');
-    if (!reports.length) return;
+  let notifyQueue: Promise<void> = Promise.resolve();
+  function runNotifyCriticalSection(msgs: any[]) {
     const savedHigh = Number(store.get('lastNotifiedReportId', -1));
-    if (lastNotifiedReportId < 0) {
-      const maxNow = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
-      lastNotifiedReportId = Math.max(maxNow, Number.isFinite(savedHigh) ? savedHigh : 0);
-      store.set('lastNotifiedReportId', lastNotifiedReportId);
-      return;
-    }
-    if (Number.isFinite(savedHigh) && savedHigh > lastNotifiedReportId) {
-      lastNotifiedReportId = savedHigh;
-    }
+    const effectiveHigh = Math.max(lastNotifiedReportId, Number.isFinite(savedHigh) ? savedHigh : -1);
+    const persisted = loadPersistedNotified();
     const now = Date.now();
-    const fresh = reports.filter(m => {
-      const id = Number(m.id || 0);
-      if (id <= lastNotifiedReportId || notifiedIds.has(id)) return false;
-      const ts = Number(m.ts || 0);
-      return ts > 0 && now - ts <= NOTIFY_MAX_AGE_MS;
+    const plan = planOrderedNotifications(msgs, {
+      highWater: effectiveHigh,
+      now,
+      maxAgeMs: NOTIFY_MAX_AGE_MS,
+      notifiedIds,
+      notifiedJobs,
+      persisted,
+      activeFocusRoot: focusRoot || 0,
+      isVisible: !document.hidden,
     });
-    const maxSeen = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), lastNotifiedReportId);
-    if (maxSeen > lastNotifiedReportId) {
-      lastNotifiedReportId = maxSeen;
+    if (plan.nextHighWater > lastNotifiedReportId) {
+      lastNotifiedReportId = plan.nextHighWater;
       store.set('lastNotifiedReportId', lastNotifiedReportId);
     }
-    if (!fresh.length) return;
+    if (!plan.toDeliver.length) return;
     if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-    // Cap burst to latest 3 notifications to avoid OS flood on reconnect.
-    for (const rep of fresh.slice(-3)) {
-      const repId = Number(rep.id || 0);
-      const targetId = Number(rep.reply_to || repId);
-      const jobKey = `${rep.from}:${targetId}`;
-      // Skip if user is actively looking at this exact job in a visible foreground tab.
-      if (!document.hidden && focusRoot === targetId) {
-        notifiedIds.add(repId);
-        continue;
-      }
-      if (!claimNotificationOnce(repId, jobKey, now)) continue;
-      const f = reportParts(rep.body);
-      const parsed = parseReport(rep.body);
-      const failed = isTimeout(rep.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
-      const title = `${failed ? '✗' : '✓'} @${rep.from} · #${targetId}`;
-      const summary = plainTitle(f.narrative || f.chip || rep.body, 140);
-      const body = oneLine(summary, 140) || `Report #${repId} ready`;
-      try {
-        const n = new Notification(title, { body, tag: 'relay-job-' + targetId, renotify: false } as NotificationOptions);
-        n.onclick = () => {
-          window.focus();
-          openTask(targetId);
-          n.close();
-        };
-      } catch (e) {}
+    // Claim all planned items atomically inside the lock before staggered OS delivery
+    // so sibling tabs immediately see them as claimed and never duplicate.
+    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, now));
+    if (!claimed.length) return;
+    // Deliver strictly in ascending Raft ID order with 120ms spacing so the OS
+    // notification center never reorders simultaneous notifications.
+    claimed.forEach((item, idx) => {
+      const fire = () => {
+        const f = reportParts(item.body);
+        const parsed = parseReport(item.body);
+        const failed = isTimeout(item.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
+        const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
+        const summary = plainTitle(f.narrative || f.chip || item.body, 140);
+        const body = oneLine(summary, 140) || `Report #${item.id} ready`;
+        try {
+          const n = new Notification(title, { body, tag: 'relay-job-' + item.targetId, renotify: false } as NotificationOptions);
+          n.onclick = () => {
+            window.focus();
+            openTask(item.targetId);
+            n.close();
+          };
+        } catch (e) {}
+      };
+      if (idx === 0) fire();
+      else setTimeout(fire, idx * 120);
+    });
+  }
+  /* Web Notification push for every newly completed agent report:
+   * - Cross-tab serialized via Web Locks API (`navigator.locks`) + BroadcastChannel + localStorage
+   * - Strictly ordered by ascending Raft message ID with 120ms OS-order pacing
+   * - Deduplicated by report ID and per-job key (60s cooldown + in-batch latest-only) */
+  function notifyCompletedReports(msgs: any[]) {
+    const snap = Array.isArray(msgs) ? msgs.slice() : [];
+    const locks = (typeof navigator !== 'undefined' && (navigator as any).locks) ? (navigator as any).locks : null;
+    if (locks && typeof locks.request === 'function') {
+      notifyQueue = notifyQueue.then(() =>
+        locks.request('relay-notify-lock', async () => {
+          runNotifyCriticalSection(snap);
+        }).catch(() => { runNotifyCriticalSection(snap); })
+      );
+    } else {
+      runNotifyCriticalSection(snap);
     }
   }
   function notifyNewUnread(_unread) {
