@@ -114,6 +114,29 @@ an id the new runner does not know.
 The adapter only needs to answer two questions per line: *which tool is doing
 what*, and *what came back*.
 
+## Write-target preflight
+
+Before spawning a CLI, `relay-loop` probes every write location under its own
+identity. A healthy worktree mount does not prove the Trae session tree or
+Relay state directory is writable, so the gate fails closed before `spawn`.
+
+| Target label         | Path                                      | Applies to   |
+| -------------------- | ----------------------------------------- | ------------ |
+| `slot-worktree`      | task workdir or worktree path             | every runner |
+| `slot-session-state` | `session_dir` (session id, budget, seeds) | every runner |
+| `trae-session`       | `$HOME/.trae/cli/sessions`                | Trae runners |
+| `trae-artifact`      | `$HOME/.trae/cli`                         | Trae runners |
+
+Each probe behavior:
+
+- Creates missing target directories and writes a unique small
+  `.relay-write-preflight-*` file.
+- Flushes, reads back, and removes only that probe file.
+- On failure, logs and reports the target label and path plus error/errno.
+- Reports effective uid/gid, `findmnt` mount/source/fstype, and `df -PB1` /
+  `df -iP` block and inode capacity.
+- Releases the task without spawning the CLI and never deletes other files.
+
 ## Session and context
 
 | Concern           | Rule                                                                                                                                                                                              |

@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod preflight;
 mod runner;
 mod scheduler;
 mod worktree;
@@ -1432,6 +1433,36 @@ impl CancelHandle {
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_key: &str,
            wt: Option<&TaskWorktree>, cancel: Arc<CancelHandle>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
+    let preflight_targets = preflight::write_targets(
+        &cfg.runner,
+        &cfg.workdir,
+        &cfg.session_dir,
+        preflight::trae_cli_dir().as_deref(),
+    );
+    let mut probe = preflight::probe_target;
+    if let Err(failure) = preflight::run_preflight(&preflight_targets, &mut probe) {
+        let detail = failure.to_string();
+        log.log(&format!("preflight failed ({}): {}", cfg.runner, detail));
+        if cfg.progress_secs > 0 {
+            post_progress(
+                c,
+                &cfg.name,
+                &cfg.reply_to,
+                &format!("#{} · write preflight failed: {}", msg_id, detail),
+                msg_id,
+            );
+        }
+        return RunResult {
+            output: String::new(),
+            succeeded: false,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: Some(format!("preflight failed: {}", detail)),
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+    }
     let (budget_turns, budget_tokens) = read_budget(cfg, session_key);
     let mut compacted = false;
     let mut rotated = false;
