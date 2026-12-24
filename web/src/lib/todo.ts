@@ -298,7 +298,7 @@ export function extractAutoTodos(
       const cid = `${rootId}:contract`;
       if (!dismissed.has(cid)) {
         const latestEntry = openContractEntries[openContractEntries.length - 1];
-        const targetAgent = openContractEntries.length === 1 ? (latestEntry.owner || agent) : 'gpt';
+        const targetAgent = openContractEntries.length === 1 ? (latestEntry.owner || agent) : 'opencode';
         const openIds = openContractEntries.map(e => e.id);
         const evLines = openContractEntries.map(e => `[${e.id}] ${firstLine(e.evidence, 64)}`).join('；');
         todos.push({
@@ -393,10 +393,10 @@ export function extractAutoTodos(
     const reqCount = countBulletRequirements(rootText);
     if (!hasOpenContractLedger && (hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
       push(
-        rootId, refId, 'context_drift', 'gpt',
+        rootId, refId, 'context_drift', 'opencode',
         `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`,
-        `经过 ${reports.length} 轮 loop，由 SOTA 对照原始需求逐条核验并拆解并行派发`,
-        `@gpt 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`,
+        `经过 ${reports.length} 轮 loop，由 @opencode 对照原始需求逐条核验并拆解并行派发`,
+        `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`,
         ts,
       );
     }
@@ -649,7 +649,7 @@ export function mergeTrackedTodos(
     const body = String(m.body || '');
     const from = String(m.from || '').trim();
     const isFollowupPrompt = /(?:检查|针对|跟进|对照|复盘)\s*#\d+|SOTA Review & 并行派发|SOTA Guard/.test(body);
-    const isOrchestrator = from === 'lead' || from === 'agy-dev' || from === 'gpt';
+    const isOrchestrator = from === 'lead' || from === 'agy-dev' || from === 'gpt' || from === 'opencode';
     // Ignore incidental worker-to-worker harness bug reports (e.g. #12732 fd -> @flowkit preflight fix)
     if (!isFollowupPrompt && !isOrchestrator) return null;
     const refMatch = /(?:检查|针对|跟进|对照|复盘)\s*#(\d+)/.exec(body);
