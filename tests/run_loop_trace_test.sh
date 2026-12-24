@@ -17,7 +17,7 @@ if [ ! -x "$LOOP" ] || [ -n "$(find "$ROOT/rs/relay-loop/src" -newer "$LOOP" 2>/
   (cd "$ROOT/rs/relay-loop" && cargo build --release --offline) || { echo "cargo build --release failed" >&2; exit 1; }
 fi
 T=$ROOT/.tmp/e2e-trace
-rm -rf "$T"; mkdir -p "$T/bin" "$T/ca" "$T/data" "$T/wd" "$T/sess"
+rm -rf "$T"; mkdir -p "$T/bin" "$T/ca" "$T/data" "$T/wd" "$T/sess" "$T/home"
 
 # --- fake pi: documented JSONL session events, plus an argv audit trail ---
 cat > "$T/bin/pi" <<'PY'
@@ -191,7 +191,7 @@ EOF
 }
 
 turn() { # $1 harness, $2 task body, $3 extra env, $4 reply_to (optional)
-  env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" ${3:-} "$LOOP" --harness "$T/$1.harness" \
+  env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" ${3:-} "$LOOP" --harness "$T/$1.harness" \
     --server https://127.0.0.1:18911/team \
     --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
     --name probe --log-file "$T/loop.log" >"$T/loop.out" 2>&1 &
@@ -255,7 +255,7 @@ T = pathlib.Path(sys.argv[1])
     "from": "alice", "to": ["#team"], "kind": "task",
     "body": "long task: " + ("x" * 45000)}))
 PY2
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/big.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/big.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --log-file "$T/big.log" >"$T/big.out" 2>&1 &
 BIG_PID=$!
@@ -292,7 +292,7 @@ progress_secs = 2
 concurrency = 2
 EOF
 PAR_START=$(date +%s)
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=3 "$LOOP" --harness "$T/parallel.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=3 "$LOOP" --harness "$T/parallel.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --concurrency 2 --log-file "$T/parallel.log" >"$T/parallel.out" 2>&1 &
 PAR_PID=$!
@@ -335,7 +335,7 @@ turn_cap = 120
 progress_secs = 2
 concurrency = 2
 EOF
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/worktree.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" "$LOOP" --harness "$T/worktree.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --concurrency 2 --log-file "$T/wt.log" >"$T/wt.out" 2>&1 &
 WT_PID=$!
@@ -348,13 +348,13 @@ git -C "$WT_REPO" worktree list > "$T/wt-list.txt"
 
 echo "== dispatch: agent hands work to a teammate, cycle is blocked"
 # teammate first, so it is registered before the handoff is sent
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe "$LOOP" --harness "$T/pi-json.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe "$LOOP" --harness "$T/pi-json.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe2.crt" --key "$T/ca/probe2.key" \
   --name probe2 --log-file "$T/dispatch2.log" >"$T/dispatch2.out" 2>&1 &
 D2=$!
 PIDS+=($D2)
 sleep 1.5
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe2 "$LOOP" --harness "$T/pi-json.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe2 "$LOOP" --harness "$T/pi-json.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --log-file "$T/dispatch1.log" >"$T/dispatch1.out" 2>&1 &
 D1=$!
@@ -383,7 +383,7 @@ turn_timeout = 30
 turn_cap = 120
 progress_secs = 2
 EOF
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/stoppable.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/stoppable.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --log-file "$T/stop.log" >"$T/stop.out" 2>&1 &
 STOP_PID=$!
@@ -419,7 +419,7 @@ turn_cap = 3
 progress_secs = 2
 EOF
 CAP_T0=$(python3 -c "import time; print(int(time.time()*1000))")
-env PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/capped.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/capped.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
   --name probe --log-file "$T/cap.log" >"$T/cap.out" 2>&1 &
 CAP_PID=$!
