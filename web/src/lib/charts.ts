@@ -169,7 +169,119 @@ function estTextW(s: string, px = 10.5): number {
 }
 
 /**
+ * First-principles X-axis label layout engine:
+ *   ----+----+----
+ *       |    |this is key2
+ *       |this is key1
+ *
+ * Guarantees by construction:
+ *  1. ZERO truncation of labels (100% full key text preserved)
+ *  2. ZERO text rotation (100% horizontal reading)
+ *  3. ZERO label-label 2D overlap
+ *  4. ZERO vertical stem-text crossing (right-to-left tier packing)
+ *  5. Exact required right & bottom padding (ZERO edge clipping)
+ */
+interface XAxisLayout {
+  svg: string;
+  padB: number;
+  extraLeft: number;
+  maxRightX: number;
+  tiered: boolean;
+}
+
+function layoutTieredXAxis(
+  items: { cx: number; text: string }[],
+  axisY: number,
+  plotLeftX: number,
+  plotRightX: number,
+): XAxisLayout {
+  if (!items.length) {
+    return { svg: '', padB: 28, extraLeft: 0, maxRightX: plotRightX, tiered: false };
+  }
+  const measured = items.map(it => {
+    const w = estTextW(it.text, 10.5);
+    return { ...it, w, c1: it.cx - w / 2, c2: it.cx + w / 2 };
+  });
+
+  // 1. Check if flat single-row centered layout fits cleanly with zero overlap
+  let flatFits = true;
+  for (let i = 1; i < measured.length; i++) {
+    if (measured[i - 1].c2 + 8 > measured[i].c1) {
+      flatFits = false;
+      break;
+    }
+  }
+  if (flatFits) {
+    const extraLeft = Math.max(0, Math.ceil(plotLeftX - (measured[0].c1 - 8)));
+    const maxRightX = Math.max(plotRightX, Math.ceil(measured[measured.length - 1].c2 + 8));
+    const svg = measured.map(it =>
+      `<text x="${it.cx.toFixed(1)}" y="${(axisY + 18).toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="middle">${esc(it.text)}</text>`
+    ).join('');
+    return { svg, padB: 30, extraLeft, maxRightX, tiered: false };
+  }
+
+  // 2. Tiered vertical leader-line callouts (right-to-left packing guarantees zero stem-text crossing)
+  type Placed = { cx: number; text: string; tx: number; x1: number; x2: number; tier: number };
+  const placed: Placed[] = [];
+  const STEM_GAP = 5;
+  const H_GAP = 10;
+  const TIER_H = 17;
+  const FIRST_DY = 15;
+
+  for (let i = measured.length - 1; i >= 0; i--) {
+    const it = measured[i];
+    const tx = it.cx + STEM_GAP;
+    const x1 = tx;
+    const x2 = tx + it.w;
+    let tier = 0;
+    while (true) {
+      let conflict = false;
+      for (const p of placed) {
+        // Horizontal overlap on the same tier
+        if (p.tier === tier && x2 + H_GAP > p.x1 && p.x2 + H_GAP > x1) {
+          conflict = true;
+          break;
+        }
+        // Vertical stem crossing: p is to the right (p.cx > it.cx) and its stem extends down to p.tier >= tier
+        if (p.cx > it.cx && p.tier >= tier && x2 + 4 >= p.cx) {
+          conflict = true;
+          break;
+        }
+      }
+      if (!conflict) break;
+      tier++;
+    }
+    placed.push({ cx: it.cx, text: it.text, tx, x1, x2, tier });
+  }
+
+  const maxTier = Math.max(0, ...placed.map(p => p.tier));
+  const padB = FIRST_DY + maxTier * TIER_H + 10;
+  const maxRightX = Math.max(plotRightX, ...placed.map(p => Math.ceil(p.x2 + 12)));
+
+  // Axis baseline + stems + elbow + tick dots + crisp horizontal full-text labels
+  const parts: string[] = [
+    `<line x1="${plotLeftX.toFixed(1)}" y1="${axisY.toFixed(1)}" x2="${plotRightX.toFixed(1)}" y2="${axisY.toFixed(1)}" class="rc-axis-base"/>`,
+  ];
+  for (const p of placed) {
+    const by = axisY + FIRST_DY + p.tier * TIER_H;
+    const elbowY = by - 3.5;
+    parts.push(
+      `<line x1="${p.cx.toFixed(1)}" y1="${axisY.toFixed(1)}" x2="${p.cx.toFixed(1)}" y2="${elbowY.toFixed(1)}" class="rc-stem"/>` +
+      `<line x1="${p.cx.toFixed(1)}" y1="${elbowY.toFixed(1)}" x2="${(p.cx + 3).toFixed(1)}" y2="${elbowY.toFixed(1)}" class="rc-stem"/>` +
+      `<circle cx="${p.cx.toFixed(1)}" cy="${axisY.toFixed(1)}" r="2" class="rc-tick-dot"/>` +
+      `<text x="${p.tx.toFixed(1)}" y="${by.toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="start">${esc(p.text)}</text>`
+    );
+  }
+  return { svg: parts.join(''), padB, extraLeft: 0, maxRightX, tiered: true };
+}
+
+/**
  * Automated geometry & overlap linter for rendered chart SVGs.
+ * Enforces first-principles chart design:
+ *  - ZERO rotated X-axis labels
+ *  - ZERO 2D label-label overlap
+ *  - ZERO vertical stem-text crossing
+ *  - ZERO edge clipping
  * Returns a list of violations (empty array = pass).
  */
 export function lintChartSvg(svgHtml: string): string[] {
@@ -179,7 +291,7 @@ export function lintChartSvg(svgHtml: string): string[] {
   const W = Number(vb[1]);
   const H = Number(vb[2]);
   const re = /<text\b([^>]*)>([^<]*)<\/text>/g;
-  type Box = { text: string; x1: number; x2: number; y1: number; y2: number; rotated: boolean; cx: number; cy: number };
+  type Box = { text: string; x1: number; x2: number; y1: number; y2: number; cx: number; cy: number };
   const xBoxes: Box[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(svgHtml)) !== null) {
@@ -192,42 +304,49 @@ export function lintChartSvg(svgHtml: string): string[] {
     const y = Number(ym[1]);
     const anchor = (attrs.match(/text-anchor="([^"]+)"/) || [])[1] || 'start';
     const rotM = attrs.match(/transform="rotate\((-?\d+(?:\.\d+)?)/);
-    const rotated = !!rotM;
+    if (rotM && attrs.includes('rc-x-lbl')) {
+      errs.push(`rotated X label "${text}" violates horizontal-first tiered axis design`);
+    }
     const w = estTextW(text, 10.5);
     const h = 12;
-    let x1: number, x2: number, y1: number, y2: number;
-    if (rotated) {
-      const rad = Math.abs(Number(rotM![1])) * Math.PI / 180;
-      const projW = w * Math.cos(rad) + h * Math.sin(rad);
-      const projH = w * Math.sin(rad) + h * Math.cos(rad);
-      // Rotated -deg with text-anchor="end": extends left and down from (x, y).
-      x1 = anchor === 'end' ? x - projW : x;
-      x2 = anchor === 'end' ? x + 4 : x + projW;
-      y1 = y - h * 0.5;
-      y2 = y + projH;
-    } else {
-      x1 = anchor === 'middle' ? x - w / 2 : anchor === 'end' ? x - w : x;
-      x2 = anchor === 'middle' ? x + w / 2 : anchor === 'end' ? x : x + w;
-      y1 = y - h;
-      y2 = y + 2;
-    }
+    const x1 = anchor === 'middle' ? x - w / 2 : anchor === 'end' ? x - w : x;
+    const x2 = anchor === 'middle' ? x + w / 2 : anchor === 'end' ? x : x + w;
+    const y1 = y - h;
+    const y2 = y + 2;
     if (x1 < -2) errs.push(`label "${text}" clips left edge (${x1.toFixed(1)} < 0)`);
     if (x2 > W + 2) errs.push(`label "${text}" clips right edge (${x2.toFixed(1)} > ${W})`);
     if (y2 > H + 2) errs.push(`label "${text}" clips bottom edge (${y2.toFixed(1)} > ${H})`);
     if (attrs.includes('rc-x-lbl')) {
-      xBoxes.push({ text, x1, x2, y1, y2, rotated, cx: x, cy: y });
+      xBoxes.push({ text, x1, x2, y1, y2, cx: x, cy: y });
     }
   }
-  xBoxes.sort((a, b) => a.cx - b.cx);
-  for (let i = 1; i < xBoxes.length; i++) {
-    const a = xBoxes[i - 1], b = xBoxes[i];
-    if (a.rotated && b.rotated) {
-      // Parallel slanted labels never collide if their anchor spacing >= perpendicular band (~18px).
-      if (b.cx - a.cx < 18) {
-        errs.push(`rotated X labels "${a.text}" and "${b.text}" too close (${(b.cx - a.cx).toFixed(1)}px)`);
+  // 2D bounding-box overlap check across all X-axis labels
+  for (let i = 0; i < xBoxes.length; i++) {
+    for (let j = i + 1; j < xBoxes.length; j++) {
+      const a = xBoxes[i], b = xBoxes[j];
+      const xOv = a.x1 < b.x2 + 2 && b.x1 < a.x2 + 2;
+      const yOv = a.y1 < b.y2 && b.y1 < a.y2;
+      if (xOv && yOv) {
+        errs.push(`X labels "${a.text}" and "${b.text}" overlap (${a.x2.toFixed(1)} vs ${b.x1.toFixed(1)})`);
       }
-    } else if (a.x2 > b.x1 - 3) {
-      errs.push(`X labels "${a.text}" and "${b.text}" overlap (${a.x2.toFixed(1)} > ${b.x1.toFixed(1)})`);
+    }
+  }
+  // Vertical stem-text crossing check
+  const stemRe = /<line\b([^>]*class="rc-stem"[^>]*)>/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = stemRe.exec(svgHtml)) !== null) {
+    const a = sm[1];
+    const x1 = Number((a.match(/\bx1="([^"]+)"/) || [])[1]);
+    const x2 = Number((a.match(/\bx2="([^"]+)"/) || [])[1]);
+    const y1 = Number((a.match(/\by1="([^"]+)"/) || [])[1]);
+    const y2 = Number((a.match(/\by2="([^"]+)"/) || [])[1]);
+    if (Math.abs(x1 - x2) > 0.5) continue; // horizontal elbow, not vertical stem
+    const syMin = Math.min(y1, y2);
+    const syMax = Math.max(y1, y2);
+    for (const box of xBoxes) {
+      if (x1 > box.x1 - 1 && x1 < box.x2 + 1 && syMax > box.y1 + 1 && syMin < box.y2 - 1) {
+        errs.push(`vertical stem at x=${x1.toFixed(1)} crosses label "${box.text}"`);
+      }
     }
   }
   return errs;
@@ -247,36 +366,33 @@ function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
   const barGap = 4;
   const barW = nSeries <= 2 ? 32 : nSeries <= 4 ? 22 : 16;
   const groupContentW = nSeries * barW + (nSeries - 1) * barGap;
-  const maxLabelChars = nGroups <= 3 ? 28 : nGroups <= 5 ? 22 : 16;
-  const dispLabels = labels.map(l => (l.length > maxLabelChars ? l.slice(0, maxLabelChars - 1) + '…' : l));
-  const maxLabelW = Math.max(24, ...dispLabels.map(l => estTextW(l, 10.5)));
 
-  const minGroupW = Math.max(groupContentW + 20, Math.min(110, maxLabelW + 14));
-  const plotW = Math.max(180, Math.min(640, nGroups * minGroupW));
+  const minGroupW = Math.max(groupContentW + 20, 56);
+  const plotW = Math.max(200, Math.min(640, nGroups * minGroupW));
   const groupW = plotW / nGroups;
-  const rotateX = maxLabelW > groupW - 8;
-  const rotRad = (32 * Math.PI) / 180;
-  const firstLabelW = dispLabels.length ? estTextW(dispLabels[0], 10.5) : 0;
-  const lastLabelW = dispLabels.length ? estTextW(dispLabels[dispLabels.length - 1], 10.5) : 0;
-  const padL = Math.ceil(Math.max(
-    44,
-    maxYTickW + 14,
-    rotateX ? firstLabelW * Math.cos(rotRad) + 12 - groupW / 2 : firstLabelW / 2 + 8 - groupW / 2,
-  ));
-  const padR = Math.ceil(Math.max(
-    14,
-    rotateX ? 14 : lastLabelW / 2 + 8 - groupW / 2,
-  ));
+  const padL0 = Math.ceil(Math.max(44, maxYTickW + 14));
   const padT = 14;
-  const padB = rotateX ? Math.min(124, Math.ceil(maxLabelW * Math.sin(rotRad) + 32)) : 32;
   const plotH = 142;
+  const axisY = padT + plotH;
+
+  // First-pass tiered X-axis layout (100% full untruncated horizontal labels, zero rotation)
+  const prelimItems = labels.map((l, i) => ({ cx: padL0 + i * groupW + groupW / 2, text: String(l ?? '') }));
+  const prelimAxis = layoutTieredXAxis(prelimItems, axisY, padL0, padL0 + plotW);
+  const padL = padL0 + prelimAxis.extraLeft;
+  const finalItems = labels.map((l, i) => ({ cx: padL + i * groupW + groupW / 2, text: String(l ?? '') }));
+  const xAxis = prelimAxis.extraLeft > 0
+    ? layoutTieredXAxis(finalItems, axisY, padL, padL + plotW)
+    : prelimAxis;
+
+  const padB = xAxis.padB;
   const H = padT + plotH + padB;
-  const W = Math.round(padL + plotW + padR);
+  const plotRight = padL + plotW;
+  const W = Math.max(Math.round(plotRight + 16), Math.ceil(xAxis.maxRightX));
   const effBarW = Math.max(8, Math.min(barW, (groupW - 12 - barGap * (nSeries - 1)) / nSeries));
 
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
     const y = padT + plotH * (1 - f);
-    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${plotRight.toFixed(1)}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
            `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(yTicks[idx])}</text>`;
   }).join('');
 
@@ -306,16 +422,8 @@ function renderSingleBarSvg(spec: ChartSpec, colorIndices: number[]): string {
       `<rect x="${colX.toFixed(1)}" y="${padT}" width="${groupW.toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
       `</g>`
     );
-    const lx = colX + groupW / 2;
-    const lbl = dispLabels[i];
-    if (rotateX) {
-      const ly = padT + plotH + 14;
-      bars.push(`<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="end" transform="rotate(-32 ${lx.toFixed(1)} ${ly.toFixed(1)})">${esc(lbl)}</text>`);
-    } else {
-      bars.push(`<text x="${lx.toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="middle">${esc(lbl)}</text>`);
-    }
   }
-  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}${xAxis.svg}</svg>`;
 }
 
 export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()): string {
@@ -336,30 +444,28 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   const plotW = Math.max(220, Math.min(640, (n - 1) * 68));
   const step = Math.max(1, Math.ceil(labels.length / 8));
   const shownIdx = labels.map((_, i) => i).filter(i => i % step === 0 || i === labels.length - 1);
-  const maxLabelChars = shownIdx.length <= 4 ? 24 : 16;
-  const dispLabels = labels.map(l => (l.length > maxLabelChars ? l.slice(0, maxLabelChars - 1) + '…' : l));
-  let minStepPx = plotW;
-  for (let k = 1; k < shownIdx.length; k++) {
-    const dx = ((shownIdx[k] - shownIdx[k - 1]) / (n - 1)) * plotW;
-    if (dx < minStepPx) minStepPx = dx;
-  }
-  const maxShownW = Math.max(20, ...shownIdx.map(i => estTextW(dispLabels[i] || '', 10.5)));
-  const rotateX = maxShownW > minStepPx - 8;
-  const rotRad = (32 * Math.PI) / 180;
-  const firstW = shownIdx.length ? estTextW(dispLabels[shownIdx[0]] || '', 10.5) : 0;
-  const lastW = shownIdx.length ? estTextW(dispLabels[shownIdx[shownIdx.length - 1]] || '', 10.5) : 0;
 
-  const padL = Math.ceil(Math.max(46, maxYTickW + 14, rotateX ? firstW * Math.cos(rotRad) + 12 : firstW / 2 + 8));
-  const padR = Math.ceil(Math.max(14, rotateX ? 14 : lastW / 2 + 8));
+  const padL0 = Math.ceil(Math.max(46, maxYTickW + 14));
   const padT = 14;
-  const padB = rotateX ? Math.min(124, Math.ceil(maxShownW * Math.sin(rotRad) + 32)) : 32;
   const plotH = 142;
+  const axisY = padT + plotH;
+
+  const prelimItems = shownIdx.map(i => ({ cx: padL0 + (i / (n - 1)) * plotW, text: String(labels[i] ?? '') }));
+  const prelimAxis = layoutTieredXAxis(prelimItems, axisY, padL0, padL0 + plotW);
+  const padL = padL0 + prelimAxis.extraLeft;
+  const finalItems = shownIdx.map(i => ({ cx: padL + (i / (n - 1)) * plotW, text: String(labels[i] ?? '') }));
+  const xAxis = prelimAxis.extraLeft > 0
+    ? layoutTieredXAxis(finalItems, axisY, padL, padL + plotW)
+    : prelimAxis;
+
+  const padB = xAxis.padB;
   const H = padT + plotH + padB;
-  const W = Math.round(padL + plotW + padR);
+  const plotRight = padL + plotW;
+  const W = Math.max(Math.round(plotRight + 16), Math.ceil(xAxis.maxRightX));
 
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
     const y = padT + plotH * (1 - f);
-    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${plotRight.toFixed(1)}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
            `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(yTicks[idx])}</text>`;
   }).join('');
 
@@ -386,7 +492,7 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
   for (let i = 0; i < labels.length; i++) {
     const x = padL + (i / (n - 1)) * plotW;
     const hitX = Math.max(padL, x - sliceW / 2);
-    const hitW = Math.min(W - padR, x + sliceW / 2) - hitX;
+    const hitW = Math.min(plotRight, x + sliceW / 2) - hitX;
     const entries = colPts[i] || [];
     const items = entries.map(e => ({ n: e.name, v: e.val, c: e.color }));
     const tip = `${labels[i]} · ${items.map(it => `${it.n}: ${it.v}`).join(' · ')}`;
@@ -401,16 +507,7 @@ export function renderLineSvg(spec: ChartSpec, hidden: Set<number> = new Set()):
       `</g>`
     );
   }
-  const xLabels = shownIdx.map(i => {
-    const x = padL + (i / (n - 1)) * plotW;
-    const lbl = dispLabels[i] || '';
-    if (rotateX) {
-      const ly = padT + plotH + 14;
-      return `<text x="${x.toFixed(1)}" y="${ly.toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="end" transform="rotate(-32 ${x.toFixed(1)} ${ly.toFixed(1)})">${esc(lbl)}</text>`;
-    }
-    return `<text x="${x.toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" class="rc-axis rc-x-lbl" text-anchor="middle">${esc(lbl)}</text>`;
-  }).join('');
-  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${cols.join('')}${xLabels}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${cols.join('')}${xAxis.svg}</svg>`;
 }
 
 export function renderStatCards(spec: ChartSpec): string {

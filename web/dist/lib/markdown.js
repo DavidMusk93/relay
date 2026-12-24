@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=0cc6ff59';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=9c14bc90';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;

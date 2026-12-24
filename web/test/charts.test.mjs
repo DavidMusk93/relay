@@ -127,7 +127,7 @@ test('multi-series bar and line charts emit shared X-column hover tooltips with 
   assert.ok(cardHtml.includes('rc-float-tip'), 'chart card must include floating hover tooltip element');
 });
 
-test('chart SVG lint enforces zero X-axis label overlap and zero edge clipping (including #10986 10-bar dataset)', () => {
+test('chart SVG lint enforces first-principles tiered leader-line axis: zero rotation, zero truncation, zero overlap, zero stem crossing', () => {
   const barSpec = {
     type: 'bar',
     title: 'CF / Products 验证结果',
@@ -136,8 +136,10 @@ test('chart SVG lint enforces zero X-axis label overlap and zero edge clipping (
     series: [{ name: 'passed', values: [179, 11, 4, 12, 26, 29, 6, 9, 31, 171] }],
   };
   const barSvg = renderBarSvg(barSpec);
-  assert.deepEqual(lintChartSvg(barSvg), [], 'dense 10-bar chart must have zero overlapping or clipped labels');
-  assert.match(barSvg, /transform="rotate\(-32/, 'dense long labels should auto-rotate to prevent collisions');
+  assert.deepEqual(lintChartSvg(barSvg), [], 'dense 10-bar chart must have zero overlapping, stem-crossing, or clipped labels');
+  assert.doesNotMatch(barSvg, /transform="rotate\(/, 'must NEVER rotate X-axis labels');
+  assert.match(barSvg, /class="rc-stem"/, 'dense labels must use tiered vertical leader-line stems');
+  assert.ok(barSvg.includes('StreamEngine CTest') && barSvg.includes('FringeDB CTest'), 'must preserve 100% full untruncated label keys');
 
   const lineSpec = {
     type: 'line',
@@ -147,7 +149,15 @@ test('chart SVG lint enforces zero X-axis label overlap and zero edge clipping (
     series: [{ name: 'p99', values: [12, 18, 15, 22, 19] }],
   };
   const lineSvg = renderLineSvg(lineSpec);
-  assert.deepEqual(lintChartSvg(lineSvg), [], 'dense line chart must have zero overlapping or clipped labels');
+  assert.deepEqual(lintChartSvg(lineSvg), [], 'dense line chart must pass tiered axis lint with 0 errors');
+  assert.doesNotMatch(lineSvg, /transform="rotate\(/, 'line chart must NEVER rotate X-axis labels');
+  assert.ok(lineSvg.includes('2026-12-23 01:00') && lineSvg.includes('2026-12-23 05:00'), 'line chart must preserve full timestamps without ellipsis');
+
+  // Linter itself must actively reject rotated labels and stem-text crossings
+  const badRot = '<svg viewBox="0 0 300 200"><text x="80" y="160" class="rc-axis rc-x-lbl" transform="rotate(-32 80 160)">bad</text></svg>';
+  assert.ok(lintChartSvg(badRot).some(e => e.includes('rotated')), 'linter must reject rotated X labels');
+  const badCross = '<svg viewBox="0 0 300 200"><line x1="100" y1="140" x2="100" y2="180" class="rc-stem"/><text x="70" y="165" class="rc-axis rc-x-lbl" text-anchor="start">crossing label text</text></svg>';
+  assert.ok(lintChartSvg(badCross).some(e => e.includes('crosses label')), 'linter must reject vertical stem-text crossings');
 });
 
 test('mixed CPU (%) and Memory (GiB/bytes) charts automatically split into independent-scale subplots', () => {

@@ -2304,30 +2304,10 @@ enum JoinAction {
     IgnoreLate,
 }
 
-/// Build a clean, untruncated-by-default markdown summary for delegation callbacks.
-/// Never slices mid-line or mid-word with `…`; preserves full markdown structure up to
-/// `max_chars` (default 16 KiB) and only breaks cleanly at a line boundary if exceeded.
-fn markdown_summary_excerpt(raw: &str, max_chars: usize, report_id: i64) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let mut out = String::new();
-    let mut in_fence = false;
-    for line in trimmed.lines() {
-        let next_len = out.chars().count() + line.chars().count() + 1;
-        if next_len > max_chars && !in_fence {
-            break;
-        }
-        if line.trim().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        if !out.is_empty() { out.push('\n'); }
-        out.push_str(line.trim_end());
-    }
-    if in_fence { out.push_str("\n```"); }
-    out.push_str(&format!("\n\n(full details in report #{})", report_id));
-    out.trim().to_string()
+/// Return the full, untruncated markdown output for delegation callbacks.
+/// Never truncates or slices agent markdown (uses full output; UI handles folding/scrolling).
+fn markdown_summary_excerpt(raw: &str, _report_id: i64) -> String {
+    raw.trim().to_string()
 }
 
 fn parse_callback_subtask_id(body: &str) -> Option<i64> {
@@ -3177,7 +3157,7 @@ fn process_task(
             if cfg.allow_dispatch && !result.cancelled {
                 if let Some(caller) = delegate_caller(t, &cfg.name, cfg.max_dispatch_depth, &dispatched_targets) {
                     let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
-                    let summary = markdown_summary_excerpt(result.output.trim(), 16_000, rid);
+                    let summary = markdown_summary_excerpt(result.output.trim(), rid);
                     let cb_body = format!(
                         "@{} Delegated subtask #{} finished (report #{}, status={}) by {}.{}\n\nContinue from this result.",
                         caller,
