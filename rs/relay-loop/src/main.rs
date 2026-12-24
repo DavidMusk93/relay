@@ -2331,6 +2331,72 @@ fn markdown_summary_excerpt(raw: &str, _report_id: i64) -> String {
     raw.trim().to_string()
 }
 
+#[derive(Debug, Clone)]
+struct PolledMsg {
+    id: i64,
+    from: String,
+    kind: String,
+    body: String,
+    reply_to: i64,
+    depth: i32,
+    chain: Vec<String>,
+    absorbed_ids: Vec<i64>,
+}
+
+/// Coalesce multiple `Delegated subtask #...` callbacks sharing the same `thread_root`
+/// in a single poll batch into ONE combined turn (mirrors `web/spec/callback_coalesce.ts`).
+/// Guarantees:
+/// - `invNoLostCallback`: absorbed IDs are only consumed after primary is claimed
+/// - `invNoCrossThreadMerge`: only identical `thread_root > 0` callbacks merge
+/// - `invNonCallbackPreserved`: regular tasks/reviews/controls are never merged
+fn coalesce_same_thread_callbacks<F>(batch: Vec<PolledMsg>, self_name: &str, mut root_fn: F) -> Vec<PolledMsg>
+where
+    F: FnMut(i64, i64) -> i64,
+{
+    let mut out: Vec<PolledMsg> = Vec::with_capacity(batch.len());
+    let mut primary_idx_by_root: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut sections_by_idx: std::collections::HashMap<usize, Vec<(i64, String, String)>> = std::collections::HashMap::new();
+
+    for m in batch {
+        let is_cb = m.kind == "msg"
+            && parse_callback_subtask_id(&m.body).is_some()
+            && should_trigger_for_mentions(self_name, &m.body, m.depth);
+        if is_cb {
+            let r = root_fn(m.id, m.reply_to);
+            if r > 0 {
+                if let Some(&pidx) = primary_idx_by_root.get(&r) {
+                    out[pidx].absorbed_ids.push(m.id);
+                    sections_by_idx.entry(pidx).or_default().push((m.id, m.from, m.body));
+                    continue;
+                } else {
+                    let idx = out.len();
+                    primary_idx_by_root.insert(r, idx);
+                    sections_by_idx.insert(idx, vec![(m.id, m.from.clone(), m.body.clone())]);
+                    out.push(m);
+                    continue;
+                }
+            }
+        }
+        out.push(m);
+    }
+
+    for (idx, secs) in sections_by_idx {
+        if secs.len() >= 2 {
+            let mut combined = format!(
+                "@{} [Coalesced {} subtask callbacks for the same thread]\n",
+                self_name,
+                secs.len()
+            );
+            for (cid, from, body) in secs {
+                combined.push_str(&format!("\n--- Callback #{} (from @{}) ---\n{}\n", cid, from, body.trim()));
+            }
+            combined.push_str("\nReview all settled subtasks above together and decide next parallel dispatches or final closure.");
+            out[idx].body = combined;
+        }
+    }
+    out
+}
+
 fn parse_callback_subtask_id(body: &str) -> Option<i64> {
     let mut s = body.trim();
     if let Some(rest) = s.strip_prefix('@') {
@@ -3410,10 +3476,9 @@ fn main() {
         if first_started.is_none() { first_started = Some(Instant::now()); }
         let free = (cfg.concurrency as usize).saturating_sub(active.load(Ordering::SeqCst));
         let inflight_n = in_flight.lock().unwrap().len();
-        // Ask for in-flight + free messages: unacked messages stay at the queue
-        // head, so a smaller window would starve the tasks behind them.
-        // +1 so a control message queued behind in-flight tasks is still visible.
-        let want = (free + inflight_n + 1).clamp(1, 100) as c_int;
+        // Ask for in-flight + free + coalescing lookahead so sibling callbacks for the
+        // same thread are seen together and coalesced into one turn.
+        let want = (free + inflight_n + 8).clamp(8, 100) as c_int;
         let mut msgs: *mut MbpMsg = std::ptr::null_mut();
         let mut n: c_int = 0;
         // Always long-poll (bounded to <=15s so presence stays fresh inside the
@@ -3462,13 +3527,30 @@ fn main() {
             }
         }
         if n <= 0 || msgs.is_null() { continue; }
-        for i in 0..n as usize {
-            let (id, from, kind, body, reply_to, depth, chain) = unsafe {
-                let m = &*msgs.add(i);
-                let cstr_or = |p: *mut c_char| if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().to_string() };
-                (m.id, cstr_or(m.from), cstr_or(m.kind), cstr_or(m.body), m.reply_to, m.depth as i32,
-                 cstr_or(m.chain).split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>())
-            };
+        let raw_batch: Vec<PolledMsg> = (0..n as usize).map(|i| unsafe {
+            let m = &*msgs.add(i);
+            let cstr_or = |p: *mut c_char| if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().to_string() };
+            PolledMsg {
+                id: m.id,
+                from: cstr_or(m.from),
+                kind: cstr_or(m.kind),
+                body: cstr_or(m.body),
+                reply_to: m.reply_to,
+                depth: m.depth as i32,
+                chain: cstr_or(m.chain).split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
+                absorbed_ids: Vec::new(),
+            }
+        }).collect();
+        let polled_batch = if update_pending {
+            raw_batch
+        } else {
+            coalesce_same_thread_callbacks(raw_batch, &cfg.name, |mid, rep| resolve_thread_root(&cfg, mid, rep))
+        };
+        for pm in polled_batch {
+            let PolledMsg { id, from, kind, body, reply_to, depth, chain, absorbed_ids } = pm;
+            if !absorbed_ids.is_empty() {
+                log.log(&format!("coalesced {} same-thread callback(s) {:?} into #{}", absorbed_ids.len(), absorbed_ids, id));
+            }
             log.log(&format!("message #{} from={} kind={} reply_to={} depth={} bytes={}",
                              id, from, kind, reply_to, depth, body.len()));
             if kind == "shutdown" {
@@ -3622,6 +3704,9 @@ fn main() {
             if !claim_task(c, &cfg.name, id, claim_lease_ms(&cfg), &mut log) {
                 in_flight.lock().unwrap().remove(&id);
                 continue;
+            }
+            for aid in &absorbed_ids {
+                consume(c, &cfg, *aid, &mut log);
             }
             active.fetch_add(1, Ordering::SeqCst);
             let token = Arc::new(CancelHandle::new());
@@ -4476,5 +4561,21 @@ mod tests {
         assert_eq!(escalation_target(&esc_cfg, &esc_task, &["fd".into()], &fenced_res, false), Some("gpt".into()));
         let op_stop_res = RunResult { cancelled: true, ..fenced_res };
         assert_eq!(escalation_target(&esc_cfg, &esc_task, &["fd".into()], &op_stop_res, false), None);
+
+        // Callback coalescing invariant test (mirrors web/spec/callback_coalesce.ts)
+        let batch = vec![
+            PolledMsg { id: 15301, from: "fd".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13432 finished (report #15300, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![] },
+            PolledMsg { id: 15305, from: "velox".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13395 finished (report #15304, status=ok)".into(), reply_to: 10777, depth: 1, chain: vec![], absorbed_ids: vec![] },
+            PolledMsg { id: 15309, from: "gw".into(), kind: "msg".into(), body: "@gpt Delegated subtask #13409 finished (report #15308, status=ok)".into(), reply_to: 10725, depth: 1, chain: vec![], absorbed_ids: vec![] },
+            PolledMsg { id: 15343, from: "lead".into(), kind: "task".into(), body: "@gpt follow up daily CI".into(), reply_to: 10777, depth: 0, chain: vec![], absorbed_ids: vec![] },
+        ];
+        let coalesced = coalesce_same_thread_callbacks(batch, "gpt", |_id, rep| rep);
+        assert_eq!(coalesced.len(), 3, "same-thread callbacks #15301+#15305 must coalesce into 1; other thread & regular task stay separate");
+        assert_eq!(coalesced[0].id, 15301);
+        assert_eq!(coalesced[0].absorbed_ids, vec![15305]);
+        assert!(coalesced[0].body.contains("#13432") && coalesced[0].body.contains("#13395"));
+        assert_eq!(coalesced[1].id, 15309);
+        assert!(coalesced[1].absorbed_ids.is_empty());
+        assert_eq!(coalesced[2].id, 15343);
     }
 }
