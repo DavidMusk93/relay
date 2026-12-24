@@ -557,6 +557,10 @@ fn rolling_successor_action(
     RollingAction::Spawn
 }
 
+fn drain_marker_removable(drain_step: DrainAction, is_rolling_successor: bool) -> bool {
+    drain_step == DrainAction::Claim && !is_rolling_successor
+}
+
 fn spawn_rolling_successor(
     exe_path: &Path,
     args: &[std::ffi::OsString],
@@ -5895,6 +5899,7 @@ fn main() {
     if env::var_os("RELAY_ROLLING_SUCCESSOR").is_none() {
         let _ = fs::remove_file(&drain_marker);
     }
+    let is_rolling_successor = env::var_os("RELAY_ROLLING_SUCCESSOR").is_some();
     let rolling_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
     let mut rolling_spawn_attempts: u32 = 0;
     let mut rolling_spawned = false;
@@ -5991,8 +5996,10 @@ fn main() {
                 active_watchers.load(Ordering::SeqCst),
             ));
         }
-        if drain_step == DrainAction::Claim {
-            // Not draining: drop a stale marker left by an earlier drain.
+        if drain_marker_removable(drain_step, is_rolling_successor) {
+            // Not draining: drop a stale marker left by an earlier drain. A
+            // rolling successor inherits the outdated parent's marker until the
+            // parent exits.
             let _ = fs::remove_file(&drain_marker);
         }
         if let Some(child) = rolling_child.as_mut() {
@@ -6779,6 +6786,17 @@ mod tests {
             drain_action(false, false, None, bound, false),
             DrainAction::Claim
         );
+    }
+
+    #[test]
+    fn rolling_successor_keeps_the_outdated_parent_drain_marker() {
+        // The outdated parent's marker must stay visible while its rolling
+        // successor serves new work; the successor only clears it when it is
+        // not a rolling successor and the loop is claiming.
+        assert!(drain_marker_removable(DrainAction::Claim, false));
+        assert!(!drain_marker_removable(DrainAction::Claim, true));
+        assert!(!drain_marker_removable(DrainAction::HoldPaused, false));
+        assert!(!drain_marker_removable(DrainAction::PausedOverdue, false));
     }
 
     #[test]
