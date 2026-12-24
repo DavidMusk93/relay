@@ -2056,16 +2056,26 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       }));
     }
     runningByAgent = map;
-    // Keep numerator and denominator strictly aligned to the same agent scope.
+    // Keep numerator and denominator strictly aligned to the same agent scope,
+    // clamping per-agent busy count to its configured slot capacity so brief
+    // restart lease-handover windows never display impossible counts (e.g. 59/38).
     const scope = channelScope();
     const scopedAgents = scope.members.filter((a: any) => a.online && !a.closed);
-    const scopedNames = new Set(scopedAgents.map((a: any) => a.name));
-    const total = [...map.entries()]
-      .filter(([ag]) => scopedNames.has(ag))
-      .reduce((n, [, arr]) => n + arr.length, 0);
+    const slotCapByAgent = new Map<string, number>(scopedAgents.map((a: any) => [a.name, Math.max(1, a.slots || 1)]));
+    let rawTotal = 0;
+    let total = 0;
+    for (const [ag, arr] of map.entries()) {
+      const cap = slotCapByAgent.get(ag);
+      if (cap === undefined) continue;
+      rawTotal += arr.length;
+      total += Math.min(arr.length, cap);
+    }
     const totalSlots = scopedAgents.reduce((n: number, a: any) => n + Math.max(1, a.slots || 1), 0);
     $('runPill').style.display = total ? '' : 'none';
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
+    $('runPill').title = rawTotal > total
+      ? `${total}/${totalSlots} active slots (${rawTotal - total} expiring lease(s) from recent restart)`
+      : '';
   }
   function chainBadge(m: any) {
     const label = handoffChainLabel(m);

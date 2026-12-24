@@ -1350,13 +1350,19 @@ extern "C" {
     fn setpgid(pid: i32, pgid: i32) -> i32;
 }
 
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGUSR1: i32 = 10;
 
 static DRAIN_SIGNAL: AtomicBool = AtomicBool::new(false);
+static TERM_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sigusr1(_sig: c_int) {
     DRAIN_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sigterm(_sig: c_int) {
+    TERM_SIGNAL.store(true, Ordering::SeqCst);
 }
 
 extern "C" {
@@ -3710,6 +3716,11 @@ fn process_task(
     if let Some(note) = tool_usage_note(&result.trace_tail) {
         notes.push(note);
     }
+    if TERM_SIGNAL.load(Ordering::SeqCst) {
+        // Process is shutting down via SIGTERM/SIGINT: lease was released back to queued
+        // for the restarted agent, so skip posting a spurious "stopped by operator" report.
+        return false;
+    }
     let reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
@@ -3920,7 +3931,11 @@ fn main() {
         workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, watchers_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w, join_w, srv_idx_w)));
     }
 
-    unsafe { signal(SIGUSR1, handle_sigusr1); }
+    unsafe {
+        signal(SIGUSR1, handle_sigusr1);
+        signal(SIGTERM, handle_sigterm);
+        signal(SIGINT, handle_sigterm);
+    }
     let exe_path = self_exe_path();
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
@@ -3933,6 +3948,20 @@ fn main() {
     let mut last_gc_check = Instant::now() - Duration::from_secs(1800);
     let mut first_started: Option<Instant> = None;
     loop {
+        if TERM_SIGNAL.load(Ordering::SeqCst) {
+            stop.store(true, Ordering::SeqCst);
+            let active_cancels: Vec<Arc<CancelHandle>> = cancels.lock().unwrap().values().cloned().collect();
+            for tok in active_cancels {
+                tok.request_stop();
+            }
+            let inflight_ids: Vec<i64> = in_flight.lock().unwrap().iter().copied().collect();
+            for tid in &inflight_ids {
+                release_task(c, &cfg.name, *tid, &mut log);
+            }
+            let _ = fs::remove_file(&drain_marker);
+            log.log(&format!("SIGTERM/SIGINT received — released {} in-flight lease(s); exiting cleanly", inflight_ids.len()));
+            break;
+        }
         if last_gc_check.elapsed() >= Duration::from_secs(1800) {
             last_gc_check = Instant::now();
             let pct = worktree::disk_usage_pct(&cfg.worktree_root)
