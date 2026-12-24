@@ -81,14 +81,14 @@ online window).
 
 ## Flavours
 
-| `runner_format` | Reads                                                                                                    | Session continuity                                                                                                                   | Notes                                                           |
-| --------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `pi-json`       | `pi --mode json` JSONL                                                                                   | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                         |
-| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`                             | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                             |
-| `codex-json`    | `codex exec --json` (thread/turn/item JSONL; TraeCode `traex exec --json` is a Codex fork that emits it) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage |
-| `agy-json`     | `agy -p --output-format json` (Gemini desktop CLI / Antigravity CLI: one envelope per print-mode turn)   | `conversation_id` captured from the envelope, persisted in `<session_dir>/<agent>.session`, replayed with `--conversation <id>`        | Final text + per-turn usage (input/output/cache_read); print mode buffers the turn, so no per-tool events |
-| `lines`         | any CLI, one line per output line                                                                        | none                                                                                                                                 | direct scripts, CLIs without a JSON mode                        |
-| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                                                    | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                      |
+| `runner_format` | Reads                                                                                                    | Session continuity                                                                                                                   | Notes                                                                                                     |
+| --------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `pi-json`       | `pi --mode json` JSONL                                                                                   | `--session-id relay-<agent>` (Relay-owned, persistent)                                                                               | Tool calls, results, text deltas, usage                                                                   |
+| `claude-json`   | `claude -p --output-format stream-json --verbose --include-partial-messages`                             | session id captured from `system/init`, persisted in `<session_dir>/<agent>.session`, replayed with `--resume`                       | Tool use, tool results, edits, cost                                                                       |
+| `codex-json`    | `codex exec --json` (thread/turn/item JSONL; TraeCode `traex exec --json` is a Codex fork that emits it) | thread id captured from `thread.started`, persisted per flavour in `<session_dir>/<agent>.session`, replayed with `exec resume <id>` | Command execution, MCP tool calls, file changes, message, usage                                           |
+| `agy-json`      | `agy -p --output-format json` (Gemini desktop CLI / Antigravity CLI: one envelope per print-mode turn)   | `conversation_id` captured from the envelope, persisted in `<session_dir>/<agent>.session`, replayed with `--conversation <id>`      | Final text + per-turn usage (input/output/cache_read); print mode buffers the turn, so no per-tool events |
+| `lines`         | any CLI, one line per output line                                                                        | none                                                                                                                                 | direct scripts, CLIs without a JSON mode                                                                  |
+| custom          | `runner_args` with `{prompt}`, `{model}`, `{session}`                                                    | adapter-dependent                                                                                                                    | Arguments split on whitespace (no quoting)                                                                |
 
 Default flavour: `pi-json` when `runner = pi`, `claude-json` when
 `runner = claude*`, `codex-json` when `runner = codex*` or `traex`, `agy-json`
@@ -114,28 +114,47 @@ an id the new runner does not know.
 The adapter only needs to answer two questions per line: *which tool is doing
 what*, and *what came back*.
 
-## Write-target preflight
+## Write-target and capacity preflight
 
-Before spawning a CLI, `relay-loop` probes every write location under its own
-identity. A healthy worktree mount does not prove the Trae session tree or
-Relay state directory is writable, so the gate fails closed before `spawn`.
+Before spawning a CLI (and before rotation, compaction or any other helper
+process), `relay-loop` resolves and checks every write target under its own
+identity and mount namespace. A healthy worktree mount does not prove the
+session tree, background-output directory or scratch directory is on the same
+mount or has usable capacity, so the gate fails closed before launch and
+before creating probe files when capacity is low.
 
-| Target label         | Path                                      | Applies to   |
-| -------------------- | ----------------------------------------- | ------------ |
-| `slot-worktree`      | task workdir or worktree path             | every runner |
-| `slot-session-state` | `session_dir` (session id, budget, seeds) | every runner |
-| `trae-session`       | `$HOME/.trae/cli/sessions`                | Trae runners |
-| `trae-artifact`      | `$HOME/.trae/cli`                         | Trae runners |
+| Target label         | Path                                                        | Applies to   |
+| -------------------- | ----------------------------------------------------------- | ------------ |
+| `slot-worktree`      | resolved task worktree or workdir                           | every runner |
+| `slot-scratch`       | `<slot-worktree>/.tmp` (symlinks resolved)                  | every runner |
+| `slot-session-state` | resolved `session_dir` (Relay state and pi session storage) | every runner |
+| `background-output`  | resolved `TMPDIR` / `TMP` / `TEMP`, default `/tmp`          | every runner |
+| `pi-agent-state`     | `$HOME/.pi/agent`                                           | pi runners   |
+| `trae-session`       | `$HOME/.trae/cli/sessions`                                  | Trae runners |
+| `trae-artifact`      | `$HOME/.trae/cli`                                           | Trae runners |
+| `trae-tmp`           | `$HOME/.trae/cli/tmp`                                       | Trae runners |
 
-Each probe behavior:
+Each target behavior:
 
-- Creates missing target directories and writes a unique small
-  `.relay-write-preflight-*` file.
-- Flushes, reads back, and removes only that probe file.
-- On failure, logs and reports the target label and path plus error/errno.
-- Reports effective uid/gid, `findmnt` mount/source/fstype, and `df -PB1` /
-  `df -iP` block and inode capacity.
-- Releases the task without spawning the CLI and never deletes other files.
+- Resolves relative paths and symlinks against the nearest existing ancestor,
+  so mount checks use the filesystem the runner will actually write to.
+  Missing required environment values (such as `HOME`) fail resolution.
+- Reads non-privileged available blocks (`statvfs` `f_bavail * f_frsize`) and
+  available inodes (`f_favail`) for that target's own mount, plus mount target,
+  source and filesystem type from `/proc/self/mountinfo`.
+- Compares the target against the fixed startup headroom floors in
+  `rs/relay-loop/src/preflight.rs`: `MIN_FREE_BYTES` (512 MiB) and
+  `MIN_FREE_INODES` (65,536). Both are admission floors for one bounded turn,
+  not a live reservation, cleanup policy or runtime capacity guarantee.
+- Creates missing target directories only after resolution and capacity checks
+  pass, writes one unique small `.relay-write-preflight-*` file exclusively,
+  flushes it, reads back the bounded payload exactly, and removes only the
+  probe file it created. Short writes, sync failures, read-back mismatches or
+  cleanup failures block launch.
+- On failure, logs and reports the target label and resolved path, failure
+  kind, error/errno, effective uid/gid, mount, capacity values and threshold
+  source. It never deletes other files, never retries implicitly and never
+  relies on the separate TTL GC as launch admission.
 
 ## Session and context
 
