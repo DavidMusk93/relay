@@ -77,3 +77,17 @@ test('compactTraceLines retains 100% of text (>>) and warning (!!) lines when bo
     '+8s > bash step 5',
   ]);
 });
+
+test('mergeMessagesWithCache reconciles stale cached running/queued tasks absent from authoritative server state', () => {
+  const cached = new Map([
+    [11283, { id: 11283, kind: 'task', body: 'older task cached while running', state: 'running', lease_until_ms: 999999 }],
+    [11710, { id: 11710, kind: 'msg', body: 'older msg cached while queued', state: 'queued' }],
+  ]);
+  const server = [
+    { id: 13009, kind: 'report', body: '{"v":1,"status":"ok","narrative":"all done"}', state: 'done' },
+  ];
+  const merged = mergeMessagesWithCache(server, cached);
+  assert.equal(merged.find(m => m.id === 11283).state, 'done');
+  assert.equal(merged.find(m => m.id === 11283).lease_until_ms, 0);
+  assert.equal(merged.find(m => m.id === 11710).state, 'done');
+});

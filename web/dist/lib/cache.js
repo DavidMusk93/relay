@@ -55,11 +55,28 @@ export function isCacheableMessage(m) {
  * Merge freshly polled `/state` messages with locally cached historical messages.
  * Fresh server messages always win on `state`/`attempts`/`lease_until_ms`, while
  * a cached full body replaces a `body_cut` preview for the same id.
+ *
+ * Authoritative liveness invariant: `/state` ALWAYS includes every currently
+ * `running` or `queued` message. Therefore any cached message absent from
+ * `serverMsgs` with stale `state === 'running' | 'queued'` is reconciled to
+ * `done` so completed tasks that rolled out of the `/state` window never appear
+ * as ghost stuck tasks in the UI.
  */
 export function mergeMessagesWithCache(serverMsgs, cachedMsgs) {
+    const serverIds = new Set();
+    for (const sm of (serverMsgs || [])) {
+        const id = Number(sm && sm.id || 0);
+        if (id)
+            serverIds.add(id);
+    }
     const byId = new Map();
     for (const [id, cm] of cachedMsgs.entries()) {
-        byId.set(id, cm);
+        if (!serverIds.has(id) && (cm.state === 'running' || cm.state === 'queued')) {
+            byId.set(id, { ...cm, state: 'done', lease_until_ms: 0 });
+        }
+        else {
+            byId.set(id, cm);
+        }
     }
     for (const sm of (serverMsgs || [])) {
         const id = Number(sm.id || 0);

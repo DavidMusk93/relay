@@ -3596,6 +3596,7 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
     const mergedMap = new Map<number, any>(browserCache.msgMem);
     for (const [id, pm] of pinned.entries()) mergedMap.set(id, pm);
     s.messages = mergeMessagesWithCache(s.messages || [], mergedMap);
+    browserCache.putMessages(s.messages);
     state = s;
     const c: any = s.cluster || {};
     updateClusterText();

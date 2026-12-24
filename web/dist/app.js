@@ -4,7 +4,7 @@ import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, 
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart } from './lib/view.js?v=5f8d52c6';
-import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=f346be23';
+import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -4169,6 +4169,7 @@ function renderState(s) {
     for (const [id, pm] of pinned.entries())
         mergedMap.set(id, pm);
     s.messages = mergeMessagesWithCache(s.messages || [], mergedMap);
+    browserCache.putMessages(s.messages);
     state = s;
     const c = s.cluster || {};
     updateClusterText();
