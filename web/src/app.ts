@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
@@ -2298,10 +2298,10 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     anchoring = false;
   }
 
+  /* Attention is news-only: a delegation callback or a wait-lifecycle line is
+   * machine routing, so it must not open a thread as "new" (mailbox #39185). */
   function latestReplyId(th) {
-    let max = 0;
-    th.replies.forEach(r => { if (r.id > max) max = r.id; });
-    return max;
+    return latestNewsId(th.replies);
   }
   /* "New" means an agent wrote something in a thread after you last opened it.
    * A fresh browser starts from "everything read" so first visit is calm. */
@@ -2318,8 +2318,8 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     for (const th of threads) {
       const last = latestReplyId(th);
       if (!last || last <= (readMark[th.root.id] || 0)) continue;
-      const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead');
-      const newest = newestReport || th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+      const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead' && !isRoutingLine(x));
+      const newest = newestReport || th.replies.filter(r => !isRoutingLine(r)).reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
       if (newest && newest.from && newest.from !== 'lead') {
         const newestTs = Number(newest.ts || 0);
         // Never count expired historical threads hydrated from browser cache as "new".

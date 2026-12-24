@@ -1,3 +1,6 @@
+import { reportParts, parseReport } from './report.js';
+import { isRoutingLine } from './view.js';
+
 export type NotifyCandidate = {
   id: number;
   targetId: number;
@@ -30,6 +33,14 @@ export type NotifyPlanResult = {
  *    genuine later repeat of the same headline is not suppressed forever.
  * 5. Recency cutoff (`maxAgeMs`, default 5 min) so cached or historical
  *    reports hydrated from browser storage never fire.
+ * 6. Value gate (`reportSignal`): a wake-up must carry a delta or a failure.
+ *    A report that only restates state ("no new code change", "0/2 subtasks
+ *    settled, nothing to compose") and an agent-to-agent routing line never
+ *    notify. The operator already said (mailbox #39185) that a status with no
+ *    value and no progress must not be pushed at them; the feed still shows it.
+ *    Suppression must not become a tombstone: a skipped report takes no claim,
+ *    so the next genuine report on that thread still fires, and the watermark
+ *    still advances past it (checked by `web/spec/notify_value_gate.ts`).
  */
 
 /** One notification per thread per away-window; the OS notification itself is
@@ -133,6 +144,8 @@ export function planOrderedNotifications(
   const jobCooldownMs = opts.jobCooldownMs ?? NOTIFY_JOB_COOLDOWN_MS;
   const maxBurst = opts.maxBurst ?? 3;
   const notifiedContent = opts.notifiedContent ?? new Map<string, number>();
+  // Structure only: the watermark is computed over every real report, so a
+  // suppressed one is consumed rather than left for a later poll to replay.
   const reports = (msgs || [])
     .filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead' && Number(m.id || 0) > 0)
     .sort((a, b) => Number(a.id) - Number(b.id));
@@ -162,6 +175,10 @@ export function planOrderedNotifications(
     if (id <= opts.highWater || seenInBatch.has(id)) continue;
     seenInBatch.add(id);
     if (opts.notifiedIds.has(id) || opts.persisted[String(id)]) continue;
+    // Value gate: a routing line or a status-only report is consumed here,
+    // before any claim is taken, so it can neither wake the operator nor spend
+    // the thread's cooldown window on something with nothing to say.
+    if (isRoutingLine(rep) || reportSignal(rep.body) === 'status') continue;
     const ts = Number(rep.ts || 0);
     if (!(ts > 0 && opts.now - ts <= opts.maxAgeMs)) continue;
     const targetId = Number(rep.reply_to || id);
@@ -199,4 +216,73 @@ export function planOrderedNotifications(
   const deduped = eligible.filter(item => latestByJob.get(item.jobKey) === item.id);
   const toDeliver = deduped.length > maxBurst ? deduped.slice(deduped.length - maxBurst) : deduped;
   return { toDeliver, nextHighWater };
+}
+
+/** Why a report is or is not worth waking the operator with. */
+export type ReportSignal = 'failure' | 'delivery' | 'status';
+
+/**
+ * Bodies that explicitly state the report changed nothing. Checked before the
+ * delivery markers on purpose: a verification report usually cites the commits
+ * it did not author ("verified on origin/main <sha>, no new code change"), so
+ * the sha must not be read as a delta.
+ */
+const STATUS_ONLY_MARKERS: RegExp[] = [
+  /no new code change/i,
+  /no code changes?\b/i,
+  /nothing (?:has )?changed/i,
+  /no changes? (?:were |was )?made/i,
+  /did not (?:change|modify|push|commit|dispatch)/i,
+  /\bnot dispatched\b/i,
+  /false escalation/i,
+  /本轮(?:无|没有|未)[^。；\n]{0,14}(?:改动|变更|提交|修改|推送|派发|产品|源码)/,
+  /本轮只(?:做|是|为)/,
+  /未修改源码/,
+  /未产生新提交/,
+  /不重复实现/,
+  /无需(?:重派|改动|修改|新增提交)/,
+  /没有遗漏/,
+  /误判升级/,
+  /暂无可合成/,
+  /\b0\/\d+\s*子任务结算/,
+  /(?:仍|保持|依然)(?:为|是)?\s*`?unknown`?/i,
+  /全部\s*`?unknown`/i,
+  /仍(?:然)?阻塞|阻塞在/,
+  /等待(?:操作员|operator)?授权|未获授权|尚未获得[^。\n]{0,24}授权/i,
+  /waiting (?:on|for) (?:the )?(?:operator|approval)/i,
+  /只读(?:核验|复核)/,
+];
+
+/** Markers that something shipped: a commit, a merge, a deploy, a fixed bug. */
+const DELIVERY_MARKERS: RegExp[] = [
+  /\b[0-9a-f]{7,40}\b/, // commit sha, tree/digest
+  /\b(?:pushed|merged|deployed|committed|released|shipped)\b/i,
+  /\bMR\s*!\d+/i,
+  /\bPR\s*#\d+/i,
+  /\/pull\/\d+/,
+  /已(?:推送|合并|合入|部署|提交|实现|修复|落地|上线|完成|就绪|交付|通过)/,
+  /(?:完成|就绪|通过验证)/,
+  /新增(?:测试|用例)|测试通过|tests? (?:pass|green)/i,
+  /\brelay-chart\b/,
+];
+
+function reportText(body: unknown): string {
+  const parts = reportParts(body);
+  const text = `${parts.chip || ''}\n${parts.narrative || ''}`.trim();
+  return text || String(body ?? '');
+}
+
+/**
+ * Classify a report body. `failure` is taken from the structured status the
+ * runner sets (a timeout, an error, an operator stop) so a *new* block still
+ * wakes the operator, while prose that merely restates an old block does not.
+ */
+export function reportSignal(body: unknown): ReportSignal {
+  const parsed = parseReport(body);
+  const status = String((parsed && parsed.status) || '').toLowerCase();
+  if (status === 'error' || status === 'stopped' || status === 'timeout') return 'failure';
+  const text = reportText(body);
+  if (STATUS_ONLY_MARKERS.some(re => re.test(text))) return 'status';
+  if (DELIVERY_MARKERS.some(re => re.test(text))) return 'delivery';
+  return 'status';
 }

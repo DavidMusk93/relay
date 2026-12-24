@@ -557,3 +557,56 @@ export function resolveDispatchDuplex(parentMsgId, targetRaw, messages, liveProg
         callbackTo: cbTo,
     };
 }
+/**
+ * Internal agent-to-agent routing lines, not operator news.
+ *
+ * The runner wakes another agent after a delegated subtask settles
+ * (`@gw Delegated subtask #22361 finished (report #38288, status=ok) by fd.
+ * Continue from report #38288.`), and it reports a wait's lifecycle in the
+ * same style. Those bodies are addressed to an agent, restate an id, and ask
+ * for work the operator cannot perform; the report they point at is the event
+ * that carries the information. Counting them as "new" turns the operator's
+ * attention pill, the tab title and the thread headline into a machine log —
+ * the defect reported as mailbox #39185.
+ */
+export function isRoutingLine(m) {
+    if (!m)
+        return false;
+    const kind = String(m.kind || '');
+    // Progress, control and shutdown traffic already lives outside `replies`;
+    // treat it as routing so a caller that hands over raw messages stays honest.
+    if (kind === 'progress' || kind === 'control' || kind === 'shutdown')
+        return true;
+    const body = String(m.body || '');
+    if (!body)
+        return false;
+    return (/^(?:@\S+\s+)?Delegated subtask #\d+ finished \(report #\d+, status=[^)]+\)(?: by [\w.@-]+\.?)?/i.test(body) ||
+        /\[Coalesced \d+ subtask callbacks? for the same thread\]/i.test(body) ||
+        /\[relay-wait (?:armed|settled|renewed|expired|timed out) for #\d+\]/i.test(body));
+}
+/** Replies that can carry news for the operator (routing lines removed). */
+export function newsReplies(replies, isRouting = (m) => isRoutingLine(m)) {
+    const out = [];
+    for (const r of Array.isArray(replies) ? replies : []) {
+        if (!r || Number(r.id || 0) <= 0)
+            continue;
+        if (isRouting(r))
+            continue;
+        out.push(r);
+    }
+    return out;
+}
+/**
+ * Highest reply id the operator should be told about. Read marks and the
+ * unread pill both use it, so a routing line can neither open a thread as
+ * "new" nor make an already-read thread look unread again.
+ */
+export function latestNewsId(replies) {
+    let max = 0;
+    for (const r of newsReplies(replies)) {
+        const id = Number(r.id || 0);
+        if (id > max)
+            max = id;
+    }
+    return max;
+}

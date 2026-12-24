@@ -9,6 +9,7 @@ import {
   contentClaimTtlMs,
   contentClaimLive,
   prunePersistedClaims,
+  reportSignal,
 } from '../dist/lib/notify.js';
 
 const NOW = 1_798_100_000_000;
@@ -31,12 +32,12 @@ function baseOpts(overrides = {}) {
 test('planOrderedNotifications sorts monotonically by id, deduplicates per report and per job, and filters expired reports', () => {
   // Out-of-order input + duplicate report ID + two reports for same job + expired report from yesterday
   const msgs = [
-    { id: 105, kind: 'report', from: 'se', reply_to: 90, ts: NOW - 10_000, body: 'second for 90' },
-    { id: 102, kind: 'report', from: 'fd', reply_to: 88, ts: NOW - 20_000, body: 'for 88' },
-    { id: 103, kind: 'report', from: 'se', reply_to: 90, ts: NOW - 15_000, body: 'first for 90 (superseded by 105)' },
-    { id: 102, kind: 'report', from: 'fd', reply_to: 88, ts: NOW - 20_000, body: 'duplicate 102' },
-    { id: 104, kind: 'report', from: 'e2e', reply_to: 70, ts: NOW - 86_400_000, body: 'expired yesterday' },
-    { id: 101, kind: 'report', from: 'gw', reply_to: 85, ts: NOW - 30_000, body: 'for 85' },
+    { id: 105, kind: 'report', from: 'se', reply_to: 90, ts: NOW - 10_000, body: 'pushed 90aa11 second for 90' },
+    { id: 102, kind: 'report', from: 'fd', reply_to: 88, ts: NOW - 20_000, body: 'pushed 88bb22 for 88' },
+    { id: 103, kind: 'report', from: 'se', reply_to: 90, ts: NOW - 15_000, body: 'pushed 90cc33 first for 90 (superseded by 105)' },
+    { id: 102, kind: 'report', from: 'fd', reply_to: 88, ts: NOW - 20_000, body: 'pushed 88bb22 duplicate 102' },
+    { id: 104, kind: 'report', from: 'e2e', reply_to: 70, ts: NOW - 86_400_000, body: 'pushed 70ee55 expired yesterday' },
+    { id: 101, kind: 'report', from: 'gw', reply_to: 85, ts: NOW - 30_000, body: 'pushed 85dd44 for 85' },
   ];
 
   const plan = planOrderedNotifications(msgs, baseOpts());
@@ -91,8 +92,8 @@ test('content identity ignores whitespace-only reformatting', () => {
 
 test('one notification per thread inside the cooldown window, same OS tag so it replaces in place', () => {
   const msgs = [
-    { id: 400, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 4 * MIN, body: 'first report for the thread' },
-    { id: 401, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 2 * MIN, body: 'second report for the same thread' },
+    { id: 400, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 4 * MIN, body: 'pushed 400aaaa first report for the thread' },
+    { id: 401, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 2 * MIN, body: 'pushed 401bbbb second report for the same thread' },
   ];
   const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 399 }));
   assert.deepEqual(plan.toDeliver.map(x => x.id), [401], 'only the newest report of the thread is pushed');
@@ -100,7 +101,7 @@ test('one notification per thread inside the cooldown window, same OS tag so it 
 
   // Same thread, a report arriving after the cooldown is a genuinely new event.
   const later = planOrderedNotifications(
-    [{ id: 402, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 1_000, body: 'thread moved after the cooldown' }],
+    [{ id: 402, kind: 'report', from: 'opencode', reply_to: 18532, ts: NOW - 1_000, body: 'pushed 402cccc thread moved after the cooldown' }],
     baseOpts({ highWater: 401, notifiedJobs: new Map([['opencode:18532', NOW - NOTIFY_JOB_COOLDOWN_MS - 1]]) }),
   );
   assert.deepEqual(later.toDeliver.map(x => x.id), [402]);
@@ -108,7 +109,7 @@ test('one notification per thread inside the cooldown window, same OS tag so it 
 });
 
 test('persisted claims suppress repeats across a page reload, including content claims', () => {
-  const body = 'report body that Relay delivered once';
+  const body = 'pushed 500dddd report body that Relay delivered once';
   const msgs = [{ id: 500, kind: 'report', from: 'e2e', reply_to: 77, ts: NOW - 60_000, body }];
   const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 499 }));
   assert.equal(plan.toDeliver.length, 1);
@@ -132,7 +133,7 @@ test('burst cap keeps the newest deliveries in ascending order', () => {
     from: 'agent' + i,
     reply_to: 900 + i,
     ts: NOW - i * 1_000,
-    body: 'report ' + i,
+    body: 'pushed 60' + i + ' report ' + i,
   }));
   const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 599 }));
   assert.deepEqual(plan.toDeliver.map(x => x.id), [603, 604, 605]);
@@ -150,7 +151,7 @@ test('non-report traffic and lead mail never notify', () => {
 });
 
 test('a content claim expires so a thread repeating a headline is not suppressed forever', () => {
-  const shared = '{"v":1,"status":"ok","narrative":"Status: rebase done"}';
+  const shared = '{"v":1,"status":"ok","narrative":"Status: rebase done, pushed 9a8b7c6"}';
   const claimedAt = NOW - NOTIFY_CONTENT_TTL_MS - 1;
   // Same thread, same content, a genuinely new report long after the claim.
   const plan = planOrderedNotifications(
@@ -180,7 +181,7 @@ test('a content claim expires so a thread repeating a headline is not suppressed
 });
 
 test('an in-memory content claim ages out on the same window as a persisted one', () => {
-  const shared = 'Status: rerun finished';
+  const shared = 'Status: rerun finished, pushed 10d0e1f';
   const key = notificationContentKey('fd', 9, shared);
   const live = planOrderedNotifications(
     [{ id: 810, kind: 'report', from: 'fd', reply_to: 9, ts: NOW - 1_000, body: shared }],
@@ -229,4 +230,77 @@ test('pruning releases expired claims and keeps the map bounded', () => {
   for (let i = 0; i < 300; i++) many[String(1000 + i)] = NOW - 1_000 + i;
   assert.equal(Object.keys(prunePersistedClaims(many, NOW)).length, 240);
   assert.ok(prunePersistedClaims(many, NOW)['1299'] > 0, 'the newest claims survive eviction');
+});
+
+// ---------------------------------------------------------------------------
+// Value gate: a wake-up must carry a delta or a failure (mailbox #39185).
+// The fixtures below are real bodies from the Raft log of 2026-12-24.
+// ---------------------------------------------------------------------------
+
+const REAL = {
+  // fd, #38288: two real readers started, written, read back, cross-checked.
+  delivery:
+    '{"v":1,"status":"ok","narrative":"两套真实 FringeDB reader 已在隔离 netns 中启动并完成写入、独立读回与交叉验证，`reader-ready.json` 已通过网关前置校验。"}',
+  // flowkit, #36727: dedup conclusion, nothing implemented.
+  statusZh:
+    '{"v":1,"status":"ok","narrative":"**查重结论**：`#22147` 的严格版本校验与 CLI 输出绑定已在 `origin/main` 落地，本轮不重复实现、不产生新提交。"}',
+  // opencode, #38910: fan-in barrier, nothing to compose yet.
+  statusFanIn:
+    '{"v":1,"status":"ok","narrative":"## 综合状态：0/2 子任务结算，暂无可合成的子任务结果"}',
+  // se, #36579: verification only, cites the commit it did not author.
+  statusVerify:
+    '{"v":1,"status":"ok","narrative":"**Result: report #23957 is verified; no new code change or commit needed.**  The Relay commit 3c143c8620be3b8155d10ad8b7b8f271d91e6253 is already on origin/main."}',
+  // velox, #37242: the operator stopped the run — always worth a wake-up.
+  failure: '{"v":1,"status":"stopped","chip":"stopped by operator — partial output","narrative":"I have confirmed the trace."}',
+  // A stopped report whose prose claims nothing changed still notifies.
+  failureQuiet: '{"v":1,"status":"error","narrative":"本轮无产品仓库改动，未产生新提交。"}',
+};
+
+test('reportSignal: a delta ships, a restatement does not, a failure always does', () => {
+  assert.equal(reportSignal(REAL.delivery), 'delivery');
+  assert.equal(reportSignal(REAL.statusZh), 'status');
+  assert.equal(reportSignal(REAL.statusFanIn), 'status');
+  assert.equal(reportSignal(REAL.statusVerify), 'status');
+  assert.equal(reportSignal(REAL.failure), 'failure');
+  assert.equal(reportSignal(REAL.failureQuiet), 'failure');
+  // A bare "done" carries no delta: the feed shows it, the OS bubble does not.
+  assert.equal(reportSignal('done'), 'status');
+  assert.equal(reportSignal(''), 'status');
+  assert.equal(reportSignal(undefined), 'status');
+});
+
+test('planner: a status-only report never notifies but still consumes the watermark', () => {
+  const msgs = [
+    { id: 201, kind: 'report', from: 'flowkit', reply_to: 40, ts: NOW - 1000, body: REAL.statusZh },
+    { id: 202, kind: 'report', from: 'opencode', reply_to: 41, ts: NOW - 900, body: REAL.statusFanIn },
+  ];
+  const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 200 }));
+  assert.deepEqual(plan.toDeliver.map(c => c.id), []);
+  // The watermark passes them: the next poll must not resurrect them.
+  assert.equal(plan.nextHighWater, 202);
+});
+
+test('planner: a suppressed report takes no thread claim, so the real report still fires', () => {
+  const msgs = [
+    { id: 211, kind: 'report', from: 'se', reply_to: 50, ts: NOW - 2000, body: REAL.statusVerify },
+    { id: 212, kind: 'report', from: 'fd', reply_to: 50, ts: NOW - 1000, body: REAL.delivery },
+  ];
+  const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 210 }));
+  assert.deepEqual(plan.toDeliver.map(c => c.id), [212]);
+  // ...and the failure class ignores the value gate entirely.
+  const failed = planOrderedNotifications(
+    [{ id: 213, kind: 'report', from: 'velox', reply_to: 51, ts: NOW - 500, body: REAL.failureQuiet }],
+    baseOpts({ highWater: 212 }),
+  );
+  assert.deepEqual(failed.toDeliver.map(c => c.id), [213]);
+});
+
+test('planner: agent-to-agent routing never notifies, even when labelled a report', () => {
+  const msgs = [
+    { id: 221, kind: 'report', from: 'fd', reply_to: 60, ts: NOW - 1000, body: '@gw Delegated subtask #22361 finished (report #38288, status=ok) by fd.\n\nContinue from report #38288.' },
+    { id: 222, kind: 'report', from: 'se', reply_to: 61, ts: NOW - 900, body: '@se [relay-wait settled for #26294] check succeeded in 1200s: reader-ready.json' },
+  ];
+  const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 220 }));
+  assert.deepEqual(plan.toDeliver.map(c => c.id), []);
+  assert.equal(plan.nextHighWater, 222);
 });
