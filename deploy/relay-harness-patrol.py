@@ -6,6 +6,7 @@ deduplicates signatures over a 24h cooldown window, and dispatches a targeted
 self-healing task to `@opencode` so harness/policy/flowkit issues are fixed,
 tested, committed, and pushed automatically.
 """
+from __future__ import annotations
 
 import hashlib
 import json
