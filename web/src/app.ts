@@ -1366,10 +1366,11 @@ import { planOrderedNotifications } from './lib/notify.js';
   /* An agent belongs to a channel when the channel lists it as a member (or the
    * agent declares the channel itself). Everything else is not hidden, but it
    * does not get a full card in a channel it does not work in. */
+  const isRealAgent = (a: any) => !!a && !a.closed && a.name && a.name !== 'lead' && (!!a.harness || !!a.reg_idx || Number(a.slots || 0) > 0);
   function channelScope() {
-    // A closed agent is retired: it is not a channel member, not an "other
-    // agent", and not counted in the header.
-    const agents = (state.agents || []).filter((a: any) => !a.closed);
+    // A closed agent or auto-stubbed human mailbox (e.g. `lead` with no harness/slots)
+    // is never shown as an agent in the roster, header, or mention menu.
+    const agents = (state.agents || []).filter(isRealAgent);
     if (!activeRoom.startsWith('#')) return { group: null, members: agents, others: [] };
     const name = activeRoom.slice(1);
     const group = (state.groups || []).find(g => g.name === name) || null;
@@ -1390,8 +1391,8 @@ import { planOrderedNotifications } from './lib/notify.js';
     (state.groups || []).forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name }));
     // Agent chips follow the channel scope: a wall of unrelated @names is noise.
     const scope = channelScope();
-    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(a => !a.closed);
-    chips.filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
+    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(isRealAgent);
+    chips.filter(isRealAgent).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
     $('roomStrip').innerHTML = items.map(i =>
       `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`
     ).join('');
@@ -1434,7 +1435,7 @@ import { planOrderedNotifications } from './lib/notify.js';
     const scope = channelScope();
     const pool = scope.group ? scope.members : (state.agents || []);
     const q = (mentionQuery || '').toLowerCase();
-    return pool.filter((a: any) => !a.closed && a.name && (!q || a.name.toLowerCase().includes(q)));
+    return pool.filter((a: any) => isRealAgent(a) && (!q || a.name.toLowerCase().includes(q)));
   };
   const menuOpen = () => $('mentionMenu').classList.contains('show');
   function showMention() {
