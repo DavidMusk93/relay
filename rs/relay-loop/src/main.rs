@@ -512,7 +512,9 @@ fn drain_action(
     if !drain_claim_paused {
         return DrainAction::Claim;
     }
-    let deadline_passed = drain_elapsed.map(|elapsed| elapsed >= max_auto_drain).unwrap_or(false);
+    let deadline_passed = drain_elapsed
+        .map(|elapsed| elapsed >= max_auto_drain)
+        .unwrap_or(false);
     // A binary update is one-way: the image on disk is already the replacement,
     // so this process never claims again. The 180s deadline only escalates a
     // stuck drain; it must not reopen claiming on the outdated image.
@@ -2132,7 +2134,9 @@ impl LeaseKeeper {
                 thread::sleep(Duration::from_secs(1));
                 if done_bg.load(Ordering::SeqCst) { break; }
                 elapsed_s += 1;
-                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) { continue; }
+                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) {
+                    continue;
+                }
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
@@ -2165,15 +2169,17 @@ impl LeaseKeeper {
                         // A lapsed lease hands a running task to another process;
                         // the first confirmation makes that visible in the log.
                         let mut flog = Logger::new(&cfg.log_file);
-                        flog.log(&format!("task #{} lease renewal confirmed while running", task_id));
+                        flog.log(&format!(
+                            "task #{} lease renewal confirmed while running",
+                            task_id
+                        ));
                     }
                 } else {
                     consec_fail += 1;
                     let mut flog = Logger::new(&cfg.log_file);
                     flog.log(&format!(
                         "task #{} lease renewal failed ({}. failure, explicit_lost={}, error={})",
-                        task_id, consec_fail, explicit_lost,
-                        if claim_error.is_empty() { "none" } else { claim_error.as_str() },
+                        task_id, consec_fail, explicit_lost, claim_error,
                     ));
                     if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
                         // Self-fence before lease expiry to prevent split-brain execution,
@@ -6248,7 +6254,10 @@ mod tests {
         let bound = Duration::from_secs(MAX_AUTO_DRAIN_SECS);
         let at = |secs: u64| Some(Duration::from_secs(secs));
         // A binary update pauses claiming from the first detection tick.
-        assert_eq!(drain_action(true, false, at(0), bound, false), DrainAction::HoldPaused);
+        assert_eq!(
+            drain_action(true, false, at(0), bound, false),
+            DrainAction::HoldPaused
+        );
         assert_eq!(
             drain_action(true, false, at(MAX_AUTO_DRAIN_SECS - 1), bound, false),
             DrainAction::HoldPaused
@@ -6261,7 +6270,11 @@ mod tests {
             drain_action(true, false, at(MAX_AUTO_DRAIN_SECS), bound, false),
             DrainAction::PausedOverdue
         );
-        for secs in [MAX_AUTO_DRAIN_SECS, MAX_AUTO_DRAIN_SECS + 600, MAX_AUTO_DRAIN_SECS + 3600] {
+        for secs in [
+            MAX_AUTO_DRAIN_SECS,
+            MAX_AUTO_DRAIN_SECS + 600,
+            MAX_AUTO_DRAIN_SECS + 3600,
+        ] {
             assert_ne!(
                 drain_action(true, false, at(secs), bound, false),
                 DrainAction::Claim,
@@ -6279,9 +6292,15 @@ mod tests {
             drain_action(true, true, at(MAX_AUTO_DRAIN_SECS + 60), bound, false),
             DrainAction::HoldPaused
         );
-        assert_eq!(drain_action(true, false, None, bound, false), DrainAction::HoldPaused);
+        assert_eq!(
+            drain_action(true, false, None, bound, false),
+            DrainAction::HoldPaused
+        );
         // No update detected and no operator drain: claims stay open.
-        assert_eq!(drain_action(false, false, None, bound, false), DrainAction::Claim);
+        assert_eq!(
+            drain_action(false, false, None, bound, false),
+            DrainAction::Claim
+        );
     }
 
     #[test]
