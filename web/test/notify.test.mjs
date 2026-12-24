@@ -5,6 +5,10 @@ import {
   notificationContentKey,
   notificationTag,
   NOTIFY_JOB_COOLDOWN_MS,
+  NOTIFY_CONTENT_TTL_MS,
+  contentClaimTtlMs,
+  contentClaimLive,
+  prunePersistedClaims,
 } from '../dist/lib/notify.js';
 
 const NOW = 1_798_100_000_000;
@@ -17,7 +21,7 @@ function baseOpts(overrides = {}) {
     maxAgeMs: 5 * MIN,
     notifiedIds: new Set(),
     notifiedJobs: new Map(),
-    notifiedContent: new Set(),
+    notifiedContent: new Map(),
     persisted: {},
     isVisible: false,
     ...overrides,
@@ -65,7 +69,7 @@ test('the same logical report re-published under a new message id notifies once'
   const plan = planOrderedNotifications(first, baseOpts({ highWater: 290 }));
   assert.deepEqual(plan.toDeliver.map(x => x.id), [300]);
 
-  const notifiedContent = new Set(plan.toDeliver.map(x => x.contentKey));
+  const notifiedContent = new Map(plan.toDeliver.map(x => [x.contentKey, NOW]));
   // Relay re-sent the identical body as a fresh message (different Raft id).
   const dup = [...first, { id: 312, kind: 'report', from: 'fd', reply_to: 20989, ts: NOW - 20_000, body }];
   const next = planOrderedNotifications(dup, baseOpts({
@@ -143,4 +147,86 @@ test('non-report traffic and lead mail never notify', () => {
   ];
   const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 690 }));
   assert.deepEqual(plan.toDeliver, []);
+});
+
+test('a content claim expires so a thread repeating a headline is not suppressed forever', () => {
+  const shared = '{"v":1,"status":"ok","narrative":"Status: rebase done"}';
+  const claimedAt = NOW - NOTIFY_CONTENT_TTL_MS - 1;
+  // Same thread, same content, a genuinely new report long after the claim.
+  const plan = planOrderedNotifications(
+    [{ id: 800, kind: 'report', from: 'se', reply_to: 42, ts: NOW - 1_000, body: shared }],
+    baseOpts({
+      highWater: 799,
+      persisted: {
+        ['c:' + notificationContentKey('se', 42, shared)]: claimedAt,
+        'job:se:42': claimedAt,
+      },
+    }),
+  );
+  assert.deepEqual(plan.toDeliver.map(x => x.id), [800], 'an expired content claim must not suppress a later report');
+
+  // Inside the window the same claim still suppresses it.
+  const inside = planOrderedNotifications(
+    [{ id: 801, kind: 'report', from: 'se', reply_to: 42, ts: NOW - 1_000, body: shared }],
+    baseOpts({
+      highWater: 800,
+      persisted: {
+        ['c:' + notificationContentKey('se', 42, shared)]: NOW - NOTIFY_CONTENT_TTL_MS + 1_000,
+        'job:se:42': NOW - NOTIFY_JOB_COOLDOWN_MS - 1,
+      },
+    }),
+  );
+  assert.deepEqual(inside.toDeliver, [], 'a live content claim still deduplicates');
+});
+
+test('an in-memory content claim ages out on the same window as a persisted one', () => {
+  const shared = 'Status: rerun finished';
+  const key = notificationContentKey('fd', 9, shared);
+  const live = planOrderedNotifications(
+    [{ id: 810, kind: 'report', from: 'fd', reply_to: 9, ts: NOW - 1_000, body: shared }],
+    baseOpts({
+      highWater: 809,
+      notifiedContent: new Map([[key, NOW - 1_000]]),
+      notifiedJobs: new Map([['fd:9', NOW - NOTIFY_JOB_COOLDOWN_MS - 1]]),
+    }),
+  );
+  assert.deepEqual(live.toDeliver, [], 'a fresh in-memory claim suppresses');
+  const stale = planOrderedNotifications(
+    [{ id: 811, kind: 'report', from: 'fd', reply_to: 9, ts: NOW - 1_000, body: shared }],
+    baseOpts({
+      highWater: 810,
+      notifiedContent: new Map([[key, NOW - NOTIFY_CONTENT_TTL_MS - 1]]),
+      notifiedJobs: new Map([['fd:9', NOW - NOTIFY_JOB_COOLDOWN_MS - 1]]),
+    }),
+  );
+  assert.deepEqual(stale.toDeliver.map(x => x.id), [811], 'an expired in-memory claim must release the thread');
+});
+
+test('the content window is never shorter than two cooldown windows', () => {
+  assert.ok(contentClaimTtlMs() >= NOTIFY_JOB_COOLDOWN_MS * 2);
+  assert.ok(contentClaimTtlMs(NOTIFY_JOB_COOLDOWN_MS) >= NOTIFY_JOB_COOLDOWN_MS * 2);
+  // A longer cooldown (a slower thread budget) stretches the window with it.
+  assert.equal(contentClaimTtlMs(NOTIFY_JOB_COOLDOWN_MS * 4), NOTIFY_JOB_COOLDOWN_MS * 8);
+  assert.ok(contentClaimLive(NOW - 1_000, NOW, NOTIFY_JOB_COOLDOWN_MS));
+  assert.ok(!contentClaimLive(NOW - contentClaimTtlMs(), NOW, NOTIFY_JOB_COOLDOWN_MS));
+  assert.ok(!contentClaimLive(0, NOW, NOTIFY_JOB_COOLDOWN_MS), 'a missing claim is never live');
+  assert.ok(contentClaimLive(NOW + 30_000, NOW, NOTIFY_JOB_COOLDOWN_MS), 'future skew only suppresses');
+});
+
+test('pruning releases expired claims and keeps the map bounded', () => {
+  const key = notificationContentKey('se', 5, 'Status: same headline');
+  const persisted = {
+    '900': NOW - 1_000,
+    ['c:' + key]: NOW - NOTIFY_CONTENT_TTL_MS - 1,
+    'job:se:5': NOW - NOTIFY_CONTENT_TTL_MS - 1,
+    'job:fd:6': NOW - 1_000,
+  };
+  const pruned = prunePersistedClaims(persisted, NOW, { jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS });
+  assert.deepEqual(Object.keys(pruned).sort(), ['900', 'job:fd:6'], 'expired content and job claims are released');
+  assert.equal(pruned['900'], NOW - 1_000, 'message-id claims only leave by eviction');
+
+  const many = {};
+  for (let i = 0; i < 300; i++) many[String(1000 + i)] = NOW - 1_000 + i;
+  assert.equal(Object.keys(prunePersistedClaims(many, NOW)).length, 240);
+  assert.ok(prunePersistedClaims(many, NOW)['1299'] > 0, 'the newest claims survive eviction');
 });

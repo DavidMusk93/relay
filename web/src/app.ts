@@ -7,7 +7,8 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
-import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS } from './lib/notify.js';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims } from './lib/notify.js';
+import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -1207,7 +1208,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
   function showLogin(msg) {
     authenticated = false; $('app').classList.add('hide'); $('login').classList.add('show');
-    if (timer) { clearInterval(timer); timer = null; }
+    if (timer) { clearTimeout(timer); timer = null; }
     $('loginMsg').textContent = msg || '';
     const f = document.querySelector<HTMLInputElement>('.otp-row input'); if (f) f.focus();
   }
@@ -1228,8 +1229,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       // A hidden tab polls slowly on purpose: desktop notifications are the only
       // consumer of a background poll, so 20s keeps them timely while cutting
       // the poll rate by >10x against the foreground cadence.
-      const idle = document.hidden ? 20000 : 1500;
-      pollDelay = failing ? Math.min(pollDelay * 2, 10000) : idle;
+      pollDelay = nextPollDelay(document.hidden, failing, pollDelay);
       if (authenticated) scheduleNext();
     }, pollDelay);
   }
@@ -2330,7 +2330,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   const tabInstanceId = Math.random().toString(36).slice(2, 10);
   const notifiedIds = new Set<number>();
   const notifiedJobs = new Map<string, number>();
-  const notifiedContent = new Set<string>();
+  const notifiedContent = new Map<string, number>();
   const notifyChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relay-notify-dedup') : null;
   if (notifyChannel) {
     notifyChannel.onmessage = (ev: MessageEvent) => {
@@ -2338,7 +2338,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (!d || d.tab === tabInstanceId) return;
       if (d.reportId) notifiedIds.add(Number(d.reportId));
       if (d.jobKey) notifiedJobs.set(String(d.jobKey), Number(d.ts || Date.now()));
-      if (d.contentKey) notifiedContent.add(String(d.contentKey));
+      if (d.contentKey) notifiedContent.set(String(d.contentKey), Number(d.ts || Date.now()));
     };
   }
   function loadPersistedNotified(): Record<string, number> {
@@ -2347,7 +2347,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
   function claimNotificationOnce(reportId: number, jobKey: string, contentKey: string, now: number): boolean {
     if (notifiedIds.has(reportId)) return false;
-    if (notifiedContent.has(contentKey)) return false;
+    if (contentClaimLive(notifiedContent.get(contentKey) || 0, now, NOTIFY_JOB_COOLDOWN_MS)) return false;
     const lastJobTs = notifiedJobs.get(jobKey) || 0;
     if (now - lastJobTs < NOTIFY_JOB_COOLDOWN_MS) return false;
     const persisted = loadPersistedNotified();
@@ -2355,8 +2355,11 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       notifiedIds.add(reportId);
       return false;
     }
-    if (persisted['c:' + contentKey]) {
-      notifiedContent.add(contentKey);
+    // A content claim is a hint with a window: it stops the same body notifying
+    // twice, but it must age out (>= 2 cooldowns) so a thread that genuinely
+    // repeats a headline later is not suppressed forever.
+    if (contentClaimLive(persisted['c:' + contentKey], now, NOTIFY_JOB_COOLDOWN_MS)) {
+      notifiedContent.set(contentKey, Number(persisted['c:' + contentKey]));
       return false;
     }
     const persistedJobTs = Number(persisted['job:' + jobKey] || 0);
@@ -2364,10 +2367,11 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       notifiedJobs.set(jobKey, persistedJobTs);
       return false;
     }
-    // Mark in-memory, localStorage (pruned), and broadcast to sibling tabs immediately.
+    // Mark in-memory, localStorage (expired claims released), and broadcast to
+    // sibling tabs immediately.
     notifiedIds.add(reportId);
     notifiedJobs.set(jobKey, now);
-    notifiedContent.add(contentKey);
+    notifiedContent.set(contentKey, now);
     // Bound the in-memory sets: the pruned localStorage map is the durable
     // dedup layer, so dropping the in-memory view only costs one lookup.
     if (notifiedContent.size > 500) notifiedContent.clear();
@@ -2375,12 +2379,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     persisted[String(reportId)] = now;
     persisted['job:' + jobKey] = now;
     persisted['c:' + contentKey] = now;
-    const keys = Object.keys(persisted);
-    if (keys.length > 240) {
-      keys.sort((a, b) => Number(persisted[a] || 0) - Number(persisted[b] || 0));
-      for (const k of keys.slice(0, keys.length - 200)) delete persisted[k];
-    }
-    store.set('notifiedIds', persisted);
+    store.set('notifiedIds', prunePersistedClaims(persisted, now, { jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS }));
     if (notifyChannel) {
       try { notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, contentKey, ts: now }); } catch {}
     }
@@ -4332,11 +4331,16 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { browserCache.flushNow(); uxTelemetry.flush(); return; }
     checkUiUpdate();
-    // Foreground again: a hidden tab polls every 20s, so refresh now instead of
-    // waiting for the next background tick, and drop the background cadence.
-    pollDelay = 1500;
-    if (authenticated && !timer) scheduleNext();
-    void load();
+    // Foreground again: a hidden tab polls every 20s, so a pending background
+    // timer must be cancelled (not inherited) before the immediate refresh —
+    // keeping it would run one stale 20s tick and race the refresh with a second
+    // concurrent load of /state.
+    const resume = foregroundResume(authenticated, !!timer);
+    if (resume.cancelPending) { clearTimeout(timer); timer = null; }
+    pollDelay = resume.delayMs;
+    if (!resume.reschedule) return;
+    scheduleNext();
+    if (resume.immediateLoad) void load();
   });
   window.addEventListener('pagehide', () => { browserCache.flushNow(); uxTelemetry.flush(); });
   setInterval(checkUiUpdate, 60000);
