@@ -1170,7 +1170,23 @@ fn extract_successor_id(text: &str) -> Option<String> {
         if matches!(head, "none" | "null" | "n/a" | "na" | "-") {
             found = None;
         } else {
-            found = Some(val.chars().take(80).collect());
+            // Keep a long successor list up to 512 chars without cutting a
+            // token; 80 chars truncated long lists (#23693).
+            let mut kept: String = val.chars().take(512).collect();
+            if val.chars().count() > 512 {
+                while let Some(last) = kept.chars().last() {
+                    if last.is_whitespace() || matches!(last, ',' | ';') { break; }
+                    kept.pop();
+                }
+                while kept.chars().last().map(|c| c.is_whitespace() || matches!(c, ',' | ';')).unwrap_or(false) {
+                    kept.pop();
+                }
+            }
+            if kept.is_empty() {
+                found = None;
+            } else {
+                found = Some(kept);
+            }
         }
     }
     found
@@ -2403,6 +2419,10 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
 }
 
 /// Structured acceptance criteria item parsed from a `relay-contract` fenced block.
+/// `human_approved` is set when a valid structured ```relay-blocker with
+/// `kind: human-authorization` (or `operator-authorization`) targets
+/// `item:<id>`; such an item stays open and may be satisfied without an active
+/// carrier task (#22591 / #23693 / #23695).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContractItem {
     id: String,
@@ -2410,9 +2430,18 @@ struct ContractItem {
     head: String,
     owner: String,
     evidence: String,
+    human_approved: bool,
 }
 
 fn parse_contract_items(output: &str) -> Vec<ContractItem> {
+    // Only valid structured blockers bound to `item:<id>` count as explicit
+    // human approval. Prose wording, malformed blocks, and unbound approve
+    // cards never mark an item approved.
+    let approved_items: Vec<String> = parse_human_blockers(output)
+        .into_iter()
+        .filter(valid_human_blocker)
+        .filter_map(|b| b.target.trim().strip_prefix("item:").map(|id| id.trim().to_string()))
+        .collect();
     let mut in_block = false;
     let mut items = Vec::new();
     for line in output.lines() {
@@ -2452,7 +2481,8 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
                 evidence = v.trim().to_string();
             }
         }
-        items.push(ContractItem { id, done, head: raw_head.to_string(), owner, evidence });
+        let human_approved = approved_items.iter().any(|approved| approved == &id);
+        items.push(ContractItem { id, done, head: raw_head.to_string(), owner, evidence, human_approved });
     }
     items
 }
@@ -3221,13 +3251,55 @@ struct ActiveThreadTask {
 
 const MAX_THREAD_AUTO_REVIEWS: usize = 3;
 
-fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
-    let mut out: Vec<ActiveThreadTask> = Vec::new();
+const MAX_THREAD_READBACK_PAGES: usize = 8;
+const THREAD_READBACK_PAGE_LIMIT: usize = 400;
+
+/// One page of `GET /v1/messages/<id>`. The API always returns the thread root
+/// as the first message and resolves any message id to its canonical root, so
+/// readback must adopt `root` instead of trusting the local session anchor
+/// (#22591 / #23693 / #23695).
+struct ThreadPage {
+    root: Option<i64>,
+    has_more: Option<bool>,
+    active_tasks: Vec<ActiveThreadTask>,
+    review_count: usize,
+    oldest_reply_id: Option<i64>,
+}
+
+fn json_i64_before(text: &str, key: &str, end: usize) -> Option<i64> {
+    let pat = format!("\"{}\":", key);
+    let pos = text[..end].find(&pat)?;
+    let rest = text[pos + pat.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_bool_before(text: &str, key: &str, end: usize) -> Option<bool> {
+    let pat = format!("\"{}\":", key);
+    let pos = text[..end].find(&pat)?;
+    let rest = text[pos + pat.len()..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
+    let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
     let mut review_count: usize = 0;
-    let Some(pos) = json_text.find("\"messages\":[") else { return (out, 0); };
+    let mut oldest_reply_id: Option<i64> = None;
+    let Some(pos) = json_text.find("\"messages\":[") else {
+        return ThreadPage { root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+    };
+    let root = json_i64_before(json_text, "root", pos);
+    let has_more = json_bool_before(json_text, "has_more", pos);
     let rest = &json_text[pos + 12..];
     let mut cursor = 0usize;
     let bytes = rest.as_bytes();
+    let mut message_index = 0usize;
     while cursor < bytes.len() {
         let Some(id_off) = rest[cursor..].find("\"id\":") else { break; };
         let start = cursor + id_off;
@@ -3236,7 +3308,16 @@ fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) ->
         cursor = next_start;
 
         let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Ok(id) = id_str.parse::<i64>() else { continue; };
+        let Ok(id) = id_str.parse::<i64>() else { message_index += 1; continue; };
+        // The root is always the first message; replies bound the `before`
+        // cursor for the next page.
+        if message_index > 0 && Some(id) != root {
+            oldest_reply_id = Some(match oldest_reply_id {
+                Some(cur) if cur <= id => cur,
+                _ => id,
+            });
+        }
+        message_index += 1;
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
         if kind == "review" {
             review_count += 1;
@@ -3246,34 +3327,123 @@ fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) ->
         let state = runner::json_str_field(chunk, "state").unwrap_or_default();
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
-        out.push(ActiveThreadTask { id, state, body });
+        active_tasks.push(ActiveThreadTask { id, state, body });
     }
-    (out, review_count)
+    ThreadPage { root, has_more, active_tasks, review_count, oldest_reply_id }
+}
+
+fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
+    let page = parse_thread_page(json_text, current_msg_id);
+    (page.active_tasks, page.review_count)
 }
 
 fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveThreadTask> {
     parse_thread_active_work_and_reviews(json_text, current_msg_id).0
 }
 
-fn fetch_thread_active_work_and_reviews(cfg: &Config, thread_root: i64, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
-    if thread_root <= 0
+/// Paginated thread readback. `complete` is true only when every `has_more`
+/// page was fetched with a stable authoritative root.
+struct ThreadReadback {
+    root: i64,
+    complete: bool,
+    active_tasks: Vec<ActiveThreadTask>,
+    review_count: usize,
+}
+
+/// Merge one parsed page into the accumulated readback. Returns false when a
+/// later page reports a different root (unstable thread identity) or no root.
+fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_page: bool) -> bool {
+    let Some(page_root) = page.root else { return false; };
+    if first_page {
+        readback.root = page_root;
+    } else if page_root != readback.root {
+        return false;
+    }
+    for task in &page.active_tasks {
+        if !readback.active_tasks.iter().any(|existing| existing.id == task.id) {
+            readback.active_tasks.push(task.clone());
+        }
+    }
+    readback.review_count += page.review_count;
+    true
+}
+
+fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> ThreadReadback {
+    let failed = ThreadReadback { root: thread_id, complete: false, active_tasks: Vec::new(), review_count: 0 };
+    if thread_id <= 0
         || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
     {
-        return (Vec::new(), 0);
+        return failed;
     }
     let urls = parse_server_urls(&cfg.server);
     for base in &urls {
-        let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
-        let Ok(o) = Command::new("curl")
-            .args(["--noproxy", "*", "-sS", "-m", "3",
-                   "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-            .output()
-        else { continue };
-        if !o.status.success() { continue; }
-        let text = String::from_utf8_lossy(&o.stdout);
-        return parse_thread_active_work_and_reviews(&text, current_msg_id);
+        let mut root = thread_id;
+        let mut before: Option<i64> = None;
+        let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
+        let mut review_count: usize = 0;
+        let mut first_page = true;
+        for _ in 0..MAX_THREAD_READBACK_PAGES {
+            let url = match before {
+                Some(cursor) => format!(
+                    "{}/v1/messages/{}?limit={}&before={}",
+                    base.trim_end_matches('/'), root, THREAD_READBACK_PAGE_LIMIT, cursor
+                ),
+                None => format!(
+                    "{}/v1/messages/{}?limit={}",
+                    base.trim_end_matches('/'), root, THREAD_READBACK_PAGE_LIMIT
+                ),
+            };
+            let Ok(o) = Command::new("curl")
+                .args(["--noproxy", "*", "-sS", "-m", "3",
+                       "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+                .output()
+            else { break; };
+            if !o.status.success() { break; }
+            let text = String::from_utf8_lossy(&o.stdout);
+            let page = parse_thread_page(&text, current_msg_id);
+            let Some(has_more) = page.has_more else { break; };
+            let mut readback = ThreadReadback {
+                root, complete: false, active_tasks, review_count,
+            };
+            if !merge_thread_page(&mut readback, &page, first_page) {
+                return ThreadReadback {
+                    root: readback.root, complete: false,
+                    active_tasks: readback.active_tasks, review_count: readback.review_count,
+                };
+            }
+            root = readback.root;
+            active_tasks = readback.active_tasks;
+            review_count = readback.review_count;
+            first_page = false;
+            if !has_more {
+                return ThreadReadback { root, complete: true, active_tasks, review_count };
+            }
+            let Some(oldest) = page.oldest_reply_id else { break; };
+            if before == Some(oldest) { break; }
+            before = Some(oldest);
+        }
+        // A reachable server returned an incomplete readback: fail closed
+        // instead of falling through to another URL.
+        if !first_page {
+            return ThreadReadback { root, complete: false, active_tasks, review_count };
+        }
     }
-    (Vec::new(), 0)
+    failed
+}
+
+/// Test and replay adapter over the paginated readback. Kept `cfg(test)` so
+/// the production binary has no unused wrapper while the native fixture
+/// harness can call the same signature on baseline and candidate revisions.
+#[cfg(test)]
+fn fetch_thread_active_work_and_reviews(cfg: &Config, thread_root: i64, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
+    let readback = fetch_thread_readback(cfg, thread_root, current_msg_id);
+    if readback.complete {
+        (readback.active_tasks, readback.review_count)
+    } else {
+        // Fail closed: an incomplete readback cannot prove coverage, so expose
+        // no active carriers while preserving any observed review count.
+        (Vec::new(), readback.review_count)
+    }
 }
 
 fn env_bucket(text: &str) -> Option<&'static str> {
@@ -3721,9 +3891,10 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
     task_names_item_id(&task.body, &item_id_low)
 }
 
-/// Precise contract-item coverage check. The executable specification lives in
+/// Precise contract-item coverage check. The executable specifications live in
 /// the Flowkit harness layer at
-/// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`;
+/// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`
+/// and `docs/samples/relay-dedup-anchor-pagination/RelayDedupAnchorPagination.tla.ts`;
 /// the normative in-tree grammar and matching rules live in
 /// `docs/agent-runtime.md#acceptance-coverage-and-escalation-dedup`. This
 /// predicate additionally enforces that documented grammar (#18508 / #24413 / #25165):
@@ -3747,6 +3918,12 @@ fn all_open_contract_items_covered(
     }
     let mut covering_ids: Vec<i64> = Vec::new();
     for item in open_items {
+        if item.human_approved {
+            // A valid structured ```relay-blocker human-authorization block
+            // bound to `item:<id>` keeps the item open without an active
+            // carrier (#22591 / #23693 / #23695). It never closes the item.
+            continue;
+        }
         let matched = active_tasks.iter().find(|t| task_covers_contract_item(item, t));
         match matched {
             Some(t) => {
@@ -3776,6 +3953,34 @@ fn coverage_suppression_eligible(
         && !covered_by.is_empty()
 }
 
+/// Parse a successor value only when it is a pure `#<id>` list separated by
+/// commas, semicolons, or whitespace. Prose, placeholders, or partial tokens
+/// fail closed so an incidental `#<id>` never resolves a carrier (#23693).
+fn successor_hash_ids(text: &str) -> Option<Vec<i64>> {
+    let mut ids: Vec<i64> = Vec::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, ids: &mut Vec<i64>| -> bool {
+        if token.is_empty() { return true; }
+        let raw = token.trim().to_string();
+        token.clear();
+        let Some(digits) = raw.strip_prefix('#') else { return false; };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) { return false; }
+        let Ok(id) = digits.parse::<i64>() else { return false; };
+        if id <= 0 { return false; }
+        if !ids.contains(&id) { ids.push(id); }
+        true
+    };
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, ',' | ';') {
+            if !flush(&mut token, &mut ids) { return None; }
+        } else {
+            token.push(c);
+        }
+    }
+    if !flush(&mut token, &mut ids) { return None; }
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
 /// End-to-end suppression decision used by `process_task`: counts only open
 /// contract items (done items never count), requires full coverage, and keeps
 /// successor or environment-scope obligations from being suppressed. Returns
@@ -3786,10 +3991,40 @@ fn acceptance_coverage_suppresses_escalation(
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> Vec<i64> {
-    let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
+    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
+    let open_contract_items = open_items.len();
+    if open_contract_items == 0 || env_scope_gap.is_some() {
+        return Vec::new();
+    }
     let covered_by = all_open_contract_items_covered(contract_items, active_tasks);
-    if coverage_suppression_eligible(open_contract_items, incomplete_successor, env_scope_gap, &covered_by) {
-        covered_by
+    // `all_open_contract_items_covered` returns empty when any non-approved
+    // item is uncovered. All-human-approved items satisfy the item obligation
+    // (usually handled earlier by `is_human_auth_blocked_only`), but a
+    // non-empty resolved id set is still required before suppressing.
+    let all_human_approved = open_items.iter().all(|i| i.human_approved);
+    if covered_by.is_empty() && !all_human_approved {
+        return Vec::new();
+    }
+    // A successor is a real pending obligation unless every referenced `#<id>`
+    // resolves to an active carrier task in the paginated readback (#23693).
+    // Fail closed on unparseable or partially visible successor lists.
+    let mut resolved_ids = covered_by;
+    if let Some(successor) = incomplete_successor {
+        let Some(ids) = successor_hash_ids(successor) else {
+            return Vec::new();
+        };
+        let active_ids: Vec<i64> = active_tasks.iter().map(|t| t.id).collect();
+        if ids.iter().any(|id| !active_ids.contains(id)) {
+            return Vec::new();
+        }
+        for id in ids {
+            if !resolved_ids.contains(&id) {
+                resolved_ids.push(id);
+            }
+        }
+    }
+    if coverage_suppression_eligible(open_contract_items, None, env_scope_gap, &resolved_ids) {
+        resolved_ids
     } else {
         Vec::new()
     }
@@ -4229,7 +4464,7 @@ fn process_task(
         None
     };
     if let Some(ref succ) = incomplete_successor {
-        notes.push(format!("followup: incomplete (successor={})", succ));
+        notes.push(format!("followup: incomplete (successor={})", one_line(succ, 120)));
     }
     let diff_summary = task_wt.as_ref().and_then(|wt| worktree::collect_diff(wt, 24 * 1024));
     if let Some(d) = diff_summary.as_ref() {
@@ -4406,31 +4641,49 @@ fn process_task(
         // (2) Suppress escalation when every open contract item is genuinely covered by an active sibling `task`.
         let mut thread_review_budget_exhausted = false;
         if incomplete_without_dispatch || !result.succeeded {
-            let (active_siblings, review_count) = fetch_thread_active_work_and_reviews(&task_cfg, thread_root, t.id);
-            if review_count >= MAX_THREAD_AUTO_REVIEWS {
+            // Read the whole thread from the mailbox-authoritative root instead of
+            // trusting the local session anchor (#22591 / #23693 / #23695). A
+            // truncated or failed readback fails closed and never proves coverage.
+            let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
+            let readback_root = if readback.root > 0 { readback.root } else { thread_root };
+            let review_count = readback.review_count;
+            if readback.complete && review_count >= MAX_THREAD_AUTO_REVIEWS {
                 thread_review_budget_exhausted = true;
                 notes.push(format!(
                     "escalation halted: thread #{} reached auto-review budget ({}/{})",
-                    thread_root, review_count, MAX_THREAD_AUTO_REVIEWS
+                    readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
                 log.log(&format!(
                     "task #{}: halting auto-escalation — thread #{} reached auto-review budget ({}/{})",
-                    t.id, thread_root, review_count, MAX_THREAD_AUTO_REVIEWS
+                    t.id, readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
                 incomplete_without_dispatch = false;
-            } else if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
+            } else if incomplete_without_dispatch && readback.complete
+                && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty()
+            {
                 let covered_by = acceptance_coverage_suppresses_escalation(
                     &contract_items,
-                    &active_siblings,
+                    &readback.active_tasks,
                     incomplete_successor.as_deref(),
                     env_scope_gap,
                 );
                 if !covered_by.is_empty() {
                     let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
-                    notes.push(format!("escalation skipped: open items covered by active task(s) {}", summary.join(", ")));
-                    log.log(&format!("task #{}: skipping auto-escalation — open items covered by active task(s) {}", t.id, summary.join(", ")));
+                    notes.push(format!(
+                        "escalation skipped: thread #{} obligations covered by active task(s) {}",
+                        readback_root, summary.join(", ")
+                    ));
+                    log.log(&format!(
+                        "task #{}: skipping auto-escalation — thread #{} obligations covered by active task(s) {}",
+                        t.id, readback_root, summary.join(", ")
+                    ));
                     incomplete_without_dispatch = false;
                 }
+            } else if !readback.complete {
+                log.log(&format!(
+                    "task #{}: thread #{} readback incomplete — retaining escalation route",
+                    t.id, readback_root
+                ));
             }
         }
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
@@ -4506,7 +4759,7 @@ fn process_task(
                 && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
             let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
             let reason = if let Some(ref succ) = incomplete_successor {
-                format!("incomplete (successor={}) with no relay-dispatch", succ)
+                format!("incomplete (successor={}) with no relay-dispatch", one_line(succ, 120))
             } else if open_contract_items > 0 {
                 format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
             } else if !result.error_detail.is_empty() {
@@ -5520,17 +5773,17 @@ mod tests {
         // invReviewOnlyNotCoverage: only `task` counts, never `review` or `msg`.
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 18920);
-        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into() };
+        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into(), human_approved: false };
         assert_eq!(all_open_contract_items_covered(&[covered_item.clone()], &active), vec![18920]);
         // invInvalidReferenceEscalates: reference to done/missing #17103 must NOT count as covered.
-        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into() };
+        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into(), human_approved: false };
         assert!(all_open_contract_items_covered(&[bad_ref], &active).is_empty());
         // invPartialCoverageEscalates: 1 covered + 1 uncovered must NOT suppress escalation.
-        let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into() };
+        let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into(), human_approved: false };
         assert!(all_open_contract_items_covered(&[covered_item.clone(), uncovered], &active).is_empty());
         // invEnvMismatchEscalates: local task must NOT cover prod item.
         let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into() }];
-        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into() };
+        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into(), human_approved: false };
         assert!(all_open_contract_items_covered(&[prod_item], &local_only).is_empty());
         // relay-feedback parser
         let fbs = parse_feedbacks("text\n```relay-feedback\ncategory: scheduler\nseverity: high\ntitle: Escalation dedup boundary\nbody: Repro in #24413\n```\n");
@@ -5566,7 +5819,7 @@ mod tests {
                     evidence: format!(
                         "(contract_id=contract-sanitized-open environment={} scope={} reference={}) — sanitized open item",
                         env, scope, reference
-                    ),
+                    ), human_approved: false
                 }
             })
             .collect()
@@ -5674,7 +5927,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=false".into(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=false".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(&[item_invalidated], &owners[4..]).is_empty());
     }
@@ -5711,7 +5964,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference=#1001 — prod verify later".into(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference=#1001 — prod verify later".into(), human_approved: false
         };
         let env_task = vec![ActiveThreadTask {
             id: 1001,
@@ -5725,7 +5978,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=remote_ci scope=worker-merge".into(),
+            evidence: "contract_id=contract-sanitized-open environment=remote_ci scope=worker-merge".into(), human_approved: false
         };
         let remote_task = vec![ActiveThreadTask {
             id: 1001,
@@ -5751,7 +6004,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=ci reference=#1001".into(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=ci reference=#1001".into(), human_approved: false
         };
         let scope_ci = vec![ActiveThreadTask {
             id: 1001,
@@ -5772,7 +6025,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "Contract_ID=contract-sanitized-open Environment=local Scope=worker-merge Reference=\"#1001\"".into(),
-            evidence: String::new(),
+            evidence: String::new(), human_approved: false
         };
         let multi_covers = vec![ActiveThreadTask {
             id: 1001,
@@ -5795,7 +6048,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending MR !1646".into(),
+            evidence: "pending MR !1646".into(), human_approved: false
         };
         let legacy_task = vec![ActiveThreadTask {
             id: 1200,
@@ -5809,7 +6062,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending MR !1646 reference=stale-confirmation".into(),
+            evidence: "pending MR !1646 reference=stale-confirmation".into(), human_approved: false
         };
         let legacy_stale_task = vec![ActiveThreadTask {
             id: 1200,
@@ -5847,7 +6100,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pre-reference=nine out-of-scope=x see https://ci.example.com/run?reference=%2344".into(),
+            evidence: "pre-reference=nine out-of-scope=x see https://ci.example.com/run?reference=%2344".into(), human_approved: false
         };
         let hyphen_task = task(1200, "implement perf-gate pre-reference=#9 out-of-scope=x");
         assert_eq!(all_open_contract_items_covered(&[hyphen_item], &hyphen_task), vec![1200]);
@@ -5914,7 +6167,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: prod".into(),
-            evidence: "pending".into(),
+            evidence: "pending".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(&[prod_owner], &task(1200, "local perf-gate test")).is_empty());
     }
@@ -5927,21 +6180,21 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=worker-merge".into(),
+            evidence: "contract_id=c1 environment=local scope=worker-merge".into(), human_approved: false
         };
         let done_item = ContractItem {
             id: "old-item".into(),
             done: true,
             head: String::new(),
             owner: String::new(),
-            evidence: String::new(),
+            evidence: String::new(), human_approved: false
         };
         let uncovered_item = ContractItem {
             id: "other-item".into(),
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=other-item".into(),
+            evidence: "contract_id=c1 environment=local scope=other-item".into(), human_approved: false
         };
         let active = task(
             1001,
@@ -5971,7 +6224,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: local".into(),
-            evidence: "pending".into(),
+            evidence: "pending".into(), human_approved: false
         };
         assert_eq!(
             all_open_contract_items_covered(
@@ -5986,7 +6239,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: prod".into(),
-            evidence: "tracked by #1200".into(),
+            evidence: "tracked by #1200".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(
             &[legacy_prod_item],
@@ -5999,7 +6252,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "@gw #17103".into(),
-            evidence: "pending".into(),
+            evidence: "pending".into(), human_approved: false
         };
         assert_eq!(
             all_open_contract_items_covered(&[owner_hash_item], &task(1200, "implement mr_ci_green")),
@@ -6011,7 +6264,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending".into(),
+            evidence: "pending".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(&[short_id_item.clone()], &task(1200, "decision making")).is_empty());
         assert_eq!(
@@ -6039,7 +6292,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id = c1 environment = local scope = worker-merge reference = \"#1001\"".into(),
+            evidence: "contract_id = c1 environment = local scope = worker-merge reference = \"#1001\"".into(), human_approved: false
         };
         let spaced_task = task(
             1001,
@@ -6051,7 +6304,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "reference=1200".into(),
+            evidence: "reference=1200".into(), human_approved: false
         };
         let numeric_task = task(
             1200,
@@ -6084,7 +6337,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=worker-merge reference=#1001 reference_valid=no".into(),
+            evidence: "contract_id=c1 environment=local scope=worker-merge reference=#1001 reference_valid=no".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(
             &[falsey_item],
@@ -6100,7 +6353,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=<id> environment=local scope=worker-merge reference=#1001".into(),
+            evidence: "contract_id=<id> environment=local scope=worker-merge reference=#1001".into(), human_approved: false
         };
         assert!(all_open_contract_items_covered(&[placeholder_item], &pipe_task).is_empty());
         let placeholder_task = task(
@@ -6118,12 +6371,12 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: evidence.into(),
+            evidence: evidence.into(), human_approved: false
         };
         // Zero open items never fabricate coverage from unrelated active tasks.
         let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into() }];
         assert!(all_open_contract_items_covered(&[], &active).is_empty());
-        let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new() };
+        let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new(), human_approved: false };
         assert!(all_open_contract_items_covered(&[done_item], &active).is_empty());
         // Legacy ids with separators still match as contiguous tokens.
         for (id, body) in [
@@ -6882,5 +7135,70 @@ mod tests {
         // Real execution failure -> MUST still escalate even if blocker present
         let failed_res = RunResult { succeeded: false, error_detail: "exit 1".into(), ..ok_with_blockers };
         assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &auth_only_items, None, &failed_res));
+    }
+
+    #[test]
+    fn thread_page_pagination_anchor_human_approval_and_successor_resolution() {
+        // A paginated response exposes the authoritative root and the cursor for
+        // the next page even when the local session anchor differs (#23693).
+        let page_json = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":30001,"kind":"task","state":"done","body":"done"},{"id":30002,"kind":"review","state":"done","body":"r"},{"id":30003,"kind":"msg","state":"queued","body":"m"}]}"#;
+        let page = parse_thread_page(page_json, 22589);
+        assert_eq!(page.root, Some(10777));
+        assert_eq!(page.has_more, Some(true));
+        assert_eq!(page.oldest_reply_id, Some(30001));
+        assert_eq!(page.review_count, 1);
+        assert!(page.active_tasks.is_empty());
+
+        let output = "Report.\n\nsuccessor_id: #20576, #17105\n\n```relay-contract\n- [ ] offline-guards (contract_id=c1 environment=local scope=offline-guards) — pending\n- [ ] effective-controls (contract_id=c1 environment=local scope=effective-controls) — pending\n- [ ] paired-performance (contract_id=c1 environment=local scope=paired-performance) — pending\n- [ ] relay-runner (contract_id=c1 environment=local scope=relay-runner) — pending\n```\n\n```relay-blocker\nkind: human-authorization\ntarget: item:relay-runner\nowner: operator\nreason: rollout awaits operator authorization\n```\n";
+        let items = parse_contract_items(output);
+        assert_eq!(items.len(), 4);
+        assert!(items[3].human_approved);
+        assert!(!items[0].human_approved);
+        let active = vec![
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=local scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=local scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+        ];
+        let covered = acceptance_coverage_suppresses_escalation(&items, &active, Some("#20576, #17105"), None);
+        assert!(!covered.is_empty());
+        // Missing successor carrier or unparseable successor fails closed.
+        assert!(acceptance_coverage_suppresses_escalation(&items, &active, Some("#20576, #99999"), None).is_empty());
+        assert!(acceptance_coverage_suppresses_escalation(&items, &active, Some("phase-2"), None).is_empty());
+        // Without explicit human approval the remaining item is uncovered.
+        let no_approval = parse_contract_items(&output.replace("```relay-blocker\nkind: human-authorization\ntarget: item:relay-runner\nowner: operator\nreason: rollout awaits operator authorization\n```\n", ""));
+        assert!(!no_approval[3].human_approved);
+        assert!(acceptance_coverage_suppresses_escalation(&no_approval, &active, Some("#20576, #17105"), None).is_empty());
+        // A wrong-environment carrier cannot satisfy a local item.
+        let prod_active = vec![
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=prod scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=prod scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=prod scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+        ];
+        assert!(acceptance_coverage_suppresses_escalation(&items, &prod_active, Some("#20576, #17105"), None).is_empty());
+        // Successor prose with an incidental id fails closed.
+        assert!(acceptance_coverage_suppresses_escalation(&items, &active, Some("#20576（等待操作员授权）"), None).is_empty());
+        // Long successor lists must not be truncated at 80 chars or mid-token.
+        let long = "successor_id: #22584, #22147, #20577, #21268, #20576, #17105, #18532, #21451, #21460, #21461, #22039, #99999";
+        assert_eq!(extract_successor_id(long).map(|v| v.len()), Some(long["successor_id: ".len()..].len()));
+        let many: Vec<String> = (0..80).map(|i| format!("#{}", 50000 + i)).collect();
+        let long_line = format!("successor_id: {}", many.join(", "));
+        let extracted = extract_successor_id(&long_line);
+        assert!(extracted.as_ref().map(|v| v.len() > 80 && v.len() <= 512).unwrap_or(false));
+        assert!(extracted.as_deref().and_then(successor_hash_ids).is_some());
+        // Paginated merge adopts the first root, dedups tasks across pages, and
+        // fails closed when a later page reports a different root.
+        let mut readback = ThreadReadback { root: 0, complete: false, active_tasks: Vec::new(), review_count: 0 };
+        assert!(merge_thread_page(&mut readback, &page, true));
+        assert_eq!(readback.root, 10777);
+        assert_eq!(readback.review_count, 1);
+        let page2 = parse_thread_page(r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":22584,"kind":"task","state":"running","body":"carrier"},{"id":22584,"kind":"task","state":"running","body":"duplicate"}]}"#, 22589);
+        assert!(merge_thread_page(&mut readback, &page2, false));
+        assert_eq!(readback.active_tasks.len(), 1);
+        let mismatch = parse_thread_page(r#"{"root":999,"has_more":false,"messages":[{"id":999,"kind":"msg","state":"done","body":"other"}]}"#, 22589);
+        assert!(!merge_thread_page(&mut readback, &mismatch, false));
     }
 }

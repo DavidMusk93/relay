@@ -455,6 +455,26 @@ Matching rules:
   task-side `scope=`/`covers=` must still name the item, and an item
   `evidence:` `#<id>` remains authoritative and must name the active task.
 
+An open item bound by a valid structured `relay-blocker`
+(`kind: human-authorization` or `operator-authorization`, with non-empty
+`owner` and `reason`) targeting `item:<id>` is waiting on human authorization:
+it counts as satisfied for escalation dedup without an active carrier task, but
+the item itself stays open. Removing the blocker restores the normal carrier
+requirement and escalation route.
+
+Thread readback is paginated from the mailbox-authoritative thread root. The
+loop adopts the response `root` for readback and diagnostics even when the
+local session anchor names a different message, follows `has_more` with the
+oldest reply as the `before` cursor at up to 400 messages per page and at most
+8 pages, and fails closed when any page is missing, unstable, or fails: an
+incomplete readback never proves coverage or suppresses escalation. A non-empty
+`successor_id` is resolved against every active task visible in the complete
+paginated readback. The value must be a pure `#<id>` list (prose, placeholders,
+or partial tokens fail closed), and every referenced id must name a `queued` or
+`running` task. Long successor lists are retained up to 512 characters without
+cutting a token; a missing carrier, an unparseable successor value, or an
+unknown task state retains the original escalation route.
+
 Partial coverage, missing coverage, invalid or untyped references, contract or
 scope mismatches, environment mismatches, and review/msg-only or terminal
 siblings all retain escalation. A `#<id>` written in the item head summary is
