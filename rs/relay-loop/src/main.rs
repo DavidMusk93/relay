@@ -10420,6 +10420,220 @@ mod tests {
         assert!(empty_available.is_complete());
     }
 
+    /// report #29810 / L1 review #29811: three open items on thread #10777.
+    /// The queued `@lead` approval #18532 (follow-up #28035) owns the source
+    /// host allocation, running #17105 carries paired sampling through topic
+    /// synonyms without the literal item id, and done #22693 with report #28285
+    /// registering `relay-wait` owns the DCDN item. The baseline unpaged 3s
+    /// read timed out and folded active/reviews to zero; the candidate readback
+    /// must suppress the L1 review while keeping all three items open.
+    #[test]
+    fn report_29810_operator_approval_topic_carrier_and_done_watcher_suppress_l1_review() {
+        let items = parse_contract_items(REPORT_29810.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "source-host-allocation-receipt",
+                "paired-performance-and-ablations",
+                "dcdn-original-corpus",
+            ]
+        );
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        let active = |tasks: &[(i64, &str, &str)]| -> Vec<ActiveThreadTask> {
+            tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect()
+        };
+        let queued_lead = || -> Vec<QueuedLeadMsg> {
+            REPORT_29810
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect()
+        };
+        let readback = |tasks: &[(i64, &str, &str)], lead: Vec<QueuedLeadMsg>, watcher: bool| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks = active(tasks);
+            rb.queued_lead_msgs = lead;
+            rb.done_task_ids = REPORT_29810.done_tasks.to_vec();
+            rb.reports = REPORT_29810
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait && watcher,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
+            rb.pages_fetched = 2;
+            rb
+        };
+        let full = readback(REPORT_29810.tasks, queued_lead(), true);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035]);
+        assert_eq!(full.watcher_task_ids(), vec![22693]);
+        // #17105 is a topic-synonym carrier: the literal item id is absent.
+        let paired_item =
+            items.iter().find(|i| i.id == "paired-performance-and-ablations").expect("paired item");
+        assert!(!TASK_17105.contains("paired-performance-and-ablations"));
+        assert!(full
+            .active_tasks
+            .iter()
+            .any(|task| task.id == 17105 && task_covers_contract_item(paired_item, task)));
+        let classes = classify_open_contract_items(&items, &full);
+        let class_of = |id: &str| -> OpenItemDisposition {
+            classes.iter().find(|(item, _)| item == id).expect("classified item").1.clone()
+        };
+        assert_eq!(
+            class_of("source-host-allocation-receipt"),
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![18532],
+                deferred: true,
+            }
+        );
+        assert_eq!(
+            class_of("paired-performance-and-ablations"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![17105],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("dcdn-original-corpus"),
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: vec![],
+                external_ids: vec![22693],
+                deferred: true,
+            }
+        );
+        let summary = coverage_classification_summary(&items, &full);
+        for expected in [
+            "source-host-allocation-receipt=external-owner(#18532)",
+            "paired-performance-and-ablations=covered(#17105)",
+            "dcdn-original-corpus=downstream(#22693)",
+        ] {
+            assert!(summary.contains(expected), "missing classification {expected} in {summary}");
+        }
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // Suppression keeps every open item open and grants no approval.
+        assert_eq!(parse_contract_items(REPORT_29810.body).iter().filter(|i| !i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        // Negative controls: removing the topic carrier, the queued @lead
+        // approval, or the watcher relay-wait must retain escalation.
+        let no_parent: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| *id != 17105)
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(&no_parent, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let no_approval: Vec<QueuedLeadMsg> =
+            queued_lead().into_iter().filter(|msg| !matches!(msg.id, 18532 | 28035)).collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(REPORT_29810.tasks, no_approval, true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(REPORT_29810.tasks, queued_lead(), false),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_tasks: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 reference_valid=false")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(&invalid_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let wrong_env_output = REPORT_29810.body.replace("env: 冻结 TLB 批次", "env: local");
+        assert_ne!(wrong_env_output, REPORT_29810.body);
+        let wrong_env_items = parse_contract_items(&wrong_env_output);
+        let wrong_env_tasks: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 environment=prod")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &wrong_env_items,
+                &readback(&wrong_env_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Timeout/HTTP/non-JSON/empty readbacks stay explicit unknown.
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+    }
+
     /// report #34485 / L1 review #34487: the open item head explicitly cites
     /// two queued tasks (`#33285 (queued)` carrier and `#32962` prereq). The
     /// default single page exceeded 3s and was folded into empty coverage and

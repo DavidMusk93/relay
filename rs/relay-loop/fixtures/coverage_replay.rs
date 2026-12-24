@@ -323,6 +323,53 @@ pub const REPORT_29887: CoverageReplay = CoverageReplay {
     covered_by: &[29077, 17105],
 };
 
+const TASK_29810_SOURCE_APPROVAL: &str = "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。";
+
+const TASK_29810_APPROVAL_FOLLOWUP: &str = "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。";
+
+const TASK_29810_26782: &str = "续接 #17105：等待 #18532 资源审批与独占窗口；获准后在同一冻结 TLB 批次继续双臂采样，未启动 worker、未计时。";
+
+const TASK_29810_27748: &str = "继续等待 #18532 与 #17105 的冻结 TLB 批次回执；保持 unknown，不重派、不启动 worker。";
+
+/// report #29810 (task #17854, `@velox`, 2026-12-24T11:05Z): three open items on
+/// thread #10777. The first page is 200 messages and takes 4.2s, so the
+/// baseline 3s unpaged GET timed out and folded the read into empty active work
+/// and `review_count=0`, bypassing both `MAX_THREAD_AUTO_REVIEWS=3` and empty
+/// coverage and triggering the false L1 escalation #29811. The queued `@lead`
+/// approval #18532 (follow-up #28035) owns `source-host-allocation-receipt`;
+/// running #17105 carries `paired-performance-and-ablations` through topic
+/// synonyms without the literal item id; done #22693 whose latest direct report
+/// #28285 registered a fenced `relay-wait` owns `dcdn-original-corpus`. Full
+/// pagination must cover the paired item via #17105 and keep all three items
+/// open.
+pub const REPORT_29810: CoverageReplay = CoverageReplay {
+    report: 29810,
+    min_body_len: 400,
+    body: "```relay-contract
+- [x] source-host-isolation (env: d2) — 隔离目录与只读范围已记录。
+- [x] paired-input-freeze (env: d2) — 冻结输入清单与 106 块 manifest 摘要一致。
+- [x] mr-1435-premerge (env: SCM) — 9 checks / 0 failed，未等待合并。
+- [ ] source-host-allocation-receipt (env: 源主机 node-source / #18532) — 缺绑定 `092d70f1…` 的隔离目录、私有端口、只读范围、带时区独占窗口。
+- [ ] paired-performance-and-ablations (env: 冻结 TLB 批次) — 缺双臂采样模板与资源回执；本轮未传包、未启动 worker、未计时。
+- [ ] dcdn-original-corpus (env: 原快照) — #22693 无归档指针，保持 unknown。
+```
+",
+    tasks: &[
+        (17105, "running", TASK_17105),
+        (26782, "queued", TASK_29810_26782),
+        (27748, "queued", TASK_29810_27748),
+    ],
+    queued_lead: &[
+        (18532, Some(16691), TASK_29810_SOURCE_APPROVAL),
+        (28035, Some(18532), TASK_29810_APPROVAL_FOLLOWUP),
+    ],
+    done_tasks: &[22693],
+    reports: &[(28285, 22693, true)],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[17105],
+};
+
 const TASK_34485_SE_CARRIER: &str = "接 report #34485：在源主机 source-host 承接 #17105 paired sampling 启动；\
 等 #32962 修复 MR !1435 Unit Test 并合并后执行并回填 #17105。不要改 TLB 冻结输入。";
 
@@ -371,5 +418,6 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_29695,
     &REPORT_24372,
     &REPORT_29887,
+    &REPORT_29810,
     &REPORT_34485,
 ];
