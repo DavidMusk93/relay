@@ -2432,6 +2432,25 @@ fn escalation_target(
     res: &RunResult,
     incomplete_without_dispatch: bool,
 ) -> Option<String> {
+    escalation_target_tiered(cfg, t, next_chain, res, incomplete_without_dispatch, 0, false)
+}
+
+/// Smart L1/L2 review routing:
+/// - L1 fast reviewer (`l1_review_agent`) handles routine mechanical gate failures,
+///   transient runner/env errors (e.g. ENOSPC, single timeout), and simple single-item
+///   continuations (`open_contract_items <= 1`, no `env_scope_gap`, `depth <= 2`) — saving SOTA tokens.
+/// - L2 SOTA arbitrator (`escalation_agent`) is reserved for multi-item/cross-repo fan-out
+///   (`open_contract_items >= 2` or `has_env_scope_gap`), deep stuck chains (`depth >= 3`),
+///   lease-fence/spawn crashes, or post-L1 failures where L1 already tried in `next_chain`.
+fn escalation_target_tiered(
+    cfg: &Config,
+    t: &Task,
+    next_chain: &[String],
+    res: &RunResult,
+    incomplete_without_dispatch: bool,
+    open_contract_items: usize,
+    has_env_scope_gap: bool,
+) -> Option<String> {
     if res.cancelled || (res.succeeded && !incomplete_without_dispatch) {
         return None;
     }
@@ -2446,12 +2465,12 @@ fn escalation_target(
     }
     let l1 = cfg.l1_review_agent.trim().trim_start_matches('@');
     let l2 = cfg.escalation_agent.trim().trim_start_matches('@');
-    // Only pure mechanical gate failures (lint/build) may use L1 fast reviewer when configured.
-    // Complex incomplete-without-dispatch review & multi-agent fan-out dispatch MUST route directly to L2 SOTA.
-    let is_mechanical_gate_l1 = !res.timed_out && res.spawn_error.is_none()
-        && !incomplete_without_dispatch
-        && res.error_detail.starts_with("execution gate failed");
-    if is_mechanical_gate_l1 && !l1.is_empty() && l1 != cfg.name && !next_chain.iter().any(|c| c == l1) {
+    let is_complex_for_sota = open_contract_items >= 2
+        || has_env_scope_gap
+        || t.depth >= 3
+        || res.spawn_error.is_some()
+        || res.error_detail.contains("lease renewal lost");
+    if !is_complex_for_sota && !l1.is_empty() && l1 != cfg.name && !next_chain.iter().any(|c| c == l1) {
         return Some(l1.to_string());
     }
     if l2.is_empty() || l2 == cfg.name {
@@ -3625,8 +3644,19 @@ fn process_task(
                 }
             }
         }
-        if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
-            let esc_to = format!("@{}", sota);
+        if let Some(reviewer) = escalation_target_tiered(
+            &task_cfg,
+            t,
+            &next_chain,
+            &result,
+            incomplete_without_dispatch,
+            open_contract_items,
+            env_scope_gap.is_some(),
+        ) {
+            let esc_to = format!("@{}", reviewer);
+            let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
+                && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
+            let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
             let incomplete_reason;
             let reason = if let Some(ref succ) = incomplete_successor {
                 incomplete_reason = format!("incomplete (successor={}) with no relay-dispatch", succ);
@@ -3642,12 +3672,12 @@ fn process_task(
                 "execution failed"
             };
             let esc_body = format!(
-                "SOTA review & dynamic dispatch requested by @{} (tier={}, task #{}, reason: {}).\n\n\
+                "{} requested by @{} (tier={}, task #{}, reason: {}).\n\n\
                  Role: Review the objective, failure diagnostics, and worker output below. \
-                 Do NOT grind heavy implementation yourself (preserve SOTA budget); \
-                 diagnose the exact root cause / missing gate and emit a crisp `relay-dispatch` \
-                 to the best execution agent (@opencode or repo specialist) with concrete next steps.\n\n\
+                 Diagnose the exact root cause / missing gate and emit a crisp `relay-dispatch` \
+                 to the best execution agent with concrete next steps.\n\n\
                  ### Original request\n\n{}\n\n### Last output\n\n{}",
+                review_tier_label,
                 cfg.name,
                 task_cfg.agent_tier,
                 t.id,
@@ -5017,20 +5047,27 @@ mod tests {
         assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &gate_fail, false), Some("opencode".into()));
         // Once L1 already tried -> escalate to L2 SOTA (@gpt)
         assert_eq!(escalation_target(&cfg, &t, &["flowkit".into(), "opencode".into()], &gate_fail, false), Some("gpt".into()));
-        // Incomplete-without-dispatch (complex review & multi-agent dispatch) -> bypass L1 directly to L2 SOTA (@gpt)
+        // Simple single-item incomplete or transient timeout -> L1 fast reviewer (@opencode) to save SOTA tokens
         let ok_incomplete = RunResult {
             succeeded: true, timed_out: false, cancelled: false, output: String::new(),
             trace_tail: String::new(), spawn_error: None,
             error_detail: String::new(), stderr_tail: String::new(),
         };
-        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &ok_incomplete, true), Some("gpt".into()));
-        // Hard timeout -> bypass L1 directly to L2 SOTA (@gpt)
+        assert_eq!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &ok_incomplete, true, 1, false), Some("opencode".into()));
+        // Multi-item open contract (>=2) or env_scope_gap -> bypass L1 directly to L2 SOTA (@gpt)
+        assert_eq!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &ok_incomplete, true, 2, false), Some("gpt".into()));
+        assert_eq!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &ok_incomplete, true, 1, true), Some("gpt".into()));
+        // Deep stuck chain (depth >= 3) -> bypass L1 directly to L2 SOTA (@gpt)
+        let deep_t = Task { depth: 3, ..t.clone() };
+        assert_eq!(escalation_target_tiered(&cfg, &deep_t, &["flowkit".into()], &ok_incomplete, true, 1, false), Some("gpt".into()));
+        // Routine single timeout at depth <= 2 -> L1 (@opencode) first, L2 (@gpt) if L1 already tried
         let timed = RunResult {
             succeeded: false, timed_out: true, cancelled: false, output: String::new(),
             trace_tail: String::new(), spawn_error: None,
             error_detail: "turn timed out".into(), stderr_tail: String::new(),
         };
-        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &timed, false), Some("gpt".into()));
+        assert_eq!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &timed, false, 0, false), Some("opencode".into()));
+        assert_eq!(escalation_target_tiered(&cfg, &t, &["flowkit".into(), "opencode".into()], &timed, false, 0, false), Some("gpt".into()));
     }
 
     #[test]
