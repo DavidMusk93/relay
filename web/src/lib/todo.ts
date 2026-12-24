@@ -1,0 +1,272 @@
+// Auto-Todo & Context Regression Discovery Engine.
+// Deterministically infers unclosed operational todos (permissions, CI/MR waits,
+// E2E verification, seed-node rollout, nmem/harness sedimentation, and Lark/chat
+// context drift) directly from Relay loop history.
+
+export type TodoCategory =
+  | 'permission'
+  | 'ci_mr'
+  | 'e2e'
+  | 'seed_rollout'
+  | 'knowledge'
+  | 'context_drift';
+
+export interface AutoTodoItem {
+  id: string; // stable dedup key "<rootId>:<category>"
+  rootId: number;
+  refMsgId: number;
+  category: TodoCategory;
+  label: string;
+  priority: 'P0' | 'P1' | 'P2';
+  agent: string;
+  title: string;
+  evidence: string;
+  suggestedPrompt: string;
+  ts: number;
+}
+
+const CAT_META: Record<TodoCategory, { label: string; priority: 'P0' | 'P1' | 'P2' }> = {
+  permission: { label: '权限卡点', priority: 'P0' },
+  ci_mr: { label: 'CI/MR验收', priority: 'P0' },
+  e2e: { label: 'E2E验证', priority: 'P1' },
+  seed_rollout: { label: '种子/全量', priority: 'P1' },
+  context_drift: { label: '上下文回归', priority: 'P1' },
+  knowledge: { label: '沉淀/Harness', priority: 'P2' },
+};
+
+function parseReportPayload(body: string): { narrative: string; status: string; notes: string[]; chip: string } {
+  const s = String(body || '').trim();
+  if (s.startsWith('{')) {
+    try {
+      const j = JSON.parse(s);
+      return {
+        narrative: String(j.narrative || ''),
+        status: String(j.status || 'ok'),
+        notes: Array.isArray(j.notes) ? j.notes.map((x: any) => String(x)) : [],
+        chip: String(j.chip || ''),
+      };
+    } catch {}
+  }
+  return { narrative: s, status: 'ok', notes: [], chip: '' };
+}
+
+function firstLine(s: string, max = 140): string {
+  const flat = String(s || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
+}
+
+function countBulletRequirements(prompt: string): number {
+  let n = 0;
+  for (const raw of String(prompt || '').split('\n')) {
+    const t = raw.trim();
+    if (/^(?:[-*•]|\d+[.)])\s+\S/.test(t)) n++;
+  }
+  return n;
+}
+
+function primaryAgentForThread(root: any, replies: any[]): string {
+  for (let i = replies.length - 1; i >= 0; i--) {
+    const m = replies[i];
+    if (m.kind === 'report' && m.from && !['lead', 'system', 'agy-dev'].includes(m.from)) {
+      return String(m.from);
+    }
+  }
+  const tos = Array.isArray(root?.to) ? root.to : [];
+  for (const t of tos) {
+    const clean = String(t || '').trim();
+    if (clean.startsWith('@') && clean.length > 1) return clean.slice(1);
+  }
+  return 'flowkit';
+}
+
+export function extractAutoTodos(
+  messages: any[],
+  liveProgress: any[] = [],
+  dismissed: Set<string> = new Set(),
+): AutoTodoItem[] {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return [];
+
+  const byId = new Map<number, any>();
+  for (const m of list) {
+    if (m && m.id) byId.set(Number(m.id), m);
+  }
+  const rootOf = (m: any) => {
+    let cur = m;
+    let guard = 0;
+    while (cur && cur.reply_to && byId.has(Number(cur.reply_to)) && guard++ < 16) {
+      cur = byId.get(Number(cur.reply_to));
+    }
+    return cur;
+  };
+
+  // Group messages by thread root
+  const threads = new Map<number, { root: any; replies: any[] }>();
+  for (const m of list) {
+    if (!m || !m.id || m.kind === 'progress' || m.kind === 'control' || m.kind === 'shutdown') continue;
+    const r = rootOf(m);
+    if (!r || !r.id) continue;
+    const rid = Number(r.id);
+    if (!threads.has(rid)) threads.set(rid, { root: r, replies: [] });
+    if (Number(m.id) !== rid) threads.get(rid)!.replies.push(m);
+  }
+
+  const liveRoots = new Set<number>();
+  for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
+    const tid = Number(lp?.task_id || 0);
+    if (!tid) continue;
+    const m = byId.get(tid);
+    const r = m ? rootOf(m) : null;
+    if (r && r.id) liveRoots.add(Number(r.id));
+  }
+
+  const todos: AutoTodoItem[] = [];
+  const push = (
+    rootId: number,
+    refMsgId: number,
+    category: TodoCategory,
+    agent: string,
+    title: string,
+    evidence: string,
+    suggestedPrompt: string,
+    ts: number,
+  ) => {
+    const id = `${rootId}:${category}`;
+    if (dismissed.has(id)) return;
+    const meta = CAT_META[category];
+    todos.push({
+      id,
+      rootId,
+      refMsgId,
+      category,
+      label: meta.label,
+      priority: meta.priority,
+      agent,
+      title,
+      evidence: firstLine(evidence, 180),
+      suggestedPrompt,
+      ts,
+    });
+  };
+
+  threads.forEach(({ root, replies }, rootId) => {
+    // Skip threads that are actively running right now (don't nag mid-flight).
+    if (liveRoots.has(rootId)) return;
+    const reports = replies.filter(m => m.kind === 'report');
+    if (!reports.length) return;
+
+    const latestRep = reports[reports.length - 1];
+    const parsed = parseReportPayload(latestRep.body);
+    const rootText = String(root.body || '');
+    const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
+    const latestNar = parsed.narrative;
+    const latestLow = latestNar.toLowerCase();
+    const promptLow = allPromptText.toLowerCase();
+    const notesJoined = parsed.notes.join(' | ');
+    const agent = primaryAgentForThread(root, replies);
+    const ts = Number(latestRep.ts || root.ts || 0);
+    const refId = Number(latestRep.id);
+    const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 72);
+
+    // 1. Permission blocker unresolved in latest report
+    if (
+      /(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限)/.test(latestLow) &&
+      !/(build_ok|权限已通过|已获批|permission ok)/.test(latestLow)
+    ) {
+      push(
+        rootId, refId, 'permission', agent,
+        `#${rootId} 权限阻塞待跟进 · ${rootTitle}`,
+        latestNar,
+        `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`,
+        ts,
+      );
+    }
+
+    // 2. CI / MR pending acceptance or unmerged
+    const hasOpenContract = /contract:\s*\d+\/\d+\s+closed\s+\(open:\s*([^)]+)\)/i.exec(notesJoined);
+    const hasUnfinishedSuccessor = /successor_id:\s*(?!none\b|null\b|n\/a\b|-\b)(.+)/i.exec(latestNar);
+    if (
+      (
+        /(pre-merge|java_ut|ci\s*没过|ci\s*运行中|still running|待合入|mr\s*!\d+.*pending)/i.test(latestLow) &&
+        !/(已合入|merged into|all_passed.*merged)/i.test(latestLow)
+      ) ||
+      (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))
+    ) {
+      push(
+        rootId, refId, 'ci_mr', agent,
+        `#${rootId} CI / MR 待验收合入 · ${rootTitle}`,
+        hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar,
+        `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`,
+        ts,
+      );
+    }
+
+    // 3. E2E verification requested in prompt/thread but not closed with E2E pass
+    if (
+      /(baton-e2e|本地\s*e2e|跑\s*e2e|e2e\s*测试|本地重放)/.test(promptLow) &&
+      !/(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true)/i.test(latestLow)
+    ) {
+      push(
+        rootId, refId, 'e2e', agent,
+        `#${rootId} 待补齐 E2E / 本地回放验证 · ${rootTitle}`,
+        latestNar,
+        `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`,
+        ts,
+      );
+    }
+
+    // 4. Seed node / full rollout requested or pending
+    if (
+      /(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
+      !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展)/.test(latestLow) &&
+      (hasUnfinishedSuccessor || hasOpenContract || /(暂缓|未部署|待观测|未验证|pending)/i.test(latestLow))
+    ) {
+      push(
+        rootId, refId, 'seed_rollout', agent,
+        `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`,
+        hasOpenContract ? hasOpenContract[0] : latestNar,
+        `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`,
+        ts,
+      );
+    }
+
+    // 5. Context regression check for Lark / chat / multi-requirement prompts
+    const hasLarkOrChatCtx = /(lark|feishu|docx\/|群`|群里|聊天|文档https?:\/\/)/i.test(allPromptText);
+    const reqCount = countBulletRequirements(rootText);
+    if ((hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
+      push(
+        rootId, refId, 'context_drift', 'opencode',
+        `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`,
+        `经过 ${reports.length} 轮 loop，建议对照原始需求逐条核验交付闭合度`,
+        `@${agent} 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与最新交付报告 #${refId} 做逐条回归对比，列出已闭合项、遗漏项与偏差，并输出 \`relay-contract\` 清单。`,
+        ts,
+      );
+    }
+
+    // 6. Knowledge sedimentation (nmem=0 across multi-turn thread OR repeated gate failures -> harness improvement)
+    let nmemHits = 0;
+    let gateFails = 0;
+    for (const rep of reports) {
+      const rp = parseReportPayload(rep.body);
+      const nj = rp.notes.join(' ');
+      const nm = /nmem=(\d+)/.exec(nj);
+      if (nm && Number(nm[1]) > 0) nmemHits += Number(nm[1]);
+      if (/execution gate failed|code-lint fail|md-lint fail/i.test(rp.chip + ' ' + nj)) gateFails++;
+    }
+    if ((reports.length >= 2 && nmemHits === 0) || gateFails >= 2) {
+      const reason = gateFails >= 2
+        ? `累计触发 ${gateFails} 次门禁失败，值得反哺 harness / applet`
+        : `完成 ${reports.length} 轮 loop 但 nmem=0，经验尚未沉淀`;
+      push(
+        rootId, refId, 'knowledge', 'flowkit',
+        `#${rootId} 经验沉淀 / Harness 改进 · ${rootTitle}`,
+        reason,
+        `@flowkit 复盘 #${rootId}（${reason}）：将关键根因、设计与避坑规则沉淀到 nmem（带 ASCII 图），并评估是否补充对应 lint / preflight 脚本到 flowkit harness。`,
+        ts,
+      );
+    }
+  });
+
+  const prioRank = { P0: 0, P1: 1, P2: 2 };
+  return todos.sort((a, b) => (prioRank[a.priority] - prioRank[b.priority]) || (b.ts - a.ts));
+}

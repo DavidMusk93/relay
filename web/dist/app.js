@@ -6,6 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=146b658a';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
+import { extractAutoTodos } from './lib/todo.js?v=ff22f807';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1192,6 +1193,9 @@ const dismissedNeeds = new Map(Object.entries(store.get('dismissedNeeds', {}) ||
 function saveDismissedNeeds() {
     store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
 }
+const dismissedTodos = new Set(Array.isArray(store.get('dismissedTodos', [])) ? store.get('dismissedTodos', []) : []);
+const saveDismissedTodos = () => store.set('dismissedTodos', [...dismissedTodos].slice(-300));
+let latestAutoTodos = [];
 alertsOn = store.get('alerts', false);
 view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
 activeRoom = store.get('room', '') || '';
@@ -2750,13 +2754,22 @@ function renderQueueRail(unreadNow) {
         qBadge.hidden = cnt === 0;
         qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
     }
+    const autoTodos = extractAutoTodos(state.messages || [], state.live_progress || [], dismissedTodos);
+    latestAutoTodos = autoTodos;
+    const tBadge = $('qrTodoBadge');
+    if (tBadge) {
+        tBadge.textContent = String(autoTodos.length);
+        tBadge.hidden = autoTodos.length === 0;
+    }
     const orderedIds = queueTab === 'active'
         ? activeJobs.map(j => j.workId)
         : queueTab === 'needs'
             ? needs.map(th => th.root.id)
-            : [...activeJobs.map(j => j.workId), ...needs.map(th => th.root.id), ...recent.slice(0, 30).map(th => th.root.id)];
+            : queueTab === 'todos'
+                ? autoTodos.map(t => t.rootId)
+                : [...activeJobs.map(j => j.workId), ...needs.map(th => th.root.id), ...recent.slice(0, 30).map(th => th.root.id)];
     queueIds = orderedIds;
-    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' +
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + autoTodos.map(t => t.id + ':' + t.refMsgId).join(',') + '|' +
         activeJobs.map(j => `L:${j.workId}:${j.rootId}:${j.agents.join('+')}`).join(',') + '|' +
         [...needs, ...recent.slice(0, 30)].map(th => {
             const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
@@ -2884,6 +2897,20 @@ function renderQueueRail(unreadNow) {
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
+    const todoCardHtml = (t) => `<div class="todo-card prio-${esc(t.priority)}" data-todo-id="${esc(t.id)}">
+      <div class="todo-top">
+        <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
+        <span class="mono muted" style="font-size:10px">@${esc(t.agent)}</span>
+        <div class="spacer"></div>
+        <span class="qr-dismiss" data-todo-dismiss="${esc(t.id)}" title="Dismiss todo">×</span>
+      </div>
+      <div class="todo-title">${esc(t.title)}</div>
+      <div class="todo-ev">${esc(t.evidence)}</div>
+      <div class="todo-acts">
+        <button type="button" class="todo-btn" data-qr-open="${esc(t.rootId)}">Open #${esc(t.rootId)}</button>
+        <button type="button" class="todo-btn primary" data-todo-act="${esc(t.id)}">${t.category === 'context_drift' ? '回归对比' : 'Follow up'}</button>
+      </div>
+    </div>`;
     let html = '';
     if (queueTab === 'all') {
         if (activeJobs.length)
@@ -2896,10 +2923,42 @@ function renderQueueRail(unreadNow) {
     else if (queueTab === 'active') {
         html = activeJobs.length ? activeJobs.map(activeItem).join('') : '<div class="qr-empty">No active slots right now.</div>';
     }
+    else if (queueTab === 'todos') {
+        html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No inferred todos — all tracked loops look closed.</div>';
+    }
     else {
         html = needs.length ? needs.map(t => item(t, 'needs')).join('') : '<div class="qr-empty">All caught up.</div>';
     }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
+    listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const tid = x.getAttribute('data-todo-dismiss') || '';
+        if (tid) {
+            dismissedTodos.add(tid);
+            saveDismissedTodos();
+        }
+        trackUx('todo_dismiss', { id: tid });
+        lastQueueKey = '';
+        renderQueueRail(refreshUnread(collectThreads()));
+        lastStructKey = '';
+        renderTimeline(false);
+    });
+    listEl.querySelectorAll('[data-todo-act]').forEach(b => b.onclick = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const tid = b.getAttribute('data-todo-act') || '';
+        const todo = latestAutoTodos.find(x => x.id === tid);
+        if (!todo)
+            return;
+        trackUx('todo_followup', { category: todo.category, rootId: todo.rootId });
+        openTask(todo.rootId);
+        setTimeout(() => {
+            bodyEl.value = todo.suggestedPrompt;
+            bodyEl.dispatchEvent(new Event('input'));
+            bodyEl.focus();
+        }, 60);
+    });
     listEl.querySelectorAll('[data-qr-dismiss]').forEach(x => x.onclick = (ev) => {
         ev.stopPropagation();
         ev.preventDefault();
@@ -3215,6 +3274,18 @@ function renderTimeline(force) {
         </article>`;
         }
         const depGraphHtml = focusRoot === r.id ? renderDepGraphHtml(r.id).html : '';
+        const focusTodos = focusRoot === r.id ? latestAutoTodos.filter(t => t.rootId === r.id) : [];
+        const focusTodosHtml = focusTodos.length
+            ? `<div class="focus-todos" aria-label="Auto-discovered todos">
+            <div class="focus-todos-hd"><span>Auto-Todo &amp; Context Radar (${focusTodos.length})</span></div>
+            ${focusTodos.map(t => `<div class="focus-todo-row">
+              <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
+              <span class="ft-ev" title="${esc(t.evidence)}">${esc(t.evidence)}</span>
+              <button type="button" class="todo-btn primary" data-ftodo-act="${esc(t.id)}">${t.category === 'context_drift' ? '回归对比' : 'Follow up'}</button>
+              <button type="button" class="todo-btn" data-ftodo-dismiss="${esc(t.id)}" title="Dismiss">×</button>
+            </div>`).join('')}
+          </div>`
+            : '';
         const liveSubChips = [];
         if (th.progressByTarget) {
             th.progressByTarget.forEach((agentMap, tid) => {
@@ -3251,6 +3322,7 @@ function renderTimeline(force) {
             <span class="id">${esc(relTime(r.ts))} · </span>${idBadge(r.id)}
           </div>
           ${depGraphHtml}
+          ${focusTodosHtml}
           ${bodyHtml}
           ${subJobsBar}
           ${rootRuns}
@@ -3281,6 +3353,28 @@ function renderTimeline(force) {
     bindTimeline();
     mountDepGraphs($('timeline'));
     mountDispatchDuplex($('timeline'));
+    $('timeline').querySelectorAll('[data-ftodo-act]').forEach((b) => b.onclick = () => {
+        const tid = b.getAttribute('data-ftodo-act') || '';
+        const todo = latestAutoTodos.find(x => x.id === tid);
+        if (!todo)
+            return;
+        trackUx('focus_todo_followup', { category: todo.category, rootId: todo.rootId });
+        bodyEl.value = todo.suggestedPrompt;
+        bodyEl.dispatchEvent(new Event('input'));
+        bodyEl.focus();
+    });
+    $('timeline').querySelectorAll('[data-ftodo-dismiss]').forEach((b) => b.onclick = () => {
+        const tid = b.getAttribute('data-ftodo-dismiss') || '';
+        if (tid) {
+            dismissedTodos.add(tid);
+            saveDismissedTodos();
+        }
+        trackUx('focus_todo_dismiss', { id: tid });
+        lastQueueKey = '';
+        renderQueueRail(refreshUnread(collectThreads()));
+        lastStructKey = '';
+        renderTimeline(true);
+    });
     computeRunning(fullList);
     renderAgents();
     const stick = stickBottom || (follow && atBottom);
