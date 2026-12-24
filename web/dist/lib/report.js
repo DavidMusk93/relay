@@ -53,19 +53,92 @@ function recoverTruncatedReport(s) {
     const chip = extractJsonStringField(s, 'chip') || '';
     return { v: 1, status, chip, narrative, trace: [], notes: [] };
 }
+export function unwrapNestedReportJson(raw) {
+    let cur = String(raw ?? '');
+    for (let depthIter = 0; depthIter < 3; depthIter++) {
+        const trimmed = cur.trimStart();
+        if (!trimmed.startsWith('{'))
+            break;
+        const headPreview = trimmed.slice(0, 128);
+        if (!/"narrative"\s*:/.test(headPreview) && !(/"v"\s*:\s*1\b/.test(headPreview) && /"status"\s*:/.test(headPreview))) {
+            break;
+        }
+        let depth = 0;
+        let inStr = false;
+        let esc = false;
+        let end = -1;
+        for (let i = 0; i < trimmed.length; i++) {
+            const ch = trimmed[i];
+            if (inStr) {
+                if (esc) {
+                    esc = false;
+                    continue;
+                }
+                if (ch === '\\') {
+                    esc = true;
+                    continue;
+                }
+                if (ch === '"')
+                    inStr = false;
+                continue;
+            }
+            if (ch === '"')
+                inStr = true;
+            else if (ch === '{')
+                depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth === 0) {
+                    end = i;
+                    break;
+                }
+            }
+        }
+        if (end < 0) {
+            const rec = recoverTruncatedReport(trimmed);
+            if (rec && typeof rec.narrative === 'string') {
+                cur = rec.narrative;
+                continue;
+            }
+            break;
+        }
+        const head = trimmed.slice(0, end + 1);
+        const tail = trimmed.slice(end + 1).trim();
+        try {
+            const obj = JSON.parse(head);
+            if (obj && typeof obj === 'object' && typeof obj.narrative === 'string' && ('v' in obj || 'status' in obj)) {
+                const inner = obj.narrative.trimEnd();
+                cur = tail ? (inner ? `${inner}\n\n${tail}` : tail) : inner;
+                continue;
+            }
+        }
+        catch {
+            const rec = recoverTruncatedReport(head);
+            if (rec && typeof rec.narrative === 'string') {
+                const inner = rec.narrative.trimEnd();
+                cur = tail ? (inner ? `${inner}\n\n${tail}` : tail) : inner;
+                continue;
+            }
+        }
+        break;
+    }
+    return cur;
+}
 export function parseReport(raw) {
     const s = String(raw ?? '').trim();
     if (!s.startsWith('{'))
         return null;
     try {
         const v = JSON.parse(s);
-        if (v && typeof v === 'object' && typeof v.narrative === 'string')
-            return v;
+        if (v && typeof v === 'object' && typeof v.narrative === 'string') {
+            return { ...v, narrative: unwrapNestedReportJson(v.narrative) };
+        }
     }
     catch (e) {
         const recovered = recoverTruncatedReport(s);
-        if (recovered)
-            return recovered;
+        if (recovered) {
+            return { ...recovered, narrative: unwrapNestedReportJson(recovered.narrative || '') };
+        }
     }
     return null;
 }

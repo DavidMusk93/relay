@@ -39,6 +39,10 @@ const CORPUS = [
     name: '#18661 flattened review escalation with inline relay-contract and pipe table',
     md: `SOTA review & dynamic dispatch requested by @opencode (tier=standard, task #17623, reason: 1 open relay-contract acceptance item(s) with no relay-dispatch).\n\nLast output:\n**#17103 结果：候选源无多块合并触发入口。** \`\`\`relay-contract - [ ] multi-block-merge (env: 候选 FringeDB) — 未触发 - [x] source-evidence (env: d2) — 已落盘 \`\`\` | 项 | 证据 | | --- | --- | | 回执 | \`/data00/.tmp/tide/receipt.json\` | | 审计脚本 | \`/data00/.tmp/tide/exp-…`,
   },
+  {
+    name: '#35562 escalation note must render as a pill, not prose',
+    md: `@opendesign escalating review -> @opencode (depth 1) fe 的markdown 渲染escalating 没有与dispatch 对齐，强化相关lint，部署fe`,
+  },
 ];
 
 test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 errors', () => {
@@ -63,6 +67,9 @@ test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 e
     const r18661 = fmtBody(CORPUS.find(c => c.name.startsWith('#18661')).md);
     assert.ok(r18661.includes('contract-card'), '#18661 must heal flattened relay-contract into contract-card');
     assert.ok(r18661.includes('<table>'), '#18661 must heal flattened pipe table into <table>');
+    const r35562 = fmtBody(CORPUS.find(c => c.name.startsWith('#35562')).md);
+    assert.ok(r35562.includes('data-note-kind="escalation"'), '#35562 escalation note must render as a meta-pill');
+    assert.ok(!/escalating review -&gt;/.test(r35562), '#35562 raw escalation directive must not survive as prose');
     assert.deepEqual(observed, [], 'runtime renderLintObserver should see 0 issues on clean corpus');
   } finally {
     setRenderLintObserver(null);

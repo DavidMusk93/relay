@@ -1663,6 +1663,10 @@
 .doc-strip-chip{transition:transform .12s var(--ease),background .12s var(--ease),border-color .12s var(--ease)}
 .doc-strip-chip:hover{transform:translateY(-1px)}
 .meta-pill.esc-pill{color:var(--accent);background:var(--accent-soft);box-shadow:none;font-weight:600}
+.meta-pill.esc-pill .dp-dir{font-weight:700}
+button.meta-pill.esc-pill{cursor:pointer;border:1px solid rgba(11,95,255,.24);transition:background .12s ease,border-color .12s ease,transform .12s ease}
+button.meta-pill.esc-pill:hover{background:var(--accent);color:#fff;border-color:var(--accent);transform:translateY(-1px)}
+span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
 .meta-pill.fanout-pill{color:var(--ink-2);background:var(--surface-3);box-shadow:none}
 .meta-details{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
 .meta-details>summary{list-style:none;cursor:pointer;font-family:var(--mono);font-size:10.5px;color:var(--faint);padding:2px 7px;border-radius:6px;background:transparent;transition:background .12s var(--ease),color .12s var(--ease);user-select:none}

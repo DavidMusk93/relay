@@ -1,6 +1,7 @@
 import { esc } from './text.js';
 import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
+import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 
@@ -162,13 +163,29 @@ export function mdTableHtml(header: string[], rows: string[][], aligns: string[]
 
 type HeadingRef = { id: string; level: number; text: string };
 
+/**
+ * Render one line of prose, turning a structured `dispatched`/`escalating`
+ * directive into the same meta-pill the report notes use (#35562 alignment).
+ */
+function mdTextLine(line: string): string {
+  const d = splitDirectiveLine(line);
+  if (!d) return mdInline(esc(line));
+  const pre = d.prefix ? mdInline(esc(d.prefix)) + ' ' : '';
+  const post = d.rest ? ' ' + mdInline(esc(d.rest)) : '';
+  return pre + renderDirectivePill(d.note) + post;
+}
+
+function mdTextLines(text: string): string {
+  return String(text ?? '').split('\n').map(l => mdTextLine(l)).join('<br>');
+}
+
 function renderListItem(text: string): string {
   const task = text.match(/^\[([ xX])\]\s+(.*)$/);
   if (task) {
     const done = task[1].toLowerCase() === 'x';
     return `<li class="task-item ${done ? 'done' : 'todo'}"><span class="task-box" aria-hidden="true">${done ? '✓' : ''}</span><span>${mdInline(task[2])}</span></li>`;
   }
-  return `<li>${mdInline(text)}</li>`;
+  return `<li>${mdTextLine(text)}</li>`;
 }
 
 export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
@@ -211,7 +228,7 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
         if (bold && bold[1].trim().length <= 80 && !rawText.includes('\n')) {
           out.push(`<h4>${mdInline(esc(bold[1]))}</h4>`);
         } else {
-          out.push('<p>' + rawText.split('\n').map(l => mdInline(esc(l))).join('<br>') + '</p>');
+          out.push('<p>' + mdTextLines(rawText) + '</p>');
         }
       } else if (tok.type === 'heading') {
         const level = Math.min(6, Math.max(1, Number(tok.depth || 1)));
@@ -240,10 +257,10 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
         if (alert) {
           const kind = alert[1].toUpperCase();
           const restMd = [alert[2], firstNl >= 0 ? rawInner.slice(firstNl + 1) : ''].filter(Boolean).join('\n');
-          const restHtml = restMd.trim() ? restMd.split('\n').map(l => mdInline(esc(l))).join('<br>') : '';
+          const restHtml = restMd.trim() ? restMd.split('\n').map(l => mdTextLine(l)).join('<br>') : '';
           out.push(`<div class="md-callout callout-${kind.toLowerCase()}"><div class="callout-title">${CALLOUT_LABELS[kind] || kind}</div>${restHtml ? `<div class="callout-body">${restHtml}</div>` : ''}</div>`);
         } else {
-          const qHtml = rawInner.split('\n').map(l => mdInline(esc(l))).join('<br>');
+          const qHtml = rawInner.split('\n').map(l => mdTextLine(l)).join('<br>');
           out.push(`<blockquote>${qHtml}</blockquote>`);
         }
       } else if (tok.type === 'list') {
@@ -254,7 +271,7 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
           if (innerTokens.length) {
             bodyHtml = innerTokens.map((sub: any) => {
               if (sub.type === 'text') {
-                return String(sub.text || '').split('\n').map(l => mdInline(esc(l))).join('<br>');
+                return mdTextLines(String(sub.text || ''));
               }
               return renderTokens([sub]);
             }).join('');
@@ -285,7 +302,7 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
           out.push(`<p>${mdInline(esc(rawHtml.trim()))}</p>`);
         }
       } else if (tok.text) {
-        out.push(`<p>${mdInline(esc(String(tok.text)))}</p>`);
+        out.push(`<p>${mdTextLines(String(tok.text))}</p>`);
       }
     }
     return out.join('');
@@ -679,6 +696,14 @@ function collapseIntermediateTurns(raw: string): { preludeHtml: string; mainMd: 
 }
 
 /**
+ * Undo the escaping the renderer applies to prose so the lint sees the text a
+ * reader sees (`-&gt;` back to `->`).
+ */
+function decodeLintEntities(s: string): string {
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+
+/**
  * Automated Markdown + embedded interactive chart HTML lint gate.
  * Returns a list of rendering violations (empty array = pass).
  */
@@ -710,6 +735,18 @@ export function lintRenderedMarkdown(html: string): string[] {
     const plain = pm[1].replace(/<[^>]+>/g, '');
     if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(plain)) {
       errs.push('flattened markdown table inside <p>');
+    }
+  }
+  // Structured notes must never leak as raw prose: `escalating review -> @x`
+  // and `dispatched @x (depth N, …)` have to become pills (#35562).
+  for (const block of [...withoutCode.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi), ...withoutCode.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]) {
+    const plain = decodeLintEntities(block[1].replace(/<[^>]+>/g, ''));
+    for (const line of plain.split('\n')) {
+      const hit = splitDirectiveLine(line);
+      if (hit) {
+        errs.push(`unrendered relay directive in prose (expected meta-pill): ${line.trim().slice(0, 80)}`);
+        break;
+      }
     }
   }
   const codeMatches = html.matchAll(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi);

@@ -1,5 +1,7 @@
 import { esc } from './text.js';
+import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=9c14bc90';
+import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;
@@ -139,13 +141,28 @@ export function mdTableHtml(header, rows, aligns = []) {
     const bar = chartBtn ? `<div class="rc-auto-bar">${meta}${chartBtn}</div>` : '';
     return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div></div>`;
 }
+/**
+ * Render one line of prose, turning a structured `dispatched`/`escalating`
+ * directive into the same meta-pill the report notes use (#35562 alignment).
+ */
+function mdTextLine(line) {
+    const d = splitDirectiveLine(line);
+    if (!d)
+        return mdInline(esc(line));
+    const pre = d.prefix ? mdInline(esc(d.prefix)) + ' ' : '';
+    const post = d.rest ? ' ' + mdInline(esc(d.rest)) : '';
+    return pre + renderDirectivePill(d.note) + post;
+}
+function mdTextLines(text) {
+    return String(text ?? '').split('\n').map(l => mdTextLine(l)).join('<br>');
+}
 function renderListItem(text) {
     const task = text.match(/^\[([ xX])\]\s+(.*)$/);
     if (task) {
         const done = task[1].toLowerCase() === 'x';
         return `<li class="task-item ${done ? 'done' : 'todo'}"><span class="task-box" aria-hidden="true">${done ? '✓' : ''}</span><span>${mdInline(task[2])}</span></li>`;
     }
-    return `<li>${mdInline(text)}</li>`;
+    return `<li>${mdTextLine(text)}</li>`;
 }
 export function mdBlock(raw, headings) {
     const src = String(raw ?? '').replace(/\r\n/g, '\n');
@@ -182,7 +199,7 @@ export function mdBlock(raw, headings) {
                     out.push(`<h4>${mdInline(esc(bold[1]))}</h4>`);
                 }
                 else {
-                    out.push('<p>' + rawText.split('\n').map(l => mdInline(esc(l))).join('<br>') + '</p>');
+                    out.push('<p>' + mdTextLines(rawText) + '</p>');
                 }
             }
             else if (tok.type === 'heading') {
@@ -216,11 +233,11 @@ export function mdBlock(raw, headings) {
                 if (alert) {
                     const kind = alert[1].toUpperCase();
                     const restMd = [alert[2], firstNl >= 0 ? rawInner.slice(firstNl + 1) : ''].filter(Boolean).join('\n');
-                    const restHtml = restMd.trim() ? restMd.split('\n').map(l => mdInline(esc(l))).join('<br>') : '';
+                    const restHtml = restMd.trim() ? restMd.split('\n').map(l => mdTextLine(l)).join('<br>') : '';
                     out.push(`<div class="md-callout callout-${kind.toLowerCase()}"><div class="callout-title">${CALLOUT_LABELS[kind] || kind}</div>${restHtml ? `<div class="callout-body">${restHtml}</div>` : ''}</div>`);
                 }
                 else {
-                    const qHtml = rawInner.split('\n').map(l => mdInline(esc(l))).join('<br>');
+                    const qHtml = rawInner.split('\n').map(l => mdTextLine(l)).join('<br>');
                     out.push(`<blockquote>${qHtml}</blockquote>`);
                 }
             }
@@ -232,7 +249,7 @@ export function mdBlock(raw, headings) {
                     if (innerTokens.length) {
                         bodyHtml = innerTokens.map((sub) => {
                             if (sub.type === 'text') {
-                                return String(sub.text || '').split('\n').map(l => mdInline(esc(l))).join('<br>');
+                                return mdTextLines(String(sub.text || ''));
                             }
                             return renderTokens([sub]);
                         }).join('');
@@ -269,7 +286,7 @@ export function mdBlock(raw, headings) {
                 }
             }
             else if (tok.text) {
-                out.push(`<p>${mdInline(esc(String(tok.text)))}</p>`);
+                out.push(`<p>${mdTextLines(String(tok.text))}</p>`);
             }
         }
         return out.join('');
@@ -698,6 +715,13 @@ function collapseIntermediateTurns(raw) {
     return { preludeHtml, mainMd: kept };
 }
 /**
+ * Undo the escaping the renderer applies to prose so the lint sees the text a
+ * reader sees (`-&gt;` back to `->`).
+ */
+function decodeLintEntities(s) {
+    return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+/**
  * Automated Markdown + embedded interactive chart HTML lint gate.
  * Returns a list of rendering violations (empty array = pass).
  */
@@ -726,7 +750,94 @@ export function lintRenderedMarkdown(html) {
         if (/\s+#{2,6}\s+|\|\s*---/.test(plain))
             errs.push(`flattened markdown block inside <h${hm[1]}>`);
     }
+    const withoutCode = html.replace(/<pre\b[\s\S]*?<\/pre>/gi, '');
+    if (/\{&quot;v&quot;:\s*1\b[^<]{0,160}&quot;narrative&quot;\s*:/.test(withoutCode)) {
+        errs.push('leaked raw report JSON envelope in rendered HTML');
+    }
+    const paraMatches = withoutCode.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi);
+    for (const pm of paraMatches) {
+        const plain = pm[1].replace(/<[^>]+>/g, '');
+        if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(plain)) {
+            errs.push('flattened markdown table inside <p>');
+        }
+    }
+    // Structured notes must never leak as raw prose: `escalating review -> @x`
+    // and `dispatched @x (depth N, …)` have to become pills (#35562).
+    for (const block of [...withoutCode.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi), ...withoutCode.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]) {
+        const plain = decodeLintEntities(block[1].replace(/<[^>]+>/g, ''));
+        for (const line of plain.split('\n')) {
+            const hit = splitDirectiveLine(line);
+            if (hit) {
+                errs.push(`unrendered relay directive in prose (expected meta-pill): ${line.trim().slice(0, 80)}`);
+                break;
+            }
+        }
+    }
+    const codeMatches = html.matchAll(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi);
+    for (const cm of codeMatches) {
+        const plain = cm[1].replace(/<[^>]+>/g, '').trim();
+        if (/^relay-(?:contract|dispatch|approve|ask|decision|chart)\s+/i.test(plain)) {
+            errs.push('flattened relay directive leaked into raw code block');
+        }
+    }
     return errs;
+}
+function renderApproveGateHtml(item, agent = '', placeholder = '') {
+    const ph = placeholder || '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
+    return `<div class="ap-gate" data-approve-gate data-approve-item="${esc(item)}"${agent ? ` data-approve-agent="${esc(agent)}"` : ''}>
+    <div class="ap-actions">
+      <button type="button" class="ap-btn ap-ok" data-ap-act="approve">✓ 批准并继续</button>
+      <button type="button" class="ap-btn ap-cond" data-ap-act="constrain">⚙ 附条件批准</button>
+      <button type="button" class="ap-btn ap-no" data-ap-act="reject">✕ 拒绝</button>
+    </div>
+    <div class="ap-form" hidden>
+      <input type="text" class="ap-input" placeholder="${esc(ph)}" />
+      <button type="button" class="ap-btn ap-submit" data-ap-submit>发送</button>
+      <button type="button" class="ap-btn ap-cancel" data-ap-cancel>取消</button>
+    </div>
+    <div class="ap-status" hidden></div>
+  </div>`;
+}
+function renderApproveCard(code) {
+    const fields = {};
+    const extras = [];
+    for (const raw of String(code || '').split('\n')) {
+        const t = raw.trim();
+        if (!t)
+            continue;
+        const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(t);
+        if (m) {
+            fields[m[1].toLowerCase()] = m[2].trim();
+        }
+        else {
+            extras.push(t);
+        }
+    }
+    const item = fields.item || fields.id || 'approval';
+    const title = fields.title || fields.summary || extras[0] || `Approval required: ${item}`;
+    const agent = (fields.agent || fields.to || '').replace(/^@/, '');
+    const metaRows = [];
+    if (fields.target || fields.host)
+        metaRows.push(['target', fields.target || fields.host]);
+    if (fields.scope)
+        metaRows.push(['scope', fields.scope]);
+    if (fields.risks || fields.risk)
+        metaRows.push(['risks', fields.risks || fields.risk]);
+    if (fields.constraints || fields.isolation)
+        metaRows.push(['constraints', fields.constraints || fields.isolation]);
+    const metaHtml = metaRows.map(([k, v]) => `<div class="ap-kv"><span class="ap-k">${esc(k)}</span><span class="ap-v">${mdInline(esc(v))}</span></div>`).join('');
+    return `<section class="approve-card" aria-label="Approval request">
+    <div class="ap-hd">
+      <span class="ap-tag">approval gate</span>
+      <code class="ct-id">${esc(item)}</code>
+      ${agent ? `<span class="ap-agent">@${esc(agent)}</span>` : ''}
+    </div>
+    <div class="ap-body">
+      <div class="ap-title">${mdInline(esc(title))}</div>
+      ${metaHtml ? `<div class="ap-meta">${metaHtml}</div>` : ''}
+      ${renderApproveGateHtml(item, agent, fields.constraints || '')}
+    </div>
+  </section>`;
 }
 function renderContractCard(code) {
     const rows = [];
@@ -767,8 +878,58 @@ function renderContractCard(code) {
     <div class="ct-list">${body}</div>
   </section>`;
 }
+/**
+ * Self-heal historical flattened Markdown produced by legacy single-line
+ * escalations (e.g. #18661 where `one_line()` collapsed newlines inside
+ * ```relay-contract ...``` blocks and pipe tables `| a | b | | --- | --- |`).
+ */
+function normalizeFlattenedMarkdown(src) {
+    // 0. Unwrap any embedded report JSON envelope line (e.g. after `Last output:\n{"v":1,...}` in review escalations).
+    const unwrappedLines = src.split('\n').map(line => /^\s*\{"v"\s*:\s*1\b/.test(line) ? unwrapNestedReportJson(line) : line).join('\n');
+    // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
+    let out = unwrappedLines.replace(/```(relay-(?:contract|dispatch|approve|ask|decision|chart))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim, (_m, lang, body) => {
+        let inner = body.trim();
+        if (/^relay-contract$/i.test(lang)) {
+            inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
+        }
+        else {
+            inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
+        }
+        return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
+    });
+    // 2. Restore flattened pipe tables outside fenced code blocks: `| H1 | H2 | | --- | --- | | V1 | V2 |`
+    const segs = out.split(/```/);
+    for (let i = 0; i < segs.length; i += 2) {
+        segs[i] = segs[i].split('\n').map((line) => {
+            let l = line;
+            if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(l)) {
+                // Split inline prefix before first table pipe if present, then split `| |` row boundaries.
+                const firstPipe = l.indexOf('|');
+                const pre = firstPipe > 0 ? l.slice(0, firstPipe).trim() : '';
+                const tblRaw = (firstPipe > 0 ? l.slice(firstPipe) : l).trim();
+                let rows = tblRaw.replace(/\|\s+\|/g, '|\n|').split('\n').map(r => r.trim()).filter(Boolean);
+                // If the last row was truncated mid-cell (no trailing pipe), close it cleanly.
+                if (rows.length >= 2) {
+                    const last = rows[rows.length - 1];
+                    if (last.startsWith('|') && !last.endsWith('|')) {
+                        rows[rows.length - 1] = last + ' |';
+                    }
+                    // Balance dangling odd backtick on truncated row.
+                    rows = rows.map(r => ((r.match(/`/g) || []).length % 2 === 1 ? r.replace(/(\s*\|)$/, '`$1') : r));
+                    l = (pre ? pre + '\n\n' : '\n') + rows.join('\n') + '\n';
+                }
+            }
+            else if ((l.match(/`/g) || []).length % 2 === 1 && /(?:…|\.\.\.)\s*$/.test(l)) {
+                l = l.replace(/(…|\.\.\.)\s*$/, '`$1');
+            }
+            return l;
+        }).join('\n');
+    }
+    return segs.join('```');
+}
 export function fmtBody(raw) {
-    const { fmHtml, rest: afterFm } = splitFrontmatter(String(raw ?? ''));
+    const unwrapped = normalizeFlattenedMarkdown(unwrapNestedReportJson(String(raw ?? '')));
+    const { fmHtml, rest: afterFm } = splitFrontmatter(unwrapped);
     const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
     const parts = rest.split(/```/);
     const headings = [];
@@ -784,6 +945,10 @@ export function fmtBody(raw) {
             }
             if (/^relay-(ask|decision)$/i.test(lang)) {
                 html += renderAskCard(code);
+                return;
+            }
+            if (/^relay-approve$/i.test(lang)) {
+                html += renderApproveCard(code);
                 return;
             }
             if (/^relay-chart$/i.test(lang)) {

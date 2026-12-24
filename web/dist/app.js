@@ -1,12 +1,14 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=56b7d9d7';
-import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=e6697c3c';
+import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=6a865c3d';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
-import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=da63cc5f';
+import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d309051e';
+import { planOrderedNotifications } from './lib/notify.js?v=acdcc72a';
+import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -63,11 +65,9 @@ function reportNotes(notes, id = 0, hasDiff = false) {
             primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(cleanFm)}</span>`);
             continue;
         }
-        const dispM = s.match(/^dispatched\s+(@?\S+)\s+\(depth\s+(\d+),\s*message\s+#(\d+)\)$/i);
-        if (dispM) {
-            const tgt = dispM[1].startsWith('@') ? dispM[1] : '@' + dispM[1];
-            const mid = dispM[3];
-            primary.push(`<button type="button" class="meta-pill dispatch-pill" data-open="${esc(mid)}" title="Open delegated task #${esc(mid)} (depth ${esc(dispM[2])})"><span class="dp-dir">↗</span> delegate ${esc(tgt)} · #${esc(mid)}</button>`);
+        const dispNote = parseDirectiveNote(s);
+        if (dispNote && dispNote.kind === 'dispatch') {
+            primary.push(renderDirectivePill(dispNote));
             continue;
         }
         const sch = s.match(/^scheduler:\s*(.+)$/i);
@@ -90,9 +90,12 @@ function reportNotes(notes, id = 0, hasDiff = false) {
             primary.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Deterministic execution-path gate">gate · ${esc(gm[1])}</span>`);
             continue;
         }
-        const em = s.match(/^escalated(?:\s+review)?\s*->\s*(.+)$/i);
-        if (em) {
-            primary.push(`<span class="meta-pill esc-pill" title="Escalated to SOTA reviewer">escalated → ${esc(em[1])}</span>`);
+        const escNote = parseDirectiveNote(s);
+        if (escNote) {
+            // relay-loop only learns the review message id after the report is posted,
+            // so resolve the reply it created to keep the pill jumpable like a dispatch pill.
+            const mid = escNote.messageId || resolveEscalationMessageId(Number(id) || 0, escNote.target, state.messages || []);
+            primary.push(renderDirectivePill({ ...escNote, messageId: mid }));
             continue;
         }
         const fan = s.match(/^fanout:\s*(.+)$/i);
@@ -1106,19 +1109,38 @@ function fmtReport(raw, id) {
 function renderForwardCallbackStrip(raw, c) {
     const s = String(raw ?? '').trim();
     const m = s.match(/^(?:@(\S+)\s+)?Delegated subtask #(\d+) finished \(report #(\d+),\s*status=([^)]+)\) by ([^\s.]+)/);
-    if (!m)
-        return null;
-    const toAgent = m[1] || (Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '');
-    const subId = m[2];
-    const repId = m[3];
-    const status = m[4].trim();
-    const fromAgent = m[5];
-    const stCls = status === 'ok' ? 'ok' : status === 'timeout' ? 'warn' : 'err';
-    return `<div class="cb-forward-strip">
-      <span class="cb-fwd-icon" aria-hidden="true">↪</span>
-      <span class="cb-fwd-txt">Forwarded <strong>report #${esc(repId)}</strong> <span class="muted">(subtask #${esc(subId)} · <span class="cb-fwd-st ${stCls}">${esc(status)}</span> · @${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''})</span></span>
-      <button type="button" class="cb-fwd-jump" data-open="${esc(repId)}">Jump to #${esc(repId)}</button>
-    </div>`;
+    if (m) {
+        const toAgent = m[1] || (Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '');
+        const subId = m[2];
+        const repId = m[3];
+        const status = m[4].trim();
+        const fromAgent = m[5];
+        const stCls = status === 'ok' ? 'ok' : status === 'timeout' ? 'warn' : 'err';
+        return `<div class="cb-forward-strip">
+        <span class="cb-fwd-icon" aria-hidden="true">↪</span>
+        <span class="cb-fwd-txt">Forwarded <strong>report #${esc(repId)}</strong> <span class="muted">(subtask #${esc(subId)} · <span class="cb-fwd-st ${stCls}">${esc(status)}</span> · @${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''})</span></span>
+        <button type="button" class="cb-fwd-jump" data-open="${esc(repId)}">Jump to #${esc(repId)}</button>
+      </div>`;
+    }
+    const rm = s.match(/^(L1 fast review & dispatch|SOTA review & dynamic dispatch) requested by @(\S+) \(([^)]+)\)/);
+    if (rm) {
+        const tierTag = rm[1].startsWith('L1') ? 'L1 review' : 'SOTA review';
+        const fromAgent = rm[2];
+        const meta = rm[3];
+        const toAgent = Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '';
+        const repM = meta.match(/report #(\d+)/);
+        const taskM = meta.match(/task #(\d+)/);
+        const reasonM = meta.match(/reason:\s*(.+)$/);
+        const jumpId = repM ? repM[1] : (taskM ? taskM[1] : '');
+        const jumpLabel = repM ? `report #${repM[1]}` : (taskM ? `task #${taskM[1]}` : 'source');
+        const reason = reasonM ? clip(reasonM[1].trim(), 96) : '';
+        return `<div class="cb-forward-strip">
+        <span class="cb-fwd-icon" aria-hidden="true">⚑</span>
+        <span class="cb-fwd-txt"><strong>${esc(tierTag)}</strong> <span class="muted">(@${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''}${taskM ? ` · task #${esc(taskM[1])}` : ''}${reason ? ` · ${esc(reason)}` : ''})</span></span>
+        ${jumpId ? `<button type="button" class="cb-fwd-jump" data-open="${esc(jumpId)}">Jump to ${esc(jumpLabel)}</button>` : ''}
+      </div>`;
+    }
+    return null;
 }
 /* A reply: reports always render their full final output without truncation
  * or duplicate intermediate process text. */
@@ -1174,6 +1196,8 @@ let paletteSel = 0;
 let alertsOn = false;
 let lastUnreadCount = 0;
 let lastNotifiedReportId = -1;
+let apLocks = {};
+let askLocks = {};
 let follow = true;
 /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
  * with the reader mid-feed must not yank the view. */
@@ -1234,6 +1258,8 @@ const store = {
     catch (e) { } },
 };
 readMark = store.get('read', null);
+apLocks = store.get('apLocks', {}) || {};
+askLocks = store.get('askLocks', {}) || {};
 const dismissedNeeds = new Map(Object.entries(store.get('dismissedNeeds', {}) || {}).map(([k, v]) => [Number(k), Number(v)]));
 function saveDismissedNeeds() {
     store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
@@ -1493,10 +1519,11 @@ function updateHint() {
 /* An agent belongs to a channel when the channel lists it as a member (or the
  * agent declares the channel itself). Everything else is not hidden, but it
  * does not get a full card in a channel it does not work in. */
+const isRealAgent = (a) => !!a && !a.closed && a.name && a.name !== 'lead' && (!!a.harness || !!a.reg_idx || Number(a.slots || 0) > 0);
 function channelScope() {
-    // A closed agent is retired: it is not a channel member, not an "other
-    // agent", and not counted in the header.
-    const agents = (state.agents || []).filter((a) => !a.closed);
+    // A closed agent or auto-stubbed human mailbox (e.g. `lead` with no harness/slots)
+    // is never shown as an agent in the roster, header, or mention menu.
+    const agents = (state.agents || []).filter(isRealAgent);
     if (!activeRoom.startsWith('#'))
         return { group: null, members: agents, others: [] };
     const name = activeRoom.slice(1);
@@ -1528,8 +1555,8 @@ function renderRooms() {
     (state.groups || []).forEach(g => items.push({ id: '#' + g.name, label: '#' + g.name }));
     // Agent chips follow the channel scope: a wall of unrelated @names is noise.
     const scope = channelScope();
-    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(a => !a.closed);
-    chips.filter(a => !a.closed).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
+    const chips = scope.members.length && scope.group ? scope.members : (state.agents || []).filter(isRealAgent);
+    chips.filter(isRealAgent).forEach(a => items.push({ id: '@' + a.name, label: '@' + a.name, dot: a.pending ? 'busy' : (a.online ? 'on' : '') }));
     $('roomStrip').innerHTML = items.map(i => `<button type="button" class="r-chip ${activeRoom === i.id ? 'active' : ''}" data-room="${esc(i.id)}">${i.dot ? `<span class="dot ${i.dot}"></span>` : ''}${esc(i.label)}</button>`).join('');
     $('roomStrip').querySelectorAll('[data-room]').forEach(b => { b.onclick = () => selectRoom(b.getAttribute('data-room')); });
 }
@@ -1594,7 +1621,7 @@ const candidates = () => {
     const scope = channelScope();
     const pool = scope.group ? scope.members : (state.agents || []);
     const q = (mentionQuery || '').toLowerCase();
-    return pool.filter((a) => !a.closed && a.name && (!q || a.name.toLowerCase().includes(q)));
+    return pool.filter((a) => isRealAgent(a) && (!q || a.name.toLowerCase().includes(q)));
 };
 const menuOpen = () => $('mentionMenu').classList.contains('show');
 function showMention() {
@@ -1793,8 +1820,11 @@ function collectThreads() {
     // Ephemeral live progress comes from relayd's in-memory table,
     // augmented by Raft-authoritative `state === 'running'` tasks so restarts
     // or quiet intervals between heartbeats never drop active jobs from the UI.
+    const closedAgents = new Set((state.agents || []).filter((a) => a && a.closed).map((a) => a.name));
     const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
     liveList.forEach((lp) => {
+        if (closedAgents.has(lp.from))
+            return;
         const tid = Number(lp.task_id || 0);
         if (!tid || !byId.has(tid))
             return;
@@ -1821,7 +1851,7 @@ function collectThreads() {
         if (th.progressByTarget.has(tid))
             return;
         const ag = String(m.claimed_by || subjectOf(m).name || m.from || '');
-        if (!ag)
+        if (!ag || closedAgents.has(ag))
             return;
         const synthetic = { id: 0, from: ag, kind: 'progress', body: `#${tid} · running`, ts: m.ts, reply_to: tid };
         if (!th.progress.has(ag))
@@ -2370,16 +2400,27 @@ function computeRunning(list) {
         }));
     }
     runningByAgent = map;
-    // Keep numerator and denominator strictly aligned to the same agent scope.
+    // Keep numerator and denominator strictly aligned to the same agent scope,
+    // clamping per-agent busy count to its configured slot capacity so brief
+    // restart lease-handover windows never display impossible counts (e.g. 59/38).
     const scope = channelScope();
     const scopedAgents = scope.members.filter((a) => a.online && !a.closed);
-    const scopedNames = new Set(scopedAgents.map((a) => a.name));
-    const total = [...map.entries()]
-        .filter(([ag]) => scopedNames.has(ag))
-        .reduce((n, [, arr]) => n + arr.length, 0);
+    const slotCapByAgent = new Map(scopedAgents.map((a) => [a.name, Math.max(1, a.slots || 1)]));
+    let rawTotal = 0;
+    let total = 0;
+    for (const [ag, arr] of map.entries()) {
+        const cap = slotCapByAgent.get(ag);
+        if (cap === undefined)
+            continue;
+        rawTotal += arr.length;
+        total += Math.min(arr.length, cap);
+    }
     const totalSlots = scopedAgents.reduce((n, a) => n + Math.max(1, a.slots || 1), 0);
     $('runPill').style.display = total ? '' : 'none';
     $('runPillTxt').textContent = totalSlots > 0 ? `${total}/${totalSlots} slots` : `${total} running`;
+    $('runPill').title = rawTotal > total
+        ? `${total}/${totalSlots} active slots (${rawTotal - total} expiring lease(s) from recent restart)`
+        : '';
 }
 function chainBadge(m) {
     const label = handoffChainLabel(m);
@@ -2601,12 +2642,15 @@ function latestReplyId(th) {
 }
 /* "New" means an agent wrote something in a thread after you last opened it.
  * A fresh browser starts from "everything read" so first visit is calm. */
+const UNREAD_MAX_AGE_MS = 12 * 3600 * 1000;
+const NOTIFY_MAX_AGE_MS = 5 * 60 * 1000;
 function refreshUnread(threads) {
     if (!readMark) {
         readMark = {};
         threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
         store.set('read', readMark);
     }
+    const now = Date.now();
     const unread = new Map();
     for (const th of threads) {
         const last = latestReplyId(th);
@@ -2615,6 +2659,10 @@ function refreshUnread(threads) {
         const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead');
         const newest = newestReport || th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
         if (newest && newest.from && newest.from !== 'lead') {
+            const newestTs = Number(newest.ts || 0);
+            // Never count expired historical threads hydrated from browser cache as "new".
+            if (newestTs > 0 && now - newestTs > UNREAD_MAX_AGE_MS)
+                continue;
             const targetJobId = newest.kind === 'report' ? Number(newest.reply_to || th.root.id) : Number(newest.id || th.root.id);
             unread.set(th.root.id, { lastId: last, targetJobId, rootId: th.root.id });
         }
@@ -2631,42 +2679,130 @@ function refreshUnread(threads) {
     }
     return unread;
 }
-/* Web Notification push for every newly completed agent report: shows clean
- * narrative summary (never raw JSON) and clicking routes directly to the
- * completed job URL (#task-<targetId>). */
-function notifyCompletedReports(msgs) {
-    const reports = (msgs || []).filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead');
-    if (lastNotifiedReportId < 0) {
-        lastNotifiedReportId = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
-        return;
+const tabInstanceId = Math.random().toString(36).slice(2, 10);
+const notifiedIds = new Set();
+const notifiedJobs = new Map();
+const notifyChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relay-notify-dedup') : null;
+if (notifyChannel) {
+    notifyChannel.onmessage = (ev) => {
+        const d = ev?.data;
+        if (!d || d.tab === tabInstanceId)
+            return;
+        if (d.reportId)
+            notifiedIds.add(Number(d.reportId));
+        if (d.jobKey)
+            notifiedJobs.set(String(d.jobKey), Number(d.ts || Date.now()));
+    };
+}
+function loadPersistedNotified() {
+    const raw = store.get('notifiedIds', {});
+    return (raw && typeof raw === 'object') ? raw : {};
+}
+function claimNotificationOnce(reportId, jobKey, now) {
+    if (notifiedIds.has(reportId))
+        return false;
+    const lastJobTs = notifiedJobs.get(jobKey) || 0;
+    if (now - lastJobTs < 60000)
+        return false;
+    const persisted = loadPersistedNotified();
+    if (persisted[String(reportId)]) {
+        notifiedIds.add(reportId);
+        return false;
     }
-    const fresh = reports.filter(m => Number(m.id || 0) > lastNotifiedReportId);
-    if (!fresh.length)
+    const persistedJobTs = Number(persisted['job:' + jobKey] || 0);
+    if (persistedJobTs > 0 && now - persistedJobTs < 60000) {
+        notifiedJobs.set(jobKey, persistedJobTs);
+        return false;
+    }
+    // Mark in-memory, localStorage (pruned), and broadcast to sibling tabs immediately.
+    notifiedIds.add(reportId);
+    notifiedJobs.set(jobKey, now);
+    persisted[String(reportId)] = now;
+    persisted['job:' + jobKey] = now;
+    const keys = Object.keys(persisted);
+    if (keys.length > 240) {
+        keys.sort((a, b) => Number(persisted[a] || 0) - Number(persisted[b] || 0));
+        for (const k of keys.slice(0, keys.length - 200))
+            delete persisted[k];
+    }
+    store.set('notifiedIds', persisted);
+    if (notifyChannel) {
+        try {
+            notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, ts: now });
+        }
+        catch { }
+    }
+    return true;
+}
+let notifyQueue = Promise.resolve();
+function runNotifyCriticalSection(msgs) {
+    const savedHigh = Number(store.get('lastNotifiedReportId', -1));
+    const effectiveHigh = Math.max(lastNotifiedReportId, Number.isFinite(savedHigh) ? savedHigh : -1);
+    const persisted = loadPersistedNotified();
+    const now = Date.now();
+    const plan = planOrderedNotifications(msgs, {
+        highWater: effectiveHigh,
+        now,
+        maxAgeMs: NOTIFY_MAX_AGE_MS,
+        notifiedIds,
+        notifiedJobs,
+        persisted,
+        activeFocusRoot: focusRoot || 0,
+        isVisible: !document.hidden,
+    });
+    if (plan.nextHighWater > lastNotifiedReportId) {
+        lastNotifiedReportId = plan.nextHighWater;
+        store.set('lastNotifiedReportId', lastNotifiedReportId);
+    }
+    if (!plan.toDeliver.length)
         return;
-    lastNotifiedReportId = fresh.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), lastNotifiedReportId);
     if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted')
         return;
-    // Cap burst to latest 3 notifications to avoid OS flood on reconnect.
-    for (const rep of fresh.slice(-3)) {
-        const targetId = Number(rep.reply_to || rep.id);
-        // Skip if user is actively looking at this exact job in a visible foreground tab.
-        if (!document.hidden && focusRoot === targetId)
-            continue;
-        const f = reportParts(rep.body);
-        const parsed = parseReport(rep.body);
-        const failed = isTimeout(rep.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
-        const title = `${failed ? '✗' : '✓'} @${rep.from} · #${targetId}`;
-        const summary = plainTitle(f.narrative || f.chip || rep.body, 140);
-        const body = oneLine(summary, 140) || `Report #${rep.id} ready`;
-        try {
-            const n = new Notification(title, { body, tag: 'relay-report-' + rep.id });
-            n.onclick = () => {
-                window.focus();
-                openTask(targetId);
-                n.close();
-            };
-        }
-        catch (e) { }
+    // Claim all planned items atomically inside the lock before staggered OS delivery
+    // so sibling tabs immediately see them as claimed and never duplicate.
+    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, now));
+    if (!claimed.length)
+        return;
+    // Deliver strictly in ascending Raft ID order with 120ms spacing so the OS
+    // notification center never reorders simultaneous notifications.
+    claimed.forEach((item, idx) => {
+        const fire = () => {
+            const f = reportParts(item.body);
+            const parsed = parseReport(item.body);
+            const failed = isTimeout(item.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
+            const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
+            const summary = plainTitle(f.narrative || f.chip || item.body, 140);
+            const body = oneLine(summary, 140) || `Report #${item.id} ready`;
+            try {
+                const n = new Notification(title, { body, tag: 'relay-job-' + item.targetId, renotify: false });
+                n.onclick = () => {
+                    window.focus();
+                    openTask(item.targetId);
+                    n.close();
+                };
+            }
+            catch (e) { }
+        };
+        if (idx === 0)
+            fire();
+        else
+            setTimeout(fire, idx * 120);
+    });
+}
+/* Web Notification push for every newly completed agent report:
+ * - Cross-tab serialized via Web Locks API (`navigator.locks`) + BroadcastChannel + localStorage
+ * - Strictly ordered by ascending Raft message ID with 120ms OS-order pacing
+ * - Deduplicated by report ID and per-job key (60s cooldown + in-batch latest-only) */
+function notifyCompletedReports(msgs) {
+    const snap = Array.isArray(msgs) ? msgs.slice() : [];
+    const locks = (typeof navigator !== 'undefined' && navigator.locks) ? navigator.locks : null;
+    if (locks && typeof locks.request === 'function') {
+        notifyQueue = notifyQueue.then(() => locks.request('relay-notify-lock', async () => {
+            runNotifyCriticalSection(snap);
+        }).catch(() => { runNotifyCriticalSection(snap); }));
+    }
+    else {
+        runNotifyCriticalSection(snap);
     }
 }
 function notifyNewUnread(_unread) {
@@ -3459,6 +3595,7 @@ function renderTimeline(force) {
     bindTimeline();
     mountDepGraphs($('timeline'));
     mountDispatchDuplex($('timeline'));
+    mountApprovalGates($('timeline'));
     $('timeline').querySelectorAll('[data-ftodo-act]').forEach((b) => b.onclick = async () => {
         const tid = b.getAttribute('data-ftodo-act') || '';
         const todo = latestAutoTodos.find(x => x.id === tid);
@@ -3569,19 +3706,10 @@ function bindTimeline() {
     });
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m)
         setReply(m); });
-    tl.querySelectorAll('[data-ask-reply]').forEach(b => b.onclick = () => {
-        const host = b.closest('[data-msg-id]');
-        const mid = host ? Number(host.getAttribute('data-msg-id')) : 0;
-        const m = mid ? byId.get(mid) : null;
-        const choice = b.getAttribute('data-ask-reply') || '';
-        if (m)
-            setReply(m, false);
-        const who = (m && m.from && m.from !== 'lead' && m.from !== 'system') ? '@' + m.from + ' ' : '';
-        bodyEl.value = `${who}${choice}`;
-        bodyEl.focus();
-        bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
-        syncInput();
-        toast('Decision ready — press Enter to send');
+    tl.querySelectorAll('[data-ask-reply]').forEach(b => {
+        // Handled with lock + persistence in mountApprovalGates().
+        if (b.dataset.askWired === '1')
+            return;
     });
     tl.querySelectorAll('[data-forward]').forEach(b => b.onclick = () => {
         const m = byId.get(Number(b.getAttribute('data-forward')));
@@ -3911,6 +4039,268 @@ function mountDispatchDuplex(rootEl) {
         }
     });
 }
+function mountApprovalGates(rootEl) {
+    if (!rootEl)
+        return;
+    const msgs = state.messages || [];
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    const agentNames = new Set((state.agents || []).map((a) => a.name));
+    const lockApproveGate = (gate, act, isOk, label, note, replyId) => {
+        gate.classList.add('is-locked');
+        gate.querySelectorAll('button').forEach((b) => {
+            b.disabled = true;
+            b.classList.toggle('is-chosen', b.getAttribute('data-ap-act') === act);
+        });
+        const formEl = gate.querySelector('.ap-form');
+        if (formEl)
+            formEl.hidden = true;
+        const statusEl = gate.querySelector('.ap-status');
+        if (statusEl) {
+            statusEl.hidden = false;
+            const idTag = replyId ? ` · #${replyId}` : ' · 提交中…';
+            const noteHtml = note ? `<span class="ap-note">${esc(note)}</span>` : '';
+            const jumpHtml = replyId ? `<button type="button" class="ap-jump" data-ap-jump="${replyId}">查看记录 →</button>` : '';
+            statusEl.innerHTML = `<span class="ap-pill ${isOk ? 'ok' : 'no'}">${esc(label)}${idTag}</span>${noteHtml}${jumpHtml}`;
+            const jbtn = statusEl.querySelector('[data-ap-jump]');
+            if (jbtn && replyId) {
+                jbtn.disabled = false;
+                jbtn.style.pointerEvents = 'auto';
+                jbtn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); focusTask(replyId); };
+            }
+        }
+    };
+    rootEl.querySelectorAll('[data-approve-gate]').forEach((gate) => {
+        const host = gate.closest('[data-msg-id]');
+        const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
+        if (!msgId)
+            return;
+        const item = gate.getAttribute('data-approve-item') || 'approval';
+        const lockKey = `${msgId}:${item}`;
+        const explicitAgent = (gate.getAttribute('data-approve-agent') || '').replace(/^@/, '');
+        const srcMsg = byId.get(msgId);
+        const target = (explicitAgent && agentNames.has(explicitAgent))
+            ? explicitAgent
+            : (srcMsg && srcMsg.from && agentNames.has(srcMsg.from))
+                ? srcMsg.from
+                : 'opencode';
+        // 1. Authoritative server resolution takes precedence.
+        const resolved = msgs.find((m) => {
+            if (m.from !== 'lead' || m.id <= msgId)
+                return false;
+            const b = String(m.body || '');
+            const tagRe = new RegExp(`\\[(APPROVED|REJECTED)\\s+#${msgId}\\b`);
+            if (!tagRe.test(b))
+                return false;
+            return b.includes(`· ${item}]`) || !b.includes('· ');
+        });
+        if (resolved) {
+            const rb = String(resolved.body || '');
+            const isOk = /\[APPROVED\b/.test(rb);
+            const noteM = /(?:约束条件|原因)：([^。\n]+)/.exec(rb);
+            const note = noteM ? noteM[1].trim() : '';
+            const act = !isOk ? 'reject' : (note ? 'constrain' : 'approve');
+            const label = !isOk ? '✕ 已拒绝' : (note ? '⚙ 已附条件批准' : '✓ 已批准');
+            lockApproveGate(gate, act, isOk, label, note, resolved.id);
+            return;
+        }
+        // 2. Local optimistic lock prevents double-click while in-flight or across fast reloads.
+        const localLock = apLocks[lockKey];
+        if (localLock && Date.now() - localLock.ts < 24 * 3600 * 1000) {
+            lockApproveGate(gate, localLock.act, localLock.mode === 'approve', localLock.label, localLock.note, localLock.replyId);
+            return;
+        }
+        if (gate.dataset.apWired === '1')
+            return;
+        gate.dataset.apWired = '1';
+        const formEl = gate.querySelector('.ap-form');
+        const inputEl = gate.querySelector('.ap-input');
+        const submitBtn = gate.querySelector('[data-ap-submit]');
+        const cancelBtn = gate.querySelector('[data-ap-cancel]');
+        let pendingMode = 'approve';
+        const dispatchDecision = async (mode, act, note) => {
+            if (gate.classList.contains('is-locked'))
+                return;
+            const trimmed = note.trim();
+            const label = mode === 'reject' ? '✕ 已拒绝' : (trimmed ? '⚙ 已附条件批准' : '✓ 已批准');
+            apLocks[lockKey] = { mode, act, label, note: trimmed, ts: Date.now() };
+            store.set('apLocks', apLocks);
+            lockApproveGate(gate, act, mode === 'approve', label, trimmed);
+            const body = mode === 'approve'
+                ? `@${target} [APPROVED #${msgId} · ${item}] 操作员已批准「${item}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
+                : `@${target} [REJECTED #${msgId} · ${item}] 操作员暂不批准「${item}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
+            try {
+                const res = await api('/messages', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        from: 'lead',
+                        to: ['@' + target],
+                        kind: mode === 'approve' ? 'task' : 'msg',
+                        body,
+                        reply_to: msgId,
+                    }),
+                });
+                if (res && res.id) {
+                    apLocks[lockKey].replyId = Number(res.id);
+                    store.set('apLocks', apLocks);
+                    lockApproveGate(gate, act, mode === 'approve', label, trimmed, Number(res.id));
+                }
+                trackUx(mode === 'approve' ? 'approval_gate_approve' : 'approval_gate_reject', { msgId, item, target });
+                toast(mode === 'approve' ? `已批准并派发给 @${target}` : `已拒绝并通知 @${target}`);
+                lastStructKey = '';
+                await load();
+            }
+            catch (err) {
+                delete apLocks[lockKey];
+                store.set('apLocks', apLocks);
+                gate.classList.remove('is-locked');
+                gate.querySelectorAll('button').forEach((b) => { b.disabled = false; b.classList.remove('is-chosen'); });
+                const st = gate.querySelector('.ap-status');
+                if (st)
+                    st.hidden = true;
+                toast(`提交失败: ${err?.message || err}`);
+            }
+        };
+        gate.querySelectorAll('[data-ap-act]').forEach((btn) => {
+            btn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const act = btn.getAttribute('data-ap-act') || 'approve';
+                if (act === 'approve') {
+                    dispatchDecision('approve', 'approve', '');
+                }
+                else if (act === 'constrain' || act === 'reject') {
+                    pendingMode = act === 'reject' ? 'reject' : 'approve';
+                    if (formEl)
+                        formEl.hidden = false;
+                    if (inputEl) {
+                        inputEl.placeholder = pendingMode === 'reject'
+                            ? '输入拒绝原因或替代方案（可留空直接发送）…'
+                            : '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
+                        inputEl.focus();
+                    }
+                    if (submitBtn)
+                        submitBtn.textContent = pendingMode === 'reject' ? '确认拒绝' : '批准并发送';
+                }
+            };
+        });
+        if (cancelBtn) {
+            cancelBtn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (formEl)
+                    formEl.hidden = true;
+            };
+        }
+        if (submitBtn) {
+            submitBtn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl ? inputEl.value : '');
+            };
+        }
+        if (inputEl) {
+            inputEl.onkeydown = (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl.value);
+                }
+                else if (e.key === 'Escape') {
+                    if (formEl)
+                        formEl.hidden = true;
+                }
+            };
+        }
+    });
+    // Hydrate and lock relay-ask / relay-decision cards too.
+    rootEl.querySelectorAll('.ask-card').forEach((card) => {
+        const host = card.closest('[data-msg-id]');
+        const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
+        if (!msgId)
+            return;
+        const key = String(msgId);
+        const srcMsg = byId.get(msgId);
+        const target = (srcMsg && srcMsg.from && agentNames.has(srcMsg.from)) ? srcMsg.from : 'opencode';
+        const lockAskCard = (choice, replyId) => {
+            card.classList.add('is-locked');
+            card.querySelectorAll('.ask-opt').forEach((b) => {
+                b.disabled = true;
+                const v = b.getAttribute('data-ask-reply') || '';
+                const match = v === choice || (choice && choice.includes(v));
+                b.classList.toggle('is-chosen', !!match);
+            });
+            let st = card.querySelector('.ask-status');
+            if (!st) {
+                st = document.createElement('div');
+                st.className = 'ask-status';
+                card.appendChild(st);
+            }
+            const idTag = replyId ? ` · #${replyId}` : ' · 提交中…';
+            const jumpHtml = replyId ? `<button type="button" class="ap-jump" data-ask-jump="${replyId}">查看记录 →</button>` : '';
+            st.innerHTML = `<span class="ap-pill ok">✓ 已选择：${esc(clip(choice, 80))}${idTag}</span>${jumpHtml}`;
+            const jbtn = st.querySelector('[data-ask-jump]');
+            if (jbtn && replyId) {
+                jbtn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); focusTask(replyId); };
+            }
+        };
+        const resolved = msgs.find((m) => m.from === 'lead' && m.id > msgId && (m.reply_to === msgId || String(m.body || '').includes(`[DECISION #${msgId}]`)));
+        if (resolved) {
+            const rb = String(resolved.body || '').replace(/^@\S+\s*/, '').replace(/^\[DECISION\s+#\d+\]\s*/, '').trim();
+            lockAskCard(rb || '已回复', resolved.id);
+            return;
+        }
+        const localAsk = askLocks[key];
+        if (localAsk && Date.now() - localAsk.ts < 24 * 3600 * 1000) {
+            lockAskCard(localAsk.choice, localAsk.replyId);
+            return;
+        }
+        card.querySelectorAll('[data-ask-reply]').forEach((b) => {
+            if (b.dataset.askWired === '1')
+                return;
+            b.dataset.askWired = '1';
+            b.onclick = async (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (card.classList.contains('is-locked'))
+                    return;
+                const choice = b.getAttribute('data-ask-reply') || '';
+                askLocks[key] = { choice, ts: Date.now() };
+                store.set('askLocks', askLocks);
+                lockAskCard(choice);
+                try {
+                    const res = await api('/messages', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            from: 'lead',
+                            to: ['@' + target],
+                            kind: 'task',
+                            body: `@${target} [DECISION #${msgId}] ${choice}`,
+                            reply_to: msgId,
+                        }),
+                    });
+                    if (res && res.id) {
+                        askLocks[key].replyId = Number(res.id);
+                        store.set('askLocks', askLocks);
+                        lockAskCard(choice, Number(res.id));
+                    }
+                    trackUx('ask_card_choose', { msgId, target });
+                    toast(`已选择「${clip(choice, 40)}」并发送给 @${target}`);
+                    lastStructKey = '';
+                    await load();
+                }
+                catch (err) {
+                    delete askLocks[key];
+                    store.set('askLocks', askLocks);
+                    card.classList.remove('is-locked');
+                    card.querySelectorAll('.ask-opt').forEach((btn) => { btn.disabled = false; btn.classList.remove('is-chosen'); });
+                    const st = card.querySelector('.ask-status');
+                    if (st)
+                        st.remove();
+                    toast(`提交失败: ${err?.message || err}`);
+                }
+            };
+        });
+    });
+}
 /* live-only patch: update run bodies without rebuilding the feed */
 function patchRuns(list) {
     let needFullRender = false;
@@ -3972,6 +4362,7 @@ function patchRuns(list) {
     }
     patchDepGraphs();
     mountDispatchDuplex($('timeline'));
+    mountApprovalGates($('timeline'));
     fitRunBodies();
 }
 function updateJump() {

@@ -8,6 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { planOrderedNotifications } from './lib/notify.js';
+import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -68,11 +69,9 @@ import { planOrderedNotifications } from './lib/notify.js';
         primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(cleanFm)}</span>`);
         continue;
       }
-      const dispM = s.match(/^dispatched\s+(@?\S+)\s+\(depth\s+(\d+),\s*message\s+#(\d+)\)$/i);
-      if (dispM) {
-        const tgt = dispM[1].startsWith('@') ? dispM[1] : '@' + dispM[1];
-        const mid = dispM[3];
-        primary.push(`<button type="button" class="meta-pill dispatch-pill" data-open="${esc(mid)}" title="Open delegated task #${esc(mid)} (depth ${esc(dispM[2])})"><span class="dp-dir">↗</span> delegate ${esc(tgt)} · #${esc(mid)}</button>`);
+      const dispNote = parseDirectiveNote(s);
+      if (dispNote && dispNote.kind === 'dispatch') {
+        primary.push(renderDirectivePill(dispNote));
         continue;
       }
       const sch = s.match(/^scheduler:\s*(.+)$/i);
@@ -95,9 +94,12 @@ import { planOrderedNotifications } from './lib/notify.js';
         primary.push(`<span class="meta-pill ${fail ? 'lint-fail' : 'lint-ok'}" title="Deterministic execution-path gate">gate · ${esc(gm[1])}</span>`);
         continue;
       }
-      const em = s.match(/^escalated(?:\s+review)?\s*->\s*(.+)$/i);
-      if (em) {
-        primary.push(`<span class="meta-pill esc-pill" title="Escalated to SOTA reviewer">escalated → ${esc(em[1])}</span>`);
+      const escNote = parseDirectiveNote(s);
+      if (escNote) {
+        // relay-loop only learns the review message id after the report is posted,
+        // so resolve the reply it created to keep the pill jumpable like a dispatch pill.
+        const mid = escNote.messageId || resolveEscalationMessageId(Number(id) || 0, escNote.target, state.messages || []);
+        primary.push(renderDirectivePill({ ...escNote, messageId: mid }));
         continue;
       }
       const fan = s.match(/^fanout:\s*(.+)$/i);
