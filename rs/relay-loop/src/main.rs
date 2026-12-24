@@ -481,20 +481,47 @@ fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
     }
 }
 
-/// Whether the supervisor loop should stop on its own. A zero budget means
-/// "no limit": a long-lived agent must only exit on shutdown/410, not because
-/// it sat idle for a while.
+/// Supervision deadline for an auto-update drain. A binary update puts this
+/// process into a one-way drain: claiming stops on the first detection and the
+/// image on disk is already the replacement. The 180s deadline exists to report
+/// a stuck drain, not to hand new work back to the outdated image (see the
+/// RelayPromotionHandoff model); the process keeps waiting and exits when every
+/// running slot and async watcher is idle, which is what lets the supervisor
+/// start the replacement.
 const MAX_AUTO_DRAIN_SECS: u64 = 180;
 
-fn should_release_auto_drain(
+/// What the supervisor loop may do with new work on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainAction {
+    /// Not draining: poll and claim normally.
+    Claim,
+    /// Draining: leave new work queued for the replacement image.
+    HoldPaused,
+    /// Binary-update drain past its 180s deadline while still busy: same pause,
+    /// plus one escalation line so a stuck drain is visible.
+    PausedOverdue,
+}
+
+fn drain_action(
     drain_claim_paused: bool,
     drain_is_sigusr1: bool,
-    drain_started_at: Option<Instant>,
+    drain_elapsed: Option<Duration>,
     max_auto_drain: Duration,
-) -> bool {
-    drain_claim_paused
-        && !drain_is_sigusr1
-        && drain_started_at.map(|t| t.elapsed() >= max_auto_drain).unwrap_or(false)
+    overdue_logged: bool,
+) -> DrainAction {
+    if !drain_claim_paused {
+        return DrainAction::Claim;
+    }
+    let deadline_passed = drain_elapsed
+        .map(|elapsed| elapsed >= max_auto_drain)
+        .unwrap_or(false);
+    // A binary update is one-way: the image on disk is already the replacement,
+    // so this process never claims again. The 180s deadline only escalates a
+    // stuck drain; it must not reopen claiming on the outdated image.
+    if !drain_is_sigusr1 && deadline_passed && !overdue_logged {
+        return DrainAction::PausedOverdue;
+    }
+    DrainAction::HoldPaused
 }
 
 fn self_exit_due(
@@ -2102,21 +2129,26 @@ impl LeaseKeeper {
             );
             let mut consec_fail = 0u32;
             let mut elapsed_s = 0u32;
+            let mut renewal_confirmed = false;
             while !done_bg.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_secs(1));
                 if done_bg.load(Ordering::SeqCst) { break; }
                 elapsed_s += 1;
-                if elapsed_s < 55 { continue; }
+                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) {
+                    continue;
+                }
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
                 let mut explicit_lost = false;
+                let mut claim_error = String::new();
                 'retry_tick: for retry in 0..3 {
                     for offset in 0..urls.len() {
                         let try_idx = (idx + offset) % urls.len();
                         let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
                         if raw.is_null() { continue; }
                         let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 300_000) };
+                        if !is_lease_renewed(rc) { claim_error = last_err(raw); }
                         unsafe { mbp_free(raw); }
                         if is_lease_renewed(rc) {
                             if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
@@ -2132,12 +2164,26 @@ impl LeaseKeeper {
                 }
                 if renewed {
                     consec_fail = 0;
+                    if !renewal_confirmed {
+                        renewal_confirmed = true;
+                        // A lapsed lease hands a running task to another process;
+                        // the first confirmation makes that visible in the log.
+                        let mut flog = Logger::new(&cfg.log_file);
+                        flog.log(&format!(
+                            "task #{} lease renewal confirmed while running",
+                            task_id
+                        ));
+                    }
                 } else {
                     consec_fail += 1;
+                    let mut flog = Logger::new(&cfg.log_file);
+                    flog.log(&format!(
+                        "task #{} lease renewal failed ({}. failure, explicit_lost={}, error={})",
+                        task_id, consec_fail, explicit_lost, claim_error,
+                    ));
                     if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
                         // Self-fence before lease expiry to prevent split-brain execution,
                         // using `request_fence()` (NOT operator stop) so SOTA Guard fires.
-                        let mut flog = Logger::new(&cfg.log_file);
                         flog.log(&format!("task #{} LeaseKeeper self-fencing after {} failed renewal(s) (explicit_lost={})", task_id, consec_fail, explicit_lost));
                         cancel.request_fence();
                         break;
@@ -5474,6 +5520,7 @@ fn main() {
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
     let mut drain_claim_paused = false;
+    let mut drain_overdue_logged = false;
     let mut drain_is_sigusr1 = false;
     let mut drain_started_at: Option<Instant> = None;
     let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
@@ -5547,19 +5594,29 @@ fn main() {
                 }
             }
         }
-        if should_release_auto_drain(
+        // Claims never come back to an outdated image: the gate is derived from
+        // `drain_action`, so crossing the 180s deadline can only add an
+        // escalation line, never reopen claiming.
+        let drain_step = drain_action(
             drain_claim_paused,
             drain_is_sigusr1,
-            drain_started_at,
+            drain_started_at.map(|started| started.elapsed()),
             Duration::from_secs(MAX_AUTO_DRAIN_SECS),
-        ) {
-            drain_claim_paused = false;
-            let _ = fs::remove_file(&drain_marker);
+            drain_overdue_logged,
+        );
+        drain_claim_paused = drain_step != DrainAction::Claim;
+        if drain_step == DrainAction::PausedOverdue {
+            drain_overdue_logged = true;
             log.log(&format!(
-                "auto-update drain exceeded {}s with {} active slot(s) still running; resuming claims on free slots (will still auto-restart when naturally idle)",
+                "auto-update drain exceeded {}s with {} active slot(s) and {} async watcher(s) still running; claims stay paused for this outdated image and the process exits once idle so the supervisor starts the replacement",
                 MAX_AUTO_DRAIN_SECS,
                 active.load(Ordering::SeqCst),
+                active_watchers.load(Ordering::SeqCst),
             ));
+        }
+        if drain_step == DrainAction::Claim {
+            // Not draining: drop a stale marker left by an earlier drain.
+            let _ = fs::remove_file(&drain_marker);
         }
         if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
             let _ = fs::remove_file(&drain_marker);
@@ -6210,13 +6267,57 @@ mod tests {
     }
 
     #[test]
-    fn auto_drain_pause_expires_after_bound_but_sigusr1_holds() {
-        let old = Some(Instant::now() - Duration::from_secs(200));
-        let fresh = Some(Instant::now());
-        assert!(should_release_auto_drain(true, false, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, false, fresh, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, true, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(false, false, old, Duration::from_secs(180)));
+    fn auto_drain_boundary_never_resumes_claims_on_the_outdated_image() {
+        let bound = Duration::from_secs(MAX_AUTO_DRAIN_SECS);
+        let at = |secs: u64| Some(Duration::from_secs(secs));
+        // A binary update pauses claiming from the first detection tick.
+        assert_eq!(
+            drain_action(true, false, at(0), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS - 1), bound, false),
+            DrainAction::HoldPaused
+        );
+        // At and past the 180s deadline the outdated image must never claim
+        // again: the deadline only escalates a log line. RED before the fix,
+        // where crossing it cleared `drain_claim_paused` and the old runner
+        // claimed the covered task (baseline-handoff-180.json).
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS), bound, false),
+            DrainAction::PausedOverdue
+        );
+        for secs in [
+            MAX_AUTO_DRAIN_SECS,
+            MAX_AUTO_DRAIN_SECS + 600,
+            MAX_AUTO_DRAIN_SECS + 3600,
+        ] {
+            assert_ne!(
+                drain_action(true, false, at(secs), bound, false),
+                DrainAction::Claim,
+                "outdated image resumed claiming {secs}s into a binary-update drain"
+            );
+        }
+        // The escalation is logged once; the gate stays paused afterwards.
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS + 601), bound, true),
+            DrainAction::HoldPaused
+        );
+        // An operator SIGUSR1 drain never claims either, without the auto-update
+        // escalation line, and an unknown drain age keeps the pause.
+        assert_eq!(
+            drain_action(true, true, at(MAX_AUTO_DRAIN_SECS + 60), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, None, bound, false),
+            DrainAction::HoldPaused
+        );
+        // No update detected and no operator drain: claims stay open.
+        assert_eq!(
+            drain_action(false, false, None, bound, false),
+            DrainAction::Claim
+        );
     }
 
     #[test]
