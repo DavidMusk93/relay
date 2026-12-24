@@ -2219,6 +2219,9 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
                 evidence = v.trim().to_string();
             }
         }
+        if evidence.is_empty() && raw_head.len() > id.len() {
+            evidence = raw_head[id.len()..].trim().to_string();
+        }
         items.push(ContractItem { id, done, owner, evidence });
     }
     items
@@ -2243,6 +2246,58 @@ fn detect_env_scope_gap(prompt: &str, output: &str, contract_items: &[ContractIt
         }
     }
     None
+}
+
+/// True when a text fragment explicitly names an operator/human authorization gate.
+fn is_human_auth_marker(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("等待操作员授权")
+        || low.contains("待操作员授权")
+        || low.contains("等待人工授权")
+        || low.contains("待人工审批")
+        || low.contains("operator authorization")
+        || low.contains("operator-authorization")
+        || low.contains("operator_authorization")
+        || low.contains("awaiting operator")
+        || low.contains("awaiting human")
+        || low.contains("waiting for operator")
+        || low.contains("human-blocker")
+        || low.contains("human_blocker")
+        || low.contains("human approval")
+}
+
+/// True iff the turn succeeded cleanly AND every remaining unclosed item
+/// (`successor_id` and every open `relay-contract` item) is explicitly blocked on
+/// human/operator authorization. Prevents wasteful SOTA auto-escalation loops (#15710 / #15434)
+/// while keeping normal escalation intact whenever ANY executable item remains or execution failed.
+fn is_human_auth_blocked_only(
+    incomplete_successor: Option<&str>,
+    contract_items: &[ContractItem],
+    env_scope_gap: Option<&str>,
+    res: &RunResult,
+) -> bool {
+    if !res.succeeded || res.timed_out || res.cancelled || res.spawn_error.is_some() || !res.error_detail.is_empty() {
+        return false;
+    }
+    if env_scope_gap.is_some() {
+        return false;
+    }
+    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
+    if incomplete_successor.is_none() && open_items.is_empty() {
+        return false;
+    }
+    if let Some(succ) = incomplete_successor {
+        if !is_human_auth_marker(succ) {
+            return false;
+        }
+    }
+    for item in &open_items {
+        let combined = format!("{} {} {}", item.id, item.owner, item.evidence);
+        if !is_human_auth_marker(&combined) {
+            return false;
+        }
+    }
+    true
 }
 
 fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
@@ -3331,7 +3386,19 @@ fn process_task(
         notes.push(cnote);
     }
     if cfg.allow_dispatch && !has_async_wait {
-        let mut incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some()) && dispatched_ids.is_empty();
+        let human_auth_only = is_human_auth_blocked_only(
+            incomplete_successor.as_deref(),
+            &contract_items,
+            env_scope_gap,
+            &result,
+        );
+        if human_auth_only && dispatched_ids.is_empty() {
+            notes.push("escalation skipped: awaiting operator authorization".to_string());
+            log.log(&format!("task #{}: all open items await operator authorization — keeping incomplete without auto-escalation", t.id));
+        }
+        let mut incomplete_without_dispatch = !human_auth_only
+            && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
+            && dispatched_ids.is_empty();
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
         // `successor_id` or open `relay-contract` and zero `relay-dispatch` / `relay-wait`,
         // run a 1-shot fast continuation on the same session to emit concrete dispatches
@@ -4782,5 +4849,25 @@ mod tests {
         assert_eq!(dirs.len(), 2);
         assert_eq!(dirs[0], (10725, "Root req".into()));
         assert_eq!(dirs[1], (10966, "忽略旧版本节点，cube ddl 暂缓".into()));
+
+        // #15710 / #15434 regression: human-auth-only open items preserve incomplete without auto-escalation
+        let ok_res = RunResult {
+            succeeded: true, timed_out: false, cancelled: false, output: String::new(),
+            trace_tail: String::new(), spawn_error: None, error_detail: String::new(), stderr_tail: String::new(),
+        };
+        let auth_only_items = parse_contract_items(
+            "```relay-contract\n- [x] audit — done\n- [ ] operator-authorization-final-sha-replay — 等待操作员授权\n```"
+        );
+        assert!(is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &auth_only_items, None, &ok_res));
+        // Mixed executable + human-auth item -> MUST still escalate
+        let mixed_items = parse_contract_items(
+            "```relay-contract\n- [ ] operator-authorization-final-sha-replay — 等待操作员授权\n- [ ] fix_unit_test — pending local fix\n```"
+        );
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &mixed_items, None, &ok_res));
+        // Missing/invalid marker -> MUST still escalate
+        assert!(!is_human_auth_blocked_only(Some("phase-2-rss"), &[], None, &ok_res));
+        // Real execution failure -> MUST still escalate even if marker present
+        let failed_res = RunResult { succeeded: false, error_detail: "exit 1".into(), ..ok_res };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &auth_only_items, None, &failed_res));
     }
 }
