@@ -48,7 +48,7 @@ extern "C" {
     fn mbp_claim(c: *mut MbpClient, agent: *const c_char, id: i64, lease_ms: i64) -> c_int;
     fn mbp_finish(c: *mut MbpClient, agent: *const c_char, id: i64, ok: c_int) -> c_int;
     fn mbp_release(c: *mut MbpClient, agent: *const c_char, id: i64) -> c_int;
-    fn mbp_feedback(c: *mut MbpClient, from: *const c_char, category: *const c_char, severity: *const c_char, title: *const c_char, body: *const c_char) -> i64;
+    fn feedback_ledger_record(ledger_dir: *const c_char, from: *const c_char, category: *const c_char, severity: *const c_char, title: *const c_char, body: *const c_char, out_id: *mut c_char, out_id_sz: usize, out_path: *mut c_char, out_path_sz: usize, err: *mut c_char, err_sz: usize) -> c_int;
     fn mbp_msgs_free(msgs: *mut MbpMsg, n: c_int);
     fn mbp_last_error(c: *mut MbpClient) -> *const c_char;
 }
@@ -80,6 +80,7 @@ struct Config {
     worktree_repo: String,
     worktree_base: String,
     worktree_root: String,
+    feedback_ledger: String,
     sync_repos: String,
     tools_hint: String,
     post_lint: bool,
@@ -123,6 +124,7 @@ impl Default for Config {
             preamble_mode: "first".into(), model: String::new(), thinking: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
+            feedback_ledger: String::new(),
             sync_repos: String::new(), tools_hint: String::new(), post_lint: false,
             session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from(
@@ -174,7 +176,7 @@ fn usage() -> ! {
          config keys (file or flags): name, harness, runner, runner_format, runner_args,\n\
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
-         reply_to, workdir, worktree_repo, worktree_base, worktree_root, sync_repos, tools_hint, post_lint, session_dir, preamble_file, nmem_hint, max_turns,
+         reply_to, workdir, worktree_repo, worktree_base, worktree_root, feedback_ledger, sync_repos, tools_hint, post_lint, session_dir, preamble_file, nmem_hint, max_turns,
          max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_silence_kill, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -189,7 +191,7 @@ fn usage() -> ! {
          turn_timeout is the *silence* limit (no stdout/tool event) that flags a stalled turn;\n\
          turn_silence_kill is the hard silence limit that gracefully stops a stalled turn (0 = warn only);\n\
          turn_cap is the hard wall-clock cap that gracefully stops the runner.\n\
-         flags use dashes: --reply-to --workdir --session-dir --system-file --log-file\n\
+         flags use dashes: --reply-to --workdir --feedback-ledger --session-dir --system-file --log-file\n\
          --turn-timeout --turn-silence-kill --turn-cap --progress-secs"
     );
     std::process::exit(2);
@@ -217,6 +219,7 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "worktree_repo" | "worktree-repo" => cfg.worktree_repo = v,
         "worktree_base" | "worktree-base" => cfg.worktree_base = v,
         "worktree_root" | "worktree-root" => cfg.worktree_root = v,
+        "feedback_ledger" | "feedback-ledger" => cfg.feedback_ledger = v,
         "sync_repos" | "sync-repos" => cfg.sync_repos = v,
         "tools_hint" | "tools-hint" => cfg.tools_hint = v,
         "post_lint" | "post-lint" => cfg.post_lint = !matches!(v.trim(), "0" | "false" | "no" | ""),
@@ -321,6 +324,7 @@ fn parse_args() -> Config {
             "--groups" => "groups", "--topics" => "topics", "--reply-to" => "reply-to",
             "--workdir" => "workdir", "--worktree-repo" => "worktree-repo",
             "--worktree-base" => "worktree-base", "--worktree-root" => "worktree-root",
+            "--feedback-ledger" => "feedback-ledger",
             "--sync-repos" => "sync-repos", "--tools-hint" => "tools-hint", "--post-lint" => "post-lint",
             "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
@@ -344,6 +348,9 @@ fn parse_args() -> Config {
         cfg.reply_to = format!("#{}", if g.is_empty() { "general".to_string() } else { g });
     }
     if cfg.workdir.is_empty() { cfg.workdir = format!(".tmp/agents/{}", cfg.name); }
+    if cfg.feedback_ledger.trim().is_empty() {
+        if let Ok(v) = env::var("RELAY_FEEDBACK_LEDGER") { cfg.feedback_ledger = v.trim().to_string(); }
+    }
     if !cfg.worktree_repo.is_empty() && cfg.worktree_root.is_empty() {
         cfg.worktree_root = format!("{}/tasks", cfg.workdir);
     }
@@ -2977,13 +2984,43 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     scheduler::SquadSnapshot { agents: profiles }
 }
 
-/// Structured feedback submitted by agents to `/v1/feedback` via ```relay-feedback blocks.
+/// Structured feedback recorded by agents into the maintained `feedback/` ledger via ```relay-feedback blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FeedbackSpec {
     category: String,
     severity: String,
     title: String,
     body: String,
+}
+
+fn record_feedback_ledger(ledger_dir: &str, from: &str, fb: &FeedbackSpec) -> Result<(String, String), String> {
+    let dir = cstr(ledger_dir);
+    let cfrom = cstr(from);
+    let ccat = cstr(&fb.category);
+    let csev = cstr(&fb.severity);
+    let ctitle = cstr(&fb.title);
+    let cbody = cstr(&fb.body);
+    let mut id_buf = [0 as c_char; 32];
+    let mut path_buf = [0 as c_char; 1024];
+    let mut err_buf = [0 as c_char; 512];
+    // SAFETY: every pointer comes from a live CString (NUL-terminated) or a stack buffer whose
+    // capacity is passed verbatim; the C writer only writes within those buffers.
+    let rc = unsafe {
+        feedback_ledger_record(
+            dir.as_ptr(), cfrom.as_ptr(), ccat.as_ptr(), csev.as_ptr(), ctitle.as_ptr(), cbody.as_ptr(),
+            id_buf.as_mut_ptr(), id_buf.len(), path_buf.as_mut_ptr(), path_buf.len(),
+            err_buf.as_mut_ptr(), err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        // SAFETY: feedback_ledger_record writes a NUL-terminated error into err_buf on failure.
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(if msg.is_empty() { "feedback ledger record failed".to_string() } else { msg });
+    }
+    // SAFETY: feedback_ledger_record writes NUL-terminated id and path into the stack buffers on success.
+    let id = unsafe { CStr::from_ptr(id_buf.as_ptr()) }.to_string_lossy().into_owned();
+    let path = unsafe { CStr::from_ptr(path_buf.as_ptr()) }.to_string_lossy().into_owned();
+    Ok((id, path))
 }
 
 fn parse_feedbacks(output: &str) -> Vec<FeedbackSpec> {
@@ -3759,24 +3796,24 @@ fn process_task(
     if let Some(cnote) = contract_summary_note(&contract_items) {
         notes.push(cnote);
     }
-    // Submit any structured ```relay-feedback blocks directly to `/v1/feedback`.
+    // Record any structured ```relay-feedback blocks into the maintained numbered ledger.
     if !result.cancelled && !result.output.trim().is_empty() {
-        for fb in parse_feedbacks(&result.output).into_iter().take(3) {
-            let fid = unsafe {
-                mbp_feedback(
-                    c,
-                    cstr(&cfg.name).as_ptr(),
-                    cstr(&fb.category).as_ptr(),
-                    cstr(&fb.severity).as_ptr(),
-                    cstr(&fb.title).as_ptr(),
-                    cstr(&fb.body).as_ptr(),
-                )
-            };
-            if fid > 0 {
-                log.log(&format!("task #{}: submitted relay-feedback #{} ({}/{})", t.id, fid, fb.category, fb.severity));
-                notes.push(format!("feedback #{} ({}/{})", fid, fb.category, fb.severity));
-            } else {
-                log.log(&format!("task #{}: relay-feedback submit failed: {}", t.id, last_err(c)));
+        let feedbacks = parse_feedbacks(&result.output);
+        if !feedbacks.is_empty() && cfg.feedback_ledger.trim().is_empty() {
+            log.log(&format!("task #{}: relay-feedback skipped: feedback_ledger is not configured", t.id));
+            notes.push("relay-feedback skipped: feedback_ledger not configured".to_string());
+        } else {
+            for fb in feedbacks.into_iter().take(3) {
+                match record_feedback_ledger(&cfg.feedback_ledger, &cfg.name, &fb) {
+                    Ok((fid, fpath)) => {
+                        log.log(&format!("task #{}: recorded relay-feedback #{} ({}/{}) at {}", t.id, fid, fb.category, fb.severity, fpath));
+                        notes.push(format!("feedback #{} ({}/{}) -> {}", fid, fb.category, fb.severity, fpath));
+                    }
+                    Err(e) => {
+                        log.log(&format!("task #{}: relay-feedback record failed: {}", t.id, e));
+                        notes.push(format!("relay-feedback failed: {}", one_line(&e, 120)));
+                    }
+                }
             }
         }
     }
@@ -4924,6 +4961,31 @@ mod tests {
         assert_eq!(fbs[0].body, "Repro in #24413");
         let rev_refs = extract_forwarded_report_ids("L1 fast review & dispatch requested by @flowkit (tier=standard, task #18566, report #21907, reason: 1 open).");
         assert_eq!(rev_refs, vec![21907, 18566]);
+    }
+
+    #[test]
+    fn feedback_ledger_records_and_reads_back_sanitized_item() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = env::temp_dir().join(format!("relay-loop-feedback-{}-{}-{}", std::process::id(), nanos, 0));
+        fs::create_dir_all(&dir).unwrap();
+        let fb = FeedbackSpec {
+            category: "protocol".into(),
+            severity: "high".into(),
+            title: "relay-feedback client must use the maintained ledger".into(),
+            body: "The retired /v1/feedback route returns 404. Record structured feedback in the numbered ledger instead.".into(),
+        };
+        let (id, path) = record_feedback_ledger(dir.to_str().unwrap(), "opencode", &fb).expect("ledger record");
+        assert_eq!(id, "0001");
+        assert!(path.contains("0001-"));
+        let content = fs::read_to_string(&path).expect("readback record");
+        assert!(content.contains("id: \"0001\""));
+        assert!(content.contains(&fb.title));
+        assert!(content.contains(&fb.body));
+        assert!(content.contains("- Source: opencode"));
+        assert!(fs::read_to_string(dir.join("README.md")).unwrap().contains("[0001]"));
+        let missing = record_feedback_ledger(dir.join("missing").to_str().unwrap(), "opencode", &fb);
+        assert!(missing.is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

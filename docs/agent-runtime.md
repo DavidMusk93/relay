@@ -298,9 +298,21 @@ The workspace measures itself so real-device reports are comparable:
 | DOM nodes            | `document.getElementsByTagName('*').length` after render | Metrics panel  |
 | State payload        | `JSON.stringify(state).length` on each metrics refresh   | Metrics panel  |
 
-*Copy metrics JSON* emits that snapshot with the viewport and user agent;
-*Send metrics as feedback* files it as a `perf` feedback entry so a real-device
-measurement lands in the same log as the work.
+*Copy metrics JSON* emits that snapshot with the viewport and user agent so a
+real-device measurement can be attached to the work.
+
+## Structured feedback ledger
+
+The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP
+feedback endpoint. `relay-loop` still parses fenced `relay-feedback` blocks and
+records each item through the maintained numbered `feedback/` ledger:
+
+| Setting                               | Purpose                                                                                                                                                                 |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `feedback_ledger`                     | Path of the maintained `feedback/` ledger directory (or `RELAY_FEEDBACK_LEDGER`). Each item is written as the next immutable `NNNN-slug.md` and indexed in `README.md`. |
+| `relay-ctl feedback --ledger DIR ...` | Same writer for maintainers and tests; `--show ID` reads an existing record back by its durable numeric ID.                                                             |
+
+An unconfigured loop logs and notes `relay-feedback skipped: feedback_ledger not configured`; it never reports a false delivery receipt. Legacy Raft snapshot `feedback` arrays remain restore-only for backwards compatibility.
 
 `make perf-check` runs a committed fixture (300 messages, 40 tasks, 5 live runs,
 one 200-reply thread) in Chromium at two viewports and fails if first paint,

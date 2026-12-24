@@ -24,7 +24,7 @@ Every design decision below starts from a number, not an intention.
 | Constraint                      | Decision in this repository                                                                         |
 | ------------------------------- | --------------------------------------------------------------------------------------------------- |
 | Three agents, not three hundred | one mailbox process per host, systemd for supervision, no queue, no scheduler, no Redis             |
-| Consensus already exists        | progress, feedback and control commands ride the Raft log; no side channel is added                 |
+| Consensus already exists        | control, messages and progress ride the Raft log; feedback records ride the numbered git ledger     |
 | 16 KiB per message              | progress is a 2.4 KB tail with a header, not a transcript; the full report is a separate message    |
 | Small hosts                     | the Raft core is single-threaded and deterministic; the runtime owns the only threads and sockets   |
 | Agents are CLIs                 | one *flavour* layer turns `pi`, `claude` or a plain script into the same typed event stream         |
