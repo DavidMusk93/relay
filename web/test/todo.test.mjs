@@ -172,3 +172,40 @@ test('mergeTrackedTodos enforces TLA+ invariants: never done while child tasks a
   assert.ok(perm, '11709:permission must remain present');
   assert.equal(perm.lifecycle, 'open', 'preflight fix (#12840) with blocked=1 must NOT mark permission todo done');
 });
+
+test('contract-first monotonic ledger: local_ci closing never closes daily_ci; explicit [x] closes only its item', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const msgs = [
+    { id: 6834, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, ts: nowSec - 7200, body: '@e2e 修复 cmake-foundation 定期 CI' },
+    {
+      id: 11660, kind: 'report', from: 'e2e', reply_to: 6834, ts: nowSec - 3600,
+      body: JSON.stringify({
+        v: 1, status: 'ok',
+        narrative: '本机 local CI 通过，但定期 CI 仍失败。\n```relay-contract\n- [x] local_ci (@e2e) — ctest 100%\n- [ ] daily_ci (@e2e) — daily scheduled CI still red\n- [ ] perm_approval (@flowkit) — waiting owner\n```',
+      }),
+    },
+    {
+      id: 12840, kind: 'report', from: 'flowkit', reply_to: 6834, ts: nowSec - 1800,
+      body: JSON.stringify({
+        v: 1, status: 'ok',
+        narrative: '修复 preflight 脚本。\n```relay-contract\n- [x] preflight_script (@flowkit) — committed\n```',
+      }),
+    },
+  ];
+  const todos1 = extractAutoTodos(msgs, [], new Set());
+  assert.ok(todos1.some(t => t.id === '6834:contract:daily_ci'), 'daily_ci must stay open after local_ci & side-task pass');
+  assert.ok(todos1.some(t => t.id === '6834:contract:perm_approval'), 'perm_approval must stay open after unrelated side-task');
+  assert.ok(!todos1.some(t => t.id === '6834:contract:local_ci'), 'closed local_ci should not be emitted');
+
+  // Now an explicit `- [x] daily_ci` closes ONLY daily_ci, leaving perm_approval open
+  msgs.push({
+    id: 13900, kind: 'report', from: 'e2e', reply_to: 6834, ts: nowSec - 60,
+    body: JSON.stringify({
+      v: 1, status: 'ok',
+      narrative: '远端定期 CI 绿灯。\n```relay-contract\n- [x] daily_ci (@e2e) — scheduled run #9901 green\n```',
+    }),
+  });
+  const todos2 = extractAutoTodos(msgs, [], new Set());
+  assert.ok(!todos2.some(t => t.id === '6834:contract:daily_ci'), 'explicit [x] daily_ci closes daily_ci');
+  assert.ok(todos2.some(t => t.id === '6834:contract:perm_approval'), 'perm_approval still remains open');
+});

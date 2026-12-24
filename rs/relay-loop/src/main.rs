@@ -135,7 +135,7 @@ impl Default for Config {
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
-                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (3) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (4) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
+                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers, immediately `relay-dispatch` the owning agent with the exact contract and continue parallelizable work instead of waiting passively; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
@@ -2218,6 +2218,27 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
     items
 }
 
+/// Detect environment-scope closure drift: e.g. prompt requires remote/daily/scheduled CI
+/// or seed/prod rollout, but worker only verified locally without dispatching or waiting.
+fn detect_env_scope_gap(prompt: &str, output: &str, contract_items: &[ContractItem]) -> Option<&'static str> {
+    let p = prompt.to_lowercase();
+    let o = output.to_lowercase();
+    // If the worker already emitted an explicit relay-contract, trust its structured open/closed items.
+    if !contract_items.is_empty() {
+        return None;
+    }
+    let wants_daily_ci = p.contains("定期") || p.contains("daily") || p.contains("scheduled ci") || p.contains("定时");
+    if wants_daily_ci {
+        let local_only = o.contains("local ci") || o.contains("本机") || o.contains("本地通过");
+        let remote_green = o.contains("daily ci green") || o.contains("scheduled ci passed")
+            || o.contains("定期 ci 已通过") || o.contains("定期ci通过") || o.contains("远端定期 ci 通过");
+        if local_only && !remote_green {
+            return Some("env-scope gap: local CI passed, but remote daily/scheduled CI is not yet verified green");
+        }
+    }
+    None
+}
+
 fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     if items.is_empty() { return None; }
     let closed = items.iter().filter(|i| i.done).count();
@@ -3101,11 +3122,15 @@ fn process_task(
     }
     let contract_items = parse_contract_items(&result.output);
     let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
+    let env_scope_gap = detect_env_scope_gap(&t.body, &result.output, &contract_items);
+    if let Some(gap) = env_scope_gap {
+        notes.push(gap.to_string());
+    }
     if let Some(cnote) = contract_summary_note(&contract_items) {
         notes.push(cnote);
     }
     if cfg.allow_dispatch && !has_async_wait {
-        let incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0) && dispatched_ids.is_empty();
+        let incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some()) && dispatched_ids.is_empty();
         if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
             let esc_to = format!("@{}", sota);
             let incomplete_reason;

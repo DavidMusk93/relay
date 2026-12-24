@@ -8,8 +8,44 @@ const CAT_META = {
     e2e: { label: 'E2E验证', priority: 'P1' },
     seed_rollout: { label: '种子/全量', priority: 'P1' },
     context_drift: { label: '上下文回归', priority: 'P1' },
+    contract: { label: '契约未闭环', priority: 'P0' },
     knowledge: { label: '沉淀/Harness', priority: 'P2' },
 };
+/**
+ * Contract-first monotonic ledger across ALL reports in a thread:
+ * parses ```relay-contract blocks (`- [ ] <id> ...` / `- [x] <id> ...`).
+ * A side-task closing its own item NEVER closes unrelated contract items;
+ * only an explicit `- [x] <id>` closes `<id>`.
+ */
+function collectContractLedger(reports) {
+    const ledger = new Map();
+    for (const rep of reports) {
+        const nar = parseReportPayload(rep?.body || '').narrative;
+        const blocks = nar.matchAll(/```relay-contract\s*\n([\s\S]*?)```/gi);
+        for (const bm of blocks) {
+            for (const rawLine of bm[1].split('\n')) {
+                const t = rawLine.trim();
+                const m = /^-\s*\[([ xX])\]\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?(?:\s*[—:-]\s*(.*))?$/.exec(t);
+                if (!m)
+                    continue;
+                const done = m[1].toLowerCase() === 'x';
+                const id = m[2];
+                const meta = m[3] || '';
+                const ownerM = /@([A-Za-z0-9_-]+)/.exec(meta + ' ' + (m[4] || ''));
+                const prev = ledger.get(id);
+                ledger.set(id, {
+                    id,
+                    done,
+                    owner: ownerM ? ownerM[1] : (prev?.owner || ''),
+                    evidence: (m[4] || meta || id).trim(),
+                    refId: Number(rep.id || 0),
+                    ts: Number(rep.ts || 0),
+                });
+            }
+        }
+    }
+    return ledger;
+}
 function parseReportPayload(body) {
     const s = String(body || '').trim();
     if (s.startsWith('{')) {
@@ -152,6 +188,30 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             }
             return reportNars[trigIdx];
         };
+        // 0. Contract-first monotonic ledger: any unclosed `- [ ] <item>` in `relay-contract`
+        //    becomes a deterministic P0 Todo that ONLY closes when `- [x] <item>` appears.
+        const ledger = collectContractLedger(reports);
+        for (const entry of ledger.values()) {
+            if (entry.done)
+                continue;
+            const cid = `${rootId}:contract:${entry.id}`;
+            if (dismissed.has(cid))
+                continue;
+            const targetAgent = entry.owner || agent;
+            todos.push({
+                id: cid,
+                rootId,
+                refMsgId: entry.refId || refId,
+                category: 'contract',
+                label: CAT_META.contract.label,
+                priority: 'P0',
+                agent: targetAgent,
+                title: `#${rootId} 契约项 [${entry.id}] 未闭环 · ${rootTitle}`,
+                evidence: firstLine(entry.evidence, 180),
+                suggestedPrompt: `@${targetAgent} 收口 #${rootId} 的未闭环契约项 \`${entry.id}\`（参考 #${entry.refId || refId}：${firstLine(entry.evidence, 120)}），完成后在 \`relay-contract\` 中明确标记 \`- [x] ${entry.id}\` 并附实测证据。`,
+                ts: entry.ts || ts,
+            });
+        }
         // 1. Permission blocker unresolved across thread reports (a child harness/preflight report like #12840/#12861 must NOT erase it)
         const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
         if (permEv) {
@@ -281,6 +341,8 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             }
             case 'context_drift':
                 return !reportHasUnclosedWork(rep);
+            case 'contract':
+                return !reportHasUnclosedWork(rep);
             default:
                 return true;
         }
@@ -405,10 +467,11 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
     };
     const catRe = {
         permission: /权限阻塞|权限申请|authority_owner|permission/i,
-        ci_mr: /关联\s*MR|pre-merge\s*CI|MR\s*!\d+|ci.*合入/i,
+        ci_mr: /关联\s*MR|pre-merge\s*CI|MR\s*!\d+|ci.*合入|定期.*ci|daily.*ci/i,
         e2e: /补跑本地\s*E2E|本地\s*e2e|回放验证/i,
         seed_rollout: /种子节点部署|consume id|种子.*观测/i,
         context_drift: /原始需求.*回归对比|逐条回归对比|relay-contract|SOTA Review & 并行派发/i,
+        contract: /未闭环契约项|relay-contract/i,
         knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
     };
     const classifyFollowupTask = (m) => {
