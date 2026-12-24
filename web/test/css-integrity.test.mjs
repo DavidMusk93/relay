@@ -75,7 +75,8 @@ test('run recorder uses light-harmonized palette in :root and unconstrained heig
   assert.ok(recMatch, 'missing --rec in :root');
   // Light-mode --rec must not be pitch dark (#0x/#1x/#2x)
   assert.ok(!/^#[0-3]/i.test(recMatch[1]), `light-mode --rec should harmonize with warm light FE, got ${recMatch[1]}`);
-  assert.match(css, /\.run\.open\s+\.run-body\s*\{\s*max-height:\s*none;/, '.run.open .run-body must allow unconstrained height');
+  assert.match(css, /\.run\.open\s+\.run-body\s*\{\s*max-height:\s*calc\(100dvh\s*-\s*140px\);/, '.run.open .run-body must cap max-height to viewport height (<= 1 screen)');
+  assert.ok(!/\.run\.open\s+\.run-body\s*\{\s*max-height:\s*none;/.test(css), '.run.open .run-body must never expand infinitely');
   assert.ok(!/\.run-body\s*\{\s*max-height:\s*340px;/.test(css), '.run-body must not stay hardcoded to 340px');
 });
 

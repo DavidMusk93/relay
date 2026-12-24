@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintO
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=146b658a';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=6a865c3d';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=da63cc5f';
@@ -3774,10 +3774,6 @@ function fitRunBodies() {
         if (!body)
             return;
         const expanded = sec.classList.contains('open');
-        if (expanded) {
-            body.style.maxHeight = '';
-            return;
-        }
         const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
         const bodyRect = body.getBoundingClientRect();
         const foot = sec.querySelector('.run-foot');

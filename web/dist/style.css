@@ -910,7 +910,7 @@
   .run-body {
     max-height: clamp(340px, 52vh, 640px); overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; overscroll-behavior: contain;
   }
-  .run.open .run-body { max-height: none; }
+  .run.open .run-body { max-height: calc(100dvh - 140px); }
   .run-body::-webkit-scrollbar { width: 8px; }
   .run-body::-webkit-scrollbar-thumb { background: var(--rec-scroll); border-radius: 999px; }
 

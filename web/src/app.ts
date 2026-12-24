@@ -3302,10 +3302,6 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       const body = sec.querySelector('.run-body') as HTMLElement | null;
       if (!body) return;
       const expanded = sec.classList.contains('open');
-      if (expanded) {
-        body.style.maxHeight = '';
-        return;
-      }
       const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
       const bodyRect = body.getBoundingClientRect();
       const foot = sec.querySelector('.run-foot') as HTMLElement | null;

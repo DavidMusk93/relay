@@ -446,12 +446,12 @@ export function progressStructKey(progressByTarget, traces) {
  * instead of staying clamped to a fixed 340px box.
  */
 export function computeAdaptiveRunBodyHeight(input) {
-    if (input.expanded)
-        return null;
     const feedHeight = Math.max(240, input.feedBottom - input.feedTop);
     const pad = input.bottomPad ?? 20;
     const remaining = Math.floor(input.feedBottom - input.bodyTop - input.footHeight - pad);
     const viewportCap = Math.max(260, Math.floor(feedHeight - input.footHeight - 88));
+    if (input.expanded)
+        return viewportCap;
     if (input.focused) {
         const floor = Math.min(viewportCap, Math.max(320, Math.floor(feedHeight * 0.68)));
         return Math.max(floor, Math.min(viewportCap, remaining));

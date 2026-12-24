@@ -229,11 +229,11 @@ test('computeAdaptiveRunBodyHeight claims empty viewport space below in focus an
   });
   assert.ok(scrolled >= 550, `expected generous floor, got ${scrolled}`);
 
-  // Expanded state removes height cap
+  // Expanded state caps cleanly to 1 screen height (viewportCap), never infinite
   assert.equal(computeAdaptiveRunBodyHeight({
     feedTop: 100, feedBottom: 920, bodyTop: 310, footHeight: 28,
     focused: true, expanded: true, isLive: true, isLastRun: true,
-  }), null);
+  }), 704);
 
   // Feed view: last run claims empty space below when remaining > baseline
   const feedLast = computeAdaptiveRunBodyHeight({
