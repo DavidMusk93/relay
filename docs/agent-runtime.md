@@ -156,7 +156,18 @@ enumerates the units dynamically and fails closed on any of them.
 The gate defaults to every `relay-agent@*` unit and accepts `--unit` (repeatable),
 `--marker`, `--min-marker` and `--json` for machine consumption.
 `deploy/install-agent-loops.sh` runs it for the units it just restarted, so a
-deploy cannot report success while a loop still runs the previous binary.
+deploy cannot report success while a loop still runs the previous binary. The
+same script installs `verify-agent-runtime.sh` as
+`/usr/local/sbin/relay-verify-agent-runtime.sh` and arms
+`relay-agent-runtime-identity.timer`, which re-runs the gate every five minutes
+and leaves a failed unit plus a journal verdict when a loop drifts away from the
+binary on disk.
+
+```bash
+deploy/verify-agent-runtime.sh                 # dynamic: every relay-agent@*
+deploy/verify-agent-runtime.sh --json          # machine readable verdict
+systemctl start relay-agent-runtime-identity.service   # one periodic pass
+```
 
 ## Write-target and capacity preflight
 

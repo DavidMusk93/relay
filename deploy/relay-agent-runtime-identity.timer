@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the relay agent loop runtime identity gate every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=relay-agent-runtime-identity.service
+
+[Install]
+WantedBy=timers.target

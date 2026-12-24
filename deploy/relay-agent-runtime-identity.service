@@ -1,0 +1,14 @@
+[Unit]
+Description=Relay agent loop runtime identity gate (running image == disk binary)
+Documentation=https://github.com/DavidMusk93/relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Fails when any relay-agent@* unit runs an image that is not the binary on disk,
+# started before that binary's mtime, or without the relay-blocker marker. The
+# unit goes to `failed`, so `systemctl --failed` and the journal carry the alert.
+ExecStart=/usr/local/sbin/relay-verify-agent-runtime.sh --json
+Nice=10
+SuccessExitStatus=0

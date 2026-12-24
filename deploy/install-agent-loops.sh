@@ -100,4 +100,16 @@ if ! "$script_dir/verify-agent-runtime.sh" "${unit_args[@]}"; then
   exit 1
 fi
 
+# A deploy-time check only covers the moment of deploy. Drift happens later:
+# an operator replaces the binary by hand, one instance gets restarted alone, or
+# a stale inode keeps answering. Install the gate next to a timer so the host
+# re-verifies every five minutes and a red state lands in `systemctl --failed`.
+install -d -m 0755 /usr/local/sbin
+install -m 0755 "$script_dir/verify-agent-runtime.sh" /usr/local/sbin/relay-verify-agent-runtime.sh
+install -m 0644 "$script_dir/relay-agent-runtime-identity.service" "$UNIT_DIR/relay-agent-runtime-identity.service"
+install -m 0644 "$script_dir/relay-agent-runtime-identity.timer" "$UNIT_DIR/relay-agent-runtime-identity.timer"
+systemctl daemon-reload
+systemctl enable --now relay-agent-runtime-identity.timer >/dev/null 2>&1 || true
+
 echo "installed $unit and started: $AGENTS"
+echo "runtime identity gate armed: relay-agent-runtime-identity.timer (every 5 min)"
