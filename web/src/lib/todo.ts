@@ -176,7 +176,7 @@ export function extractAutoTodos(
 
     const latestRep = reports[reports.length - 1];
     const parsed = parseReportPayload(latestRep.body);
-    const rootText = String(root.body || '');
+    const rootText = parseReportPayload(root.body).narrative || String(root.body || '');
     const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
     const latestNar = parsed.narrative;
     const latestLow = latestNar.toLowerCase();
@@ -185,7 +185,7 @@ export function extractAutoTodos(
     const agent = primaryAgentForThread(root, replies);
     const ts = Number(latestRep.ts || root.ts || 0);
     const refId = Number(latestRep.id);
-    const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 72);
+    const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
 
     // 1. Permission blocker unresolved in latest report
     if (
@@ -501,10 +501,11 @@ export function mergeTrackedTodos(
     const toList = Array.isArray(info.task.to) ? info.task.to : [];
     const agent = (toList.find((t: string) => String(t).startsWith('@')) || '@flowkit').replace(/^@/, '');
     const rootMsg = byId.get(info.rootId);
-    const rootTitle = rootMsg ? firstLine(String(rootMsg.body || '').replace(/^@\S+\s*/, ''), 64) : '';
+    const rootRaw = rootMsg ? (parseReportPayload(rootMsg.body).narrative || String(rootMsg.body || '')) : '';
+    const rootTitle = rootRaw ? firstLine(rootRaw.replace(/^@\S+\s*/, ''), 120) : '';
     const title = rootTitle
       ? `#${info.rootId} ${meta.label} · ${rootTitle}`
-      : `#${info.rootId} ${meta.label} · ${firstLine(body.replace(/^@\S+\s*/, ''), 64)}`;
+      : `#${info.rootId} ${meta.label} · ${firstLine(body.replace(/^@\S+\s*/, ''), 120)}`;
     outMap.set(id, {
       id,
       rootId: info.rootId,
@@ -514,7 +515,7 @@ export function mergeTrackedTodos(
       priority: meta.priority,
       agent,
       title,
-      evidence: firstLine(body.replace(/^@\S+\s*/, ''), 160),
+      evidence: firstLine(body.replace(/^@\S+\s*/, ''), 260),
       suggestedPrompt: body,
       ts: Number(info.task.ts || 0),
       lifecycle: res.lifecycle,

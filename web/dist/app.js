@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=146b658a';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
-import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=848d6d64';
+import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d187931d';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -2909,12 +2909,11 @@ function renderQueueRail(unreadNow) {
       <div class="todo-top">
         <span class="todo-cat">${esc(t.priority)} · ${esc(t.label)}</span>
         ${todoStatePill(t)}
-        <span class="mono muted" style="font-size:10px">@${esc(t.agent)}</span>
-        <div class="spacer"></div>
+        <span class="todo-agent">@${esc(t.agent)}</span>
         <span class="qr-dismiss" data-todo-dismiss="${esc(t.id)}" title="Dismiss todo">×</span>
       </div>
-      <div class="todo-title">${esc(t.title)}</div>
-      <div class="todo-ev">${esc(t.evidence)}</div>
+      <div class="todo-title" data-todo-hover="title" title="${esc(t.title)}">${esc(t.title)}</div>
+      <div class="todo-ev" data-todo-hover="ev" title="${esc(t.evidence)}">${esc(t.evidence)}</div>
       <div class="todo-acts">
         <button type="button" class="todo-btn" data-qr-open="${esc(targetId)}">Open #${esc(targetId)}</button>
         ${actBtn}
@@ -2935,6 +2934,33 @@ function renderQueueRail(unreadNow) {
         html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No inferred todos — all tracked loops look closed.</div>';
     }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
+    // Fixed-position hover popover for clamped Todo header & content (never clipped by scroll container)
+    let hoverPop = document.getElementById('todo-hover-pop');
+    if (!hoverPop) {
+        hoverPop = document.createElement('div');
+        hoverPop.id = 'todo-hover-pop';
+        hoverPop.className = 'todo-hover-pop';
+        document.body.appendChild(hoverPop);
+    }
+    const hideTodoPop = () => hoverPop && hoverPop.classList.remove('show');
+    listEl.querySelectorAll('.todo-card [data-todo-hover]').forEach((el) => {
+        el.onmouseenter = () => {
+            const card = el.closest('.todo-card');
+            const tid = card?.getAttribute('data-todo-id') || '';
+            const todo = latestAutoTodos.find(x => x.id === tid);
+            if (!todo || !hoverPop)
+                return;
+            hoverPop.innerHTML = `<div class="thp-hd">${esc(todo.title)}</div><div class="thp-bd">${esc(todo.evidence)}</div>`;
+            const rect = el.getBoundingClientRect();
+            const top = Math.min(window.innerHeight - 160, Math.max(10, rect.top));
+            const left = Math.min(window.innerWidth - 440, rect.right + 10);
+            hoverPop.style.top = `${top}px`;
+            hoverPop.style.left = `${Math.max(10, left)}px`;
+            hoverPop.classList.add('show');
+        };
+        el.onmouseleave = hideTodoPop;
+    });
+    listEl.onscroll = hideTodoPop;
     listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {
         ev.stopPropagation();
         ev.preventDefault();

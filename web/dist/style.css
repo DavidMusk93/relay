@@ -276,38 +276,82 @@
   .qr-tabs button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
   .qr-tbadge { font-style: normal; font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 0 5px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); line-height: 1.45; }
   .qr-tbadge[hidden] { display: none; }
-  /* Auto-Todo & Context Drift Radar cards */
+  /* Auto-Todo & Context Drift Radar cards — uniform, clean 2-line header + 2-line content */
   .todo-card {
-    flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px;
-    padding: 9px 10px; border-radius: 10px; background: var(--surface);
-    border: 1px solid var(--line); border-left: 3px solid var(--accent);
-    box-shadow: var(--shadow-1);
+    flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px;
+    padding: 10px 11px; border-radius: 10px; background: var(--surface);
+    border: 1px solid var(--line); border-left: 2.5px solid var(--line-2);
+    transition: border-color .14s ease, background .14s ease, box-shadow .14s ease;
   }
-  .todo-card.prio-P0 { border-left-color: var(--danger); }
-  .todo-card.prio-P1 { border-left-color: var(--warn); }
-  .todo-card.prio-P2 { border-left-color: var(--accent); }
-  .todo-card.st-running { border-left-color: var(--accent); background: linear-gradient(135deg, var(--accent-soft) 0%, var(--surface) 60%); }
+  .todo-card:hover { border-color: var(--line-2); box-shadow: var(--shadow-1); }
+  .todo-card.prio-P0 { border-left-color: rgba(217, 72, 72, .55); }
+  .todo-card.prio-P1 { border-left-color: rgba(217, 138, 30, .55); }
+  .todo-card.prio-P2 { border-left-color: rgba(11, 95, 255, .45); }
+  .todo-card.st-running { border-left-color: var(--accent); background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface) 48%); }
   .todo-card.st-queued { border-left-color: var(--warn); }
   .todo-card.st-done { border-left-color: var(--ok); opacity: .72; background: var(--surface-2); }
   .todo-card.st-done .todo-title { text-decoration: line-through; color: var(--muted); }
-  .todo-card.st-failed { border-left-color: var(--danger); }
-  .todo-state { font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }
+  .todo-card.st-failed { border-left-color: rgba(217, 72, 72, .7); }
+  .todo-top {
+    display: flex; align-items: center; gap: 5px; flex-wrap: nowrap;
+    min-width: 0; overflow: hidden;
+  }
+  .todo-cat {
+    flex: 0 0 auto; font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    padding: 1px 6px; border-radius: 5px; background: var(--surface-2); color: var(--ink-2);
+    border: 1px solid var(--line); white-space: nowrap;
+  }
+  .todo-card.prio-P0 .todo-cat { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .todo-card.prio-P1 .todo-cat { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .todo-card.prio-P2 .todo-cat { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .todo-state {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px;
+  }
   .todo-state.running { background: var(--accent-soft); color: var(--accent); }
   .todo-state.queued { background: var(--warn-soft); color: var(--warn); }
   .todo-state.done { background: var(--ok-soft); color: var(--ok); }
   .todo-state.failed { background: var(--danger-soft); color: var(--danger); }
-  .focus-todo-row.st-done .ft-ev { text-decoration: line-through; opacity: .65; }
-  .todo-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .todo-cat { font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
-  .todo-card.prio-P0 .todo-cat { background: var(--danger-soft); color: var(--danger); }
-  .todo-card.prio-P1 .todo-cat { background: var(--warn-soft); color: var(--warn); }
-  .todo-title { font-size: var(--fs-ui); font-weight: 600; color: var(--ink); line-height: 1.4; overflow-wrap: anywhere; }
-  .todo-ev { font-size: var(--fs-sm); color: var(--muted); line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .todo-acts { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
-  .todo-btn { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); cursor: pointer; }
+  .todo-agent {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: var(--mono); font-size: 10px; color: var(--faint);
+  }
+  .todo-top .qr-dismiss { margin-left: auto; flex: 0 0 auto; opacity: .5; }
+  .todo-card:hover .todo-top .qr-dismiss { opacity: 1; }
+  .todo-title {
+    font-size: var(--fs-ui); font-weight: 600; color: var(--ink); line-height: 1.38;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .todo-ev {
+    font-size: var(--fs-sm); color: var(--muted); line-height: 1.42;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .todo-acts {
+    display: flex; align-items: center; gap: 6px;
+    padding-top: 6px; margin-top: 1px; border-top: 1px solid var(--line);
+  }
+  .todo-btn {
+    padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); cursor: pointer;
+    transition: background .12s ease, color .12s ease, border-color .12s ease;
+  }
   .todo-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
   .todo-btn.primary { background: var(--accent-soft); color: var(--accent); border-color: rgba(11, 95, 255, .28); }
   .todo-btn.primary:hover { background: var(--accent); color: #fff; }
+  .todo-hover-pop {
+    position: fixed; z-index: 9999; pointer-events: none;
+    max-width: min(420px, 86vw); padding: 10px 12px; border-radius: 10px;
+    background: var(--surface); color: var(--ink);
+    border: 1px solid var(--line-2); box-shadow: 0 10px 28px rgba(15, 23, 42, .16);
+    font-size: var(--fs-sm); line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere;
+    opacity: 0; transform: translateY(3px); transition: opacity .12s ease, transform .12s ease;
+  }
+  .todo-hover-pop.show { opacity: 1; transform: translateY(0); }
+  .todo-hover-pop .thp-hd { font-weight: 650; color: var(--ink); margin-bottom: 5px; font-size: var(--fs-ui); }
+  .todo-hover-pop .thp-bd { color: var(--muted); }
+  .focus-todo-row.st-done .ft-ev { text-decoration: line-through; opacity: .65; }
   .focus-todos {
     margin: 8px 0 6px; padding: 8px 10px; border-radius: 10px;
     background: var(--rec); border: 1px solid var(--rec-border);
