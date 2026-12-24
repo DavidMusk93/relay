@@ -272,9 +272,10 @@ state, and a lost round-trip can no longer run the same task twice.
 The lease is three minutes (`LEASE_MS`) and the task's `LeaseKeeper` thread
 re-claims it every 55 s for as long as the task runs — across workspace prep,
 CLI execution, finalize and report posting. A healthy worker therefore never
-loses its own task, and a dead one gives it back within three minutes. Three
-failed renewals in a row self-fence the task instead of letting two processes
-execute it.
+loses its own task, and a dead one gives it back within three minutes. Four
+failed renewals in a row — or two explicit `lease lost` answers — self-fence the
+task instead of letting two processes execute it, and every failed renewal is
+logged with its transport error so a lapsed lease is diagnosable.
 
 ## Slots and handoff
 
