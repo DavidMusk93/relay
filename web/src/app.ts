@@ -1110,8 +1110,8 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
   function saveDismissedNeeds() {
     store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
   }
-  const dismissedTodos = new Set<string>(Array.isArray(store.get('dismissedTodos', [])) ? store.get('dismissedTodos', []) : []);
-  const saveDismissedTodos = () => store.set('dismissedTodos', [...dismissedTodos].slice(-300));
+  const dismissedTodos = new Set<string>(Array.isArray(store.get('dismissedTodosV2', [])) ? store.get('dismissedTodosV2', []) : []);
+  const saveDismissedTodos = () => store.set('dismissedTodosV2', [...dismissedTodos].slice(-300));
   const trackedTodos: Record<string, TrackedTodoRecord> = { ...(store.get('trackedTodos', {}) || {}) };
   const saveTrackedTodos = () => store.set('trackedTodos', trackedTodos);
   let latestAutoTodos: AutoTodoItem[] = [];

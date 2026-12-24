@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=146b658a';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
-import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=68c32c27';
+import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=6d1e788a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1193,8 +1193,8 @@ const dismissedNeeds = new Map(Object.entries(store.get('dismissedNeeds', {}) ||
 function saveDismissedNeeds() {
     store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
 }
-const dismissedTodos = new Set(Array.isArray(store.get('dismissedTodos', [])) ? store.get('dismissedTodos', []) : []);
-const saveDismissedTodos = () => store.set('dismissedTodos', [...dismissedTodos].slice(-300));
+const dismissedTodos = new Set(Array.isArray(store.get('dismissedTodosV2', [])) ? store.get('dismissedTodosV2', []) : []);
+const saveDismissedTodos = () => store.set('dismissedTodosV2', [...dismissedTodos].slice(-300));
 const trackedTodos = { ...(store.get('trackedTodos', {}) || {}) };
 const saveTrackedTodos = () => store.set('trackedTodos', trackedTodos);
 let latestAutoTodos = [];

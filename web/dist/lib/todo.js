@@ -223,17 +223,103 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             return 'failed';
         return 'queued';
     };
+    const rootOf = (m) => {
+        let cur = m;
+        let guard = 0;
+        while (cur && cur.reply_to && byId.has(Number(cur.reply_to)) && guard++ < 16) {
+            cur = byId.get(Number(cur.reply_to));
+        }
+        return Number(cur?.id || m?.reply_to || 0);
+    };
+    const catRe = {
+        permission: /权限阻塞|权限申请|authority_owner|permission/i,
+        ci_mr: /关联\s*MR|pre-merge\s*CI|MR\s*!\d+|ci.*合入/i,
+        e2e: /补跑本地\s*E2E|本地\s*e2e|回放验证/i,
+        seed_rollout: /种子节点部署|consume id|种子.*观测/i,
+        context_drift: /原始需求.*回归对比|逐条回归对比|relay-contract/i,
+        knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
+    };
+    const classifyFollowupTask = (m) => {
+        if (!m || m.kind !== 'task' || !Number(m.reply_to))
+            return null;
+        const body = String(m.body || '');
+        const refMatch = /(?:检查|针对|跟进|对照|复盘)\s*#(\d+)/.exec(body);
+        const rootId = refMatch ? Number(refMatch[1]) : rootOf(m);
+        if (!rootId || rootId === Number(m.id))
+            return null;
+        const order = ['permission', 'ci_mr', 'e2e', 'seed_rollout', 'context_drift', 'knowledge'];
+        for (const cat of order) {
+            if (catRe[cat].test(body))
+                return { rootId, category: cat };
+        }
+        return null;
+    };
+    // Index latest server-side follow-up task per "<rootId>:<category>"
+    const serverFollowups = new Map();
+    for (const m of list) {
+        const cls = classifyFollowupTask(m);
+        if (!cls)
+            continue;
+        const key = `${cls.rootId}:${cls.category}`;
+        const prev = serverFollowups.get(key);
+        if (!prev || Number(m.id) > Number(prev.task.id)) {
+            serverFollowups.set(key, { task: m, rootId: cls.rootId, category: cls.category });
+        }
+    }
     const outMap = new Map();
     for (const item of extracted) {
-        outMap.set(item.id, { ...item, lifecycle: 'open' });
+        const matched = serverFollowups.get(item.id)?.task;
+        if (matched) {
+            const mid = Number(matched.id);
+            outMap.set(item.id, { ...item, lifecycle: resolveState(mid), dispatchedTaskId: mid });
+        }
+        else {
+            outMap.set(item.id, { ...item, lifecycle: 'open' });
+        }
     }
+    // Reconstruct historical/in-flight follow-up todos directly from server messages
+    // even when localStorage is empty or the original trigger closed in latest report.
     const now = Date.now();
+    const DONE_RETENTION_MS = 7 * 24 * 3600000;
+    for (const [id, info] of serverFollowups.entries()) {
+        if (dismissed.has(id) || outMap.has(id))
+            continue;
+        const tid = Number(info.task.id);
+        const lifecycle = resolveState(tid);
+        const tsMs = Number(info.task.ts || 0) > 1e12 ? Number(info.task.ts) : Number(info.task.ts || 0) * 1000;
+        if (lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS)
+            continue;
+        const meta = CAT_META[info.category];
+        const body = String(info.task.body || '');
+        const toList = Array.isArray(info.task.to) ? info.task.to : [];
+        const agent = (toList.find((t) => String(t).startsWith('@')) || '@flowkit').replace(/^@/, '');
+        const rootMsg = byId.get(info.rootId);
+        const rootTitle = rootMsg ? firstLine(String(rootMsg.body || '').replace(/^@\S+\s*/, ''), 64) : '';
+        const title = rootTitle
+            ? `#${info.rootId} ${meta.label} · ${rootTitle}`
+            : `#${info.rootId} ${meta.label} · ${firstLine(body.replace(/^@\S+\s*/, ''), 64)}`;
+        outMap.set(id, {
+            id,
+            rootId: info.rootId,
+            refMsgId: tid,
+            category: info.category,
+            label: meta.label,
+            priority: meta.priority,
+            agent,
+            title,
+            evidence: firstLine(body.replace(/^@\S+\s*/, ''), 160),
+            suggestedPrompt: body,
+            ts: Number(info.task.ts || 0),
+            lifecycle,
+            dispatchedTaskId: tid,
+        });
+    }
     for (const [id, rec] of Object.entries(tracked || {})) {
         if (!rec || dismissed.has(id))
             continue;
-        // Age out old completed records after 24h
+        // Age out old completed records after 7d
         const lifecycle = resolveState(Number(rec.taskId || 0));
-        if (lifecycle === 'done' && rec.ts && (now - rec.ts) > 24 * 3600000)
+        if (lifecycle === 'done' && rec.ts && (now - rec.ts) > DONE_RETENTION_MS)
             continue;
         const base = outMap.get(id);
         outMap.set(id, {

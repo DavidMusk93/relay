@@ -74,3 +74,30 @@ test('mergeTrackedTodos tracks queued -> running -> done (strikethrough) lifecyc
   ], []);
   assert.equal(d[0].lifecycle, 'done');
 });
+
+test('mergeTrackedTodos reconstructs dispatched follow-up todos from server messages even with empty localStorage', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const msgs = [
+    { id: 10725, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: nowSec - 3600, body: '@flowkit 线上可观测改造' },
+    {
+      id: 13089, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 10725, state: 'done', ts: nowSec - 600,
+      body: '@flowkit 针对 #10725 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。',
+    },
+    {
+      id: 13150, kind: 'report', from: 'flowkit', reply_to: 13089, ts: nowSec - 300,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: 'E2E 4/4 gates passed.' }),
+    },
+    {
+      id: 13091, kind: 'task', from: 'lead', to: ['@opencode'], reply_to: 10725, state: 'running', ts: nowSec - 500,
+      body: '@opencode 对照 #10725 原始需求（含关联 Lark 群/文档上下文）做逐条回归对比，并输出 relay-contract 清单。',
+    },
+  ];
+  const merged = mergeTrackedTodos([], {}, msgs, [{ task_id: 13091, from: 'opencode' }], new Set());
+  assert.equal(merged.length, 2, 'both running and recently done server follow-ups must survive reload');
+  assert.equal(merged[0].id, '10725:context_drift');
+  assert.equal(merged[0].lifecycle, 'running');
+  assert.equal(merged[0].dispatchedTaskId, 13091);
+  assert.equal(merged[1].id, '10725:e2e');
+  assert.equal(merged[1].lifecycle, 'done');
+  assert.equal(merged[1].dispatchedTaskId, 13089);
+});
