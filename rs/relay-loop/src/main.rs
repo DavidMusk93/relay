@@ -3263,11 +3263,20 @@ fn preflight_nmem(body: &str) -> String {
     format!("\nPre-flight nmem hits for '{}' (verify against current source):\n{}", q, lines.join("\n"))
 }
 
+/// Directory that holds per-agent harness specs. `RELAY_HARNESS_DIR` isolates
+/// end-to-end tests from host profiles so dispatch decisions are deterministic.
+fn harness_profiles_dir(raw: Option<&str>) -> &str {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("/etc/relay-agents/harness")
+}
+
 /// Build a real-time SquadSnapshot by merging local harness slot capacities
 /// with live running/queued counts from `GET /v1/pulse` (and `/v1/state?limit=60`).
 fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
-    let harness_dir = Path::new("/etc/relay-agents/harness");
-    let mut profiles = scheduler::load_profiles_from_harness_dir(harness_dir);
+    let raw_dir = std::env::var("RELAY_HARNESS_DIR").ok();
+    let harness_dir = harness_profiles_dir(raw_dir.as_deref());
+    let mut profiles = scheduler::load_profiles_from_harness_dir(Path::new(harness_dir));
     if profiles.is_empty() || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
         return scheduler::SquadSnapshot { agents: profiles };
     }
@@ -6048,6 +6057,14 @@ mod tests {
         assert_eq!(extract_successor_id("- `successor_id`：沿 #15676 跟进 30684，仅在有效 worker 内复核积压。"), Some("沿 #15676 跟进 30684，仅在有效 worker 内复核积压".into()));
         assert_eq!(extract_successor_id("- **successor_id:** #13424（等待操作员授权）。"), Some("#13424（等待操作员授权".into()));
         assert_eq!(extract_successor_id("successor_id: none（等待操作员授权，当前无可执行工作）"), None);
+    }
+
+    #[test]
+    fn harness_profiles_dir_prefers_non_empty_override() {
+        assert_eq!(harness_profiles_dir(None), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some("")), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some("   ")), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some(" /tmp/empty-agents ")), "/tmp/empty-agents");
     }
 
     #[test]
