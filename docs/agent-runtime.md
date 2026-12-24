@@ -655,6 +655,18 @@ groups, missing carriers, or unresolved ids fail closed. Long successor lists
 are retained up to 512 characters without cutting a token; an unparseable
 successor value or an unknown task state retains the original escalation route.
 
+A runner timeout normally retains the reviewer route. When the timeout still
+produced a structurally complete report — every fenced block closed, a closed
+`relay-contract` block with at least one item, and no execution error detail —
+the timeout outcome stays `timeout` and every open item stays open, but the
+report becomes eligible for the same acceptance-coverage evaluation as a clean
+incomplete report. Covered items skip escalation; uncovered items, an incomplete
+or truncated report, or a timeout carrying execution error detail still
+escalate. Pending `@lead` resource-owner approval requests referenced by open
+items are listed in a separate
+`resource-owner pending (not execution coverage): #<id>` note and never enter
+`covered_by`.
+
 The assistant output declares `successor_id` in three states: missing (no
 field), explicit `none` (`none`, `null`, `n/a`, `na`, `nil`, `no`, `nothing`,
 `-`, including bracketed, starred, dash-prefixed, or CJK spellings such as

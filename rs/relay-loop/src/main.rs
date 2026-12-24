@@ -3096,6 +3096,63 @@ fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     }
 }
 
+/// A report is structurally complete only when every fenced block opened in the
+/// output is closed and a `relay-contract` block carried at least one item.
+/// A runner timeout after a truncated report therefore never enters the
+/// acceptance-coverage gate.
+fn relay_contract_block_complete(output: &str) -> bool {
+    let mut open_fence: Option<String> = None;
+    let mut contract_items = 0usize;
+    let mut contract_complete = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            match open_fence.take() {
+                Some(info) => {
+                    if info.eq_ignore_ascii_case("relay-contract") {
+                        if contract_items > 0 {
+                            contract_complete = true;
+                        }
+                    }
+                    contract_items = 0;
+                }
+                None => open_fence = Some(t[3..].trim().to_string()),
+            }
+            continue;
+        }
+        if open_fence
+            .as_deref()
+            .map(|info| info.eq_ignore_ascii_case("relay-contract"))
+            .unwrap_or(false)
+            && (t.starts_with("- [ ]") || t.starts_with("- [x]") || t.starts_with("- [X]"))
+        {
+            contract_items += 1;
+        }
+    }
+    contract_complete && open_fence.is_none()
+}
+
+/// True iff a runner timeout still produced a structurally complete report with
+/// a closed `relay-contract` block and no execution error. The timeout outcome
+/// stays a timeout; this only permits acceptance-coverage evaluation.
+fn timeout_complete_report(result: &RunResult) -> bool {
+    result.timed_out
+        && !result.cancelled
+        && result.spawn_error.is_none()
+        && result.error_detail.is_empty()
+        && relay_contract_block_complete(&result.output)
+}
+
+/// A clean successful incomplete report and a complete report after timeout
+/// both represent finished work that may be evaluated for acceptance coverage.
+fn coverage_eligible_report(result: &RunResult) -> bool {
+    let clean_incomplete = result.succeeded
+        && !result.timed_out
+        && !result.cancelled
+        && result.error_detail.is_empty();
+    clean_incomplete || timeout_complete_report(result)
+}
+
 /// Decide whether a failed/degraded or incomplete-without-dispatch task should
 /// self-escalate to a configured tiered reviewer (L1 fast reviewer -> L2 SOTA arbitrator).
 /// Enforces:
@@ -3132,7 +3189,9 @@ fn escalation_target_tiered(
     open_contract_items: usize,
     has_env_scope_gap: bool,
 ) -> Option<String> {
-    if res.cancelled || (res.succeeded && !incomplete_without_dispatch) {
+    if res.cancelled
+        || ((res.succeeded || timeout_complete_report(res)) && !incomplete_without_dispatch)
+    {
         return None;
     }
     if cfg.agent_tier == "sota" || t.kind == "review" {
@@ -5171,6 +5230,48 @@ fn task_is_read_only(task: &ActiveThreadTask) -> bool {
     matches!(coverage_meta_bool(&task.body, "read_only"), Ok(Some(true)))
 }
 
+/// Queued `@lead` approval-request ids referenced by open items whose deferral
+/// is a resource-owner approval message. Listed separately from execution
+/// coverage: these ids never enter `covered_by`.
+fn pending_resource_owner_ids(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<i64> {
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for item in contract_items.iter().filter(|item| !item.done) {
+        if !matches!(
+            item_deferral_kind_ctx(item, ctx),
+            Some(DeferralKind::ApprovalMessage)
+        ) {
+            continue;
+        }
+        let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
+        for id in extract_hash_ids(&ref_text) {
+            if approval_ids.contains(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn resource_owner_pending_note(ids: &[i64]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = ids.iter().map(|id| format!("#{}", id)).collect();
+    Some(format!(
+        "resource-owner pending (not execution coverage): {}",
+        list.join(", ")
+    ))
+}
+
 /// Satisfied open-item summary: `covered_by` lists active carrier ids that own
 /// actionable items or read-only approval-pending preflight; `deferred` lists
 /// typed-deferred item ids that stay open. `None` means at least one open item
@@ -5981,7 +6082,7 @@ fn process_task(
     } else if f == Flavor::PiJson {
         notes.push(format!("session: {} (pi)", session_key));
     }
-    let incomplete_successor = if result.succeeded && !result.cancelled {
+    let incomplete_successor = if (result.succeeded || timeout_complete_report(&result)) && !result.cancelled {
         resolve_incomplete_successor(&result.output, &result.trace_tail)
     } else {
         None
@@ -6171,10 +6272,7 @@ fn process_task(
             let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
-            let clean_incomplete = result.succeeded
-                && !result.timed_out
-                && !result.cancelled
-                && result.error_detail.is_empty();
+            let clean_incomplete = coverage_eligible_report(&result);
             if readback.is_complete() && review_count >= MAX_THREAD_AUTO_REVIEWS {
                 thread_review_budget_exhausted = true;
                 notes.push(format!(
@@ -6187,6 +6285,15 @@ fn process_task(
                 ));
                 retain_escalation = false;
             } else if retain_escalation && clean_incomplete {
+                if result.timed_out {
+                    notes.push("timeout: complete report evaluated for acceptance coverage".to_string());
+                }
+                let pending_resource_owner = pending_resource_owner_ids(&contract_items, &readback);
+                if readback.is_complete() {
+                    if let Some(note) = resource_owner_pending_note(&pending_resource_owner) {
+                        notes.push(note);
+                    }
+                }
                 let verdict = evaluate_acceptance_coverage(
                     &contract_items,
                     &readback,
@@ -7802,6 +7909,185 @@ mod tests {
     // edit and the gate is measured against mailbox history, not a synthetic
     // report invented next to the implementation.
     include!("../fixtures/coverage_replay.rs");
+    include!("../fixtures/timeout_report_replay.rs");
+
+    /// Authenticated paginated readback for the sanitized #26710 timeout
+    /// thread. `drop_id` removes a carrier (removed-successor control) and
+    /// `wrong_scope_id` mutates that carrier's scope/covers metadata.
+    fn timeout_report_readback(drop_id: Option<i64>, wrong_scope_id: Option<i64>) -> ThreadReadback {
+        let mut readback = ThreadReadback::new(17737, LookupState::Available);
+        readback.pages_fetched = 2;
+        readback.active_tasks = TIMEOUT_TASKS
+            .iter()
+            .filter(|(id, _, _)| Some(*id) != drop_id)
+            .map(|(id, state, body)| ActiveThreadTask {
+                id: *id,
+                state: (*state).into(),
+                body: if Some(*id) == wrong_scope_id {
+                    body.replace("candidate-readonly-probe", "unrelated-scope")
+                } else {
+                    (*body).into()
+                },
+            })
+            .collect();
+        readback.queued_lead_msgs = TIMEOUT_QUEUED_LEAD
+            .iter()
+            .map(|(id, reply_to, body)| QueuedLeadMsg {
+                id: *id,
+                reply_to: *reply_to,
+                body: (*body).into(),
+            })
+            .collect();
+        readback
+    }
+
+    /// #26710 red/green: a complete report followed by a runner timeout keeps
+    /// its timeout status and open acceptance, and does not open a duplicate
+    /// review when the authenticated readback shows every actionable item is
+    /// carried by same-contract/environment/scope in-flight tasks. The queued
+    /// #18532 resource-owner approval is listed separately, never as execution
+    /// coverage.
+    #[test]
+    fn timeout_complete_report_covered_does_not_escalate() {
+        let (cfg, t) = escalation_fixture();
+        let res = RunResult {
+            output: REPORT_26710_TIMEOUT.into(),
+            succeeded: false,
+            timed_out: true,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let items = parse_contract_items(&res.output);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "final-self-contained-bundle",
+                "source-host-allocation-receipt",
+                "candidate-readonly-probe",
+                "paired-performance-and-ablation",
+                "dcdn-corpus",
+            ]
+        );
+        assert!(items.iter().filter(|i| !i.done).all(|i| !i.human_approved));
+        let successor = resolve_incomplete_successor(&res.output, "").expect("fixture successor");
+        assert_eq!(
+            parse_successor_entries(&successor),
+            Some((vec![24911, 25251, 20576, 17918, 18532], true))
+        );
+        let readback = timeout_report_readback(None, None);
+        assert!(relay_contract_block_complete(&res.output));
+        assert!(timeout_complete_report(&res));
+        assert!(coverage_eligible_report(&res));
+        assert_eq!(readback.pending_approval_msg_ids(), vec![18532, 25416]);
+        let pending_owner = pending_resource_owner_ids(&items, &readback);
+        assert_eq!(pending_owner, vec![18532], "#18532 is the resource-owner gate");
+        assert_eq!(
+            resource_owner_pending_note(&pending_owner).as_deref(),
+            Some("resource-owner pending (not execution coverage): #18532")
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, Some(&successor), None),
+            CoverageVerdict::Covered(vec![24911, 25251, 20576, 17918]),
+            "covered carriers must exclude the #18532 resource-owner approval"
+        );
+        // A complete report after timeout whose actionable items are carried by
+        // in-flight tasks must not open a duplicate review or re-dispatch them.
+        assert!(
+            escalation_target_tiered(&cfg, &t, &[], &res, false, open.len(), false).is_none(),
+            "timeout with a complete covered report must not escalate"
+        );
+        // The timeout outcome and every open acceptance item stay intact.
+        let report = report_json("velox", &res, &[]);
+        assert!(report.contains("\"status\":\"timeout\""), "{}", report);
+        assert!(report.contains("\"chip\":\"timed out — partial output\""), "{}", report);
+        assert_eq!(parse_contract_items(&res.output).iter().filter(|i| !i.done).count(), 5);
+    }
+
+    /// Negative controls for the #26710 timeout replay: removing a valid
+    /// successor carrier, changing a carrier's scope, truncating the report,
+    /// an unavailable readback, or a timeout carrying execution error detail
+    /// must all retain targeted recovery instead of suppressing escalation.
+    #[test]
+    fn timeout_complete_report_controls_retain_targeted_recovery() {
+        let (cfg, t) = escalation_fixture();
+        let base_res = RunResult {
+            output: REPORT_26710_TIMEOUT.into(),
+            succeeded: false,
+            timed_out: true,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let items = parse_contract_items(&base_res.output);
+        let open = items.iter().filter(|i| !i.done).count();
+        let successor = resolve_incomplete_successor(&base_res.output, "").expect("fixture successor");
+
+        // Removed successor carrier: #25251 disappears from the readback, so
+        // both its item and the successor reference are unresolved.
+        let removed = timeout_report_readback(Some(25251), None);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &removed, Some(&successor), None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(escalation_target_tiered(&cfg, &t, &[], &base_res, true, open, false).is_some());
+
+        // Even when every item is carried, an unresolved successor id fails closed.
+        let full = timeout_report_readback(None, None);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, Some("#24911, #99999"), None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Wrong scope: #25251 remains active but no longer names the item scope.
+        let wrong = timeout_report_readback(None, Some(25251));
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &wrong, Some(&successor), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            unowned_open_contract_items_in_readback(&items, &wrong)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["candidate-readonly-probe"]
+        );
+
+        // Truncated report: an unclosed relay-contract fence is never eligible
+        // for timeout coverage, and its successor declaration is gone.
+        let truncated_body = format!(
+            "{}```relay-contract\n- [ ] final-self-contained-bundle (contract_id=contract-tlb-pair environment=d2 scope=final-self-contained-bundle) — truncated",
+            REPORT_26710_TIMEOUT
+                .split("```relay-contract")
+                .next()
+                .expect("fixture has contract block")
+        );
+        let truncated = RunResult { output: truncated_body, ..base_res.clone() };
+        assert!(!relay_contract_block_complete(&truncated.output));
+        assert!(!timeout_complete_report(&truncated));
+        assert!(!coverage_eligible_report(&truncated));
+        assert!(resolve_incomplete_successor(&truncated.output, "").is_none());
+        assert!(escalation_target_tiered(&cfg, &t, &[], &truncated, true, 1, false).is_some());
+
+        // Unavailable lookup defers a review instead of proving coverage.
+        let unavailable = ThreadReadback::new(17737, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, Some(&successor), None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &base_res, true, open, false).is_some());
+
+        // A timeout carrying execution error detail is not a clean complete report.
+        let errored = RunResult { error_detail: "turn timed out".into(), ..base_res.clone() };
+        assert!(!timeout_complete_report(&errored));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &errored, true, open, false).is_some());
+    }
 
     #[test]
     fn coverage_replay_fixtures_cover_every_open_item() {
