@@ -3887,14 +3887,20 @@ struct QueuedLeadMsg {
     body: String,
 }
 
-/// Direct `report` reference for watcher resolution. Only the latest report
-/// replying to a terminal task decides whether an async `relay-wait` is still
-/// registered, so an older wait cannot suppress after a newer report settled.
+/// Direct `report` reference for watcher resolution and ancestor approval
+/// inheritance. Only the latest report replying to a terminal task decides
+/// whether an async `relay-wait` is still registered, so an older wait cannot
+/// suppress after a newer report settled. `approval_cards` and `items` are
+/// parsed from the report narrative so a pending `relay-approve` card on a
+/// same-task-chain or thread-ancestor report can defer matching open items
+/// without ever granting approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadReportRef {
     id: i64,
     reply_to: i64,
     has_wait: bool,
+    approval_cards: Vec<RelayApproveCard>,
+    items: Vec<ContractItem>,
 }
 
 /// One page of `GET /v1/messages/<id>`. The API always returns the thread root
@@ -3912,6 +3918,7 @@ struct ThreadPage {
     queued_lead_msgs: Vec<QueuedLeadMsg>,
     done_task_ids: Vec<i64>,
     reports: Vec<ThreadReportRef>,
+    reply_parents: Vec<(i64, i64)>,
 }
 
 /// Parse a JSON string array field (e.g. `"to":["@lead"]`), tolerating
@@ -4147,8 +4154,9 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut queued_lead_msgs: Vec<QueuedLeadMsg> = Vec::new();
     let mut done_task_ids: Vec<i64> = Vec::new();
     let mut reports: Vec<ThreadReportRef> = Vec::new();
+    let mut reply_parents: Vec<(i64, i64)> = Vec::new();
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports, reply_parents };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
@@ -4157,10 +4165,13 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     if message_objects.is_empty() {
         // An empty `messages` array is a schema/availability failure, never an
         // authoritative empty thread (#25520 / #23941).
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports, reply_parents };
     }
     for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
+        if let Some(reply_to) = runner::json_number_field(chunk, "reply_to") {
+            reply_parents.push((id, reply_to));
+        }
         // The root is always the first message; replies bound the `before`
         // cursor for the next page.
         if message_index > 0 && Some(id) != root {
@@ -4204,10 +4215,13 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         }
         if kind == "report" && state == "done" && id != current_msg_id {
             if let Some(reply_to) = runner::json_number_field(chunk, "reply_to") {
+                let narrative = report_body_text(&body);
                 reports.push(ThreadReportRef {
                     id,
                     reply_to,
                     has_wait: report_body_has_relay_wait(&body),
+                    approval_cards: parse_relay_approve_cards(&narrative),
+                    items: parse_contract_items(&narrative),
                 });
             }
             continue;
@@ -4216,7 +4230,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         active_tasks.push(ActiveThreadTask { id, state, body });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports, reply_parents }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -4238,6 +4252,26 @@ enum LookupState {
     Unavailable,
 }
 
+/// One same-task-chain or thread-ancestor report carrying a complete pending
+/// ```relay-approve card. It is evidence of a pending operator request only;
+/// it never grants approval and never closes an open item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InheritedReport {
+    id: i64,
+    items: Vec<ContractItem>,
+    card_items: Vec<String>,
+}
+
+/// Pending approvals inherited from same-task-chain or thread-ancestor
+/// reports. `report_ids` lists every qualifying ancestor report id in sorted
+/// order; each report keeps its open items and card-bound item ids so a
+/// current open item must match by id/environment and valid reference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct InheritedApproval {
+    reports: Vec<InheritedReport>,
+    report_ids: Vec<i64>,
+}
+
 /// Paginated thread readback. `lookup_state` is the single source of truth for
 /// whether every `has_more` page was fetched with a stable authoritative root;
 /// `detail` carries the concrete transport/HTTP/schema cause for logs.
@@ -4253,6 +4287,8 @@ struct ThreadReadback {
     queued_lead_msgs: Vec<QueuedLeadMsg>,
     done_task_ids: Vec<i64>,
     reports: Vec<ThreadReportRef>,
+    reply_parents: Vec<(i64, i64)>,
+    current_msg_id: i64,
 }
 
 impl ThreadReadback {
@@ -4268,6 +4304,8 @@ impl ThreadReadback {
             queued_lead_msgs: Vec::new(),
             done_task_ids: Vec::new(),
             reports: Vec::new(),
+            reply_parents: Vec::new(),
+            current_msg_id: 0,
         }
     }
 
@@ -4325,6 +4363,92 @@ impl ThreadReadback {
         ids
     }
 
+    /// Message ids on the reply chain of the task being evaluated: the task
+    /// itself, its parent review/task/report, and every ancestor up to the
+    /// thread root. A missing parent ends the walk; a cycle is bounded by the
+    /// visited set.
+    fn reply_chain_ids(&self) -> Vec<i64> {
+        let mut chain: Vec<i64> = Vec::new();
+        if self.current_msg_id <= 0 {
+            return chain;
+        }
+        let mut cur = self.current_msg_id;
+        while cur > 0 && !chain.contains(&cur) {
+            chain.push(cur);
+            let Some(parent) = self
+                .reply_parents
+                .iter()
+                .find(|(id, _)| *id == cur)
+                .map(|(_, reply_to)| *reply_to)
+            else {
+                break;
+            };
+            cur = parent;
+        }
+        chain
+    }
+
+    /// Same-task-chain or thread-ancestor report ids: a report whose own id is
+    /// on the reply chain, or whose `reply_to` points at a message on the chain.
+    /// Sorted ascending for deterministic evidence.
+    fn ancestor_report_ids(&self) -> Vec<i64> {
+        let chain = self.reply_chain_ids();
+        if chain.is_empty() {
+            return Vec::new();
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        for report in &self.reports {
+            if (chain.contains(&report.id) || chain.contains(&report.reply_to)) && !ids.contains(&report.id) {
+                ids.push(report.id);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// True when a queued `@lead` message or authoritative lead directive
+    /// states that approval referencing `report_id` was granted. Such a report
+    /// is no longer pending and must not seed inherited deferral.
+    fn report_approval_granted(&self, report_id: i64) -> bool {
+        let grants = |body: &str| {
+            msg_grants_approval(body) && extract_hash_ids(body).contains(&report_id)
+        };
+        self.queued_lead_msgs.iter().any(|msg| grants(&msg.body))
+            || self.lead_directives.iter().any(|(_, body)| grants(body))
+    }
+
+    /// Complete pending ```relay-approve cards inherited from same-task-chain
+    /// or thread-ancestor reports. Only a complete readback may inherit: an
+    /// incomplete or unavailable lookup returns empty so escalation fails
+    /// closed. A report with a malformed card never qualifies, and a report
+    /// whose approval was granted is excluded. Nothing here sets approval or
+    /// closes an item.
+    fn inherited_approval(&self) -> InheritedApproval {
+        let mut inherited = InheritedApproval::default();
+        if !self.is_complete() {
+            return inherited;
+        }
+        let ancestor_ids = self.ancestor_report_ids();
+        for report_id in ancestor_ids {
+            let Some(report) = self.reports.iter().find(|report| report.id == report_id) else { continue; };
+            if report.approval_cards.is_empty() || self.report_approval_granted(report_id) {
+                continue;
+            }
+            let card_items: Vec<String> = report
+                .approval_cards
+                .iter()
+                .map(|card| card.item.clone())
+                .collect();
+            inherited.reports.push(InheritedReport {
+                id: report_id,
+                items: report.items.clone(),
+                card_items,
+            });
+            inherited.report_ids.push(report_id);
+        }
+        inherited
+    }
+
     fn is_complete(&self) -> bool {
         self.lookup_state == LookupState::Available && self.pages_fetched > 0
     }
@@ -4370,6 +4494,13 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
     for report in &page.reports {
         if !readback.reports.iter().any(|existing| existing.id == report.id) {
             readback.reports.push(report.clone());
+        }
+    }
+    for (id, reply_to) in &page.reply_parents {
+        if !readback.reply_parents.iter().any(|(existing_id, existing_parent)| {
+            existing_id == id && existing_parent == reply_to
+        }) {
+            readback.reply_parents.push((*id, *reply_to));
         }
     }
     readback.review_count += page.review_count;
@@ -4423,6 +4554,7 @@ where
     F: FnMut(&str) -> Result<(u16, String), ()>,
 {
     let mut readback = ThreadReadback::new(thread_id, LookupState::Incomplete);
+    readback.current_msg_id = current_msg_id;
     let mut before: Option<i64> = None;
     let mut first_page = true;
     for _ in 0..MAX_THREAD_READBACK_PAGES {
@@ -4509,6 +4641,7 @@ where
     F: FnMut(&str) -> Result<(u16, String), ()>,
 {
     let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
+    unavailable.current_msg_id = current_msg_id;
     for base in urls {
         match read_server_pages(base, thread_id, current_msg_id, &mut fetch) {
             ServerReadback::Complete(readback) => return readback,
@@ -5255,18 +5388,19 @@ fn contract_item_dispatch_hint(item: &ContractItem) -> String {
     }
 }
 
-/// Pending-approval and watcher context derived from the paginated thread
-/// readback. Empty context preserves the pre-#28819 behavior for callers that
-/// only have active tasks.
+/// Pending-approval, watcher, and inherited-approval context derived from the
+/// paginated thread readback. Empty context preserves the pre-#28819 behavior
+/// for callers that only have active tasks.
 #[derive(Debug, Clone, Copy, Default)]
 struct DeferralContext<'a> {
     approval_msg_ids: &'a [i64],
     watcher_task_ids: &'a [i64],
+    inherited_approval: Option<&'a InheritedApproval>,
 }
 
 impl<'a> DeferralContext<'a> {
     fn empty() -> Self {
-        Self { approval_msg_ids: &[], watcher_task_ids: &[] }
+        Self { approval_msg_ids: &[], watcher_task_ids: &[], inherited_approval: None }
     }
 }
 
@@ -5330,9 +5464,11 @@ fn unowned_open_contract_items_in_readback_with<'a>(
 ) -> Vec<&'a ContractItem> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let inherited = readback.inherited_approval();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        inherited_approval: Some(&inherited),
     };
     let active_tasks = merged_active_tasks(readback, cross);
     unowned_open_contract_items_ctx(contract_items, &active_tasks, ctx)
@@ -5394,10 +5530,69 @@ enum DeferralKind {
     OperatorDeferred,
 }
 
+/// True when `phrase` occurs as a standalone token: not glued to a metadata
+/// key (`out-of-scope=`), a URL path/query (`.../out-of-scope`,
+/// `?out-of-scope`), or an alphanumeric identifier. This keeps hyphenated
+/// `key=value`-shaped notes and URLs from turning an executable item into a
+/// deferral.
+fn contains_standalone_phrase(text: &str, phrase: &str) -> bool {
+    let hay = text.to_ascii_lowercase();
+    let needle = phrase.to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let blocked = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=' | '/' | '?' | '&' | '%')
+    };
+    let mut offset = 0usize;
+    while let Some(rel) = hay[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = hay[..start].chars().next_back().map(|c| !blocked(c)).unwrap_or(true);
+        let after_ok = hay[end..].chars().next().map(|c| !blocked(c)).unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Narrow prose that declares an operator approval is still pending. Generic
+/// `等待操作员授权` stays actionable and escalates; `构建批准` is distinct from
+/// the untyped `构建申请` request that must keep escalating.
+fn text_operator_pending_approval(text: &str) -> bool {
+    text.contains("操作员未确认")
+        || text.contains("未确认候选身份")
+        || text.contains("构建批准")
+}
+
+/// Narrow prose that declares an item out of the original task scope, e.g.
+/// `按原任务范围保持 unknown`. Standalone English `out-of-scope` tokens are
+/// accepted only away from `key=value` metadata and URL query parameters.
+fn text_out_of_scope(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains("按原任务范围保持")
+        || t.contains("超出本次范围")
+        || t.contains("不在本次范围")
+        || t.contains("超出范围")
+        || t.contains("范围外")
+    {
+        return true;
+    }
+    contains_standalone_phrase(t, "out-of-scope")
+        || contains_standalone_phrase(t, "out of scope")
+}
+
 /// Recognize narrow prose that declares an operator-only gate for one item.
 /// Generic `等待操作员授权` stays actionable and escalates; owner/window
-/// designation, deployment authorization, human-authorization wording, and
-/// unresolved or lifted stop orders are operator gates (#29038 / #29695).
+/// designation, deployment authorization, human-authorization wording,
+/// unresolved or lifted stop orders, pending candidate/build approval (#29279),
+/// and standalone `operator-deferred` markers are operator gates
+/// (#29038 / #29695).
 fn text_operator_deferred(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -5414,6 +5609,9 @@ fn text_operator_deferred(text: &str) -> bool {
         || low.contains("human authorization")
         || low.contains("human approval")
     {
+        return true;
+    }
+    if text_operator_pending_approval(t) {
         return true;
     }
     let has_operator = t.contains("操作员") || low.contains("operator");
@@ -5462,6 +5660,11 @@ fn text_operator_deferred(text: &str) -> bool {
     if t.contains("获准部署") || t.contains("部署授权") || t.contains("批准部署") {
         return true;
     }
+    if contains_standalone_phrase(t, "operator-deferred")
+        || contains_standalone_phrase(t, "operator deferred")
+    {
+        return true;
+    }
     false
 }
 
@@ -5502,6 +5705,84 @@ fn item_operator_deferred(item: &ContractItem) -> bool {
     text_operator_deferred(&item_text)
 }
 
+/// True when an open item declares itself out of the original task scope via
+/// narrow prose. The item id is stripped before prose matching.
+fn item_out_of_scope(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_out_of_scope(&item_text)
+}
+
+/// Environment signature for inherited-approval matching. Typed
+/// `environment=` wins; otherwise the explicit `env:` head label is normalized
+/// through the same allowlist so `env: prod` and `environment=prod` agree and
+/// `env: prod` never matches `env: scm`. A missing signature is `None` and
+/// only matches another missing signature (fail closed on one-sided hints).
+fn item_env_signature(item: &ContractItem) -> Option<String> {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    if let Ok(Some(typed)) = coverage_meta_scalar(&meta_text, "environment") {
+        return Some(typed_env_bucket(&typed));
+    }
+    let hint = coverage_head_env_hint(&item.head);
+    if !hint.is_empty() {
+        return Some(typed_env_bucket(&hint));
+    }
+    coverage_env_bucket(&format!("{} {}", item.owner, item.evidence))
+}
+
+/// True iff an open item inherits a pending `relay-approve` card from a
+/// same-task-chain or thread-ancestor report. Inheritance never grants
+/// approval: it only selects `DeferralKind::ApprovalCard` so the item stays
+/// open as operator-deferred. Rules (fail closed):
+/// - the item must reference the ancestor report id when it carries any `#id`
+///   reference (an invalid `#99999` reference never inherits);
+/// - the ancestor report must expose an open item with the same id and
+///   compatible environment, or a complete card bound to the item id; or a
+///   pending-approval phrase (`构建批准` / `操作员未确认候选身份`) plus an
+///   ancestor open item in the same environment when the id was renamed.
+fn item_inherits_pending_approval(item: &ContractItem, inherited: &InheritedApproval) -> bool {
+    if inherited.reports.is_empty() {
+        return false;
+    }
+    let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
+    let refs = extract_hash_ids(&ref_text);
+    let item_env = item_env_signature(item);
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let pending_marker = text_operator_pending_approval(&format!(
+        "{} {} {}",
+        head_text, item.owner, item.evidence
+    ));
+    for report in &inherited.reports {
+        if !refs.is_empty() && !refs.contains(&report.id) {
+            continue;
+        }
+        if report.items.iter().any(|ancestor| {
+            !ancestor.done
+                && ancestor.id == item.id
+                && item_env_signature(ancestor) == item_env
+        }) {
+            return true;
+        }
+        if report.card_items.iter().any(|card_item| card_item == &item.id) {
+            return true;
+        }
+        if pending_marker
+            && report
+                .items
+                .iter()
+                .any(|ancestor| !ancestor.done && item_env_signature(ancestor) == item_env)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Typed or external deferral for one open item. Typed `deferral=` requires
 /// explicit `runnable_in_scope=false`; missing, prose-only, malformed,
 /// placeholder, or conflicting typed values keep the item actionable (fail
@@ -5538,6 +5819,11 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
     if item.approval_card {
         return Some(DeferralKind::ApprovalCard);
     }
+    if let Some(inherited) = ctx.inherited_approval {
+        if item_inherits_pending_approval(item, inherited) {
+            return Some(DeferralKind::ApprovalCard);
+        }
+    }
     // Scan the full item head plus owner/evidence for external references:
     // #28819 keeps the watcher id in the free-form head tail
     // (`— #22693 无归档指针`), outside the parenthesised metadata group.
@@ -5548,6 +5834,9 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
     }
     if refs.iter().any(|id| ctx.watcher_task_ids.contains(id)) {
         return Some(DeferralKind::WatcherTask);
+    }
+    if item_out_of_scope(item) {
+        return Some(DeferralKind::OutOfScope);
     }
     if item_operator_deferred(item) {
         return Some(DeferralKind::OperatorDeferred);
@@ -5571,9 +5860,11 @@ fn pending_resource_owner_ids(
 ) -> Vec<i64> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let inherited = readback.inherited_approval();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        inherited_approval: Some(&inherited),
     };
     let mut ids: Vec<i64> = Vec::new();
     for item in contract_items.iter().filter(|item| !item.done) {
@@ -5784,7 +6075,12 @@ fn classify_open_contract_items(
 ) -> Vec<(String, OpenItemDisposition)> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
-    let ctx = DeferralContext { approval_msg_ids: &approval_ids, watcher_task_ids: &watcher_ids };
+    let inherited = readback.inherited_approval();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        inherited_approval: Some(&inherited),
+    };
     contract_items
         .iter()
         .filter(|item| !item.done)
@@ -5825,6 +6121,70 @@ fn evaluate_open_contract_items(
     active_tasks: &[ActiveThreadTask],
 ) -> Option<OpenItemCoverage> {
     evaluate_open_contract_items_ctx(contract_items, active_tasks, DeferralContext::empty())
+}
+
+/// Per-open-item classification used by replay evidence and SOTA closure:
+/// `covered` (active carrier owns it), `operator-deferred` (typed, external,
+/// operator-gate, out-of-scope, or inherited pending approval; never closed),
+/// or `uncovered` (missing carrier, contradiction, invalid reference, wrong
+/// environment, promoted item, or failed lookup). Mirrors
+/// `evaluate_open_contract_items_ctx` per item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemClassification {
+    id: String,
+    label: &'static str,
+    carriers: Vec<i64>,
+}
+
+fn classify_open_contract_items_ctx(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> Vec<OpenItemClassification> {
+    contract_items
+        .iter()
+        .filter(|item| !item.done)
+        .map(|item| {
+            let disposition = classify_open_contract_item_ctx(item, active_tasks, ctx);
+            let label = if disposition.class == "uncovered" {
+                "uncovered"
+            } else if disposition.deferred {
+                "operator-deferred"
+            } else if disposition.class == "covered" {
+                "covered"
+            } else {
+                "operator-deferred"
+            };
+            OpenItemClassification {
+                id: item.id.clone(),
+                label,
+                carriers: disposition.covered_ids,
+            }
+        })
+        .collect()
+}
+
+/// Classification for an already-fetched readback. An incomplete or
+/// unavailable readback cannot prove any active carrier or inherited pending
+/// approval, so it classifies against an empty thread (text-declared
+/// out-of-scope/operator items still classify as `operator-deferred`) while
+/// `evaluate_acceptance_coverage` independently fails closed on lookup state.
+fn classify_contract_items_in_readback(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<OpenItemClassification> {
+    if !readback.is_complete() {
+        return classify_open_contract_items_ctx(contract_items, &[], DeferralContext::empty());
+    }
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let inherited = readback.inherited_approval();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        inherited_approval: Some(&inherited),
+    };
+    classify_open_contract_items_ctx(contract_items, &readback.active_tasks, ctx)
 }
 
 fn all_open_contract_items_covered(
@@ -6150,6 +6510,7 @@ fn acceptance_coverage_decision_ctx(
     active_tasks: &[ActiveThreadTask],
     approval_msg_ids: &[i64],
     watcher_task_ids: &[i64],
+    inherited_approval: Option<&InheritedApproval>,
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> Option<Vec<i64>> {
@@ -6158,7 +6519,7 @@ fn acceptance_coverage_decision_ctx(
     if open_contract_items == 0 || env_scope_gap.is_some() {
         return None;
     }
-    let ctx = DeferralContext { approval_msg_ids, watcher_task_ids };
+    let ctx = DeferralContext { approval_msg_ids, watcher_task_ids, inherited_approval };
     let coverage = evaluate_open_contract_items_ctx(contract_items, active_tasks, ctx)?;
     // All-human-approved items satisfy the item obligation (usually handled
     // earlier by `is_human_auth_blocked_only`), but a concrete resolved id is
@@ -6217,6 +6578,7 @@ fn acceptance_coverage_decision(
         active_tasks,
         &[],
         &[],
+        None,
         incomplete_successor,
         env_scope_gap,
     )
@@ -6280,11 +6642,13 @@ fn evaluate_acceptance_coverage_core(
             let active_tasks = merged_active_tasks(readback, cross);
             let approval_ids = readback.pending_approval_msg_ids();
             let watcher_ids = readback.watcher_task_ids();
+            let inherited = readback.inherited_approval();
             match acceptance_coverage_decision_ctx(
                 contract_items,
                 &active_tasks,
                 &approval_ids,
                 &watcher_ids,
+                Some(&inherited),
                 incomplete_successor,
                 env_scope_gap,
             ) {
@@ -8852,6 +9216,8 @@ mod tests {
                     id: *id,
                     reply_to: *reply_to,
                     has_wait: *has_wait,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
                 })
                 .collect();
             readback.pages_fetched = 1;
@@ -9060,7 +9426,7 @@ mod tests {
         assert_eq!(page.root, Some(17922));
         assert_eq!(page.queued_lead_msgs.iter().map(|m| m.id).collect::<Vec<_>>(), vec![18532, 28035]);
         assert_eq!(page.done_task_ids, vec![22693]);
-        assert_eq!(page.reports, vec![ThreadReportRef { id: 28285, reply_to: 22693, has_wait: true }]);
+        assert_eq!(page.reports, vec![ThreadReportRef { id: 28285, reply_to: 22693, has_wait: true, approval_cards: Vec::new(), items: Vec::new() }]);
         assert_eq!(
             page.active_tasks.iter().map(|t| (t.id, t.state.as_str())).collect::<Vec<_>>(),
             vec![(17105, "running"), (26782, "queued"), (27748, "queued")]
@@ -9287,6 +9653,8 @@ mod tests {
                     id: *id,
                     reply_to: *reply_to,
                     has_wait: *has_wait && watcher,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
                 })
                 .collect();
             rb.pages_fetched = 2;
@@ -10084,6 +10452,190 @@ mod tests {
                 ("pipe-owner", Some(DeferralKind::OperatorDeferred)),
                 ("operator-window-sync", None),
             ]
+        );
+    }
+
+    /// Exact #29279 shape: a report whose open items cite a same-task-chain
+    /// or thread-ancestor pending `relay-approve` card. Inheritance defers
+    /// matching items without ever granting approval or closing them; invalid
+    /// references, environment mismatch, promoted items, malformed or
+    /// non-ancestor cards, and incomplete/unavailable lookups fail closed.
+    #[test]
+    fn report_29279_inherited_pending_approval_and_classification() {
+        let json_quote = |text: &str| -> String {
+            let mut out = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        let ancestor_narrative = "#18271 复核：发布制品 ABI 门禁仍阻塞。\n\n\
+            ```relay-approve\n\
+            item: 一次 SCM 候选构建，仅在只读复查仍无匹配制品、且确认支持精确组合和仅构建模式时生效\n\
+            target: SCM 92943 / data/tide/tide_engine\n\
+            scope: 仅构建并读取制品；独立目录、独占本地端口\n\
+            risks: 构建会写入 SCM 任务和制品记录\n\
+            constraints: 不允许改用后继 SHA\n\
+            ```\n\n\
+            ```relay-contract\n\
+            - [x] locate-artifact (env: scm) — 上轮查询 0 条匹配\n\
+            - [ ] release-artifact-abi-gate (env: scm) — 缺精确组合的制品与绑定回执\n\
+            ```\n";
+        let ancestor_body = json_quote(&format!(
+            "{{\"v\":1,\"status\":\"ok\",\"narrative\":{}}}",
+            json_quote(ancestor_narrative)
+        ));
+        let page_with_report = |report_id: i64, report_reply_to: i64, task_reply_to: i64, report_body: &str| -> String {
+            format!(
+                r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":18271,"kind":"review","state":"done","reply_to":10777,"body":"review"}},{{"id":22014,"kind":"review","state":"done","reply_to":18271,"body":"review"}},{{"id":{report_id},"kind":"report","state":"done","reply_to":{report_reply_to},"body":{report_body}}},{{"id":22930,"kind":"msg","state":"done","reply_to":{task_reply_to},"body":"@se Delegated subtask finished (report #{report_id})"}}]}}"#,
+                report_id = report_id,
+                report_reply_to = report_reply_to,
+                task_reply_to = task_reply_to,
+                report_body = report_body,
+            )
+        };
+        let readback_for = |page: &str, msg_id: i64| -> ThreadReadback {
+            match read_server_pages("https://mailbox.test", 29279, msg_id, |_| Ok((200, page.to_string()))) {
+                ServerReadback::Complete(rb) => rb,
+                other => panic!("expected complete readback, got {:?}", other),
+            }
+        };
+        let items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 构建批准；操作员未确认候选身份\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        let page = page_with_report(22925, 22014, 22925, &ancestor_body);
+        let readback = readback_for(&page, 22930);
+        assert_eq!(readback.current_msg_id, 22930);
+        assert_eq!(readback.inherited_approval().report_ids, vec![22925]);
+        let classification = classify_contract_items_in_readback(&items, &readback);
+        let labels: Vec<(&str, &str)> = classification
+            .iter()
+            .map(|c| (c.id.as_str(), c.label))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("release-artifact-abi-gate", "operator-deferred"),
+                ("online-effect", "operator-deferred"),
+            ]
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        assert!(items.iter().all(|item| !item.done && !item.human_approved && !item.approval_card));
+        // Same-task-chain report replying to the current task inherits too.
+        let chain_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 见 #29280 待批回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        let chain_page = page_with_report(29280, 22930, 22925, &ancestor_body);
+        let chain_rb = readback_for(&chain_page, 22930);
+        assert_eq!(chain_rb.inherited_approval().report_ids, vec![29280]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&chain_items, &chain_rb, None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        // Invalid reference, wrong environment, promoted item, malformed card,
+        // and non-ancestor report all retain escalation.
+        let invalid_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #99999 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&invalid_items, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_classification = classify_contract_items_in_readback(&invalid_items, &readback);
+        let invalid_labels: Vec<&str> = invalid_classification
+            .iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(invalid_labels, vec!["uncovered", "operator-deferred"]);
+        let wrong_env = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: prod) — 见 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&wrong_env, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let promoted = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm, deferral=none runnable_in_scope=true) — 缺同源 SCM 制品与 #22925 构建批准；操作员未确认候选身份\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&promoted, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let malformed_narrative = "```relay-approve\n\
+            item: 一次 SCM 候选构建\n\
+            target: t\n\
+            scope: s\n\
+            risks: r\n\
+            ```\n\n\
+            ```relay-contract\n\
+            - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 回执\n\
+            ```\n";
+        let malformed_body = json_quote(&format!(
+            "{{\"v\":1,\"status\":\"ok\",\"narrative\":{}}}",
+            json_quote(malformed_narrative)
+        ));
+        let malformed_rb = readback_for(&page_with_report(22925, 22014, 22925, &malformed_body), 22930);
+        assert!(malformed_rb.inherited_approval().report_ids.is_empty());
+        let malformed_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&malformed_items, &malformed_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let non_ancestor_rb = readback_for(&page_with_report(22925, 99999, 18271, &ancestor_body), 22930);
+        assert!(non_ancestor_rb.inherited_approval().report_ids.is_empty());
+        let non_ancestor_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 见 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&non_ancestor_items, &non_ancestor_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Lookup failure and incomplete readback inherit nothing and fail closed.
+        let mut incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        incomplete.pages_fetched = 1;
+        assert!(incomplete.inherited_approval().report_ids.is_empty());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
         );
     }
 
