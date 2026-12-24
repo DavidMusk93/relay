@@ -148,4 +148,27 @@ test('mergeTrackedTodos enforces TLA+ invariants: never done while child tasks a
   ];
   const r3 = mergeTrackedTodos([], {}, msgsOpenContract, [], new Set());
   assert.equal(r3[0].lifecycle, 'open', 'open contract without closing child must never mark todo done');
+
+  // Case 4 (#12840 regression): a harness/preflight sub-task (fd -> @flowkit) finishing `ok`
+  // WITHOUT resolving permission approval / E2E / seed rollout MUST NEVER mark permission todo done!
+  const msgs12840 = [
+    { id: 11709, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: nowSec - 7200, body: '@fd 推进 MR + 跑 E2E + 种子节点验证' },
+    {
+      id: 12612, kind: 'report', from: 'fd', reply_to: 11709, ts: nowSec - 3600,
+      body: JSON.stringify({ v: 1, status: 'error', narrative: 'SCM 权限阻塞，待批 authority_owner xuyiming.516，E2E 与种子节点暂缓。' }),
+    },
+    {
+      id: 12732, kind: 'task', from: 'fd', to: ['@flowkit'], reply_to: 12612, state: 'done', ts: nowSec - 3000,
+      body: 'SCM 依赖权限预检假阴性，请补充 scm_dependency_preflight.py',
+    },
+    {
+      id: 12840, kind: 'report', from: 'e2e', reply_to: 12732, ts: nowSec - 2000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '新门禁已在真实失败源上复现，本机 sunmingqiang 跑 preflight 仍 exit 2 blocked=1。' }),
+    },
+  ];
+  const ex4 = extractAutoTodos(msgs12840, [], new Set());
+  const r4 = mergeTrackedTodos(ex4, {}, msgs12840, [], new Set());
+  const perm = r4.find(t => t.id === '11709:permission');
+  assert.ok(perm, '11709:permission must remain present');
+  assert.equal(perm.lifecycle, 'open', 'preflight fix (#12840) with blocked=1 must NOT mark permission todo done');
 });

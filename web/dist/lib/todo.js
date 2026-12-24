@@ -127,6 +127,8 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const parsed = parseReportPayload(latestRep.body);
         const rootText = parseReportPayload(root.body).narrative || String(root.body || '');
         const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
+        const reportNars = reports.map(r => parseReportPayload(r.body).narrative);
+        const allRepLow = reportNars.join('\n').toLowerCase();
         const latestNar = parsed.narrative;
         const latestLow = latestNar.toLowerCase();
         const promptLow = allPromptText.toLowerCase();
@@ -135,10 +137,25 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const ts = Number(latestRep.ts || root.ts || 0);
         const refId = Number(latestRep.id);
         const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
-        // 1. Permission blocker unresolved in latest report
-        if (/(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限)/.test(latestLow) &&
-            !/(build_ok|权限已通过|已获批|permission ok)/.test(latestLow)) {
-            push(rootId, refId, 'permission', agent, `#${rootId} 权限阻塞待跟进 · ${rootTitle}`, latestNar, `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`, ts);
+        // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
+        const hasUnresolvedAcrossReports = (triggerRe, closeRe) => {
+            let trigIdx = -1;
+            for (let i = 0; i < reportNars.length; i++) {
+                if (triggerRe.test(reportNars[i].toLowerCase()))
+                    trigIdx = i;
+            }
+            if (trigIdx < 0)
+                return null;
+            for (let j = trigIdx; j < reportNars.length; j++) {
+                if (closeRe.test(reportNars[j].toLowerCase()))
+                    return null;
+            }
+            return reportNars[trigIdx];
+        };
+        // 1. Permission blocker unresolved across thread reports (a child harness/preflight report like #12840/#12861 must NOT erase it)
+        const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
+        if (permEv) {
+            push(rootId, refId, 'permission', agent, `#${rootId} 权限阻塞待跟进 · ${rootTitle}`, permEv, `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`, ts);
         }
         // 2. CI / MR pending acceptance or unmerged
         const hasOpenContract = /contract:\s*\d+\/\d+\s+closed\s+\(open:\s*([^)]+)\)/i.exec(notesJoined);
@@ -148,16 +165,17 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))) {
             push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
         }
-        // 3. E2E verification requested in prompt/thread but not closed with E2E pass
+        // 3. E2E verification requested in prompt/thread but not closed with E2E pass in any report
         if (/(baton-e2e|本地\s*e2e|跑\s*e2e|e2e\s*测试|本地重放)/.test(promptLow) &&
-            !/(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true)/i.test(latestLow)) {
+            !/(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true)/i.test(allRepLow)) {
             push(rootId, refId, 'e2e', agent, `#${rootId} 待补齐 E2E / 本地回放验证 · ${rootTitle}`, latestNar, `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`, ts);
         }
-        // 4. Seed node / full rollout requested or pending
+        // 4. Seed node / full rollout requested or pending across thread reports
+        const seedEv = hasUnresolvedAcrossReports(/(暂缓|未部署|待观测|未验证|pending)/i, /(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/);
         if (/(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
-            !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展)/.test(latestLow) &&
-            (hasUnfinishedSuccessor || hasOpenContract || /(暂缓|未部署|待观测|未验证|pending)/i.test(latestLow))) {
-            push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : latestNar, `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts);
+            !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/.test(allRepLow) &&
+            (hasUnfinishedSuccessor || hasOpenContract || !!seedEv)) {
+            push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar), `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts);
         }
         // 5. Context regression check for Lark / chat / multi-requirement prompts
         const hasLarkOrChatCtx = /(lark|feishu|docx\/|群`|群里|聊天|文档https?:\/\/)/i.test(allPromptText);
@@ -229,14 +247,52 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             return true;
         return false;
     };
+    // Domain closure evidence predicate (mirrors `evidenceClosed` in web/spec/todo_lifecycle.ts):
+    // A task returning `status: "ok"` (e.g. fixing a preflight script like #12840/#12861) MUST NOT
+    // mark a permission/E2E/seed/CI/knowledge Todo `done` unless the settled report actually provides
+    // domain closure evidence for that category.
+    const isCategoryClosedByReport = (category, rep) => {
+        if (!category || !rep)
+            return true;
+        const p = parseReportPayload(rep?.body || '');
+        const nar = p.narrative.toLowerCase();
+        const notes = p.notes.join(' | ').toLowerCase();
+        switch (category) {
+            case 'permission': {
+                const stillBlocked = /(blocked=[1-9]|仍.*待批|无权限|缺失权限|403\b|build_failed)/.test(nar);
+                const closed = /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(已合入|merged|通过))/.test(nar);
+                return closed && !stillBlocked;
+            }
+            case 'ci_mr':
+                return /(已合入|merged into|all_passed.*merged|mr\s*!\d+.*merged)/.test(nar);
+            case 'e2e': {
+                const notRun = /(未跑\s*e2e|未执行\s*e2e|e2e\s*skipped|待补齐\s*e2e)/.test(nar);
+                const passed = /(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true|passed|ctest.*100%)/.test(nar);
+                return passed && !notRun;
+            }
+            case 'seed_rollout': {
+                const pending = /(暂缓|未部署|待观测|未验证|不是种子)/.test(nar);
+                const closed = /(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/.test(nar);
+                return closed && !pending;
+            }
+            case 'knowledge': {
+                const nm = /nmem=(\d+)/.exec(notes);
+                return (nm ? Number(nm[1]) > 0 : false) || /(已沉淀|nmem m add|created:\s*[0-9a-f]{8})/.test(nar);
+            }
+            case 'context_drift':
+                return !reportHasUnclosedWork(rep);
+            default:
+                return true;
+        }
+    };
     // TLA+-verified Todo lifecycle resolver (mirrors web/spec/todo_lifecycle.ts):
     // Traverses the full descendant task DAG spawned from `taskId`.
     // Invariants:
     // - invNeverDoneWhileAnyTaskActive: any running/queued descendant keeps Todo running/queued
     // - invNeverDoneOnFailure: any failed settled leaf marks Todo failed
     // - invNeverDoneWithOpenContract: open contract / followup:incomplete on settled leaf -> open (never done)
-    // - invDoneRequiresFullClosure: done iff all tasks in DAG settled ok with 0 open contract items
-    const resolveTreeState = (startTaskId) => {
+    // - invDoneRequiresFullClosure: done iff all tasks settled ok, 0 open contract, AND domain closure evidence verified
+    const resolveTreeState = (startTaskId, category) => {
         if (!startTaskId)
             return { lifecycle: 'open', activeTaskId: 0 };
         const visited = new Set([startTaskId]);
@@ -312,11 +368,23 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             }
         }
         // 3. Settled ok, but check whether any leaf still reports open contract / incomplete follow-up
+        //    AND verify domain closure evidence exists across the settled DAG reports.
         for (const id of frontier) {
             const reps = reportsByReply.get(id) || [];
             const latestRep = reps.length ? reps[reps.length - 1] : null;
             if (latestRep && reportHasUnclosedWork(latestRep)) {
                 return { lifecycle: 'open', activeTaskId: id };
+            }
+        }
+        const allTreeReports = [];
+        for (const id of activeIds) {
+            for (const rep of (reportsByReply.get(id) || []))
+                allTreeReports.push(rep);
+        }
+        if (category && allTreeReports.length > 0) {
+            const closedByAny = allTreeReports.some(rep => isCategoryClosedByReport(category, rep));
+            if (!closedByAny) {
+                return { lifecycle: 'open', activeTaskId: startTaskId };
             }
         }
         // 4. Verify at least one settled ok report or done task exists
@@ -347,6 +415,12 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         if (!m || m.kind !== 'task' || !Number(m.reply_to) || m.state === 'abandoned')
             return null;
         const body = String(m.body || '');
+        const from = String(m.from || '').trim();
+        const isFollowupPrompt = /(?:检查|针对|跟进|对照|复盘)\s*#\d+|SOTA Review & 并行派发|SOTA Guard/.test(body);
+        const isOrchestrator = from === 'lead' || from === 'agy-dev' || from === 'gpt';
+        // Ignore incidental worker-to-worker harness bug reports (e.g. #12732 fd -> @flowkit preflight fix)
+        if (!isFollowupPrompt && !isOrchestrator)
+            return null;
         const refMatch = /(?:检查|针对|跟进|对照|复盘)\s*#(\d+)/.exec(body);
         const rootId = refMatch ? Number(refMatch[1]) : rootOf(m);
         if (!rootId || rootId === Number(m.id))
@@ -375,7 +449,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         const matched = serverFollowups.get(item.id)?.task;
         if (matched) {
             const mid = Number(matched.id);
-            const res = resolveTreeState(mid);
+            const res = resolveTreeState(mid, item.category);
             outMap.set(item.id, { ...item, lifecycle: res.lifecycle, dispatchedTaskId: res.activeTaskId || mid });
         }
         else {
@@ -390,7 +464,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         if (dismissed.has(id) || outMap.has(id))
             continue;
         const tid = Number(info.task.id);
-        const res = resolveTreeState(tid);
+        const res = resolveTreeState(tid, info.category);
         const tsMs = Number(info.task.ts || 0) > 1e12 ? Number(info.task.ts) : Number(info.task.ts || 0) * 1000;
         if (res.lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS)
             continue;
@@ -426,7 +500,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         // Prefer newer server-side follow-up task if one superseded the locally tracked taskId
         const serverTaskId = Number(serverFollowups.get(id)?.task?.id || 0);
         const effectiveTaskId = serverTaskId > Number(rec.taskId || 0) ? serverTaskId : Number(rec.taskId || 0);
-        const res = resolveTreeState(effectiveTaskId);
+        const res = resolveTreeState(effectiveTaskId, rec.category);
         if (res.lifecycle === 'done' && rec.ts && (now - rec.ts) > DONE_RETENTION_MS)
             continue;
         const base = outMap.get(id);

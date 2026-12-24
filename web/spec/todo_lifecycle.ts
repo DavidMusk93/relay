@@ -18,6 +18,9 @@ let c2 = "none";
 let openContract = 0;
 // Whether root report flagged `followup: incomplete` without closing work
 let incompleteFlag = false;
+// Whether settled leaf report actually contains domain closure evidence
+// (e.g. permission approved / E2E passed / seed rollout verified — NOT merely a harness preflight fix!)
+let evidenceClosed = false;
 // Derived Todo lifecycle: "open" | "queued" | "running" | "failed" | "done"
 let todoState = "open";
 // Tracks whether a page reload altered the derived state (must stay false)
@@ -30,9 +33,9 @@ function deriveTodoState(): string {
   if (t0 === "queued" || c1 === "queued" || c2 === "queued") return "queued";
   // 2. All tasks in tree settled: any unrecovered failure -> failed
   if (t0 === "failed" || c1 === "failed" || c2 === "failed") return "failed";
-  // 3. All tasks settled ok, but open contract items or incomplete flag remain -> NOT done!
-  if (openContract > 0 || incompleteFlag) return "open";
-  // 4. Tree is non-empty, all tasks settled ok, zero open contract items -> done
+  // 3. All tasks settled ok, but open contract, incomplete flag, OR missing domain closure evidence -> NOT done!
+  if (openContract > 0 || incompleteFlag || !evidenceClosed) return "open";
+  // 4. Tree is non-empty, all tasks settled ok, zero open contract, AND domain closure evidence verified -> done
   return "done";
 }
 
@@ -49,6 +52,7 @@ export function dispatchFollowup() {
   c2 = "none";
   openContract = 0;
   incompleteFlag = false;
+  evidenceClosed = false;
   syncDerived();
 }
 
@@ -78,12 +82,23 @@ export function t0FinishIncompleteNoDispatch() {
   syncDerived();
 }
 
-// Root task directly closes all work cleanly
+// Root task directly closes all work cleanly WITH domain closure evidence
 export function t0FinishClosed() {
   if (t0 !== "running") return;
   t0 = "ok";
   openContract = 0;
   incompleteFlag = false;
+  evidenceClosed = true;
+  syncDerived();
+}
+
+// Root task finishes ok (e.g. fixed a harness/preflight script like #12840) WITHOUT closing the domain todo
+export function t0FinishWithoutDomainEvidence() {
+  if (t0 !== "running") return;
+  t0 = "ok";
+  openContract = 0;
+  incompleteFlag = false;
+  evidenceClosed = false;
   syncDerived();
 }
 
@@ -103,6 +118,7 @@ export function c1FinishClosed() {
   if (c1 !== "running") return;
   c1 = "ok";
   if (openContract > 0) openContract = openContract - 1;
+  if (openContract === 0) evidenceClosed = true;
   syncDerived();
 }
 
@@ -129,6 +145,7 @@ export function c2FinishClosed() {
   if (c2 !== "running") return;
   c2 = "ok";
   if (openContract > 0) openContract = openContract - 1;
+  if (openContract === 0) evidenceClosed = true;
   syncDerived();
 }
 
@@ -178,7 +195,7 @@ export function invDoneRequiresFullClosure(): boolean {
   const t0Ok = t0 === "ok";
   const c1Ok = c1 === "none" || c1 === "ok";
   const c2Ok = c2 === "none" || c2 === "ok";
-  return t0Ok && c1Ok && c2Ok && openContract === 0 && !incompleteFlag;
+  return t0Ok && c1Ok && c2Ok && openContract === 0 && !incompleteFlag && evidenceClosed;
 }
 
 export function invReloadDeterministic(): boolean {
