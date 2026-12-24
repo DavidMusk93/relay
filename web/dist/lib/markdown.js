@@ -1,5 +1,11 @@
 import { esc } from './text.js';
-import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=10c95d2e';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=0cc6ff59';
+// @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
+import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
+let renderLintObserver = null;
+export function setRenderLintObserver(fn) {
+    renderLintObserver = fn;
+}
 /* ---------- structured markdown renderer for human readers ---------- */
 export const codeStore = new Map();
 let codeSeq = 0;
@@ -142,168 +148,134 @@ function renderListItem(text) {
     return `<li>${mdInline(text)}</li>`;
 }
 export function mdBlock(raw, headings) {
-    const lines = esc(raw).split('\n');
-    const out = [];
-    const listStack = [];
-    let para = [];
-    const flush = () => {
-        if (para.length) {
-            out.push('<p>' + para.join('<br>') + '</p>');
-            para = [];
-        }
-    };
-    const closeListsTo = (minIndent) => {
-        while (listStack.length && listStack[listStack.length - 1].indent > minIndent) {
-            out.push(`</${listStack.pop().tag}>`);
-        }
-    };
-    const closeAllLists = () => {
-        while (listStack.length)
-            out.push(`</${listStack.pop().tag}>`);
-    };
-    for (let li = 0; li < lines.length; li++) {
-        const line = lines[li];
-        // Pipe table: header row, separator row, body rows.
-        if (line.includes('|') && li + 1 < lines.length && mdTableSep(lines[li + 1])) {
-            const header = mdTableRow(line);
-            if (header && header.length) {
-                flush();
-                closeAllLists();
-                const aligns = mdTableAligns(lines[li + 1]);
-                const rows = [];
-                let k = li + 2;
-                while (k < lines.length && lines[k].includes('|') && lines[k].trim()) {
-                    rows.push(mdTableRow(lines[k]) || []);
-                    k++;
-                }
-                out.push(mdTableHtml(header, rows, aligns));
-                li = k - 1;
+    const src = String(raw ?? '').replace(/\r\n/g, '\n');
+    if (!src.trim())
+        return '';
+    // Pre-extract safe <details><summary>...</summary>...</details> blocks before AST lexing
+    // so nested markdown inside <details> is tokenized cleanly while hostile HTML stays escaped.
+    const detailsPlaceholders = [];
+    const preprocessed = src.replace(/^<details(\s+open)?>\s*\n([\s\S]*?)^<\/details>\s*$/gim, (_m, openAttr, inner) => {
+        const isOpen = !!openAttr;
+        let summary = 'Details';
+        const bodyStr = String(inner || '').replace(/^\s*<summary>([\s\S]*?)<\/summary>\s*\n?/i, (_sm, sText) => {
+            summary = String(sText || '').trim() || 'Details';
+            return '';
+        });
+        const html = `<details class="md-details"${isOpen ? ' open' : ''}><summary>${mdInline(esc(summary))}</summary><div class="md-details-body">${mdBlock(bodyStr)}</div></details>`;
+        const idx = detailsPlaceholders.push(html) - 1;
+        return `\n\n@@RELAY_DETAILS_${idx}@@\n\n`;
+    });
+    const renderTokens = (tokens) => {
+        const out = [];
+        for (const tok of tokens) {
+            if (!tok || tok.type === 'space')
                 continue;
-            }
-        }
-        // Safe allowlist for collapsible <details><summary>...</summary>...</details> blocks.
-        const detOpen = line.trim().match(/^&lt;details(\s+open)?&gt;$/i);
-        if (detOpen) {
-            flush();
-            closeAllLists();
-            const isOpen = !!detOpen[1];
-            let summary = 'Details';
-            const inner = [];
-            let k = li + 1;
-            let closed = false;
-            while (k < lines.length) {
-                const cur = lines[k].trim();
-                if (/^&lt;\/details&gt;$/i.test(cur)) {
-                    closed = true;
-                    break;
+            if (tok.type === 'paragraph') {
+                const rawText = String(tok.text || '');
+                const ph = rawText.trim().match(/^@@RELAY_DETAILS_(\d+)@@$/);
+                if (ph) {
+                    out.push(detailsPlaceholders[Number(ph[1])] || '');
+                    continue;
                 }
-                const sm = cur.match(/^&lt;summary&gt;([\s\S]*?)&lt;\/summary&gt;$/i);
-                if (sm && inner.length === 0) {
-                    summary = sm[1].trim() || 'Details';
+                const bold = rawText.trim().match(/^\*\*([^*]+)\*\*:?\s*$/);
+                if (bold && bold[1].trim().length <= 80 && !rawText.includes('\n')) {
+                    out.push(`<h4>${mdInline(esc(bold[1]))}</h4>`);
                 }
                 else {
-                    inner.push(lines[k]);
+                    out.push('<p>' + rawText.split('\n').map(l => mdInline(esc(l))).join('<br>') + '</p>');
                 }
-                k++;
             }
-            if (closed) {
-                const bodyHtml = inner.join('\n').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
-                out.push(`<details class="md-details"${isOpen ? ' open' : ''}><summary>${mdInline(summary)}</summary><div class="md-details-body">${mdBlock(bodyHtml)}</div></details>`);
-                li = k;
-                continue;
+            else if (tok.type === 'heading') {
+                const level = Math.min(6, Math.max(1, Number(tok.depth || 1)));
+                const text = String(tok.text || '').trim();
+                const isFlattenedHeading = text.length > 140 || /\s+#{2,6}\s+|\|\s*---/.test(text);
+                if (isFlattenedHeading) {
+                    const cleaned = text.replace(/\s+#{1,6}\s+/g, ' · ').replace(/\s*\|\s*---(?:\s*\|\s*---)*\s*\|\s*/g, ' ');
+                    out.push(`<p>${mdInline(esc(cleaned))}</p>`);
+                }
+                else if (headings && level <= 3) {
+                    const id = 'sec-' + (++secSeq);
+                    headings.push({ id, level, text: text.replace(/[*`~]/g, '') });
+                    out.push(`<h${level} id="${id}" class="md-h">${mdInline(esc(text))}<button type="button" class="md-h-anchor" data-jump-sec="${id}" title="Jump to section" aria-label="Jump to section">#</button></h${level}>`);
+                }
+                else {
+                    out.push(`<h${level}>${mdInline(esc(text))}</h${level}>`);
+                }
+            }
+            else if (tok.type === 'table') {
+                const header = (tok.header || []).map((c) => esc(String(c?.text ?? '')));
+                const rows = (tok.rows || []).map((r) => r.map((c) => esc(String(c?.text ?? ''))));
+                const aligns = (tok.align || []).map((a) => (a === 'left' || a === 'center' || a === 'right') ? a : '');
+                out.push(mdTableHtml(header, rows, aligns));
+            }
+            else if (tok.type === 'blockquote') {
+                const rawInner = String(tok.text || '').trim();
+                const firstNl = rawInner.indexOf('\n');
+                const firstLine = (firstNl >= 0 ? rawInner.slice(0, firstNl) : rawInner).trim();
+                const alert = firstLine.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+                if (alert) {
+                    const kind = alert[1].toUpperCase();
+                    const restMd = [alert[2], firstNl >= 0 ? rawInner.slice(firstNl + 1) : ''].filter(Boolean).join('\n');
+                    const restHtml = restMd.trim() ? restMd.split('\n').map(l => mdInline(esc(l))).join('<br>') : '';
+                    out.push(`<div class="md-callout callout-${kind.toLowerCase()}"><div class="callout-title">${CALLOUT_LABELS[kind] || kind}</div>${restHtml ? `<div class="callout-body">${restHtml}</div>` : ''}</div>`);
+                }
+                else {
+                    const qHtml = rawInner.split('\n').map(l => mdInline(esc(l))).join('<br>');
+                    out.push(`<blockquote>${qHtml}</blockquote>`);
+                }
+            }
+            else if (tok.type === 'list') {
+                const tag = tok.ordered ? 'ol' : 'ul';
+                const itemsHtml = (tok.items || []).map((item) => {
+                    const innerTokens = Array.isArray(item.tokens) ? item.tokens : [];
+                    let bodyHtml = '';
+                    if (innerTokens.length) {
+                        bodyHtml = innerTokens.map((sub) => {
+                            if (sub.type === 'text') {
+                                return String(sub.text || '').split('\n').map(l => mdInline(esc(l))).join('<br>');
+                            }
+                            return renderTokens([sub]);
+                        }).join('');
+                    }
+                    else {
+                        bodyHtml = mdInline(esc(String(item.text || '')));
+                    }
+                    if (item.task) {
+                        const done = !!item.checked;
+                        return `<li class="task-item ${done ? 'done' : 'todo'}"><span class="task-box" aria-hidden="true">${done ? '✓' : ''}</span><span>${bodyHtml}</span></li>`;
+                    }
+                    return `<li>${bodyHtml}</li>`;
+                }).join('');
+                out.push(`<${tag}>${itemsHtml}</${tag}>`);
+            }
+            else if (tok.type === 'hr') {
+                out.push('<hr>');
+            }
+            else if (tok.type === 'code') {
+                const id = 'c' + (++codeSeq);
+                const lang = String(tok.lang || '').trim();
+                const body = String(tok.text || '');
+                codeStore.set(id, body);
+                out.push(`<div class="codebox"><div class="codebar"><span class="code-lang">${esc(lang || 'code')}</span><button type="button" class="copy-btn" data-copy-id="${id}">Copy</button></div><pre><code>${highlightCode(body, lang)}</code></pre></div>`);
+            }
+            else if (tok.type === 'html') {
+                const rawHtml = String(tok.raw || '');
+                const ph = rawHtml.trim().match(/^@@RELAY_DETAILS_(\d+)@@$/);
+                if (ph) {
+                    out.push(detailsPlaceholders[Number(ph[1])] || '');
+                }
+                else if (rawHtml.trim()) {
+                    out.push(`<p>${mdInline(esc(rawHtml.trim()))}</p>`);
+                }
+            }
+            else if (tok.text) {
+                out.push(`<p>${mdInline(esc(String(tok.text)))}</p>`);
             }
         }
-        // Blockquote / GitHub-style Callout (> [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]).
-        const bq = line.match(/^&gt;\s?(.*)$/);
-        if (bq) {
-            flush();
-            closeAllLists();
-            const qLines = [bq[1]];
-            while (li + 1 < lines.length) {
-                const nextBq = lines[li + 1].match(/^&gt;\s?(.*)$/);
-                if (!nextBq)
-                    break;
-                qLines.push(nextBq[1]);
-                li++;
-            }
-            const alert = qLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
-            if (alert) {
-                const kind = alert[1].toUpperCase();
-                const rest = [alert[2], ...qLines.slice(1)].filter(Boolean).map(mdInline).join('<br>');
-                out.push(`<div class="md-callout callout-${kind.toLowerCase()}"><div class="callout-title">${CALLOUT_LABELS[kind] || kind}</div>${rest ? `<div class="callout-body">${rest}</div>` : ''}</div>`);
-            }
-            else {
-                out.push(`<blockquote>${qLines.map(mdInline).join('<br>')}</blockquote>`);
-            }
-            continue;
-        }
-        const h = line.match(/^(#{1,6})\s+(.*)$/);
-        const ul = line.match(/^(\s*)[-*]\s+(.*)$/);
-        const ol = line.match(/^(\s*)\d+[.)]\s+(.*)$/);
-        const hr = /^\s*(-{3,}|\*{3,})\s*$/.test(line);
-        const bold = line.match(/^\*\*([^*]+)\*\*:?\s*$/);
-        const isFlattenedHeading = !!(h && (h[2].trim().length > 140 || /\s+#{2,6}\s+|\|\s*---/.test(h[2])));
-        if (h && !isFlattenedHeading) {
-            flush();
-            closeAllLists();
-            const level = h[1].length;
-            const text = h[2].trim();
-            if (headings && level <= 3) {
-                const id = 'sec-' + (++secSeq);
-                headings.push({ id, level, text: text.replace(/[*`~]/g, '') });
-                out.push(`<h${level} id="${id}" class="md-h">${mdInline(text)}<button type="button" class="md-h-anchor" data-jump-sec="${id}" title="Jump to section" aria-label="Jump to section">#</button></h${level}>`);
-            }
-            else {
-                out.push(`<h${level}>${mdInline(text)}</h${level}>`);
-            }
-        }
-        else if (isFlattenedHeading && h) {
-            // Flattened single-line markdown (e.g. legacy callback summary starting with `# ... ## ... | --- |`):
-            // never wrap a giant prose/table blob in <h1>; render cleanly as compact paragraph(s).
-            flush();
-            closeAllLists();
-            const cleaned = h[2].trim().replace(/\s+#{1,6}\s+/g, ' · ').replace(/\s*\|\s*---(?:\s*\|\s*---)*\s*\|\s*/g, ' ');
-            out.push(`<p>${mdInline(cleaned)}</p>`);
-        }
-        else if (bold && bold[1].trim().length <= 80) {
-            flush();
-            closeAllLists();
-            out.push(`<h4>${mdInline(bold[1])}</h4>`);
-        }
-        else if (ul || ol) {
-            flush();
-            const tag = ul ? 'ul' : 'ol';
-            const indent = (ul ? ul[1] : ol[1]).length;
-            const itemText = ul ? ul[2] : ol[2];
-            closeListsTo(indent);
-            const top = listStack[listStack.length - 1];
-            if (!top || indent > top.indent) {
-                out.push(`<${tag}>`);
-                listStack.push({ tag, indent });
-            }
-            else if (top.tag !== tag) {
-                out.push(`</${listStack.pop().tag}><${tag}>`);
-                listStack.push({ tag, indent });
-            }
-            out.push(renderListItem(itemText));
-        }
-        else if (hr) {
-            flush();
-            closeAllLists();
-            out.push('<hr>');
-        }
-        else if (!line.trim()) {
-            flush();
-            closeAllLists();
-        }
-        else {
-            closeAllLists();
-            para.push(mdInline(line));
-        }
-    }
-    flush();
-    closeAllLists();
-    return out.join('');
+        return out.join('');
+    };
+    const tokens = marked.lexer(preprocessed, { gfm: true, breaks: false });
+    return renderTokens(tokens);
 }
 function isAsciiDiagram(lang, code) {
     if (lang && !/^(text|ascii|diagram|txt)$/i.test(lang))
@@ -827,6 +799,11 @@ export function fmtBody(raw) {
     if (headings.length >= 3) {
         const toc = `<nav class="md-toc" aria-label="Document sections"><span class="toc-label">Sections</span>${headings.map(h => `<button type="button" class="toc-item" data-jump-sec="${esc(h.id)}">${esc(h.text)}</button>`).join('')}</nav>`;
         return toc + html;
+    }
+    if (renderLintObserver) {
+        const issues = lintRenderedMarkdown(html);
+        if (issues.length)
+            renderLintObserver(issues, String(raw ?? '').slice(0, 140));
     }
     return html;
 }

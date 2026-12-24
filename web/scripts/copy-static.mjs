@@ -12,6 +12,10 @@ const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 copyFileSync(join(root, 'style.css'), join(dist, 'style.css'));
 
+const vendorDst = join(dist, 'vendor');
+mkdirSync(vendorDst, { recursive: true });
+copyFileSync(join(root, 'node_modules', 'marked', 'lib', 'marked.esm.js'), join(vendorDst, 'marked.esm.js'));
+
 const fontsSrc = join(root, 'fonts');
 if (existsSync(fontsSrc)) {
   const fontsDst = join(dist, 'fonts');
@@ -37,8 +41,11 @@ writeFileSync(join(dist, 'app.js'), appJs);
 const mdPath = join(dist, 'lib', 'markdown.js');
 let mdJs = readFileSync(mdPath, 'utf8');
 const chartsV = hashOf(join(dist, 'lib', 'charts.js'));
+const markedV = hashOf(join(vendorDst, 'marked.esm.js'));
 mdJs = mdJs.replaceAll(`'./charts.js'`, `'./charts.js?v=${chartsV}'`);
 mdJs = mdJs.replaceAll(`"./charts.js"`, `"./charts.js?v=${chartsV}"`);
+mdJs = mdJs.replaceAll(`'../vendor/marked.esm.js'`, `'../vendor/marked.esm.js?v=${markedV}'`);
+mdJs = mdJs.replaceAll(`"../vendor/marked.esm.js"`, `"../vendor/marked.esm.js?v=${markedV}"`);
 writeFileSync(mdPath, mdJs);
 
 const cssV = hashOf(join(dist, 'style.css'));

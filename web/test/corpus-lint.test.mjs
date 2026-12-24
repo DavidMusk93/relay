@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fmtBody, lintRenderedMarkdown, setRenderLintObserver } from '../dist/lib/markdown.js';
+import { healChartSvg, lintChartSvg } from '../dist/lib/charts.js';
+
+// Real production regression corpus covering historically broken Relay messages:
+// #13814 (flattened callback summary), #13812 (rotated time-series chart),
+// #13326 (long Chinese bar chart), #12482 (long bold summary), nested GFM lists/tables/callouts, XSS.
+const CORPUS = [
+  {
+    name: '#13814 flattened callback summary',
+    md: `@gpt Delegated subtask #13147 finished (report #13812, status=ok) by se.\n\nSummary:\n# Frontier 线上消费观测结果（#13147） **现态：仍为 t3 全量，不是种子。** 只读核验。 ## 身份与注册（TiView 回读 03:40 UTC） | 对象 | execution UUID | 状态 | | --- | --- | --- | | 30684 \`frontier_msg_rate_cuboid_v1\` | \`576e020a\` | RUNNING |\n\nContinue from this result.`,
+  },
+  {
+    name: '#12482 long bold summary paragraph',
+    md: `**结果：StreamEngine pin MR !3098 已合入，origin/velox_stream 头为 merge commit f6f813ff2bef0df1fedc9，但下游构建因权限阻塞待审批，已触发自动跟进。**`,
+  },
+  {
+    name: '#13812 rotated time-series line chart',
+    md: '## 消费吞吐曲线\n\n```relay-chart\n{"type":"line","title":"60m 闭窗消费速率","unit":"msg/s","labels":["10:56","11:04","11:12","11:20","11:28","11:36","11:44","11:52","11:55"],"series":[{"name":"Cube 30684","values":[120,132,128,140,135,142,138,144,141]},{"name":"Producer 29859","values":[140,145,142,148,146,150,149,151,150]}]}\n```',
+  },
+  {
+    name: '#13326 long Chinese bar chart labels',
+    md: '```relay-chart\n{"type":"bar","title":"Cube 资源对比","unit":"cores","labels":["Msg 速率 Cube 30684","Span 指标 Cube 30685","Producer 29859 全量","Gateway Proxy 集群"],"series":[{"name":"Current","values":[136,136,138,64]},{"name":"Target","values":[136,136,136,64]}]}\n```',
+  },
+  {
+    name: 'GFM nested lists, task lists, callouts, details, and hostile HTML',
+    md: `## Summary\n\n> [!IMPORTANT]\n> Check **all** items before merge.\n\n- [x] Verify AST lexer\n  - nested bullet with \`path/to/file.ts\`\n- [ ] Run E2E\n\n<details>\n<summary>Diagnostics</summary>\n\n| Gate | Result |\n| --- | --- |\n| tla-ts | PASS |\n\n</details>\n\n<script>alert(1)</script>`,
+  },
+];
+
+test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 errors', () => {
+  const observed = [];
+  setRenderLintObserver((issues) => observed.push(...issues));
+  try {
+    for (const item of CORPUS) {
+      const html = fmtBody(item.md);
+      const errs = lintRenderedMarkdown(html);
+      assert.deepEqual(errs, [], `${item.name} failed lint: ${errs.join('; ')}`);
+      assert.ok(!/<script\b/i.test(html), `${item.name} must escape script tags`);
+    }
+    assert.deepEqual(observed, [], 'runtime renderLintObserver should see 0 issues on clean corpus');
+  } finally {
+    setRenderLintObserver(null);
+  }
+});
+
+test('healChartSvg automatically expands viewBox when a label clips bottom edge', () => {
+  const brokenSvg = '<svg class="rc-svg" viewBox="0 0 300 180" style="max-width:300px"><text x="120" y="182" class="rc-axis" text-anchor="middle">10:56</text></svg>';
+  assert.ok(lintChartSvg(brokenSvg).length > 0, 'broken SVG should fail lint before healing');
+  const healed = healChartSvg(brokenSvg);
+  assert.equal(healed.healed, true);
+  assert.deepEqual(healed.errors, [], 'healed SVG must pass lintChartSvg with 0 errors');
+});

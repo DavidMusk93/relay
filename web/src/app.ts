@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
@@ -1202,6 +1202,9 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
 
   /* ---------- panels & UX telemetry ---------- */
   const uxTelemetry = UxTelemetry.load();
+  setRenderLintObserver((issues) => {
+    uxTelemetry.track('render_lint_issue', { issue: issues[0]?.slice(0, 64) || 'unknown', count: issues.length });
+  });
   function trackUx(action: string, meta?: Record<string, string | number | boolean>) {
     uxTelemetry.track(action, meta);
   }

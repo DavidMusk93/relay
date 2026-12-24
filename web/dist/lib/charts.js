@@ -414,6 +414,49 @@ export function renderChartCard(raw) {
         return null;
     return renderChartFromSpec(spec);
 }
+/**
+ * Runtime self-healing guard for chart SVGs: runs `lintChartSvg()` on every
+ * rendered `<svg class="rc-svg">` and expands `viewBox` (width/height) if any
+ * axis label clips the bottom or right edge so users never see clipped charts.
+ */
+export function healChartSvg(svg) {
+    const errs = lintChartSvg(svg);
+    if (!errs.length)
+        return { svg, healed: false, errors: [] };
+    const vb = svg.match(/viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"/);
+    if (!vb)
+        return { svg, healed: false, errors: errs };
+    let W = Number(vb[1]);
+    let H = Number(vb[2]);
+    let changed = false;
+    for (const e of errs) {
+        const bm = /clips bottom edge \((\d+(?:\.\d+)?) > (\d+(?:\.\d+)?)\)/.exec(e);
+        if (bm) {
+            const needH = Math.ceil(Number(bm[1]) + 10);
+            if (needH > H) {
+                H = needH;
+                changed = true;
+            }
+        }
+        const rm = /clips right edge \((\d+(?:\.\d+)?) > (\d+(?:\.\d+)?)\)/.exec(e);
+        if (rm) {
+            const needW = Math.ceil(Number(rm[1]) + 12);
+            if (needW > W) {
+                W = needW;
+                changed = true;
+            }
+        }
+    }
+    if (!changed)
+        return { svg, healed: false, errors: errs };
+    const healedSvg = svg
+        .replace(/viewBox="0 0 \d+(?:\.\d+)? \d+(?:\.\d+)?"/, `viewBox="0 0 ${W} ${H}"`)
+        .replace(/style="max-width:\d+px"/, `style="max-width:${W}px"`);
+    return { svg: healedSvg, healed: true, errors: lintChartSvg(healedSvg) };
+}
+function healAllChartSvgs(html) {
+    return html.replace(/<svg\b[^>]*class="rc-svg"[\s\S]*?<\/svg>/g, (m) => healChartSvg(m).svg);
+}
 function renderChartFromSpec(spec) {
     const id = `rc-${++chartSeq}`;
     chartStore.set(id, spec);
@@ -428,11 +471,12 @@ function renderChartFromSpec(spec) {
       <span class="rc-swatch" style="background:${color}"></span>${esc(s.name)}
     </button>`;
     }).join('');
-    const body = spec.type === 'line'
+    const rawBody = spec.type === 'line'
         ? renderLineSvg(spec)
         : spec.type === 'stat'
             ? renderStatCards(spec)
             : renderBarSvg(spec);
+    const body = spec.type === 'stat' ? rawBody : healAllChartSvgs(rawBody);
     return `<div class="rc-card" data-rc-id="${esc(id)}" data-rc-view="chart">
     <div class="rc-hd">
       <span class="rc-title">${esc(spec.title || 'Interactive Chart')}${spec.unit ? ` <span class="rc-unit">(${esc(spec.unit)})</span>` : ''}</span>
