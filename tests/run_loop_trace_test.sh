@@ -46,6 +46,8 @@ ev(type="message_update", usage={"input": 18000, "output": 412},
 chunks = ["Trace is ", "streaming ", "correctly."]
 if DISPATCH_TO:
     chunks += ["\n```relay-dispatch\nto: " + DISPATCH_TO + "\nkind: task\nbody: follow up on the trace\n```"]
+if os.environ.get("FAKE_FEEDBACK") == "1":
+    chunks += ["\n```relay-feedback\ncategory: protocol\nseverity: high\ntitle: relay-feedback client must use the maintained ledger\nbody: The retired /v1/feedback route returns 404; record structured feedback in the numbered ledger instead.\n```"]
 for chunk in chunks:
     ev(type="message_update", usage={"input": 18000, "output": 412},
        assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": chunk})
@@ -267,6 +269,17 @@ wait "$BIG_PID" 2>/dev/null || true
 echo "== lines: any CLI, no parser"
 harness plaincli plaincli lines
 turn plaincli "plain task"
+
+echo "== feedback: relay-feedback block records into the maintained ledger"
+mkdir -p "$T/feedback-ledger"
+harness feedback pi pi-json "feedback_ledger = $T/feedback-ledger"
+turn feedback "record structured feedback" "FAKE_FEEDBACK=1"
+FB_ONE=$(ls "$T"/feedback-ledger/0001-*.md 2>/dev/null | sed -n '1p')
+[ -n "$FB_ONE" ] && [ -f "$FB_ONE" ] || { echo "FAIL: relay-loop did not record feedback ledger 0001"; cat "$T/feedback.harness"; exit 1; }
+"$B/relay-ctl" feedback --ledger "$T/feedback-ledger" --show 0001 > "$T/feedback-readback.txt" || { echo "FAIL: feedback ledger readback failed"; exit 1; }
+cmp -s "$FB_ONE" "$T/feedback-readback.txt" || { echo "FAIL: client feedback readback differs from durable record"; exit 1; }
+grep -q 'id: "0001"' "$T/feedback-readback.txt" || { echo "FAIL: client feedback record missing id"; exit 1; }
+grep -q 'relay-feedback client must use the maintained ledger' "$T/feedback-readback.txt" || { echo "FAIL: client feedback record missing title"; exit 1; }
 
 echo "== silence budget"
 FAKE_SILENT=1 turn pi-json "survive the silence" "FAKE_SILENT=1"

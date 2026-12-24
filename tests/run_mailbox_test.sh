@@ -103,7 +103,9 @@ st, state = call('GET', '/api/state')
 ids = [m['id'] for m in state['messages']]
 assert tid in ids, 'the task root must stay in the state window under 320 progress beats'
 prog = [m for m in state['messages'] if m['kind'] == 'progress' and m.get('reply_to') == tid]
-assert len(prog) == 1, f'only the newest progress body per task/agent, saw {len(prog)}'
+assert len(prog) == 0, f'ephemeral progress must stay out of the state message window: {prog}'
+live = [p for p in state.get('live_progress', []) if p.get('task_id') == tid and p.get('from') == 'alice']
+assert len(live) == 1 and '319s' in live[0]['body'], live
 print('state window ok: task', tid, 'messages in state', len(ids))
 PY
 # web send as lead
@@ -124,9 +126,9 @@ done
 curl -s -m 5 -b "$JAR" "$WEB/api/state" | python3 -c "
 import json,sys
 st=json.load(sys.stdin)
-prog=[m for m in st['messages'] if m['kind']=='progress' and m.get('reply_to')==$TID]
-assert len(prog)==1, prog
-assert prog[0]['body']=='beat 3', prog
+live=[p for p in st.get('live_progress',[]) if p.get('task_id')==$TID and p.get('from')=='alice']
+assert len(live)==1, live
+assert live[0]['body']=='beat 3', live
 " || { echo "FAIL: state should keep only the newest progress per task/agent"; exit 1; }
 # thread fetch: root + replies, so a deep link survives the state window
 ROOT_ID=$(echo "$POLL" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["messages"][0]["id"])')
@@ -221,22 +223,32 @@ rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{bad' "$WEB/api/aut
 [ "$rc" = "400" ] || { echo "FAIL: malformed JSON login expected 400 got $rc"; exit 1; }
 rc=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"code":"1234567"}' "$WEB/api/auth/login")
 [ "$rc" = "401" ] || { echo "FAIL: 7-digit OTP expected 401 got $rc"; exit 1; }
-# feedback mechanism: agent submit, CN binding, admin-only triage, and server metrics
-FB_ID=$(curl -s -m 4 --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
-  -X POST -d '{"from":"alice","category":"perf","severity":"high","title":"reduce state payload","body":"support incremental state diffs"}' \
-  "$LEADER_API/v1/feedback" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",0))')
-[ "$FB_ID" -gt 0 ] || { echo "FAIL: alice feedback submit failed ($FB_ID)"; exit 1; }
-rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/bob.crt" --key "$T/ca/bob.key" \
-  -X POST -d '{"from":"alice","category":"ux","severity":"low","title":"spoof","body":"spoof"}' "$LEADER_API/v1/feedback")
-[ "$rc" = "403" ] || { echo "FAIL: bob spoofing alice feedback expected 403 got $rc"; exit 1; }
-rc=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
-  -X POST -d '{"status":"accepted","note":"self-approve"}' "$LEADER_API/v1/feedback/$FB_ID/status")
-[ "$rc" = "403" ] || { echo "FAIL: non-admin feedback triage expected 403 got $rc"; exit 1; }
-curl -s -m 4 -b "$JAR" -X POST -d '{"status":"accepted","note":"planned next sprint"}' "$WEB/api/feedback/$FB_ID/status" | grep -q '"ok":true' || { echo "FAIL: admin feedback triage"; exit 1; }
-FB_LIST=$(curl -s -m 4 -b "$JAR" "$WEB/api/feedback")
-case "$FB_LIST" in *'"reduce state payload"'*'"status":"accepted"'*'"planned next sprint"'*) ;; *) echo "FAIL: feedback list missing triaged item: $FB_LIST"; exit 1;; esac
+# feedback transport red/green: the retired HTTP route must fail closed, while
+# the supported ledger writer yields a durable record ID with independent readback.
+FB_ITEM='{"from":"alice","category":"perf","severity":"high","title":"reduce state payload","body":"support incremental state diffs"}'
+OLD_CODE=$(curl -s -m 4 -o "$T/old-feedback.json" -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" \
+  -X POST -d "$FB_ITEM" "$LEADER_API/v1/feedback")
+OLD_BODY=$(cat "$T/old-feedback.json")
+[ "$OLD_CODE" = "404" ] || { echo "FAIL: retired POST /v1/feedback expected 404 got $OLD_CODE: $OLD_BODY"; exit 1; }
+case "$OLD_BODY" in *'"ok":true'*|*'"id":'*) echo "FAIL: retired feedback route returned a success receipt: $OLD_BODY"; exit 1;; esac
+OLD_GET=$(curl -s -m 4 -o /dev/null -w '%{http_code}' --cacert "$T/ca/ca.crt" --cert "$T/ca/alice.crt" --key "$T/ca/alice.key" "$LEADER_API/v1/feedback")
+[ "$OLD_GET" = "404" ] || { echo "FAIL: retired GET /v1/feedback expected 404 got $OLD_GET"; exit 1; }
+FB_LEDGER="$T/feedback-ledger"
+mkdir -p "$FB_LEDGER"
+FB_RECEIPT=$("$B/relay-ctl" feedback --ledger "$FB_LEDGER" --from alice --category perf --severity high \
+  --title "reduce state payload" --body "support incremental state diffs")
+FB_ID=$(printf '%s' "$FB_RECEIPT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; print(d["id"])')
+FB_PATH=$(printf '%s' "$FB_RECEIPT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["path"])')
+[ "$FB_ID" = "0001" ] || { echo "FAIL: expected ledger record 0001, got $FB_ID ($FB_RECEIPT)"; exit 1; }
+[ -f "$FB_PATH" ] || { echo "FAIL: ledger record missing at $FB_PATH"; exit 1; }
+"$B/relay-ctl" feedback --ledger "$FB_LEDGER" --show "$FB_ID" > "$T/fb-readback.md"
+cmp -s "$FB_PATH" "$T/fb-readback.md" || { echo "FAIL: feedback ledger readback differs from durable record"; exit 1; }
+grep -Fq 'id: "0001"' "$T/fb-readback.md" || { echo "FAIL: feedback readback missing record id"; exit 1; }
+grep -Fq 'title: "reduce state payload"' "$T/fb-readback.md" || { echo "FAIL: feedback readback missing title"; exit 1; }
+grep -Fq 'support incremental state diffs' "$T/fb-readback.md" || { echo "FAIL: feedback readback missing body"; exit 1; }
+grep -q '\[0001\](0001-' "$FB_LEDGER/README.md" || { echo "FAIL: ledger index missing record 0001"; exit 1; }
 METRICS=$(curl -s -m 4 -b "$JAR" "$WEB/api/metrics")
-case "$METRICS" in *'"message_body_bytes"'*'"feedback_total":1'*'"raft_propose"'*'"raft_read_index"'*) ;; *) echo "FAIL: metrics missing expected fields: $METRICS"; exit 1;; esac
+case "$METRICS" in *'"message_body_bytes"'*'"feedback_total":0'*'"raft_propose"'*'"raft_read_index"'*) ;; *) echo "FAIL: metrics missing expected fields: $METRICS"; exit 1;; esac
 # logout invalidates session cookie
 rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$WEB/api/auth/logout")
 [ "$rc" = "200" ] || { echo "FAIL: logout expected 200 got $rc"; exit 1; }

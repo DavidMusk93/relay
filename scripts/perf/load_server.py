@@ -170,8 +170,6 @@ class Handler(BaseHTTPRequestHandler):
         if url == "/api/metrics":
             return self._json({"mailbox": {"messages_total": 300, "message_body_bytes": 900000,
                                            "active_conns": 9, "feedback_open": 0, "feedback_total": 0}, "ops": {}})
-        if url == "/api/feedback":
-            return self._json({"feedback": []})
         if url.startswith("/api/messages/"):
             root = int(url.rsplit("/", 1)[-1])
             msgs = [m for m in self.state["messages"] if m["id"] == root or m.get("reply_to") == root]

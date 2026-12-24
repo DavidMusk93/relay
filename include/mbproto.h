@@ -32,7 +32,6 @@ int mbp_poll(mbp_client *c, const char *agent, int wait_ms, int max, mbp_msg **o
 int mbp_claim(mbp_client *c, const char *agent, long long id, long long lease_ms);
 int mbp_finish(mbp_client *c, const char *agent, long long id, int ok);
 int mbp_release(mbp_client *c, const char *agent, long long id);
-long long mbp_feedback(mbp_client *c, const char *from, const char *category, const char *severity, const char *title, const char *body);
 void mbp_msgs_free(mbp_msg *msgs, int n);
 const char *mbp_last_error(mbp_client *c);
 #endif

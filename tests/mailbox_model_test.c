@@ -78,8 +78,8 @@ int main(void) {
     CHECK(strstr(sa, "\"owner\":\"alice\"") != NULL, "owner must be the lease holder");
     CHECK(strstr(sa, "\"attempts\":1") != NULL, "a lost claim must not bump attempts");
     CHECK(strstr(sa, "\"state\":\"queued\"") != NULL, "untouched messages stay queued");
-    CHECK(strstr(sa, "\"body\":\"#3 · 1s\"") != NULL && strstr(sa, "\"state\":\"done\"") != NULL,
-          "a progress record is terminal from birth");
+    CHECK(strstr(sa, "\"body\":\"#3 · 1s\"") == NULL,
+          "ephemeral progress must not enter snapshots");
     CHECK(strstr(sa, "\"body\":\"stale\"") != NULL && strstr(sa, "\"state\":\"failed\"") != NULL,
           "the abandoned task is terminal in the log");
     CHECK(strstr(sa, "\"body\":\"@alice take this\"") != NULL

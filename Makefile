@@ -14,14 +14,14 @@ TOOLCHAIN := .tmp/toolchain
 ZIG := $(TOOLCHAIN)/zig-x86_64-linux-0.17.0/zig
 FILC := $(TOOLCHAIN)/filc-0.686-linux-x86_64/build/bin/clang
 
-SRCS_COMMON := src/util.c src/tls.c src/httpc.c src/otp.c \
+SRCS_COMMON := src/util.c src/feedback_ledger.c src/tls.c src/httpc.c src/otp.c \
                src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c \
                src/mailbox/mailbox.c src/mbproto/mbproto.c
 OBJS_RAFT := $(OBJ)/raft_core.o $(OBJ)/raft_store.o $(OBJ)/raft_runtime.o
 OBJS_SEC := $(OBJ)/tls.o $(OBJ)/httpc.o $(OBJ)/otp.o
 OBJS_MAIL := $(OBJ)/mailbox.o
 OBJS_PROTO := $(OBJ)/mbproto.o
-OBJS_UTIL := $(OBJ)/util.o
+OBJS_UTIL := $(OBJ)/util.o $(OBJ)/feedback_ledger.o
 
 all: $(B)/libraft.a $(B)/libsec.a $(B)/libmailbox.a $(B)/libmbproto.a $(B)/libutil.a \
      $(B)/relayd $(B)/relay-ctl $(B)/dst_raft $(B)/otp_test
@@ -31,6 +31,8 @@ $(OBJ):
 $(OBJ)/%.o: src/% | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OBJ)/util.o: src/util.c src/util.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJ)/feedback_ledger.o: src/feedback_ledger.c include/feedback_ledger.h src/util.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OBJ)/raft_core.o: src/raft/raft_core.c include/raft.h src/util.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -77,16 +79,19 @@ $(B)/mailbox_model_test: tests/mailbox_model_test.c $(B)/libmailbox.a $(B)/libra
 	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
 $(B)/test_mailbox: tests/test_mailbox.c $(B)/libmbproto.a $(B)/libsec.a $(B)/libutil.a
 	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lmbproto -lsec -lutil $(LDLIBS)
+$(B)/feedback_ledger_test: tests/feedback_ledger_test.c $(B)/libutil.a
+	$(CC) $(CFLAGS) $< -o $@ -L$(B) -lutil $(LDLIBS)
 
 DST_SEEDS ?= 64
 DST_EVENTS ?= 5000
 dst: $(B)/dst_raft
 	./$(B)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
 
-test: all $(B)/test_mailbox $(B)/mailbox_model_test
+test: all $(B)/test_mailbox $(B)/mailbox_model_test $(B)/feedback_ledger_test
 	./$(B)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
 	./$(B)/otp_test
 	./$(B)/mailbox_model_test
+	./$(B)/feedback_ledger_test
 	./tests/run_mailbox_test.sh
 
 # ---- agent loop: Rust unit tests + end-to-end trace/timeout proof ----
@@ -123,7 +128,7 @@ verify-filc: $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model
 # ---- Zig/LLVM release build (pinned Zig 0.17.0, system glibc 2.36 + OpenSSL 3) ----
 ZIG_CC := $(ZIG) cc -O2 -g -std=gnu11 -pthread -Iinclude -Isrc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu
 ZIG_LINK := -L/usr/lib/x86_64-linux-gnu -lssl -lcrypto -lpthread
-RELEASE_SRCS := src/util.c src/tls.c src/httpc.c src/otp.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c src/mailbox/mailbox.c src/mbproto/mbproto.c
+RELEASE_SRCS := src/util.c src/feedback_ledger.c src/tls.c src/httpc.c src/otp.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c src/mailbox/mailbox.c src/mbproto/mbproto.c
 release: toolchain
 	mkdir -p $(B)/zig
 	$(ZIG_CC) $(RELEASE_SRCS) cmd/relayd.c -o $(B)/zig/relayd $(ZIG_LINK) -Wl,--export-dynamic
