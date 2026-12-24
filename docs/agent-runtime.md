@@ -301,6 +301,29 @@ The workspace measures itself so real-device reports are comparable:
 *Copy metrics JSON* emits that snapshot with the viewport and user agent so a
 real-device measurement can be attached to the work.
 
+## Structured human-authorization blockers
+
+When a clean turn ends with every remaining obligation blocked only on human
+authorization, emit one fenced `relay-blocker` block per obligation:
+
+````text
+```relay-blocker
+kind: human-authorization
+target: successor
+owner: operator
+reason: release the stop order and authorize the isolated rerun
+```
+````
+
+`target` is `successor` for the incomplete `successor_id`, or
+`item:<contract-id>` for an open `relay-contract` item. `owner` and `reason`
+are required. The loop suppresses automatic review and SOTA follow-up only
+when the turn succeeded cleanly and every open obligation has its own valid
+blocker. Prose wording such as `等待操作员授权`, a malformed block, an
+unknown kind or target, an unbound `relay-approve` card, any unblocked
+executable item, or a real execution failure keeps the original escalation
+route. Suppression never closes an open acceptance item.
+
 ## Structured feedback ledger
 
 The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP

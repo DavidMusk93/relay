@@ -140,7 +140,7 @@ impl Default for Config {
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
-                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
+                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
@@ -553,6 +553,7 @@ fn proc_diag(pid: u32) -> String {
     if parts.is_empty() { String::new() } else { format!(" · pid {} {}", pid, parts.join(" ")) }
 }
 
+#[derive(Clone)]
 struct RunResult {
     output: String,
     succeeded: bool,
@@ -2377,46 +2378,76 @@ fn detect_env_scope_gap(prompt: &str, output: &str, contract_items: &[ContractIt
     None
 }
 
-/// True when a text fragment explicitly names an operator/human authorization gate
-/// (structured marker `env: operator` / `blocked: human` / `relay-approve` or operator approval phrasing).
-fn is_human_auth_marker(text: &str) -> bool {
-    let low = text.to_ascii_lowercase();
-    low.contains("env: operator")
-        || low.contains("env: human")
-        || low.contains("blocked: human")
-        || low.contains("blocked_human")
-        || low.contains("human-blocker")
-        || low.contains("human_blocker")
-        || low.contains("relay-approve")
-        || low.contains("操作员授权")
-        || low.contains("等待操作员")
-        || low.contains("待操作员")
-        || low.contains("人工授权")
-        || low.contains("人工审批")
-        || low.contains("资源所有者")
-        || low.contains("解除停止")
-        || low.contains("operator authorization")
-        || low.contains("operator-authorization")
-        || low.contains("operator_authorization")
-        || low.contains("operator approval")
-        || low.contains("awaiting operator")
-        || low.contains("awaiting human")
-        || low.contains("waiting for operator")
-        || low.contains("human approval")
+/// Structured human-authorization blocker parsed from a ```relay-blocker fenced block.
+/// Free text, prose wording, and an unbound ```relay-approve card are not blockers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HumanBlocker {
+    kind: String,
+    target: String,
+    owner: String,
+    reason: String,
 }
 
-fn has_relay_approve_block(output: &str) -> bool {
-    output.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-approve")
-    })
+fn parse_human_blockers(output: &str) -> Vec<HumanBlocker> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut block = String::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-blocker") {
+                in_block = true;
+                block.clear();
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_block = false;
+            let mut kind = String::new();
+            let mut target = String::new();
+            let mut owner = String::new();
+            let mut reason = String::new();
+            for raw in block.lines() {
+                let Some((k, v)) = raw.split_once(':') else { continue };
+                let value = v.trim().to_string();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "kind" => kind = value,
+                    "target" => target = value,
+                    "owner" => owner = value,
+                    "reason" => reason = value,
+                    _ => {}
+                }
+            }
+            out.push(HumanBlocker { kind, target, owner, reason });
+            continue;
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    out
 }
 
-/// True iff the turn succeeded cleanly AND every remaining unclosed item
-/// (`successor_id` and every open `relay-contract` item) is explicitly blocked on
-/// human/operator authorization (or guarded by a structured `relay-approve` block).
-/// Prevents wasteful SOTA auto-escalation loops (#15710 / #15434 / #18871)
-/// while keeping normal escalation intact whenever ANY executable item remains or execution failed.
+fn is_human_authorization_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "human-authorization" | "operator-authorization"
+    )
+}
+
+fn valid_human_blocker(blocker: &HumanBlocker) -> bool {
+    is_human_authorization_kind(&blocker.kind)
+        && !blocker.target.trim().is_empty()
+        && !blocker.owner.trim().is_empty()
+        && !blocker.reason.trim().is_empty()
+}
+
+/// True iff the turn succeeded cleanly AND every remaining unclosed obligation
+/// (`successor_id` and every open `relay-contract` item) is bound by a valid
+/// structured ```relay-blocker block with kind `human-authorization`
+/// (`target: successor` or `target: item:<contract-id>`). Prose wording,
+/// malformed/unknown-kind/unknown-target blocks, an unbound ```relay-approve
+/// card, any unblocked executable item, and real execution failures retain
+/// the original escalation route (#18871 / #18875 / #24875).
 fn is_human_auth_blocked_only(
     incomplete_successor: Option<&str>,
     contract_items: &[ContractItem],
@@ -2433,15 +2464,16 @@ fn is_human_auth_blocked_only(
     if incomplete_successor.is_none() && open_items.is_empty() {
         return false;
     }
-    let has_approve_card = has_relay_approve_block(&res.output);
-    if let Some(succ) = incomplete_successor {
-        if !is_human_auth_marker(succ) && !has_approve_card {
-            return false;
-        }
+    let blockers: Vec<HumanBlocker> = parse_human_blockers(&res.output)
+        .into_iter()
+        .filter(valid_human_blocker)
+        .collect();
+    let bound = |target: &str| blockers.iter().any(|b| b.target.trim() == target);
+    if incomplete_successor.is_some() && !bound("successor") {
+        return false;
     }
     for item in &open_items {
-        let combined = format!("{} {} {}", item.id, item.owner, item.evidence);
-        if !is_human_auth_marker(&combined) {
+        if !bound(&format!("item:{}", item.id)) {
             return false;
         }
     }
@@ -4929,10 +4961,16 @@ mod tests {
 
     #[test]
     fn thread_active_work_and_structured_human_blocker_gate() {
-        assert!(is_human_auth_marker("操作员授权后才可重跑"));
-        assert!(is_human_auth_marker("env: operator"));
-        assert!(is_human_auth_marker("blocked: human"));
-        assert!(has_relay_approve_block("hello\n```relay-approve\nitem: approval\n```\n"));
+        let valid = parse_human_blockers(
+            "```relay-blocker\nkind: human-authorization\ntarget: successor\nowner: operator\nreason: release stop\n```\n"
+        );
+        assert_eq!(valid.len(), 1);
+        assert!(valid_human_blocker(&valid[0]));
+        assert!(!valid_human_blocker(&HumanBlocker { kind: "schedule".into(), target: "successor".into(), owner: "op".into(), reason: "r".into() }));
+        assert!(!valid_human_blocker(&HumanBlocker { kind: "human-authorization".into(), target: String::new(), owner: "op".into(), reason: "r".into() }));
+        assert!(!valid_human_blocker(&HumanBlocker { kind: "human-authorization".into(), target: "successor".into(), owner: String::new(), reason: "r".into() }));
+        assert!(!valid_human_blocker(&HumanBlocker { kind: "human-authorization".into(), target: "successor".into(), owner: "op".into(), reason: String::new() }));
+        assert!(parse_human_blockers("```relay-approve\nitem: approval\n```\n").is_empty());
         let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running","body":"review only"},{"id":19112,"kind":"review","state":"done","body":"r2"},{"id":19113,"kind":"review","state":"done","body":"r3"},{"id":18920,"kind":"task","state":"queued","body":"implement multi-block-merge on remote daily CI"},{"id":17103,"kind":"task","state":"done","body":"done task"},{"id":19000,"kind":"msg","state":"queued","body":"msg"}]}"#;
         let (active, rev_count) = parse_thread_active_work_and_reviews(active_json, 17103);
         assert_eq!(rev_count, 3, "must count thread reviews for hard auto-review budget");
@@ -5505,16 +5543,31 @@ mod tests {
         let auth_only_items = parse_contract_items(
             "```relay-contract\n- [x] audit — done\n- [ ] operator-authorization-final-sha-replay — 等待操作员授权\n```"
         );
-        assert!(is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &auth_only_items, None, &ok_res));
-        // Mixed executable + human-auth item -> MUST still escalate
+        let successor_blocker = "```relay-blocker\nkind: human-authorization\ntarget: successor\nowner: operator\nreason: release stop\n```\n";
+        let item_blocker = "```relay-blocker\nkind: human-authorization\ntarget: item:operator-authorization-final-sha-replay\nowner: operator\nreason: authorize rerun\n```\n";
+        let ok_with_blockers = RunResult { output: format!("{}{}", successor_blocker, item_blocker), ..ok_res.clone() };
+        assert!(is_human_auth_blocked_only(Some("#13424（操作员授权后才可重跑）"), &auth_only_items, None, &ok_with_blockers));
+        // Prose wording alone is not a blocker -> MUST still escalate (#18875)
+        assert!(!is_human_auth_blocked_only(Some("#13424（操作员授权后才可重跑）"), &auth_only_items, None, &ok_res));
+        // Unbound relay-approve card alone is not a blocker -> MUST still escalate
+        let approve_only = RunResult { output: "```relay-approve\nitem: approval\n```\n".into(), ..ok_res.clone() };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &[], None, &approve_only));
+        // Mixed executable + blocked human item -> MUST still escalate
         let mixed_items = parse_contract_items(
             "```relay-contract\n- [ ] operator-authorization-final-sha-replay — 等待操作员授权\n- [ ] fix_unit_test — pending local fix\n```"
         );
-        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &mixed_items, None, &ok_res));
-        // Missing/invalid marker -> MUST still escalate
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &mixed_items, None, &ok_with_blockers));
+        // Unknown kind / malformed / unknown target -> MUST still escalate
+        let bad_kind = RunResult { output: "```relay-blocker\nkind: schedule\ntarget: successor\nowner: operator\nreason: next window\n```\n".into(), ..ok_res.clone() };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &[], None, &bad_kind));
+        let malformed = RunResult { output: "```relay-blocker\nkind: human-authorization\nowner: operator\nreason: missing target\n```\n".into(), ..ok_res.clone() };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &[], None, &malformed));
+        let unknown_target = RunResult { output: "```relay-blocker\nkind: human-authorization\ntarget: item:already-closed\nowner: operator\nreason: r\n```\n".into(), ..ok_res.clone() };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &[], None, &unknown_target));
+        // Missing successor blocker -> MUST still escalate
         assert!(!is_human_auth_blocked_only(Some("phase-2-rss"), &[], None, &ok_res));
-        // Real execution failure -> MUST still escalate even if marker present
-        let failed_res = RunResult { succeeded: false, error_detail: "exit 1".into(), ..ok_res };
-        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权"), &auth_only_items, None, &failed_res));
+        // Real execution failure -> MUST still escalate even if blocker present
+        let failed_res = RunResult { succeeded: false, error_detail: "exit 1".into(), ..ok_with_blockers };
+        assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &auth_only_items, None, &failed_res));
     }
 }
