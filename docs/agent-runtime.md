@@ -324,6 +324,125 @@ unknown kind or target, an unbound `relay-approve` card, any unblocked
 executable item, or a real execution failure keeps the original escalation
 route. Suppression never closes an open acceptance item.
 
+## Acceptance coverage and escalation dedup
+
+An open `relay-contract` item is covered only by an active sibling `task`
+(`queued` or `running`), never by `review` or `msg` messages. Typed metadata
+lets the loop prove ownership before suppressing escalation. The item declares
+its typed identity; the covering task proves coverage:
+
+```text
+- [ ] <item-id> (contract_id=<id> environment=<bucket> scope=<scope>) — <summary>
+```
+
+The covering task body is the dispatched `relay-dispatch` `body:` text and must
+carry matching typed fields:
+
+```text
+contract_id=<id> environment=<bucket> scope=<scope> covers=<item-id> reference_valid=true
+```
+
+For example, an item and its covering dispatch look like this (the
+`contract-example` and `item-example` values are illustrative placeholders;
+replace them with the real contract and item ids and never copy them):
+
+```text
+- [ ] item-example (contract_id=contract-example environment=local scope=item-example) — summary
+contract_id=contract-example environment=local scope=item-example covers=item-example reference_valid=true
+```
+
+The angle-bracket forms above and the reserved example tokens
+(`item-example`, `contract-example`) are rejected as malformed; write real
+values.
+
+`reference=#<sibling-task-id>` is optional on both sides. A dispatcher often
+cannot know the sibling id before the mailbox assigns it, so omitting it is
+valid; when declared on the task body it must be the single id of that task
+itself (never another task and never the dispatcher's own message id), and
+when declared on the item it must be a typed `#<id>` naming the active task. A
+stale copied reference is rejected. Typed metadata may appear in the item's
+parenthesised head group, `owner:`, or `evidence:` fields, including the pipe
+format (`- [ ] <id> (...) — <summary> | owner: ... | evidence: ...`). Free-form
+item head summary prose outside parentheses is never scanned for typed metadata
+or prose environment hints; a labelled legacy `env:`/`环境:` hint inside the
+head's parenthesised group is still honoured (prefer the typed
+`environment=` form). A `#<id>` in the item head summary or in `owner:` does
+not establish a legacy reference; the legacy prose scan reads `evidence:` only.
+`owner:` and `evidence:` carry typed `key=value` metadata, and legacy prose
+environment hints are read from the labelled head `env:` group plus `owner:`
+and `evidence:`.
+
+Grammar: fields are whitespace-separated `key=value` tokens (case-insensitive
+keys; optional whitespace around `=`; quote multi-word values). Keys must start
+at a token boundary: start of text, whitespace, a bracket/quote/pipe delimiter,
+a `*`/`~` emphasis marker, or adjacent CJK text. ASCII alphanumerics, `_`, and
+joiners such as `-`, `/`, `?`, `&`, `.`, and `=` are not boundaries, so
+hyphenated compounds such as `pre-reference=#9`, italic `_contract_id=..._`,
+and URL query parameters such as `?reference=#9` never parse as metadata; write
+keys at a whitespace/line boundary and do not italicize or hyphen-prefix them.
+Fields adjacent to CJK prose or wrapped in fullwidth punctuation still parse.
+ASCII `,`/`;` and fullwidth punctuation also terminate scalar values;
+`covers=a,b` (also `covers=a，b`, `covers=a;b`) keeps its commas and lists
+multiple item ids. References accept `#<id>` or a bare numeric id.
+Documentation placeholders such as `<item-id>`, `<id>`, `<scope>`, `...`, or
+the reserved `item-example`/`contract-example` tokens, and present-but-empty
+values such as `reference=`, are rejected as malformed (item id, covers
+entries, and typed keys alike), never matched literally. Conflicting duplicate
+scalar declarations of `contract_id`, `environment`, `scope`, or `reference`
+across the item head, `owner:`, and `evidence:` are malformed and never cover.
+On the item side, `covers=` is checked for malformedness only and otherwise
+ignored; item identity uses `contract_id`, `environment`, `scope`, and
+`reference`.
+
+Matching rules:
+
+- Typed items are covered when the active task declares matching typed fields
+  and explicit truthy `reference_valid`; omitting typed fields cannot opt out
+  of the gate. Any declared `contract_id`, `environment`, `scope`, or
+  `reference` field makes the item typed and pulls in this full task-side gate;
+  an item with none of those fields is legacy untyped. When the item declares
+  `reference=#<id>`, that id must name the active task; an untyped value such
+  as `reference=stale-confirmation` never covers, and a numeric id mentioned
+  only in prose does not establish coverage.
+- `reference_valid` on the task must be explicit truthy (`true`, `yes`, `1`,
+  `valid`, `ok`); `false`, `no`, `0`, or any other value invalidates coverage
+  for typed and legacy items alike. On the item, any non-truthy value (`false`,
+  `no`, `0`, a placeholder, or an unrecognised token) invalidates coverage;
+  omitting it is normal.
+- `contract_id` must match case-insensitively when the item declares one.
+- The task `scope` or `covers` list must name the item id or its declared
+  `scope`; repeated `covers` values accumulate. Typed items require the
+  covering task to declare `scope` or `covers`.
+- A typed `environment=` field wins over prose keywords. Typed values use an
+  exact allowlist (`local`/`offline` → local; `remote`/`remote_ci`/`remote ci`/
+  `daily`/`scheduled`/`scheduled_ci` → remote CI; `prod`/`production`/`seed`/
+  `private` → prod); other values stay distinct, so substring matches such as
+  `no-prod-touch` never alias `prod`. When the item declares a typed
+  environment, the covering task must declare the same typed environment
+  bucket; prose keywords cannot satisfy or override it. For legacy items with
+  only prose environment hints, buckets conflict only when both sides declare
+  different buckets; prose environment hints are read from a labelled head
+  `env:`/`环境:` group plus the item `owner:` and `evidence:` fields, never
+  from free-form head summary prose.
+- When the item declares typed metadata, the covering task must also declare
+  matching typed fields and `reference_valid=true`; omitting them cannot opt
+  out of the gate.
+- Legacy untyped items (no typed field) still dedupe when an active task names
+  the item id as contiguous alphanumeric tokens (not a raw substring, while
+  still matching ids such as `MR!1646`, `ci.green`, or `worker-merge`) and the
+  environment buckets do not conflict. A `reference=` on an otherwise untyped
+  item makes it typed and pulls in the full task-side gate. For legacy items a
+  task-side `scope=`/`covers=` must still name the item, and an item
+  `evidence:` `#<id>` remains authoritative and must name the active task.
+
+Partial coverage, missing coverage, invalid or untyped references, contract or
+scope mismatches, environment mismatches, and review/msg-only or terminal
+siblings all retain escalation. A `#<id>` written in the item head summary is
+ignored as a reference; put tracker ids in `evidence:`. Zero open contract
+items never fabricate coverage: coverage never closes an open acceptance item,
+and escalation for an un-dispatched successor or environment-scope gap still
+runs.
+
 ## Structured feedback ledger
 
 The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP

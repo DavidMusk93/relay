@@ -140,7 +140,7 @@ impl Default for Config {
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
-                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
+                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] item-example (contract_id=contract-example environment=local scope=item-example) — summary` / `- [x] item-example — evidence`; these example values are placeholders, replace them with the real item and contract ids and never copy them), where a covering ```relay-dispatch body carries `contract_id=contract-example environment=local scope=item-example covers=item-example reference_valid=true`; omit `reference=` on an item or dispatch body unless the real sibling/task id is already known (when present it must equal that task's own id, never another task's id and never your own message id); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
@@ -2305,6 +2305,7 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
 struct ContractItem {
     id: String,
     done: bool,
+    head: String,
     owner: String,
     evidence: String,
 }
@@ -2349,10 +2350,7 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
                 evidence = v.trim().to_string();
             }
         }
-        if evidence.is_empty() && raw_head.len() > id.len() {
-            evidence = raw_head[id.len()..].trim().to_string();
-        }
-        items.push(ContractItem { id, done, owner, evidence });
+        items.push(ContractItem { id, done, head: raw_head.to_string(), owner, evidence });
     }
     items
 }
@@ -3212,11 +3210,428 @@ fn extract_hash_ids(text: &str) -> Vec<i64> {
     ids
 }
 
-/// Precise contract-item coverage check (mirrors Flowkit `RelayDedupEscalation.tla.ts`, #18508 / #24413):
+/// Punctuation stripped from typed metadata keys and values in free text,
+/// including fullwidth punctuation that appears in mixed Chinese/English prose.
+const COVERAGE_META_TRIM: &[char] = &[
+    '(', ')', '[', ']', '{', '}', ',', ';', '.', ':', '"', '\'', '`', '*', '~', '—', '–',
+    '，', '；', '（', '）', '：', '、', '！', '？', '“', '”', '‘', '’', '【', '】', '《', '》', '。',
+];
+
+/// Fullwidth punctuation that terminates an unquoted value even without
+/// whitespace, so `完成contract_id=c1，environment=local` parses two fields.
+/// `covers` keeps fullwidth commas/semicolons inside its value for list split.
+const COVERAGE_VALUE_STOP: &[char] = &[
+    ',', ';', '，', '；', '：', '、', '！', '？', '。', '（', '）', '【', '】', '《', '》',
+];
+
+/// Parse typed `key=value` metadata fields from free text. Keys compare
+/// case-insensitively, surrounding punctuation is trimmed, whitespace around
+/// `=` is tolerated, and quoted values may contain spaces. A key must start at
+/// a token boundary: start of text, whitespace, a bracket/quote/pipe delimiter,
+/// or adjacent CJK text. ASCII alphanumerics, `_`, and joiners such as `-`, `/`,
+/// `?`, `&`, `.`, and `=` are not boundaries, so `pre-reference=#9` and URL
+/// query parameters like `?reference=#9` never parse as metadata. Repeated keys
+/// return every value in source order, including present-but-empty values so
+/// callers can reject them as malformed.
+fn coverage_meta_values(text: &str, key: &str) -> Vec<String> {
+    let wanted = key.to_ascii_lowercase();
+    let chars: Vec<char> = text.chars().collect();
+    let mut values = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let prev_boundary = if i == 0 {
+            true
+        } else {
+            let prev = chars[i - 1];
+            prev.is_whitespace()
+                || matches!(
+                    prev,
+                    '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '|' | '`' | '"' | '\'' | '*' | '~'
+                )
+                || !prev.is_ascii()
+        };
+        if !prev_boundary || !(chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        let raw_key: String = chars[key_start..i].iter().collect();
+        let mut j = i;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= chars.len() || chars[j] != '=' {
+            i = i.max(key_start + 1);
+            continue;
+        }
+        j += 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let (raw_value, next) = if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+            let quote = chars[j];
+            let mut k = j + 1;
+            while k < chars.len() && chars[k] != quote {
+                k += 1;
+            }
+            let value: String = chars[j + 1..k.min(chars.len())].iter().collect();
+            let next = if k < chars.len() { k + 1 } else { k };
+            (value, next)
+        } else {
+            let covers_key = raw_key.eq_ignore_ascii_case("covers");
+            let value_start = j;
+            while j < chars.len() && !chars[j].is_whitespace() {
+                if j > value_start
+                    && COVERAGE_VALUE_STOP.contains(&chars[j])
+                    && !(covers_key && matches!(chars[j], ',' | ';' | '，' | '；'))
+                {
+                    break;
+                }
+                j += 1;
+            }
+            let value: String = chars[value_start..j].iter().collect();
+            (value, j)
+        };
+        i = next;
+        if raw_key.to_ascii_lowercase() != wanted {
+            continue;
+        }
+        let trimmed = raw_value.trim_matches(COVERAGE_META_TRIM);
+        // Keep dot-only placeholders such as `...` instead of trimming them away.
+        let value = if trimmed.is_empty() && raw_value.contains('.') {
+            raw_value.trim().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        values.push(value);
+    }
+    values
+}
+
+/// Single scalar value for a key. Conflicting duplicate declarations are
+/// malformed and return `Err(())` instead of letting source order decide.
+fn coverage_meta_scalar(text: &str, key: &str) -> Result<Option<String>, ()> {
+    let mut first: Option<String> = None;
+    for value in coverage_meta_values(text, key) {
+        let low = value.to_ascii_lowercase();
+        match &first {
+            None => first = Some(low),
+            Some(existing) if *existing == low => {}
+            Some(_) => return Err(()),
+        }
+    }
+    Ok(first)
+}
+
+fn coverage_meta_list(text: &str, key: &str) -> Vec<String> {
+    coverage_meta_values(text, key)
+        .iter()
+        .flat_map(|value| value.split([',', '，', ';', '；']))
+        .map(|part| part.trim_matches(COVERAGE_META_TRIM).to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Documentation placeholders such as `<task-id>`, `<id>`, or `...` are never
+/// valid typed metadata values; matching them would create vacuous passes.
+fn coverage_meta_placeholder(value: &str) -> bool {
+    let v = value.trim();
+    let low = v.to_ascii_lowercase();
+    v.is_empty()
+        || v == "..." || v == "…"
+        || v.starts_with('<') || v.ends_with('>')
+        || matches!(low.as_str(), "item-example" | "contract-example" | "example-item" | "example-contract")
+}
+
+/// Tri-state `reference_valid` parser: only explicit truthy tokens validate a
+/// reference; any falsey or unrecognized declaration invalidates it.
+fn coverage_reference_validity(text: &str) -> Option<bool> {
+    let values = coverage_meta_values(text, "reference_valid");
+    if values.is_empty() {
+        return None;
+    }
+    let mut all_valid = true;
+    for value in values {
+        let low = value.to_ascii_lowercase();
+        if !matches!(low.as_str(), "true" | "yes" | "1" | "valid" | "ok") {
+            all_valid = false;
+        }
+    }
+    Some(all_valid)
+}
+
+/// Extract task ids from an explicit `reference=` value. Accepts `#<id>` and
+/// bare numeric ids; untyped text yields no ids.
+fn coverage_reference_ids(value: &str) -> Vec<i64> {
+    let trimmed = value.trim();
+    if let Ok(id) = trimmed.parse::<i64>() {
+        if id > 0 {
+            return vec![id];
+        }
+    }
+    extract_hash_ids(value)
+}
+
+/// Exact allowlist for typed `environment=` values. Substring classification is
+/// deliberately not used here, so distinct typed values such as
+/// `environment=no-prod-touch` never collapse into the `prod` bucket.
+fn typed_env_bucket(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "local" | "offline" => "local".to_string(),
+        "remote" | "remote_ci" | "remote ci" | "daily" | "scheduled" | "scheduled_ci" => "remote_ci".to_string(),
+        "prod" | "production" | "seed" | "private" => "prod".to_string(),
+        other => format!("typed:{}", other),
+    }
+}
+
+/// Typed environment bucket: a declared `environment=` field wins over prose
+/// keywords so free-form notes cannot flip the bucket.
+fn coverage_env_bucket_typed(text: &str) -> Option<String> {
+    coverage_meta_scalar(text, "environment")
+        .ok()
+        .flatten()
+        .map(|value| typed_env_bucket(&value))
+}
+
+/// Environment bucket for legacy prose matching; typed metadata wins.
+fn coverage_env_bucket(text: &str) -> Option<String> {
+    coverage_env_bucket_typed(text).or_else(|| env_bucket(text).map(str::to_string))
+}
+
+/// Legacy untyped item matching: normalize both the task body and the item id
+/// by treating every non-alphanumeric character as a separator, then require
+/// the item id's token sequence to appear contiguously. This keeps `ci` from
+/// matching `decision` while still matching ids such as `MR!1646`, `ci.green`,
+/// `worker-merge`, or `e2e/v2`.
+fn task_names_item_id(task_body: &str, item_id_low: &str) -> bool {
+    let tokens = |text: &str| -> Vec<String> {
+        text.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let item_tokens = tokens(item_id_low);
+    if item_tokens.is_empty() {
+        return false;
+    }
+    let body_tokens = tokens(task_body);
+    body_tokens
+        .windows(item_tokens.len())
+        .any(|window| window == item_tokens.as_slice())
+}
+
+/// Extract parenthesised metadata groups from a contract item head. Only text
+/// inside `(...)` / `（...）` is eligible as typed metadata; the surrounding
+/// free-form summary prose is ignored so `key=value`-shaped notes cannot turn a
+/// legacy item into a typed one.
+fn coverage_head_metadata(head: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in head.chars() {
+        match c {
+            '(' | '（' => {
+                if depth == 0 {
+                    out.push(' ');
+                } else {
+                    out.push(c);
+                }
+                depth += 1;
+            }
+            ')' | '）' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(c);
+                    } else {
+                        out.push(' ');
+                    }
+                }
+            }
+            _ => {
+                if depth > 0 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Legacy labelled environment hint from the item head, e.g. `(env: prod)` or
+/// `(环境：remote daily CI)`. Only an explicit label is honoured; free-form
+/// summary prose such as `(do not touch prod)` is still ignored.
+fn coverage_head_env_hint(head: &str) -> String {
+    let meta = coverage_head_metadata(head);
+    let low = meta.to_ascii_lowercase();
+    for label in ["env:", "env：", "环境:", "环境："] {
+        if let Some(pos) = low.find(label) {
+            let rest = &meta[pos + label.len()..];
+            let value = rest
+                .split(|c: char| matches!(c, ';' | '；' | '|' | '(' | ')' | '（' | '）' | '—' | '–'))
+                .next()
+                .unwrap_or("");
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// True iff an active sibling `task` genuinely covers one open contract item.
+/// Enforces typed metadata (#18508 / #25165): invalidated references, untyped
+/// text references, wrong contract identity, wrong environment bucket, wrong
+/// scope/covers, and terminal/review/msg siblings never count as coverage.
+/// When an item declares typed metadata, the covering task must also declare
+/// matching typed metadata instead of omitting fields to bypass the gate.
+fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bool {
+    // Typed metadata in the item head is only read from the parenthesised
+    // metadata group, never from free-form summary prose. Prose environment
+    // hints come from explicit `owner:`/`evidence:` fields only; the head
+    // summary routinely mentions unrelated environments (`do not touch prod`).
+    let item_meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    let item_prose_env_text = format!(
+        "{} {} {}",
+        coverage_head_env_hint(&item.head),
+        item.owner,
+        item.evidence
+    );
+    // Legacy prose `#<id>` references come from `evidence:` only. The item head
+    // is the free-form summary and routinely cites unrelated issue/MR numbers,
+    // so scanning it would turn a legitimate sibling into an invalid reference.
+    let item_ref_text = item.evidence.as_str();
+    if coverage_meta_placeholder(&item.id) {
+        return false;
+    }
+    if coverage_reference_validity(&item_meta_text) == Some(false) {
+        return false;
+    }
+    if coverage_reference_validity(&task.body) == Some(false) {
+        return false;
+    }
+    // Any placeholder or present-but-empty value for a typed key is malformed,
+    // even when a later occurrence supplies a valid value.
+    for key in ["contract_id", "environment", "scope", "reference", "covers"] {
+        if coverage_meta_values(&item_meta_text, key)
+            .iter()
+            .any(|value| coverage_meta_placeholder(value))
+        {
+            return false;
+        }
+        if coverage_meta_values(&task.body, key)
+            .iter()
+            .any(|value| coverage_meta_placeholder(value))
+        {
+            return false;
+        }
+    }
+    // Scalar keys use set semantics: conflicting duplicate declarations are
+    // malformed instead of letting head/owner/evidence ordering decide.
+    let Ok(item_contract) = coverage_meta_scalar(&item_meta_text, "contract_id") else { return false; };
+    let Ok(task_contract) = coverage_meta_scalar(&task.body, "contract_id") else { return false; };
+    let Ok(item_env_typed) = coverage_meta_scalar(&item_meta_text, "environment") else { return false; };
+    let Ok(task_env_typed) = coverage_meta_scalar(&task.body, "environment") else { return false; };
+    let Ok(item_scope) = coverage_meta_scalar(&item_meta_text, "scope") else { return false; };
+    let Ok(task_scope) = coverage_meta_scalar(&task.body, "scope") else { return false; };
+    let Ok(item_reference) = coverage_meta_scalar(&item_meta_text, "reference") else { return false; };
+    let Ok(task_reference) = coverage_meta_scalar(&task.body, "reference") else { return false; };
+
+    if let Some(ic) = item_contract.as_deref() {
+        match task_contract.as_deref() {
+            Some(tc) if ic.eq_ignore_ascii_case(tc) => {}
+            _ => return false,
+        }
+    }
+    if let Some(ie) = item_env_typed.as_deref() {
+        // A typed item environment requires a matching typed task environment;
+        // prose keywords cannot opt out of the typed gate, and typed values
+        // compare by exact bucket allowlist rather than substring matching.
+        let Some(te) = task_env_typed.as_deref() else { return false; };
+        if typed_env_bucket(ie) != typed_env_bucket(te) {
+            return false;
+        }
+    } else if let Some(ie) = coverage_env_bucket(&item_prose_env_text) {
+        // Legacy prose buckets only conflict when both sides declare one.
+        if let Some(te) = coverage_env_bucket(&task.body) {
+            if ie != te {
+                return false;
+            }
+        }
+    }
+    let item_id_low = item.id.to_ascii_lowercase();
+    let item_typed = item_contract.is_some()
+        || item_env_typed.is_some()
+        || item_scope.is_some()
+        || item_reference.is_some();
+    if item_typed && coverage_reference_validity(&task.body) != Some(true) {
+        // Typed items require the covering task to validate its reference
+        // explicitly; an omitted flag is not an implicit pass.
+        return false;
+    }
+    // A declared task reference must name the task itself. Omitting it stays
+    // valid because a dispatcher cannot know the sibling id before the mailbox
+    // assigns it; a stale copied reference is rejected.
+    if let Some(task_reference) = task_reference.as_deref() {
+        let ids = coverage_reference_ids(task_reference);
+        if ids.len() != 1 || ids[0] != task.id {
+            return false;
+        }
+    }
+    let task_covers = coverage_meta_list(&task.body, "covers");
+    let task_names = |wanted: &str| {
+        task_scope.as_deref() == Some(wanted) || task_covers.iter().any(|c| c == wanted)
+    };
+    if task_scope.is_some() || !task_covers.is_empty() {
+        let names_item = task_names(item_id_low.as_str())
+            || item_scope.as_deref().map(|scope| task_names(scope)).unwrap_or(false);
+        if !names_item {
+            return false;
+        }
+    } else if item_typed {
+        return false;
+    }
+    if item_typed {
+        // Item reference is optional: the dispatcher often cannot know the
+        // sibling task id when the item is written. When declared, it must be
+        // typed and name this task; when omitted, the task-side proof
+        // (contract_id, environment, scope/covers, reference_valid=true) is
+        // conclusive.
+        if let Some(reference) = item_reference.as_deref() {
+            let ids = coverage_reference_ids(reference);
+            return !ids.is_empty() && ids.contains(&task.id);
+        }
+        return true;
+    }
+    let ids = extract_hash_ids(item_ref_text);
+    if !ids.is_empty() {
+        return ids.contains(&task.id);
+    }
+    task_names_item_id(&task.body, &item_id_low)
+}
+
+/// Precise contract-item coverage check. The executable specification lives in
+/// the Flowkit harness layer at
+/// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`;
+/// the normative in-tree grammar and matching rules live in
+/// `docs/agent-runtime.md#acceptance-coverage-and-escalation-dedup`. This
+/// predicate additionally enforces that documented grammar (#18508 / #24413 / #25165):
 /// - `invReviewOnlyNotCoverage`: only active `task`s count (filtered in `parse_thread_active_work`).
 /// - `invAllCoveredOpenNoEscalation` & `invPartialCoverageEscalates`: EVERY open contract item must be covered.
-/// - `invInvalidReferenceEscalates`: an open item referencing `#<id>` is covered ONLY if that `#<id>` is active.
+/// - `invInvalidReferenceEscalates`: an open item referencing `#<id>` is covered ONLY if that `#<id>` is active
+///   and its task declares a valid reference; untyped text references never cover.
 /// - `invEnvMismatchEscalates`: a covering task's environment bucket must not contradict the item's environment bucket.
+/// - Typed `contract_id`, `scope`, and `covers` metadata must agree when present (#25165).
+/// - Zero open items never fabricates coverage; an empty result means "no suppression".
 fn all_open_contract_items_covered(
     contract_items: &[ContractItem],
     active_tasks: &[ActiveThreadTask],
@@ -3226,28 +3641,11 @@ fn all_open_contract_items_covered(
     }
     let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
     if open_items.is_empty() {
-        return active_tasks.iter().map(|t| t.id).collect();
+        return Vec::new();
     }
     let mut covering_ids: Vec<i64> = Vec::new();
     for item in open_items {
-        let item_env = env_bucket(&format!("{} {}", item.owner, item.evidence));
-        let ref_ids = extract_hash_ids(&item.evidence);
-        let item_id_low = item.id.to_ascii_lowercase();
-        let matched = active_tasks.iter().find(|t| {
-            let env_ok = match (item_env, env_bucket(&t.body)) {
-                (Some(ie), Some(te)) => ie == te,
-                _ => true,
-            };
-            if !env_ok {
-                return false;
-            }
-            if !ref_ids.is_empty() {
-                // Explicit `#<id>` reference must match a live active task ID.
-                return ref_ids.contains(&t.id);
-            }
-            // Otherwise the active task body must explicitly name this contract item ID.
-            !item_id_low.is_empty() && t.body.to_ascii_lowercase().contains(&item_id_low)
-        });
+        let matched = active_tasks.iter().find(|t| task_covers_contract_item(item, t));
         match matched {
             Some(t) => {
                 if !covering_ids.contains(&t.id) { covering_ids.push(t.id); }
@@ -3256,6 +3654,43 @@ fn all_open_contract_items_covered(
         }
     }
     covering_ids
+}
+
+/// Coverage may suppress escalation only when open contract items are the sole
+/// pending obligation. `all_open_contract_items_covered` returns `Vec::new()`
+/// unless every open item matched, so a non-empty `covered_by` means full
+/// coverage. `env_scope_gap` is only produced when no contract items exist
+/// today, but the explicit guard keeps the obligation split correct if that
+/// detector broadens.
+fn coverage_suppression_eligible(
+    open_contract_items: usize,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+    covered_by: &[i64],
+) -> bool {
+    open_contract_items > 0
+        && incomplete_successor.is_none()
+        && env_scope_gap.is_none()
+        && !covered_by.is_empty()
+}
+
+/// End-to-end suppression decision used by `process_task`: counts only open
+/// contract items (done items never count), requires full coverage, and keeps
+/// successor or environment-scope obligations from being suppressed. Returns
+/// the covering task ids only when escalation should be skipped.
+fn acceptance_coverage_suppresses_escalation(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> Vec<i64> {
+    let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
+    let covered_by = all_open_contract_items_covered(contract_items, active_tasks);
+    if coverage_suppression_eligible(open_contract_items, incomplete_successor, env_scope_gap, &covered_by) {
+        covered_by
+    } else {
+        Vec::new()
+    }
 }
 
 /// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
@@ -3882,7 +4317,12 @@ fn process_task(
                 ));
                 incomplete_without_dispatch = false;
             } else if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
-                let covered_by = all_open_contract_items_covered(&contract_items, &active_siblings);
+                let covered_by = acceptance_coverage_suppresses_escalation(
+                    &contract_items,
+                    &active_siblings,
+                    incomplete_successor.as_deref(),
+                    env_scope_gap,
+                );
                 if !covered_by.is_empty() {
                     let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
                     notes.push(format!("escalation skipped: open items covered by active task(s) {}", summary.join(", ")));
@@ -4978,17 +5418,17 @@ mod tests {
         // invReviewOnlyNotCoverage: only `task` counts, never `review` or `msg`.
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 18920);
-        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into() };
+        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into() };
         assert_eq!(all_open_contract_items_covered(&[covered_item.clone()], &active), vec![18920]);
         // invInvalidReferenceEscalates: reference to done/missing #17103 must NOT count as covered.
-        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into() };
+        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into() };
         assert!(all_open_contract_items_covered(&[bad_ref], &active).is_empty());
         // invPartialCoverageEscalates: 1 covered + 1 uncovered must NOT suppress escalation.
-        let uncovered = ContractItem { id: "paired-perf".into(), done: false, owner: "env: prod".into(), evidence: "pending".into() };
+        let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into() };
         assert!(all_open_contract_items_covered(&[covered_item.clone(), uncovered], &active).is_empty());
         // invEnvMismatchEscalates: local task must NOT cover prod item.
         let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into() }];
-        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: prod".into(), evidence: "tracked by #18920".into() };
+        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into() };
         assert!(all_open_contract_items_covered(&[prod_item], &local_only).is_empty());
         // relay-feedback parser
         let fbs = parse_feedbacks("text\n```relay-feedback\ncategory: scheduler\nseverity: high\ntitle: Escalation dedup boundary\nbody: Repro in #24413\n```\n");
@@ -4999,6 +5439,731 @@ mod tests {
         assert_eq!(fbs[0].body, "Repro in #24413");
         let rev_refs = extract_forwarded_report_ids("L1 fast review & dispatch requested by @flowkit (tier=standard, task #18566, report #21907, reason: 1 open).");
         assert_eq!(rev_refs, vec![21907, 18566]);
+    }
+
+    fn coverage_test_items(override_item: Option<(&str, &str)>) -> Vec<ContractItem> {
+        let items = [
+            ("worker-merge", "local", "worker-merge", "#1001"),
+            ("off-arm", "local", "off-arm", "#1002"),
+            ("paired-ablation", "local", "paired-ablation", "#1003"),
+            ("threshold-gate", "local", "threshold-gate", "#1004"),
+            ("dcdn-archive", "local", "dcdn-archive", "#1005"),
+        ];
+        items
+            .iter()
+            .map(|(id, env, scope, reference)| {
+                let reference = match override_item {
+                    Some((target, ref_override)) if *id == target => ref_override,
+                    _ => *reference,
+                };
+                ContractItem {
+                    id: (*id).into(),
+                    done: false,
+                    head: String::new(),
+                    owner: String::new(),
+                    evidence: format!(
+                        "(contract_id=contract-sanitized-open environment={} scope={} reference={}) — sanitized open item",
+                        env, scope, reference
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    fn coverage_test_task(
+        id: i64,
+        state: &str,
+        contract: &str,
+        env: &str,
+        scope: &str,
+        ref_valid: bool,
+        covers: &str,
+    ) -> ActiveThreadTask {
+        ActiveThreadTask {
+            id,
+            state: state.into(),
+            body: format!(
+                "contract_id={} environment={} scope={} reference_valid={} reference=#{} covers={}",
+                contract, env, scope, ref_valid, id, covers
+            ),
+        }
+    }
+
+    fn coverage_test_owners() -> Vec<ActiveThreadTask> {
+        vec![
+            coverage_test_task(1001, "running", "contract-sanitized-open", "local", "worker-merge", true, "worker-merge"),
+            coverage_test_task(1002, "queued", "contract-sanitized-open", "local", "off-arm", true, "off-arm"),
+            coverage_test_task(1003, "running", "contract-sanitized-open", "local", "paired-ablation", true, "paired-ablation"),
+            coverage_test_task(1004, "queued", "contract-sanitized-open", "local", "threshold-gate", true, "threshold-gate"),
+            coverage_test_task(1005, "running", "contract-sanitized-open", "local", "dcdn-archive", true, "dcdn-archive"),
+        ]
+    }
+
+    #[test]
+    fn coverage_all_covered_partial_and_empty_escalate() {
+        let owners = coverage_test_owners();
+        assert_eq!(
+            all_open_contract_items_covered(&coverage_test_items(None), &owners),
+            vec![1001, 1002, 1003, 1004, 1005]
+        );
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &owners[..2]).is_empty());
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &[]).is_empty());
+    }
+
+    #[test]
+    fn coverage_reference_validity_rejects_invalid_untyped_and_stale() {
+        let owners = coverage_test_owners();
+        let invalid_items = coverage_test_items(Some(("dcdn-archive", "#1006")));
+        let mut active = owners[..4].to_vec();
+        active.push(coverage_test_task(1006, "running", "contract-sanitized-open", "local", "dcdn-archive", false, "dcdn-archive"));
+        assert!(all_open_contract_items_covered(&invalid_items, &active).is_empty());
+        // untyped_text_reference: prose references never establish coverage.
+        let untyped_items = coverage_test_items(Some(("dcdn-archive", "stale-confirmation")));
+        let mut active = owners[..4].to_vec();
+        active.push(coverage_test_task(1006, "running", "contract-sanitized-open", "local", "dcdn-archive", true, "dcdn-archive"));
+        assert!(all_open_contract_items_covered(&untyped_items, &active).is_empty());
+        // A declared task reference that does not name the task itself is stale.
+        let mut stale_task_ref = owners.clone();
+        stale_task_ref[4] = ActiveThreadTask {
+            id: 1005,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=#1099 covers=dcdn-archive".into(),
+        };
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &stale_task_ref).is_empty());
+        // A task reference naming the task plus another id is rejected too.
+        let mut multi_ref_task = owners.clone();
+        multi_ref_task[4] = ActiveThreadTask {
+            id: 1005,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=\"#1005,#1099\" covers=dcdn-archive".into(),
+        };
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &multi_ref_task).is_empty());
+        // mismatched typed reference: the item's `#<id>` must name the active task.
+        let mismatched_items = coverage_test_items(Some(("dcdn-archive", "#1099")));
+        assert!(all_open_contract_items_covered(&mismatched_items, &owners).is_empty());
+        // Typed items require typed task metadata: a bare task body cannot opt out.
+        let mut bare_task = owners[..4].to_vec();
+        bare_task.push(ActiveThreadTask { id: 1005, state: "running".into(), body: "working on dcdn-archive".into() });
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &bare_task).is_empty());
+        // A task with matching typed identity but no reference_valid also fails.
+        let mut no_flag_task = owners[..4].to_vec();
+        no_flag_task.push(ActiveThreadTask {
+            id: 1005,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 covers=dcdn-archive".into(),
+        });
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &no_flag_task).is_empty());
+        // A placeholder reference_valid on the item is falsey and invalidates coverage.
+        let mut placeholder_flag_item = coverage_test_items(None);
+        placeholder_flag_item[4].evidence =
+            "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=<id>".into();
+        assert!(all_open_contract_items_covered(&placeholder_flag_item, &owners).is_empty());
+        // reference_valid accepts only explicit truthy tokens; `no`/`revoked` invalidate.
+        let mut revoked = owners.clone();
+        revoked[4] = ActiveThreadTask {
+            id: 1005,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=revoked reference=#1005 covers=dcdn-archive".into(),
+        };
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &revoked).is_empty());
+        // Item-side reference_valid=false invalidates coverage too.
+        let item_invalidated = ContractItem {
+            id: "dcdn-archive".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=false".into(),
+        };
+        assert!(all_open_contract_items_covered(&[item_invalidated], &owners[4..]).is_empty());
+    }
+
+    #[test]
+    fn coverage_contract_scope_and_environment_mismatch() {
+        let owners = coverage_test_owners();
+        // wrong_contract: a different contract cannot cover.
+        let wrong_contract_items = coverage_test_items(Some(("dcdn-archive", "#1010")));
+        let mut active = owners[..4].to_vec();
+        active.push(coverage_test_task(1010, "running", "contract-other", "local", "dcdn-archive", true, "dcdn-archive"));
+        assert!(all_open_contract_items_covered(&wrong_contract_items, &active).is_empty());
+        // wrong_scope: a task scoped to off-arm cannot cover dcdn-archive.
+        let wrong_scope_items = coverage_test_items(Some(("dcdn-archive", "#1011")));
+        let mut active = owners[..4].to_vec();
+        active.push(coverage_test_task(1011, "running", "contract-sanitized-open", "local", "off-arm", true, "off-arm"));
+        assert!(all_open_contract_items_covered(&wrong_scope_items, &active).is_empty());
+        // env_mismatch: a prod task cannot cover a local item even when its
+        // id, contract, scope, and reference all match the item.
+        let mut active = owners[..4].to_vec();
+        active.push(coverage_test_task(1005, "running", "contract-sanitized-open", "prod", "dcdn-archive", true, "dcdn-archive"));
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &active).is_empty());
+        // Typed environment cannot be satisfied by prose keywords on the task.
+        let mut prose_env = owners.clone();
+        prose_env[4] = ActiveThreadTask {
+            id: 1005,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open scope=dcdn-archive reference_valid=true reference=#1005 covers=dcdn-archive — local dry run".into(),
+        };
+        assert!(all_open_contract_items_covered(&coverage_test_items(None), &prose_env).is_empty());
+        // Typed environment metadata wins over contradicting prose.
+        let env_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference=#1001 — prod verify later".into(),
+        };
+        let env_task = vec![ActiveThreadTask {
+            id: 1001,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference_valid=true reference=#1001 covers=worker-merge — local dry run then prod verify".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[env_item], &env_task), vec![1001]);
+        // Internal bucket spellings and bold emphasis are accepted.
+        let remote_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=contract-sanitized-open environment=remote_ci scope=worker-merge".into(),
+        };
+        let remote_task = vec![ActiveThreadTask {
+            id: 1001,
+            state: "running".into(),
+            body: "**contract_id=contract-sanitized-open** environment=remote_ci scope=worker-merge reference_valid=true covers=worker-merge".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[remote_item], &remote_task), vec![1001]);
+    }
+
+    #[test]
+    fn coverage_optional_item_reference_scope_identity_and_owner_metadata() {
+        let owners = coverage_test_owners();
+        // Typed item without an explicit reference= is covered by task-side
+        // proof (contract_id, environment, scope/covers, reference_valid=true),
+        // because the dispatcher often cannot know the sibling id yet.
+        let mut no_item_reference = coverage_test_items(None);
+        no_item_reference[4].evidence =
+            "contract_id=contract-sanitized-open environment=local scope=dcdn-archive — see #1005".into();
+        assert_eq!(all_open_contract_items_covered(&[no_item_reference[4].clone()], &owners[4..]), vec![1005]);
+        // Item id and scope may differ; naming either identity covers the item.
+        let scoped_item = ContractItem {
+            id: "mr-gate".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=contract-sanitized-open environment=local scope=ci reference=#1001".into(),
+        };
+        let scope_ci = vec![ActiveThreadTask {
+            id: 1001,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=ci reference_valid=true reference=#1001 covers=ci".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[scoped_item.clone()], &scope_ci), vec![1001]);
+        let scope_id = vec![ActiveThreadTask {
+            id: 1001,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=mr-gate reference_valid=true reference=#1001 covers=mr-gate".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[scoped_item], &scope_id), vec![1001]);
+        // Metadata is found on either owner or evidence, case-insensitively, and
+        // repeated `covers` values accumulate.
+        let owner_meta = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: "Contract_ID=contract-sanitized-open Environment=local Scope=worker-merge Reference=\"#1001\"".into(),
+            evidence: String::new(),
+        };
+        let multi_covers = vec![ActiveThreadTask {
+            id: 1001,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=other reference_valid=true reference=#1001 covers=other covers=worker-merge".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[owner_meta], &multi_covers), vec![1001]);
+        // review/msg-only and terminal tasks are excluded by parse_thread_active_work.
+        let review_json = r#"{"messages":[{"id":1007,"kind":"review","state":"running","body":"contract_id=contract-sanitized-open environment=local scope=worker-merge reference_valid=true reference=#1007 covers=all"}]}"#;
+        assert!(parse_thread_active_work(review_json, 9999).is_empty());
+        let done_json = r#"{"messages":[{"id":1005,"kind":"task","state":"done","body":"contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=#1005 covers=dcdn-archive"}]}"#;
+        assert!(parse_thread_active_work(done_json, 9999).is_empty());
+    }
+
+    #[test]
+    fn coverage_legacy_items_and_untyped_reference_rejection() {
+        // Legacy untyped contract items (prompt format) still dedupe by active task naming the item.
+        let legacy_item = ContractItem {
+            id: "mr_ci_green".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "pending MR !1646".into(),
+        };
+        let legacy_task = vec![ActiveThreadTask {
+            id: 1200,
+            state: "running".into(),
+            body: "implement mr_ci_green and wait for CI".into(),
+        }];
+        assert_eq!(all_open_contract_items_covered(&[legacy_item.clone()], &legacy_task), vec![1200]);
+        // But an explicit untyped reference on a legacy item never covers.
+        let legacy_stale = ContractItem {
+            id: "mr_ci_green".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "pending MR !1646 reference=stale-confirmation".into(),
+        };
+        let legacy_stale_task = vec![ActiveThreadTask {
+            id: 1200,
+            state: "running".into(),
+            body: "contract_id=contract-sanitized-open environment=local scope=mr_ci_green reference_valid=true reference=#1200 covers=mr_ci_green".into(),
+        }];
+        assert!(all_open_contract_items_covered(&[legacy_stale], &legacy_stale_task).is_empty());
+    }
+
+    #[test]
+    fn coverage_head_summary_prose_and_url_queries_are_not_typed_metadata() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        // A URL query parameter in the head summary must not parse as `reference=`.
+        let url_item = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (see https://ci.example.com/run?reference=%2344) — pending\n```\n",
+        );
+        assert_eq!(url_item.len(), 1);
+        assert_eq!(url_item[0].id, "perf-gate");
+        assert_eq!(
+            all_open_contract_items_covered(&url_item, &task(1200, "implement perf-gate")),
+            vec![1200]
+        );
+        // `key=value`-shaped notes outside the parenthesised metadata group do
+        // not turn a legacy item into a typed one.
+        let prose_item = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate — scope=bench environment=no-prod-touch pending\n```\n",
+        );
+        assert_eq!(
+            all_open_contract_items_covered(&prose_item, &task(1200, "implement perf-gate")),
+            vec![1200]
+        );
+        // Hyphenated compounds and URL query parameters are not metadata keys.
+        let hyphen_item = ContractItem {
+            id: "perf-gate".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "pre-reference=nine out-of-scope=x see https://ci.example.com/run?reference=%2344".into(),
+        };
+        let hyphen_task = task(1200, "implement perf-gate pre-reference=#9 out-of-scope=x");
+        assert_eq!(all_open_contract_items_covered(&[hyphen_item], &hyphen_task), vec![1200]);
+    }
+
+    #[test]
+    fn coverage_head_groups_and_legacy_env_label() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        // Legacy labelled `env:` in the head still enforces the environment gate.
+        for line in [
+            "- [ ] perf-gate (env: prod) — pending",
+            "- [ ] perf-gate (env: remote daily CI) — pending",
+        ] {
+            let parsed = parse_contract_items(&format!("```relay-contract\n{}\n```\n", line));
+            assert!(
+                all_open_contract_items_covered(&parsed, &task(1200, "local perf-gate test")).is_empty(),
+                "legacy env label must conflict with local task: {}",
+                line
+            );
+        }
+        // Adjacent parenthesised groups keep their metadata separated.
+        let grouped = parse_contract_items(
+            "```relay-contract\n- [ ] worker-merge (env: local) (contract_id=c1 scope=worker-merge) — summary\n```\n",
+        );
+        let wrong_contract = task(
+            1001,
+            "contract_id=contract-other environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        assert!(all_open_contract_items_covered(&grouped, &wrong_contract).is_empty());
+        let right_contract = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        assert_eq!(all_open_contract_items_covered(&grouped, &right_contract), vec![1001]);
+        // Item-side covers is validated for malformedness only and does not
+        // change legacy matching.
+        let covers_item = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (covers=other) — pending\n```\n",
+        );
+        assert_eq!(
+            all_open_contract_items_covered(&covers_item, &task(1200, "implement perf-gate")),
+            vec![1200]
+        );
+    }
+
+    #[test]
+    fn coverage_legacy_env_ignores_head_summary_prose() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        for line in [
+            "- [ ] perf-gate (do not touch prod) — pending",
+            "- [ ] perf-gate (local dry run, remote scheduled later) — pending",
+        ] {
+            let parsed = parse_contract_items(&format!("```relay-contract\n{}\n```\n", line));
+            assert_eq!(
+                all_open_contract_items_covered(&parsed, &task(1200, "implement perf-gate")),
+                vec![1200],
+                "head summary env prose must not bucket: {}",
+                line
+            );
+        }
+        // Explicit owner/evidence env hints still conflict with a local task.
+        let prod_owner = ContractItem {
+            id: "perf-gate".into(),
+            done: false,
+            head: String::new(),
+            owner: "env: prod".into(),
+            evidence: "pending".into(),
+        };
+        assert!(all_open_contract_items_covered(&[prod_owner], &task(1200, "local perf-gate test")).is_empty());
+    }
+
+    #[test]
+    fn coverage_suppression_decision_counts_only_open_items() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let covered_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=c1 environment=local scope=worker-merge".into(),
+        };
+        let done_item = ContractItem {
+            id: "old-item".into(),
+            done: true,
+            head: String::new(),
+            owner: String::new(),
+            evidence: String::new(),
+        };
+        let uncovered_item = ContractItem {
+            id: "other-item".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=c1 environment=local scope=other-item".into(),
+        };
+        let active = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        // A done item never counts as an uncovered obligation; the open item is covered.
+        assert_eq!(
+            acceptance_coverage_suppresses_escalation(&[covered_item.clone(), done_item.clone()], &active, None, None),
+            vec![1001]
+        );
+        // Successor or environment-scope obligations are never suppressed.
+        assert!(acceptance_coverage_suppresses_escalation(&[covered_item.clone(), done_item.clone()], &active, Some("next"), None).is_empty());
+        assert!(acceptance_coverage_suppresses_escalation(&[covered_item.clone()], &active, None, Some("env gap")).is_empty());
+        // An uncovered open item, no active task, or only done items never suppress.
+        assert!(acceptance_coverage_suppresses_escalation(&[covered_item.clone(), uncovered_item], &active, None, None).is_empty());
+        assert!(acceptance_coverage_suppresses_escalation(&[covered_item.clone()], &[], None, None).is_empty());
+        assert!(acceptance_coverage_suppresses_escalation(&[done_item], &active, None, None).is_empty());
+    }
+
+    #[test]
+    fn acceptance_coverage_legacy_env_metadata_grammar_and_pipe_format() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        // Legacy env-scoped item: a task body without an env keyword does not
+        // conflict and still dedupes by naming the item id.
+        let legacy_env_item = ContractItem {
+            id: "mr_ci_green".into(),
+            done: false,
+            head: String::new(),
+            owner: "env: local".into(),
+            evidence: "pending".into(),
+        };
+        assert_eq!(
+            all_open_contract_items_covered(
+                &[legacy_env_item.clone()],
+                &task(1200, "implement mr_ci_green and wait for CI"),
+            ),
+            vec![1200]
+        );
+        // Legacy prose env conflict still escalates.
+        let legacy_prod_item = ContractItem {
+            id: "mr_ci_green".into(),
+            done: false,
+            head: String::new(),
+            owner: "env: prod".into(),
+            evidence: "tracked by #1200".into(),
+        };
+        assert!(all_open_contract_items_covered(
+            &[legacy_prod_item],
+            &task(1200, "local mr_ci_green test"),
+        )
+        .is_empty());
+        // Owner-side `#id` notes are not references for legacy fallback matching.
+        let owner_hash_item = ContractItem {
+            id: "mr_ci_green".into(),
+            done: false,
+            head: String::new(),
+            owner: "@gw #17103".into(),
+            evidence: "pending".into(),
+        };
+        assert_eq!(
+            all_open_contract_items_covered(&[owner_hash_item], &task(1200, "implement mr_ci_green")),
+            vec![1200]
+        );
+        // Legacy id matching is token-based, not a raw substring.
+        let short_id_item = ContractItem {
+            id: "ci".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "pending".into(),
+        };
+        assert!(all_open_contract_items_covered(&[short_id_item.clone()], &task(1200, "decision making")).is_empty());
+        assert_eq!(
+            all_open_contract_items_covered(&[short_id_item], &task(1200, "run ci now")),
+            vec![1200]
+        );
+        // Pipe format preserves head metadata even when `evidence:` is present.
+        let parsed = parse_contract_items(
+            "```relay-contract\n- [ ] worker-merge (contract_id=c1 environment=local scope=worker-merge reference=#1001) — summary | owner: @gw | evidence: mr merged\n```\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "worker-merge");
+        assert_eq!(parsed[0].owner, "@gw");
+        assert_eq!(parsed[0].evidence, "mr merged");
+        assert!(parsed[0].head.contains("contract_id=c1"));
+        let pipe_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        assert_eq!(all_open_contract_items_covered(&parsed, &pipe_task), vec![1001]);
+        // Whitespace around `=`, quoted values, comma covers lists, bare numeric
+        // references, and omitting the task reference are accepted.
+        let spaced_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id = c1 environment = local scope = worker-merge reference = \"#1001\"".into(),
+        };
+        let spaced_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=other reference_valid=true covers=a,b,worker-merge",
+        );
+        assert_eq!(all_open_contract_items_covered(&[spaced_item.clone()], &spaced_task), vec![1001]);
+        let numeric_item = ContractItem {
+            id: "ci".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "reference=1200".into(),
+        };
+        let numeric_task = task(
+            1200,
+            "contract_id=c1 environment=local scope=ci reference_valid=true reference=1200 covers=ci",
+        );
+        assert_eq!(all_open_contract_items_covered(&[numeric_item], &numeric_task), vec![1200]);
+        // Every explicit truthy reference_valid token validates a typed task.
+        for token in ["true", "yes", "1", "valid", "ok"] {
+            let body = format!(
+                "contract_id=c1 environment=local scope=worker-merge reference_valid={} covers=worker-merge",
+                token
+            );
+            assert_eq!(
+                all_open_contract_items_covered(&[spaced_item.clone()], &task(1001, &body)),
+                vec![1001],
+                "truthy token {} must validate",
+                token
+            );
+        }
+        // Falsey task or item reference_valid invalidates coverage.
+        for token in ["false", "no", "0", "revoked"] {
+            let body = format!(
+                "contract_id=c1 environment=local scope=worker-merge reference_valid={} covers=worker-merge",
+                token
+            );
+            assert!(all_open_contract_items_covered(&[spaced_item.clone()], &task(1001, &body)).is_empty());
+        }
+        let falsey_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=c1 environment=local scope=worker-merge reference=#1001 reference_valid=no".into(),
+        };
+        assert!(all_open_contract_items_covered(
+            &[falsey_item],
+            &task(
+                1001,
+                "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge"
+            ),
+        )
+        .is_empty());
+        // Documentation placeholders never act as real metadata.
+        let placeholder_item = ContractItem {
+            id: "worker-merge".into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: "contract_id=<id> environment=local scope=worker-merge reference=#1001".into(),
+        };
+        assert!(all_open_contract_items_covered(&[placeholder_item], &pipe_task).is_empty());
+        let placeholder_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=<scope> reference_valid=true covers=worker-merge",
+        );
+        assert!(all_open_contract_items_covered(&[spaced_item], &placeholder_task).is_empty());
+    }
+
+    #[test]
+    fn acceptance_coverage_edge_cases_legacy_ids_cjk_and_conflicts() {
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let item = |id: &str, evidence: &str| ContractItem {
+            id: id.into(),
+            done: false,
+            head: String::new(),
+            owner: String::new(),
+            evidence: evidence.into(),
+        };
+        // Zero open items never fabricate coverage from unrelated active tasks.
+        let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into() }];
+        assert!(all_open_contract_items_covered(&[], &active).is_empty());
+        let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new() };
+        assert!(all_open_contract_items_covered(&[done_item], &active).is_empty());
+        // Legacy ids with separators still match as contiguous tokens.
+        for (id, body) in [
+            ("mr!1646", "working on MR!1646 now"),
+            ("ci.green", "ci.green is green"),
+            ("worker-merge", "`worker-merge` completed"),
+            ("e2e/v2", "run e2e/v2"),
+        ] {
+            assert_eq!(
+                all_open_contract_items_covered(&[item(id, "pending")], &task(1200, body)),
+                vec![1200],
+                "legacy id {} must match",
+                id
+            );
+        }
+        // CJK-adjacent keys and fullwidth punctuation parse like ASCII spacing.
+        let cjk_item = item(
+            "worker-merge",
+            "完成contract_id=c1，environment=local，scope=worker-merge（本机）",
+        );
+        let cjk_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        assert_eq!(all_open_contract_items_covered(&[cjk_item], &cjk_task), vec![1001]);
+        // Fullwidth covers list splits into separate item ids.
+        let fullwidth_covers = task(
+            1001,
+            "contract_id=c1 environment=local scope=other reference_valid=true covers=other，worker-merge",
+        );
+        let plain_item = item("worker-merge", "contract_id=c1 environment=local scope=worker-merge");
+        assert_eq!(all_open_contract_items_covered(&[plain_item.clone()], &fullwidth_covers), vec![1001]);
+        // Conflicting duplicate scalar declarations are malformed, even when a
+        // later occurrence would have matched.
+        let conflict_item = ContractItem {
+            owner: "reference=#1099".into(),
+            ..item(
+                "worker-merge",
+                "contract_id=c1 environment=local scope=worker-merge reference=#1001",
+            )
+        };
+        assert!(all_open_contract_items_covered(
+            &[conflict_item],
+            &task(
+                1001,
+                "contract_id=c1 environment=local scope=worker-merge reference_valid=true reference=#1001 covers=worker-merge",
+            ),
+        )
+        .is_empty());
+        // Present-but-empty typed values are malformed and cannot fall back to prose.
+        let empty_reference_item = item(
+            "worker-merge",
+            "contract_id=c1 environment=local scope=worker-merge reference=",
+        );
+        assert!(all_open_contract_items_covered(
+            &[empty_reference_item],
+            &task(
+                1001,
+                "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=worker-merge",
+            ),
+        )
+        .is_empty());
+        // A later falsey reference_valid invalidates an earlier truthy value.
+        let multi_flag_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true reference_valid=false covers=worker-merge",
+        );
+        assert!(all_open_contract_items_covered(&[plain_item], &multi_flag_task).is_empty());
+        // Typed environment values compare by exact allowlist, not substring:
+        // `no-prod-touch` must not alias `prod`.
+        let prod_item = item(
+            "worker-merge",
+            "contract_id=c1 environment=prod scope=worker-merge",
+        );
+        let no_prod_task = task(
+            1001,
+            "contract_id=c1 environment=no-prod-touch scope=worker-merge reference_valid=true covers=worker-merge",
+        );
+        assert!(all_open_contract_items_covered(&[prod_item], &no_prod_task).is_empty());
+        // A `#N` in the pipe-format head summary is not a legacy reference.
+        let pipe_legacy = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (regression from #24413) — pending | owner: @gw | evidence: mr merged\n```\n",
+        );
+        assert_eq!(pipe_legacy.len(), 1);
+        assert_eq!(pipe_legacy[0].id, "perf-gate");
+        assert_eq!(pipe_legacy[0].evidence, "mr merged");
+        assert_eq!(
+            all_open_contract_items_covered(&pipe_legacy, &task(1200, "implement perf-gate")),
+            vec![1200]
+        );
+        // Non-pipe and pipe-without-evidence head summaries keep `#N` out of
+        // the legacy reference scan too.
+        for line in [
+            "- [ ] perf-gate (regression from #24413) — pending",
+            "- [ ] perf-gate (regression from #24413) — pending | owner: @gw",
+        ] {
+            let parsed = parse_contract_items(&format!("```relay-contract\n{}\n```\n", line));
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].id, "perf-gate");
+            assert!(parsed[0].evidence.is_empty(), "head summary must not become evidence");
+            assert_eq!(
+                all_open_contract_items_covered(&parsed, &task(1200, "implement perf-gate")),
+                vec![1200]
+            );
+        }
+        // Present-but-empty `covers=` is malformed, not silently ignored.
+        let empty_covers_task = task(1001, "contract_id=c1 environment=local scope=worker-merge reference_valid=true covers=");
+        let typed_item = item("worker-merge", "contract_id=c1 environment=local scope=worker-merge");
+        assert!(all_open_contract_items_covered(&[typed_item], &empty_covers_task).is_empty());
+        // Literal template copies with placeholder item ids or covers never cover.
+        let template_item = item("<item-id>", "environment=local");
+        let template_task = task(1001, "environment=local covers=<item-id> reference_valid=true");
+        assert!(all_open_contract_items_covered(&[template_item], &template_task).is_empty());
+        let real_item = item("worker-merge", "environment=local");
+        let placeholder_covers_task = task(1001, "environment=local covers=<item-id> reference_valid=true");
+        assert!(all_open_contract_items_covered(&[real_item], &placeholder_covers_task).is_empty());
+        // Reserved example tokens are placeholders too, never real metadata.
+        let example_item = item("item-example", "contract_id=contract-example environment=local");
+        let example_task = task(
+            1001,
+            "contract_id=contract-example environment=local scope=item-example reference_valid=true covers=item-example",
+        );
+        assert!(all_open_contract_items_covered(&[example_item], &example_task).is_empty());
+        // ASCII commas terminate scalar values just like fullwidth punctuation.
+        let ascii_comma_item = item(
+            "worker-merge",
+            "contract_id=c1,environment=local,scope=worker-merge,reference=#1001",
+        );
+        let ascii_comma_task = task(
+            1001,
+            "contract_id=c1 environment=local scope=worker-merge reference_valid=true reference=#1001 covers=worker-merge",
+        );
+        assert_eq!(
+            all_open_contract_items_covered(&[ascii_comma_item], &ascii_comma_task),
+            vec![1001]
+        );
+        // Coverage suppresses escalation only when open items are the sole obligation.
+        assert!(coverage_suppression_eligible(2, None, None, &[1001]));
+        assert!(!coverage_suppression_eligible(2, None, None, &[]));
+        assert!(!coverage_suppression_eligible(0, None, None, &[1001]));
+        assert!(!coverage_suppression_eligible(2, Some("next"), None, &[1001]));
+        assert!(!coverage_suppression_eligible(2, None, Some("env gap"), &[1001]));
     }
 
     #[test]
