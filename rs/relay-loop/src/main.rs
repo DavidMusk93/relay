@@ -48,6 +48,7 @@ extern "C" {
     fn mbp_claim(c: *mut MbpClient, agent: *const c_char, id: i64, lease_ms: i64) -> c_int;
     fn mbp_finish(c: *mut MbpClient, agent: *const c_char, id: i64, ok: c_int) -> c_int;
     fn mbp_release(c: *mut MbpClient, agent: *const c_char, id: i64) -> c_int;
+    fn mbp_feedback(c: *mut MbpClient, from: *const c_char, category: *const c_char, severity: *const c_char, title: *const c_char, body: *const c_char) -> i64;
     fn mbp_msgs_free(msgs: *mut MbpMsg, n: c_int);
     fn mbp_last_error(c: *mut MbpClient) -> *const c_char;
 }
@@ -137,7 +138,7 @@ impl Default for Config {
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
-                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants."),
+                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`)."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
@@ -2976,11 +2977,81 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     scheduler::SquadSnapshot { agents: profiles }
 }
 
-/// Parse active (`queued` or `running`) sibling `task` / `review` messages in a thread
-/// from `GET /v1/messages/<root>` so workers don't spam SOTA with duplicate escalations
-/// when other tasks in the same thread are already queued/running to cover open items.
-fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<(i64, String, String)> {
-    let mut out: Vec<(i64, String, String)> = Vec::new();
+/// Structured feedback submitted by agents to `/v1/feedback` via ```relay-feedback blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeedbackSpec {
+    category: String,
+    severity: String,
+    title: String,
+    body: String,
+}
+
+fn parse_feedbacks(output: &str) -> Vec<FeedbackSpec> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut block = String::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-feedback") {
+                in_block = true;
+                block.clear();
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_block = false;
+            let mut category = String::from("bug");
+            let mut severity = String::from("medium");
+            let mut title = String::new();
+            let mut body_lines: Vec<String> = Vec::new();
+            let mut in_body = false;
+            for bl in block.lines() {
+                let bt = bl.trim();
+                if !in_body {
+                    if let Some((k, v)) = bt.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vv = v.trim();
+                        match kl.as_str() {
+                            "category" => { if !vv.is_empty() { category = vv.to_string(); } continue; }
+                            "severity" => { if !vv.is_empty() { severity = vv.to_string(); } continue; }
+                            "title" => { if !vv.is_empty() { title = vv.to_string(); } continue; }
+                            "body" => { in_body = true; if !vv.is_empty() { body_lines.push(vv.to_string()); } continue; }
+                            _ => {}
+                        }
+                    }
+                }
+                if in_body || !bt.is_empty() {
+                    body_lines.push(bl.to_string());
+                }
+            }
+            let body = body_lines.join("\n").trim().to_string();
+            if title.is_empty() {
+                title = one_line(&body, 96);
+            }
+            if !title.is_empty() || !body.is_empty() {
+                out.push(FeedbackSpec { category, severity, title, body });
+            }
+            block.clear();
+            continue;
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    out
+}
+
+/// Active (`queued` or `running`) sibling `task` in a thread.
+/// Enforces `invReviewOnlyNotCoverage` (#18508 / #24413): `review` messages alone never count as coverage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveThreadTask {
+    id: i64,
+    state: String,
+    body: String,
+}
+
+fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveThreadTask> {
+    let mut out: Vec<ActiveThreadTask> = Vec::new();
     let Some(pos) = json_text.find("\"messages\":[") else { return out; };
     let rest = &json_text[pos + 12..];
     let mut cursor = 0usize;
@@ -2996,15 +3067,16 @@ fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<(i64, S
         let Ok(id) = id_str.parse::<i64>() else { continue; };
         if id == current_msg_id { continue; }
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
-        if !matches!(kind.as_str(), "task" | "review") { continue; }
+        if kind != "task" { continue; }
         let state = runner::json_str_field(chunk, "state").unwrap_or_default();
         if !matches!(state.as_str(), "queued" | "running") { continue; }
-        out.push((id, kind, state));
+        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+        out.push(ActiveThreadTask { id, state, body });
     }
     out
 }
 
-fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64) -> Vec<(i64, String, String)> {
+fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64) -> Vec<ActiveThreadTask> {
     if thread_root <= 0
         || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
     {
@@ -3023,6 +3095,88 @@ fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64)
         return parse_thread_active_work(&text, current_msg_id);
     }
     Vec::new()
+}
+
+fn env_bucket(text: &str) -> Option<&'static str> {
+    let low = text.to_ascii_lowercase();
+    if low.contains("daily") || low.contains("scheduled") || low.contains("定期") || low.contains("remote") || low.contains("远端") {
+        return Some("remote_ci");
+    }
+    if low.contains("prod") || low.contains("生产") || low.contains("seed") || low.contains("种子") || low.contains("private") || low.contains("私有") {
+        return Some("prod");
+    }
+    if low.contains("local") || low.contains("offline") || low.contains("本机") || low.contains("离线") {
+        return Some("local");
+    }
+    None
+}
+
+fn extract_hash_ids(text: &str) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+            if j > start {
+                if let Ok(id) = text[start..j].parse::<i64>() {
+                    if id > 0 && !ids.contains(&id) { ids.push(id); }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
+/// Precise contract-item coverage check (mirrors Flowkit `RelayDedupEscalation.tla.ts`, #18508 / #24413):
+/// - `invReviewOnlyNotCoverage`: only active `task`s count (filtered in `parse_thread_active_work`).
+/// - `invAllCoveredOpenNoEscalation` & `invPartialCoverageEscalates`: EVERY open contract item must be covered.
+/// - `invInvalidReferenceEscalates`: an open item referencing `#<id>` is covered ONLY if that `#<id>` is active.
+/// - `invEnvMismatchEscalates`: a covering task's environment bucket must not contradict the item's environment bucket.
+fn all_open_contract_items_covered(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+) -> Vec<i64> {
+    if active_tasks.is_empty() {
+        return Vec::new();
+    }
+    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
+    if open_items.is_empty() {
+        return active_tasks.iter().map(|t| t.id).collect();
+    }
+    let mut covering_ids: Vec<i64> = Vec::new();
+    for item in open_items {
+        let item_env = env_bucket(&format!("{} {}", item.owner, item.evidence));
+        let ref_ids = extract_hash_ids(&item.evidence);
+        let item_id_low = item.id.to_ascii_lowercase();
+        let matched = active_tasks.iter().find(|t| {
+            let env_ok = match (item_env, env_bucket(&t.body)) {
+                (Some(ie), Some(te)) => ie == te,
+                _ => true,
+            };
+            if !env_ok {
+                return false;
+            }
+            if !ref_ids.is_empty() {
+                // Explicit `#<id>` reference must match a live active task ID.
+                return ref_ids.contains(&t.id);
+            }
+            // Otherwise the active task body must explicitly name this contract item ID.
+            !item_id_low.is_empty() && t.body.to_ascii_lowercase().contains(&item_id_low)
+        });
+        match matched {
+            Some(t) => {
+                if !covering_ids.contains(&t.id) { covering_ids.push(t.id); }
+            }
+            None => return Vec::new(),
+        }
+    }
+    covering_ids
 }
 
 /// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
@@ -3595,6 +3749,27 @@ fn process_task(
     if let Some(cnote) = contract_summary_note(&contract_items) {
         notes.push(cnote);
     }
+    // Submit any structured ```relay-feedback blocks directly to `/v1/feedback`.
+    if !result.cancelled && !result.output.trim().is_empty() {
+        for fb in parse_feedbacks(&result.output).into_iter().take(3) {
+            let fid = unsafe {
+                mbp_feedback(
+                    c,
+                    cstr(&cfg.name).as_ptr(),
+                    cstr(&fb.category).as_ptr(),
+                    cstr(&fb.severity).as_ptr(),
+                    cstr(&fb.title).as_ptr(),
+                    cstr(&fb.body).as_ptr(),
+                )
+            };
+            if fid > 0 {
+                log.log(&format!("task #{}: submitted relay-feedback #{} ({}/{})", t.id, fid, fb.category, fb.severity));
+                notes.push(format!("feedback #{} ({}/{})", fid, fb.category, fb.severity));
+            } else {
+                log.log(&format!("task #{}: relay-feedback submit failed: {}", t.id, last_err(c)));
+            }
+        }
+    }
     let mut pending_review: Option<(String, &'static str, String)> = None;
     if cfg.allow_dispatch && !has_async_wait {
         let human_auth_only = is_human_auth_blocked_only(
@@ -3610,17 +3785,16 @@ fn process_task(
         let mut incomplete_without_dispatch = !human_auth_only
             && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
             && dispatched_ids.is_empty();
-        // Thread-level escalation dedup: if the turn succeeded cleanly and other sibling tasks
-        // or a pending review are ALREADY queued/running in this thread, don't wake SOTA again
-        // just to conclude "already covered, no duplicate dispatch" (#19111 / #19524).
+        // Thread-level escalation dedup (#18508 / #24413): suppress escalation ONLY when
+        // every open contract item is genuinely covered by an active (`queued`/`running`)
+        // sibling `task` with valid ID reference and matching environment scope.
         if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
             let active_siblings = fetch_thread_active_work(&task_cfg, thread_root, t.id);
-            if !active_siblings.is_empty() {
-                let summary: Vec<String> = active_siblings.iter().take(3)
-                    .map(|(id, k, s)| format!("#{}({}/{})", id, k, s))
-                    .collect();
-                notes.push(format!("escalation skipped: thread #{} already has active work {}", thread_root, summary.join(", ")));
-                log.log(&format!("task #{}: skipping auto-escalation — thread #{} already has active work {}", t.id, thread_root, summary.join(", ")));
+            let covered_by = all_open_contract_items_covered(&contract_items, &active_siblings);
+            if !covered_by.is_empty() {
+                let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
+                notes.push(format!("escalation skipped: open items covered by active task(s) {}", summary.join(", ")));
+                log.log(&format!("task #{}: skipping auto-escalation — open items covered by active task(s) {}", t.id, summary.join(", ")));
                 incomplete_without_dispatch = false;
             }
         }
@@ -4696,9 +4870,30 @@ mod tests {
         assert!(is_human_auth_marker("env: operator"));
         assert!(is_human_auth_marker("blocked: human"));
         assert!(has_relay_approve_block("hello\n```relay-approve\nitem: approval\n```\n"));
-        let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running"},{"id":18920,"kind":"task","state":"queued"},{"id":17103,"kind":"task","state":"done"},{"id":19000,"kind":"msg","state":"queued"}]}"#;
+        let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running","body":"review only"},{"id":18920,"kind":"task","state":"queued","body":"implement multi-block-merge on remote daily CI"},{"id":17103,"kind":"task","state":"done","body":"done task"},{"id":19000,"kind":"msg","state":"queued","body":"msg"}]}"#;
         let active = parse_thread_active_work(active_json, 17103);
-        assert_eq!(active, vec![(19111, "review".into(), "running".into()), (18920, "task".into(), "queued".into())]);
+        // invReviewOnlyNotCoverage: only `task` counts, never `review` or `msg`.
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, 18920);
+        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into() };
+        assert_eq!(all_open_contract_items_covered(&[covered_item.clone()], &active), vec![18920]);
+        // invInvalidReferenceEscalates: reference to done/missing #17103 must NOT count as covered.
+        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into() };
+        assert!(all_open_contract_items_covered(&[bad_ref], &active).is_empty());
+        // invPartialCoverageEscalates: 1 covered + 1 uncovered must NOT suppress escalation.
+        let uncovered = ContractItem { id: "paired-perf".into(), done: false, owner: "env: prod".into(), evidence: "pending".into() };
+        assert!(all_open_contract_items_covered(&[covered_item.clone(), uncovered], &active).is_empty());
+        // invEnvMismatchEscalates: local task must NOT cover prod item.
+        let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into() }];
+        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, owner: "env: prod".into(), evidence: "tracked by #18920".into() };
+        assert!(all_open_contract_items_covered(&[prod_item], &local_only).is_empty());
+        // relay-feedback parser
+        let fbs = parse_feedbacks("text\n```relay-feedback\ncategory: scheduler\nseverity: high\ntitle: Escalation dedup boundary\nbody: Repro in #24413\n```\n");
+        assert_eq!(fbs.len(), 1);
+        assert_eq!(fbs[0].category, "scheduler");
+        assert_eq!(fbs[0].severity, "high");
+        assert_eq!(fbs[0].title, "Escalation dedup boundary");
+        assert_eq!(fbs[0].body, "Repro in #24413");
         let rev_refs = extract_forwarded_report_ids("L1 fast review & dispatch requested by @flowkit (tier=standard, task #18566, report #21907, reason: 1 open).");
         assert_eq!(rev_refs, vec![21907, 18566]);
     }
