@@ -26,6 +26,14 @@ pub struct CoverageReplay {
     pub body: &'static str,
     /// Sibling tasks from the paginated thread readback: (id, state, body).
     pub tasks: &'static [(i64, &'static str, &'static str)],
+    /// Queued `@lead` messages from the readback: (id, reply_to, body).
+    pub queued_lead: &'static [(i64, Option<i64>, &'static str)],
+    /// Done task ids visible in the readback.
+    pub done_tasks: &'static [i64],
+    /// Direct reports replying to done tasks: (id, reply_to, has_relay_wait).
+    pub reports: &'static [(i64, i64, bool)],
+    /// Incomplete `successor_id` declaration carried by the report.
+    pub successor: Option<&'static str>,
     /// Ids the gate must report as covering every open item, in item order.
     pub covered_by: &'static [i64],
 }
@@ -57,6 +65,55 @@ const TASK_22923: &str = "接 #18271，仅补发布制品 ABI 门禁。只读复
 确认 SCM 92943 的制品可审计性，并准备可执行预案；不提交构建、不发布、不部署、不启动生产 worker。\
 contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true";
 
+const TASK_17105: &str = "续接 #14181/#15459，先在获准的隔离环境证明候选 worker 能实读绑定 106 块 manifest；\
+等关闭臂就绪后，同批交错配对 off/cold/build/warm，交付逐 query 结果摘要、计数、elapsed、TM user+sys CPU \
+原始样本和 `--mode performance` 回执。分别只切换代际计算、bitmap runs 合并、proof 构建预算，量化各自收益；\
+缺条件保留 unknown。DCDN 仅接受原快照与原 26 条查询，不用替代样本签收。";
+
+const TASK_26782: &str = "续接既有 #17105，不另开跑测任务。先收齐资源及独占窗口；缺任一项不传包、不启动、不计时，\
+回填具体缺项。齐备后只在获准窗口内用同一 worker 做交错 off/cold/build/warm 配对及三项单变量消融，回填逐查询\
+结果摘要、缓存计数、原始耗时和 TM user+sys CPU，再按预先固定的外部性能策略给出通过或不通过回执。";
+
+const TASK_27748: &str = "接 #17105/#18532：新的自包含单二进制开关 bundle 已交付，但资源申请仍绑定旧 worker。\
+请把 #18532 的四项资源回执更新为最终 worker SHA，回执齐备后再启动 #17105 配对采样。不要改 TLB 冻结输入。";
+
+/// report #28819 (task #17922, @velox, 2026-12-24T10:47Z): three open items.
+/// `source-host-allocation-receipt` references the queued `@lead` approval
+/// request #18532; `dcdn-corpus` references done task #22693 whose latest
+/// direct report #28285 registered a fenced `relay-wait`; only
+/// `paired-performance-and-ablations` is carried, by queued #26782 through
+/// topic synonyms (running #17105 and queued #27748 do not cover all three
+/// tokens). The annotated successor references #17105 (running), #18532
+/// (pending approval), and #22693 (async watcher). It escalated to L1 review
+/// only because the single-page `curl -m 3` readback timed out and the gate
+/// did not understand external deferrals.
+pub const REPORT_28819: CoverageReplay = CoverageReplay {
+    report: 28819,
+    min_body_len: 500,
+    body: "```relay-contract
+- [x] rusage-positive-cpu-probe (env: d2 isolated) — same binary with env=1: 10/10 tasks user+sys > 0, 58/58 assertions
+- [x] cache-semantics-unchanged (env: d2 isolated) — off 5 queries zero counters, on-q2 proof_rows=128, on-q3/limit hits=2, 9 digests match
+- [x] frozen-input-digests (env: d2) — manifest and both case/plan digests recomputed equal
+- [ ] source-host-allocation-receipt (env: 源主机 node-source / #18532) — 缺隔离目录、私有端口、只读范围、带时区独占窗口
+- [ ] paired-performance-and-ablations (env: 冻结 TLB 批次) — 缺资源回执；未传包、未启动、未计时
+- [ ] dcdn-corpus (env: 原快照) — #22693 无归档指针
+```
+",
+    tasks: &[
+        (17105, "running", TASK_17105),
+        (26782, "queued", TASK_26782),
+        (27748, "queued", TASK_27748),
+    ],
+    queued_lead: &[
+        (18532, Some(16691), "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。"),
+        (28035, Some(18532), "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。"),
+    ],
+    done_tasks: &[22693],
+    reports: &[(28285, 22693, true)],
+    successor: Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料"),
+    covered_by: &[26782, 17105],
+};
+
 /// report #23598 (task #22023, @opencode, 2026-12-24): two open items. The
 /// build/ABI gate item awaits explicit operator approval and is owned by the
 /// read-only preflight carrier #22923; `online-effect` is out of scope. The
@@ -73,6 +130,10 @@ pub const REPORT_23598: CoverageReplay = CoverageReplay {
 ```
 ",
     tasks: &[(22923, "queued", TASK_22923)],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: Some("#22923"),
     covered_by: &[22923],
 };
 
@@ -95,6 +156,10 @@ passed，derived-pair-r1-on 观测 hits=8/4、proof_rows>0；最终逐套件计�
 ```
 ",
     tasks: &[(38157, "queued", TASK_38157), (38089, "running", TASK_38089)],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: None,
     covered_by: &[38157, 38089],
 };
 
@@ -112,9 +177,13 @@ completed/106 blocks/null failure/ports free
 ```
 ",
     tasks: &[(38157, "queued", TASK_38157), (38089, "running", TASK_38089)],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: None,
     covered_by: &[38157],
 };
 
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
-pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[&REPORT_39729, &REPORT_39856, &REPORT_23598];
+pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[&REPORT_39729, &REPORT_39856, &REPORT_23598, &REPORT_28819];

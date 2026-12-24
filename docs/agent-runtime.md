@@ -559,6 +559,12 @@ Matching rules:
   item makes it typed and pulls in the full task-side gate. For legacy items a
   task-side `scope=`/`covers=` must still name the item, and an item
   `evidence:` `#<id>` remains authoritative and must name the active task.
+- Legacy untyped topic slugs such as `paired-performance-and-ablations` may
+  also be covered by an active task whose body names every content token of the
+  slug through the fixed synonym groups (`paired`/`配对`/`交错`,
+  `performance`/`性能`/`耗时`, `ablation`/`消融`). Every content token must map to
+  a known group and appear in the task body; unknown tokens fail closed, so
+  prose keywords never establish coverage.
 
 An open item bound by a valid structured `relay-blocker`
 (`kind: human-authorization` or `operator-authorization`, with non-empty
@@ -595,7 +601,28 @@ executable work (#22023 / #23598 / #23600):
   action. The operator approval and authorization chain remain authoritative.
 - Deferred items stay open: deferral never closes acceptance, never triggers a
   duplicate review or dispatch, and never resolves a successor that is not an
-  active `#<id>`.
+  active task, pending approval request, or registered async watcher.
+
+An open item may also be deferred by a live external obligation observed in the
+complete paginated readback (#28819). These deferrals never grant approval,
+never close the item, and never count as a carrier:
+
+- A queued `kind=msg` addressed to `@lead` from a non-lead author whose body
+  requests approval (`审批`, `待批`, `approval`, `approve`, `authorization`, or
+  `authorize`) is a pending approval request. Follow-ups replying into that
+  message chain inherit the pending state. A message that is no longer queued,
+  is lead-authored, or states approval was already granted is never pending.
+  An open item referencing the request id in its head, `owner:`, or `evidence:`
+  is deferred; a matching read-only active carrier may own preflight, while a
+  matching non-read-only carrier contradicts the pending state and retains
+  escalation.
+- A done task whose latest direct report registered a fenced `relay-wait` is an
+  active async watcher. A newer direct report replying to the same task without
+  a wait settles the watcher, so the item escalates again. An open item
+  referencing the done task id is deferred under the same read-only-carrier and
+  non-read-only-contradiction rules.
+- A complete bound `relay-approve` card defers its item as an operator request
+  under the same rules; it is still never treated as approval.
 
 Thread readback is paginated from the mailbox-authoritative thread root. The
 loop adopts the response `root` for readback and diagnostics even when the
@@ -615,12 +642,18 @@ existing queue is left unchanged, and there is no requeue or backoff loop. The
 unavailable readback is never treated as "no active tasks". Partial pages read
 before a later-page failure are retained for diagnostics, and when every server
 is unavailable the attempt that read the most pages is reported. A non-empty
-`successor_id` is resolved against every active task visible in the complete
-paginated readback. The value must be a pure `#<id>` list (prose, placeholders,
-or partial tokens fail closed), and every referenced id must name a `queued` or
-`running` task. Long successor lists are retained up to 512 characters without
-cutting a token; a missing carrier, an unparseable successor value, or an
-unknown task state retains the original escalation route.
+`successor_id` is resolved against every active task, queued `@lead` approval
+request, and done-task async watcher visible in the complete paginated readback.
+A pure `#<id>` list is accepted when every referenced id resolves to one of
+those; an annotated list such as
+`#17105（配对采样，等 #18532）；#22693（DCDN 原语料）` is accepted when every id
+resolves and at least one id is an approval request or watcher, which
+corroborates the external obligation. Ids inside annotations are collected too.
+A single unclosed final annotation is tolerated because declaration parsing
+strips the trailing closing paren; trailing prose, placeholders, unbalanced
+groups, missing carriers, or unresolved ids fail closed. Long successor lists
+are retained up to 512 characters without cutting a token; an unparseable
+successor value or an unknown task state retains the original escalation route.
 
 The assistant output declares `successor_id` in three states: missing (no
 field), explicit `none` (`none`, `null`, `n/a`, `na`, `nil`, `no`, `nothing`,
@@ -640,22 +673,26 @@ over the accumulated output; trace fallback is not turn-scoped.
 Partial coverage, missing coverage, invalid or untyped references, contract or
 scope mismatches, environment mismatches, and review/msg-only or terminal
 siblings all retain escalation. A `#<id>` written in the item head summary is
-ignored as a reference; put tracker ids in `evidence:`. Zero open contract
-items never fabricate coverage: coverage never closes an open acceptance item,
-and escalation for an un-dispatched successor or environment-scope gap still
-runs.
+ignored as a carrier reference for task matching; put tracker ids in
+`evidence:`. External deferral resolution is the exception: it scans the item
+head, `owner:`, and `evidence:` so a head summary citing a pending approval
+request or async watcher still defers. Zero open contract items never fabricate
+coverage: coverage never closes an open acceptance item, and escalation for an
+un-dispatched successor or environment-scope gap still runs.
 
 ### Coverage replay fixtures
 
 An escalation that turns out to be a false one is replayed as a fixture, so the
 gate is measured against mailbox history instead of a report written next to the
 implementation. `rs/relay-loop/fixtures/coverage_replay.rs` holds the sanitised
-`relay-contract` block of each such report plus the sibling tasks the paginated
-readback returned; `coverage_replay_fixtures_cover_every_open_item` replays every
-case three ways — carriers present (`Covered`), carriers removed (`Uncovered`)
-and lookup unavailable (`LookupUnavailable`) — so a gate that suppresses
-unconditionally fails as loudly as one that never suppresses. Adding a case is a
-data edit; the inventory lives in `rs/relay-loop/fixtures/coverage-replay.md`.
+`relay-contract` block of each such report plus the sibling tasks, queued
+`@lead` messages, done tasks, direct reports, and successor declaration the
+paginated readback returned; `coverage_replay_fixtures_cover_every_open_item`
+replays every case three ways — carriers present (`Covered`), carriers removed
+(`Uncovered`) and lookup unavailable (`LookupUnavailable`) — so a gate that
+suppresses unconditionally fails as loudly as one that never suppresses. Adding
+a case is a data edit; the inventory lives in
+`rs/relay-loop/fixtures/coverage-replay.md`.
 
 ## Structured feedback ledger
 

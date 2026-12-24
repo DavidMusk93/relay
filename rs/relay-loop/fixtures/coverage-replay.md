@@ -7,23 +7,25 @@ replays the mailbox data through `evaluate_acceptance_coverage` so the gate is
 measured against history instead of a report written next to the
 implementation.
 
-| Case             | Report                                         | Open items                                                                                 | Carriers                      | Expected `covered_by` |
-| ---------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------- | --------------------- |
-| L1 review #39731 | #39729 (task #33285, `@se`, 2026-12-24T14:48Z) | `paired-performance-and-ablations`, `isolated-dir-withdraw-at-window-end`, `original-DCDN` | #38157 queued, #38089 running | `[38157, 38089]`      |
-| (L1 review)      | #39856 (task #36996, `@se`, 2026-12-24T14:57Z) | `paired-performance-and-ablations`                                                         | #38157 queued                 | `[38157]`             |
-| L1 review #23600 | #23598 (task #22023, `@opencode`, 2026-12-24)  | `release-artifact-abi-gate` (approval-pending), `online-effect` (out-of-scope)             | #22923 queued read-only       | `[22923]`             |
+| Case             | Report                                            | Open items                                                                                 | Carriers                                                                                                            | Expected `covered_by` |
+| ---------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| L1 review #39731 | #39729 (task #33285, `@se`, 2026-12-24T14:48Z)    | `paired-performance-and-ablations`, `isolated-dir-withdraw-at-window-end`, `original-DCDN` | #38157 queued, #38089 running                                                                                       | `[38157, 38089]`      |
+| (L1 review)      | #39856 (task #36996, `@se`, 2026-12-24T14:57Z)    | `paired-performance-and-ablations`                                                         | #38157 queued                                                                                                       | `[38157]`             |
+| L1 review #23600 | #23598 (task #22023, `@opencode`, 2026-12-24)     | `release-artifact-abi-gate` (approval-pending), `online-effect` (out-of-scope)             | #22923 queued read-only                                                                                             | `[22923]`             |
+| (L1 review)      | #28819 (task #17922, `@velox`, 2026-12-24T10:47Z) | `source-host-allocation-receipt`, `paired-performance-and-ablations`, `dcdn-corpus`        | #18532 queued `@lead` approval, #22693 watcher (#28285 `relay-wait`), #26782 queued topic carrier; successor #17105 | `[26782, 17105]`      |
 
-Each case also replays twice as a negative control: with the carriers removed
-the same report must produce `Uncovered`, and an `unavailable` readback must
-produce `LookupUnavailable`. A gate that suppressed unconditionally would pass
-the first assertion and fail these.
+Each case also replays twice as a negative control: with the carriers and
+external deferral context removed the same report must produce `Uncovered`, and
+an `unavailable` readback must produce `LookupUnavailable`. A gate that
+suppressed unconditionally would pass the first assertion and fail these.
 
 ## Adding a case
 
 1. Copy the report's fenced `relay-contract` block into a new
    `CoverageReplay` constant in `coverage_replay.rs`.
-2. Add the sibling tasks the readback returned for that thread, with their
-   mailbox ids and states.
+2. Add the sibling tasks, queued `@lead` messages, done tasks, direct reports
+   (with their `relay-wait` flag), and incomplete `successor_id` declaration the
+   readback returned for that thread.
 3. Register the constant in `COVERAGE_REPLAYS`.
 
 `src/main.rs` includes this file inside `mod tests`; no other change is needed.
