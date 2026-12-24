@@ -114,6 +114,50 @@ an id the new runner does not know.
 The adapter only needs to answer two questions per line: *which tool is doing
 what*, and *what came back*.
 
+## Runtime identity gate
+
+`systemctl is-active` proves that a process exists, not that it runs the binary
+that is on disk. A loop keeps the inode it started from, so a replaced binary or
+a partial restart leaves old behaviour answering requests while every unit still
+reports `active`. On 2026-12-24 that split the d2 fleet: seven of eight
+`relay-agent@*` instances kept a binary that predated the `relay-blocker` gate,
+so legitimate human-authorization blockers were escalated to L1 review again.
+`deploy/verify-agent-runtime.sh` (also `make runtime-check`) closes that gap. It
+enumerates the units dynamically and fails closed on any of them.
+
+```text
+  per unit      +------------------------------+
+                | systemctl is-active          |  must print active
+                +------------------------------+
+                              | unit is active
+                              v
+  running       +------------------------------+
+                | MainPID -> /proc/<pid>/exe   |  sha256 of the running image
+                +------------------------------+
+                              | compare digests
+                              v
+  on disk       +------------------------------+
+                | ExecStart path -> sha256     |  plus file mtime
+                +------------------------------+
+                              | start time, capability marker
+                              v
+  verdict       +------------------------------+
+                | ok / FAIL + problem list     |  exit 1 on any FAIL
+                +------------------------------+
+```
+
+| Check                                                  | Why it is separate                                                                |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `sha256(/proc/<pid>/exe) == sha256(ExecStart path)`    | proves the process image is exactly the file a restart would load                 |
+| `process start time >= binary mtime`                   | catches a replaced file whose old inode kept running                              |
+| capability marker count (default `relay-blocker` >= 2) | catches an older build at a new path, which the digest check would otherwise pass |
+| `active`                                               | a dead unit is not a deployed unit                                                |
+
+The gate defaults to every `relay-agent@*` unit and accepts `--unit` (repeatable),
+`--marker`, `--min-marker` and `--json` for machine consumption.
+`deploy/install-agent-loops.sh` runs it for the units it just restarted, so a
+deploy cannot report success while a loop still runs the previous binary.
+
 ## Write-target and capacity preflight
 
 Before spawning a CLI (and before rotation, compaction or any other helper
