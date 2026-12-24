@@ -2796,9 +2796,9 @@ fn is_human_auth_blocked_only(
 /// Escalation gate inputs split into "a pending obligation exists" and
 /// "nothing was dispatched yet". A partial dispatch does not discharge the
 /// remaining unowned items (#24614): the coverage/readback gate still runs for
-/// `pending_obligation`, while the zero-dispatch-only SOTA continuation stays
-/// gated on `incomplete_without_dispatch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `pending_obligation`, while `incomplete_without_dispatch` keeps the
+/// zero-dispatch SOTA closure gate available even when lookup is unavailable.
+#[derive(Debug, PartialEq, Eq)]
 struct EscalationGateState {
     pending_obligation: bool,
     incomplete_without_dispatch: bool,
@@ -2816,6 +2816,34 @@ fn escalation_gate_state(
     EscalationGateState {
         pending_obligation,
         incomplete_without_dispatch: pending_obligation && dispatched_count == 0,
+    }
+}
+
+/// SOTA Action-Closure Gate eligibility. A zero-dispatch incomplete report
+/// still reaches the gate when lookup is unavailable (pre-#24614 behavior),
+/// while a partial dispatch with unverifiable coverage defers instead of
+/// dispatching on incomplete evidence.
+fn sota_closure_gate_enabled(
+    gate: &EscalationGateState,
+    retain_escalation: bool,
+    defer_review_for_lookup_unavailable: bool,
+    tier: &str,
+    res: &RunResult,
+) -> bool {
+    retain_escalation
+        && (gate.incomplete_without_dispatch || !defer_review_for_lookup_unavailable)
+        && tier == "sota"
+        && res.succeeded
+        && !res.cancelled
+}
+
+/// Escalation reason suffix distinguishing a zero-dispatch report from a
+/// partial dispatch that left unowned items.
+fn dispatch_escalation_phrase(dispatched_count: usize) -> &'static str {
+    if dispatched_count == 0 {
+        "with no relay-dispatch"
+    } else {
+        "after partial relay-dispatch"
     }
 }
 
@@ -4332,6 +4360,60 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
     task_names_item_id(&task.body, &item_id_low)
 }
 
+/// Typed dispatch metadata hint for one unowned contract item, extracted only
+/// from the item's parenthesised metadata group and explicit owner/evidence
+/// fields (never free-form summary prose).
+fn contract_item_dispatch_hint(item: &ContractItem) -> String {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["contract_id", "environment", "scope"] {
+        if let Ok(Some(value)) = coverage_meta_scalar(&meta_text, key) {
+            parts.push(format!("{}={}", key, value));
+        }
+    }
+    if parts.is_empty() {
+        item.id.clone()
+    } else {
+        format!("{} ({})", item.id, parts.join(" "))
+    }
+}
+
+/// True iff an open contract item is satisfied without further dispatch:
+/// explicit human approval, a typed deferral, or a valid active carrier. This
+/// mirrors `evaluate_open_contract_items` so the SOTA closure gate names only
+/// genuinely unowned work (#24614).
+fn open_contract_item_satisfied(item: &ContractItem, active_tasks: &[ActiveThreadTask]) -> bool {
+    if item.human_approved {
+        return true;
+    }
+    let matching: Vec<&ActiveThreadTask> = active_tasks
+        .iter()
+        .filter(|task| task_covers_contract_item(item, task))
+        .collect();
+    match item_deferral_kind(item) {
+        Some(DeferralKind::ApprovalPending) => {
+            !matching.is_empty() && matching.iter().all(|task| task_is_read_only(task))
+        }
+        Some(_) => matching.is_empty(),
+        None => !matching.is_empty(),
+    }
+}
+
+fn unowned_open_contract_items<'a>(
+    contract_items: &'a [ContractItem],
+    active_tasks: &[ActiveThreadTask],
+) -> Vec<&'a ContractItem> {
+    contract_items
+        .iter()
+        .filter(|item| !item.done && !open_contract_item_satisfied(item, active_tasks))
+        .collect()
+}
+
 /// Precise contract-item coverage check. The executable specifications live in
 /// the Flowkit harness layer at
 /// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`,
@@ -5222,7 +5304,7 @@ fn process_task(
             dispatched_ids.len(),
         );
         let mut retain_escalation = gate.pending_obligation;
-        if human_auth_only {
+        if human_auth_only && dispatched_ids.is_empty() {
             notes.push("escalation skipped: awaiting operator authorization".to_string());
             log.log(&format!("task #{}: all open items await operator authorization — keeping incomplete without auto-escalation", t.id));
         }
@@ -5232,6 +5314,7 @@ fn process_task(
         let mut thread_review_budget_exhausted = false;
         let mut defer_review_for_lookup_unavailable = false;
         let mut deferred_lookup_unavailable: Option<(i64, usize, String)> = None;
+        let mut uncovered_contract_items: Vec<String> = Vec::new();
         if retain_escalation || !result.succeeded {
             // Read the whole thread from the mailbox-authoritative root instead of
             // trusting the local session anchor (#22591 / #23693 / #23695). A
@@ -5289,6 +5372,13 @@ fn process_task(
                         retain_escalation = false;
                     }
                     CoverageVerdict::Uncovered => {
+                        uncovered_contract_items = unowned_open_contract_items(
+                            &contract_items,
+                            &readback.active_tasks,
+                        )
+                        .into_iter()
+                        .map(contract_item_dispatch_hint)
+                        .collect();
                         log.log(&format!(
                             "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
                             t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
@@ -5296,6 +5386,11 @@ fn process_task(
                     }
                     CoverageVerdict::LookupUnavailable => {
                         defer_review_for_lookup_unavailable = true;
+                        uncovered_contract_items = contract_items
+                            .iter()
+                            .filter(|item| !item.done && !item.human_approved)
+                            .map(contract_item_dispatch_hint)
+                            .collect();
                         deferred_lookup_unavailable = Some((
                             readback_root,
                             readback.pages_fetched,
@@ -5303,6 +5398,11 @@ fn process_task(
                         ));
                     }
                     CoverageVerdict::ReadbackIncomplete => {
+                        uncovered_contract_items = contract_items
+                            .iter()
+                            .filter(|item| !item.done && !item.human_approved)
+                            .map(contract_item_dispatch_hint)
+                            .collect();
                         log.log(&format!(
                             "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
                             t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
@@ -5331,12 +5431,13 @@ fn process_task(
         // run a 1-shot fast continuation on the same session to emit concrete dispatches
         // instead of silently dropping the baton. A partial dispatch that left an
         // unowned item also triggers this gate for the remaining unowned work.
-        if retain_escalation
-            && !defer_review_for_lookup_unavailable
-            && task_cfg.agent_tier == "sota"
-            && result.succeeded
-            && !result.cancelled
-        {
+        if sota_closure_gate_enabled(
+            &gate,
+            retain_escalation,
+            defer_review_for_lookup_unavailable,
+            task_cfg.agent_tier.as_str(),
+            &result,
+        ) {
             let cap_board = scheduler::format_capacity_board(&fetch_squad_snapshot(&task_cfg), &cfg.name);
             let why = incomplete_successor.as_deref()
                 .or(env_scope_gap)
@@ -5346,10 +5447,18 @@ fn process_task(
             } else {
                 "while a partial `relay-dispatch` left unowned open items"
             };
+            let unowned_summary = if uncovered_contract_items.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nRemaining unowned items: {}.\nEvery ```relay-dispatch block MUST carry typed metadata `contract_id=<contract> environment=<env> scope=<item> covers=<item> reference_valid=true` and dispatch only those unowned items.",
+                    uncovered_contract_items.join(", ")
+                )
+            };
             let repair_prompt = format!(
                 "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) {}.\n\
-                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists for the remaining unowned items only (never re-dispatch covered or pending-owner items), or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}",
-                t.id, one_line(why, 180), dispatch_context, cap_board
+                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists for the remaining unowned items only (never re-dispatch covered or pending-owner items), or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}{}",
+                t.id, one_line(why, 180), dispatch_context, unowned_summary, cap_board
             );
             log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es) or relay-wait", t.id, one_line(why, 120)));
             let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
@@ -5434,11 +5543,7 @@ fn process_task(
                 let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                     && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
                 let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
-                let dispatch_suffix = if dispatched_ids.is_empty() {
-                    "with no relay-dispatch"
-                } else {
-                    "after partial relay-dispatch"
-                };
+                let dispatch_suffix = dispatch_escalation_phrase(dispatched_ids.len());
                 let reason = if let Some(ref succ) = incomplete_successor {
                     format!("incomplete (successor={}) {}", one_line(succ, 120), dispatch_suffix)
                 } else if open_contract_items > 0 {
@@ -8523,11 +8628,21 @@ mod tests {
         let gate_partial = escalation_gate_state(false, None, 3, None, 1);
         assert!(gate_partial.pending_obligation, "partial dispatch must keep the pending obligation");
         assert!(!gate_partial.incomplete_without_dispatch, "zero-dispatch-only SOTA continuation stays gated on no dispatch");
+        let gate_successor = escalation_gate_state(false, Some("#41011"), 0, None, 1);
+        assert!(gate_successor.pending_obligation, "unresolved successor survives partial dispatch");
+        assert!(!gate_successor.incomplete_without_dispatch);
+        let gate_env_gap = escalation_gate_state(false, None, 0, Some("environment=prod"), 1);
+        assert!(gate_env_gap.pending_obligation, "environment-scope gap survives partial dispatch");
+        assert!(!gate_env_gap.incomplete_without_dispatch);
         let gate_human = escalation_gate_state(true, None, 3, None, 1);
         assert!(!gate_human.pending_obligation);
         assert!(!gate_human.incomplete_without_dispatch);
+        let gate_human_zero = escalation_gate_state(true, None, 3, None, 0);
+        assert!(!gate_human_zero.pending_obligation);
+        assert!(!gate_human_zero.incomplete_without_dispatch);
         let gate_clean = escalation_gate_state(false, None, 0, None, 1);
         assert!(!gate_clean.pending_obligation);
+        assert!(!gate_clean.incomplete_without_dispatch);
 
         let report = "Report.\n\n```relay-contract\n- [ ] source-host-allocation-receipt (contract_id=contract-sanitized-rollout environment=owner scope=source-host-allocation-receipt) — pending owner decision\n- [ ] final-bundle-sha256 (contract_id=contract-sanitized-rollout environment=d2 scope=final-bundle-sha256) — packaging in flight\n- [ ] candidate-readonly-probe (contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe) — probe in flight\n```\n";
         let items = parse_contract_items(report);
@@ -8538,8 +8653,23 @@ mod tests {
         readback.pages_fetched = 1;
         assert!(merge_thread_page(&mut readback, &page, true));
         // Owner blocker missing: partial dispatch still leaves the owner item unowned.
+        let owner_item = items
+            .iter()
+            .find(|item| item.id == "source-host-allocation-receipt")
+            .expect("owner item present");
+        assert!(
+            readback
+                .active_tasks
+                .iter()
+                .all(|task| !task_covers_contract_item(owner_item, task)),
+            "no active carrier matches the owner item"
+        );
         assert_eq!(evaluate_acceptance_coverage(&items, &readback, None, None), CoverageVerdict::Uncovered);
-        assert!(gate_partial.pending_obligation, "unowned owner item must still escalate after partial dispatch");
+        let unowned = unowned_open_contract_items(&items, &readback.active_tasks);
+        assert_eq!(
+            unowned.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["source-host-allocation-receipt"]
+        );
         // Owner blocker valid: coverage is confirmed only because the gate now
         // runs the readback after a partial dispatch.
         let with_blocker = format!(
@@ -8547,14 +8677,50 @@ mod tests {
             report
         );
         let blocked_items = parse_contract_items(&with_blocker);
-        let verdict = evaluate_acceptance_coverage(&blocked_items, &readback, None, None);
-        assert_eq!(verdict, CoverageVerdict::Covered(vec![41011, 41012]));
+        match evaluate_acceptance_coverage(&blocked_items, &readback, None, None) {
+            CoverageVerdict::Covered(ids) => {
+                let set: std::collections::BTreeSet<i64> = ids.into_iter().collect();
+                assert_eq!(set, [41011, 41012].into_iter().collect());
+            }
+            other => panic!("expected covered verdict, got {:?}", other),
+        }
+        // Resolved successor ids keep coverage; an unresolved successor id or an
+        // environment-scope gap retains escalation after a partial dispatch.
+        assert!(matches!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, Some("#41011, #41012"), None),
+            CoverageVerdict::Covered(_)
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, Some("#41011, #41012, #41013"), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, None, Some("environment=prod")),
+            CoverageVerdict::Uncovered
+        );
         // Removing the in-flight packaging task turns coverage back to Uncovered.
         let only_probe = r#"{"root":41000,"has_more":false,"messages":[{"id":41012,"kind":"task","state":"queued","body":"contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe covers=candidate-readonly-probe reference_valid=true"}]}"#;
         let mut missing_bundle = ThreadReadback::new(41000, LookupState::Available);
         missing_bundle.pages_fetched = 1;
         assert!(merge_thread_page(&mut missing_bundle, &parse_thread_page(only_probe, 41099), true));
         assert_eq!(evaluate_acceptance_coverage(&blocked_items, &missing_bundle, None, None), CoverageVerdict::Uncovered);
+        // SOTA closure gate eligibility: zero-dispatch keeps the gate when lookup
+        // is unavailable, a partial dispatch defers on unavailable lookup, and a
+        // verified unowned item triggers the gate.
+        let ok_res = RunResult {
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            output: String::new(),
+            trace_tail: String::new(),
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+        };
+        assert!(sota_closure_gate_enabled(&gate_no_dispatch, true, true, "sota", &ok_res));
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &ok_res));
+        assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &ok_res));
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, false, "standard", &ok_res));
     }
 
     #[test]
