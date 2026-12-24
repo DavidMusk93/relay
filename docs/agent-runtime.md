@@ -286,6 +286,26 @@ sits over the feed (blur re-renders the covered area every frame), and
 and paint. Measured in Chromium at 1440x900 with 300 messages and 5 live runs:
 scroll p95 dropped from 100 ms to 23 ms, a full re-render from 324 ms to 46 ms.
 
+## Structured note pills
+
+`relay-loop` writes two machine-readable note lines. Both render as one pill
+shape — icon, verb, target, reference — and both are jumpable when the child
+message id is known:
+
+| Note line                                       | Rendered as                                |
+| ----------------------------------------------- | ------------------------------------------ |
+| `dispatched @flowkit (depth 1, message #13235)` | `↗ delegate @flowkit · #13235` (jump pill) |
+| `escalating review -> @opencode (depth 1)`      | `⚑ review @opencode · depth 1` (pill)      |
+
+`web/src/lib/directives.ts` owns that grammar: present and past tense, `->`,
+`→` and `=>` arrows, an optional tier, an optional `(depth N, message #M)`, and
+an optional leading `@mention`. Report notes, message bodies, and list items all
+classify through it, so a directive can never fall back to prose. A review
+escalation learns its message id only after the report is posted, so
+`resolveEscalationMessageId()` finds the reply it created and the pill becomes
+jumpable like a delegation. `lintRenderedMarkdown()` fails any render that
+leaks a directive back into `<p>` or `<li>` prose.
+
 ## Client metrics and the performance budget
 
 The workspace measures itself so real-device reports are comparable:
