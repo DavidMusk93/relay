@@ -138,7 +138,7 @@ impl Default for Config {
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
-                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`)."),
+                 Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
@@ -3050,9 +3050,12 @@ struct ActiveThreadTask {
     body: String,
 }
 
-fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveThreadTask> {
+const MAX_THREAD_AUTO_REVIEWS: usize = 3;
+
+fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
     let mut out: Vec<ActiveThreadTask> = Vec::new();
-    let Some(pos) = json_text.find("\"messages\":[") else { return out; };
+    let mut review_count: usize = 0;
+    let Some(pos) = json_text.find("\"messages\":[") else { return (out, 0); };
     let rest = &json_text[pos + 12..];
     let mut cursor = 0usize;
     let bytes = rest.as_bytes();
@@ -3065,22 +3068,29 @@ fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveT
 
         let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
         let Ok(id) = id_str.parse::<i64>() else { continue; };
-        if id == current_msg_id { continue; }
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
-        if kind != "task" { continue; }
+        if kind == "review" {
+            review_count += 1;
+            continue;
+        }
+        if id == current_msg_id || kind != "task" { continue; }
         let state = runner::json_str_field(chunk, "state").unwrap_or_default();
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         out.push(ActiveThreadTask { id, state, body });
     }
-    out
+    (out, review_count)
 }
 
-fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64) -> Vec<ActiveThreadTask> {
+fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<ActiveThreadTask> {
+    parse_thread_active_work_and_reviews(json_text, current_msg_id).0
+}
+
+fn fetch_thread_active_work_and_reviews(cfg: &Config, thread_root: i64, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
     if thread_root <= 0
         || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
     {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let urls = parse_server_urls(&cfg.server);
     for base in &urls {
@@ -3092,9 +3102,9 @@ fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64)
         else { continue };
         if !o.status.success() { continue; }
         let text = String::from_utf8_lossy(&o.stdout);
-        return parse_thread_active_work(&text, current_msg_id);
+        return parse_thread_active_work_and_reviews(&text, current_msg_id);
     }
-    Vec::new()
+    (Vec::new(), 0)
 }
 
 fn env_bucket(text: &str) -> Option<&'static str> {
@@ -3785,17 +3795,31 @@ fn process_task(
         let mut incomplete_without_dispatch = !human_auth_only
             && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
             && dispatched_ids.is_empty();
-        // Thread-level escalation dedup (#18508 / #24413): suppress escalation ONLY when
-        // every open contract item is genuinely covered by an active (`queued`/`running`)
-        // sibling `task` with valid ID reference and matching environment scope.
-        if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
-            let active_siblings = fetch_thread_active_work(&task_cfg, thread_root, t.id);
-            let covered_by = all_open_contract_items_covered(&contract_items, &active_siblings);
-            if !covered_by.is_empty() {
-                let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
-                notes.push(format!("escalation skipped: open items covered by active task(s) {}", summary.join(", ")));
-                log.log(&format!("task #{}: skipping auto-escalation — open items covered by active task(s) {}", t.id, summary.join(", ")));
+        // Thread-level escalation dedup + hard review budget (#18508 / #24413 / #25007):
+        // (1) Cap total auto-reviews per thread at MAX_THREAD_AUTO_REVIEWS (3) to eliminate 200-msg churn.
+        // (2) Suppress escalation when every open contract item is genuinely covered by an active sibling `task`.
+        let mut thread_review_budget_exhausted = false;
+        if incomplete_without_dispatch || !result.succeeded {
+            let (active_siblings, review_count) = fetch_thread_active_work_and_reviews(&task_cfg, thread_root, t.id);
+            if review_count >= MAX_THREAD_AUTO_REVIEWS {
+                thread_review_budget_exhausted = true;
+                notes.push(format!(
+                    "escalation halted: thread #{} reached auto-review budget ({}/{})",
+                    thread_root, review_count, MAX_THREAD_AUTO_REVIEWS
+                ));
+                log.log(&format!(
+                    "task #{}: halting auto-escalation — thread #{} reached auto-review budget ({}/{})",
+                    t.id, thread_root, review_count, MAX_THREAD_AUTO_REVIEWS
+                ));
                 incomplete_without_dispatch = false;
+            } else if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
+                let covered_by = all_open_contract_items_covered(&contract_items, &active_siblings);
+                if !covered_by.is_empty() {
+                    let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
+                    notes.push(format!("escalation skipped: open items covered by active task(s) {}", summary.join(", ")));
+                    log.log(&format!("task #{}: skipping auto-escalation — open items covered by active task(s) {}", t.id, summary.join(", ")));
+                    incomplete_without_dispatch = false;
+                }
             }
         }
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
@@ -3856,6 +3880,7 @@ fn process_task(
                 }
             }
         }
+        if !thread_review_budget_exhausted {
         if let Some(reviewer) = escalation_target_tiered(
             &task_cfg,
             t,
@@ -3883,6 +3908,7 @@ fn process_task(
             dispatched_targets.push(esc_to.clone());
             notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
             pending_review = Some((esc_to, review_tier_label, reason));
+        }
         }
     }
 
@@ -4870,8 +4896,10 @@ mod tests {
         assert!(is_human_auth_marker("env: operator"));
         assert!(is_human_auth_marker("blocked: human"));
         assert!(has_relay_approve_block("hello\n```relay-approve\nitem: approval\n```\n"));
-        let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running","body":"review only"},{"id":18920,"kind":"task","state":"queued","body":"implement multi-block-merge on remote daily CI"},{"id":17103,"kind":"task","state":"done","body":"done task"},{"id":19000,"kind":"msg","state":"queued","body":"msg"}]}"#;
-        let active = parse_thread_active_work(active_json, 17103);
+        let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running","body":"review only"},{"id":19112,"kind":"review","state":"done","body":"r2"},{"id":19113,"kind":"review","state":"done","body":"r3"},{"id":18920,"kind":"task","state":"queued","body":"implement multi-block-merge on remote daily CI"},{"id":17103,"kind":"task","state":"done","body":"done task"},{"id":19000,"kind":"msg","state":"queued","body":"msg"}]}"#;
+        let (active, rev_count) = parse_thread_active_work_and_reviews(active_json, 17103);
+        assert_eq!(rev_count, 3, "must count thread reviews for hard auto-review budget");
+        assert!(rev_count >= MAX_THREAD_AUTO_REVIEWS);
         // invReviewOnlyNotCoverage: only `task` counts, never `review` or `msg`.
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 18920);
