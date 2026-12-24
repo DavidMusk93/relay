@@ -378,6 +378,14 @@
     cursor: pointer; transition: background .12s ease, border-color .12s ease;
   }
   .cb-fwd-jump:hover { background: var(--accent-soft); border-color: var(--accent); }
+  .meta-pill.dispatch-pill {
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid rgba(11, 95, 255, .24); font-weight: 600;
+    transition: background .12s ease, border-color .12s ease, transform .12s ease;
+  }
+  .meta-pill.dispatch-pill:hover { background: var(--accent); color: #fff; border-color: var(--accent); transform: translateY(-1px); }
+  .meta-pill.dispatch-pill .dp-dir { font-weight: 700; }
   .focus-todos {
     margin: 8px 0 6px; padding: 8px 10px; border-radius: 10px;
     background: var(--rec); border: 1px solid var(--rec-border);

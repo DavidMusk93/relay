@@ -63,7 +63,20 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       }
       const fm = s.match(/^followup:\s*(.+)$/i);
       if (fm) {
-        primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(fm[1])}</span>`);
+        const cleanFm = fm[1].replace(/\*\*/g, '').trim();
+        primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(cleanFm)}</span>`);
+        continue;
+      }
+      const dispM = s.match(/^dispatched\s+(@?\S+)\s+\(depth\s+(\d+),\s*message\s+#(\d+)\)$/i);
+      if (dispM) {
+        const tgt = dispM[1].startsWith('@') ? dispM[1] : '@' + dispM[1];
+        const mid = dispM[3];
+        primary.push(`<button type="button" class="meta-pill dispatch-pill" data-open="${esc(mid)}" title="Open delegated task #${esc(mid)} (depth ${esc(dispM[2])})"><span class="dp-dir">↗</span> delegate ${esc(tgt)} · #${esc(mid)}</button>`);
+        continue;
+      }
+      const sch = s.match(/^scheduler:\s*(.+)$/i);
+      if (sch) {
+        secondary.push(`<span class="meta-pill sched-pill" title="Dispatch load-balancing reroute">scheduler · ${esc(sch[1].trim())}</span>`);
         continue;
       }
       const gm = s.match(/^gate:\s*(.+)$/i);
