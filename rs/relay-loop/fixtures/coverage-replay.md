@@ -11,6 +11,7 @@ implementation.
 | ---------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------- | --------------------- |
 | L1 review #39731 | #39729 (task #33285, `@se`, 2026-12-24T14:48Z) | `paired-performance-and-ablations`, `isolated-dir-withdraw-at-window-end`, `original-DCDN` | #38157 queued, #38089 running | `[38157, 38089]`      |
 | (L1 review)      | #39856 (task #36996, `@se`, 2026-12-24T14:57Z) | `paired-performance-and-ablations`                                                         | #38157 queued                 | `[38157]`             |
+| L1 review #23600 | #23598 (task #22023, `@opencode`, 2026-12-24)  | `release-artifact-abi-gate` (approval-pending), `online-effect` (out-of-scope)             | #22923 queued read-only       | `[22923]`             |
 
 Each case also replays twice as a negative control: with the carriers removed
 the same report must produce `Uncovered`, and an `unavailable` readback must

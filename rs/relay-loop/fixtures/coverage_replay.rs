@@ -53,6 +53,29 @@ TM user+sys CPU 样本；关闭臂零缓存活动、开启臂实际命中、结�
 4) 15:30Z 前停止并在保留回执的前提下清理 /srv/relay-fixture/scale-run，回填 #17105/#32984/#33285，\
 报告 `relay-contract` 逐项证据。original-DCDN 保持 unknown（外部不可恢复），不派替代样本。";
 
+const TASK_22923: &str = "接 #18271，仅补发布制品 ABI 门禁。只读复查精确组合 SE 3bcab29c + FD 15310daba，\
+确认 SCM 92943 的制品可审计性，并准备可执行预案；不提交构建、不发布、不部署、不启动生产 worker。\
+contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true";
+
+/// report #23598 (task #22023, @opencode, 2026-12-24): two open items. The
+/// build/ABI gate item awaits explicit operator approval and is owned by the
+/// read-only preflight carrier #22923; `online-effect` is out of scope. The
+/// sanitized report keeps the pure `#22923` successor so the gate proves the
+/// approval-pending deferral path instead of relying on prose successor text.
+pub const REPORT_23598: CoverageReplay = CoverageReplay {
+    report: 23598,
+    min_body_len: 400,
+    body: "```relay-contract
+- [x] source-provenance (env: Flowkit 3b6a0121) — receipt 标注 source_projection_kind=derived_projection_not_byte_copy，双摘要重算一致，投影校验器 rc 0 valid:true。
+- [x] independent-slowdown-policy (env: d2, 3b6a0121) — 固定外部 --policy 1.05：900/100 两份回执均拒，105/100 通过，缺耗时负控仍拒。
+- [ ] release-artifact-abi-gate (contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate deferral=approval-pending runnable_in_scope=false) — 精确组合 SE 3bcab29c + FD 15310daba 无匹配 SCM 制品；构建申请见 #22925，等待操作员授权；只读复查与可执行预案由 queued #22923 (@e2e) 承接。
+- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=out-of-scope runnable_in_scope=false) — unknown by scope；无生产访问授权。
+```
+",
+    tasks: &[(22923, "queued", TASK_22923)],
+    covered_by: &[22923],
+};
+
 /// report #39729 (task #33285, @se, 2026-12-24): three open items, two carried
 /// by queued #38157 and one by running #38089. It was escalated to L1 review
 /// #39731 only because the loop that read it predated the coverage gate.
@@ -94,4 +117,4 @@ completed/106 blocks/null failure/ports free
 
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
-pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[&REPORT_39729, &REPORT_39856];
+pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[&REPORT_39729, &REPORT_39856, &REPORT_23598];
