@@ -289,12 +289,6 @@ static void metric_record(mailbox *m, int id, long long dur_ms, int is_err) {
     if (s->sample_n < METRIC_SAMPLES) s->sample_n++;
     pthread_mutex_unlock(&m->mu);
 }
-static int valid_severity(const char *s) {
-    return s && (!strcmp(s, "low") || !strcmp(s, "medium") || !strcmp(s, "high"));
-}
-static int valid_feedback_status(const char *s) {
-    return s && (!strcmp(s, "open") || !strcmp(s, "accepted") || !strcmp(s, "deferred") || !strcmp(s, "done") || !strcmp(s, "rejected"));
-}
 static void feedback_free(feedback_t *fb) {
     free(fb->from); free(fb->category); free(fb->severity);
     free(fb->title); free(fb->body); free(fb->status); free(fb->note);
@@ -809,7 +803,13 @@ int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     sb_puts(&b, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&b, ','); sb_group(&b, &m->groups[i]); }
     sb_puts(&b, "],\"messages\":[");
-    for (int i = 0; i < m->n_msgs; i++) { if (i) sb_putc(&b, ','); sb_message(&b, m->msgs[i]); }
+    int first_msg = 1;
+    for (int i = 0; i < m->n_msgs; i++) {
+        if (!strcmp(m->msgs[i]->kind, "progress")) continue;
+        if (!first_msg) sb_putc(&b, ',');
+        first_msg = 0;
+        sb_message(&b, m->msgs[i]);
+    }
     sb_puts(&b, "],\"feedback\":[");
     for (int i = 0; i < m->n_feedbacks; i++) { if (i) sb_putc(&b, ','); sb_feedback(&b, m->feedbacks[i]); }
     sb_puts(&b, "]}");

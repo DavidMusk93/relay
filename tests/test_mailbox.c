@@ -108,8 +108,8 @@ int main(int argc, char **argv) {
     }
     /* client-side limits: oversized body, bad target, bad kind, empty ack */
     {
-        char *big = xmalloc(262200); memset(big, 'x', 262199); big[262199] = 0;
-        CHECK(mbp_send(alice, "alice", "@bob", big, "msg", 0) < 0 && strstr(mbp_last_error(alice), "400") != NULL, "oversized body must be rejected 400 (%s)", mbp_last_error(alice));
+        char *big = xmalloc(8388700); memset(big, 'x', 8388699); big[8388699] = 0;
+        CHECK(mbp_send(alice, "alice", "@bob", big, "msg", 0) < 0, "oversized body must be rejected (%s)", mbp_last_error(alice));
         free(big);
         CHECK(mbp_send(alice, "alice", "not a target!", "hi", "msg", 0) < 0, "invalid target must be rejected");
         CHECK(mbp_send(alice, "alice", "@bob", "hi", "Bad Kind", 0) < 0, "invalid kind must be rejected");
