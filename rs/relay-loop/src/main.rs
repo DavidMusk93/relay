@@ -3062,14 +3062,15 @@ fn preflight_thread_lead_directives(cfg: &Config, thread_root: i64, current_msg_
 /// callbacks (supports both single and coalesced multi-callback messages).
 fn extract_forwarded_report_ids(body: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = Vec::new();
-    let needle = "finished (report #";
-    let mut rest = body;
-    while let Some(pos) = rest.find(needle) {
-        rest = &rest[pos + needle.len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(id) = digits.parse::<i64>() {
-            if id > 0 && !ids.contains(&id) {
-                ids.push(id);
+    for needle in ["finished (report #", ", report #", ", task #"] {
+        let mut rest = body;
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<i64>() {
+                if id > 0 && !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
     }
@@ -3558,6 +3559,7 @@ fn process_task(
     if let Some(cnote) = contract_summary_note(&contract_items) {
         notes.push(cnote);
     }
+    let mut pending_review: Option<(String, &'static str, String)> = None;
     if cfg.allow_dispatch && !has_async_wait {
         let human_auth_only = is_human_auth_blocked_only(
             incomplete_successor.as_deref(),
@@ -3657,42 +3659,20 @@ fn process_task(
             let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                 && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
             let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
-            let incomplete_reason;
             let reason = if let Some(ref succ) = incomplete_successor {
-                incomplete_reason = format!("incomplete (successor={}) with no relay-dispatch", succ);
-                incomplete_reason.as_str()
+                format!("incomplete (successor={}) with no relay-dispatch", succ)
             } else if open_contract_items > 0 {
-                incomplete_reason = format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items);
-                incomplete_reason.as_str()
+                format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
             } else if !result.error_detail.is_empty() {
-                result.error_detail.as_str()
+                result.error_detail.clone()
             } else if result.timed_out {
-                "turn timed out"
+                "turn timed out".into()
             } else {
-                "execution failed"
+                "execution failed".into()
             };
-            let esc_body = format!(
-                "{} requested by @{} (tier={}, task #{}, reason: {}).\n\n\
-                 Role: Review the objective, failure diagnostics, and worker output below. \
-                 Diagnose the exact root cause / missing gate and emit a crisp `relay-dispatch` \
-                 to the best execution agent with concrete next steps.\n\n\
-                 ### Original request\n\n{}\n\n### Last output\n\n{}",
-                review_tier_label,
-                cfg.name,
-                task_cfg.agent_tier,
-                t.id,
-                one_line(reason, 220),
-                t.body.trim(),
-                result.output.trim(),
-            );
-            if let Some(eid) = retry_send_ex(
-                c, &cfg.name, &esc_to, &esc_body, "review", t.id,
-                t.depth + 1, &chain_csv(&next_chain), log,
-            ) {
-                dispatched_targets.push(esc_to.clone());
-                log.log(&format!("escalated review for task #{} -> {} (depth {}, message #{})", t.id, esc_to, t.depth + 1, eid));
-                notes.push(format!("escalated review -> {} (depth {}, message #{})", esc_to, t.depth + 1, eid));
-            }
+            dispatched_targets.push(esc_to.clone());
+            notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
+            pending_review = Some((esc_to, review_tier_label, reason));
         }
     }
 
@@ -3703,6 +3683,30 @@ fn process_task(
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));
+            if let Some((esc_to, review_tier_label, reason)) = pending_review {
+                // Structured reference review: reply directly to report `#rid` instead of
+                // duplicating the original prompt and full report body in Raft & FE (#21907).
+                // The reviewer's `relay-loop` automatically resolves `task #<tid>` and `report #<rid>`
+                // via `preflight_forwarded_reports()` into its prompt context.
+                let esc_body = format!(
+                    "{} requested by @{} (tier={}, task #{}, report #{}, reason: {}).\n\n\
+                     Review task #{} and report #{}, diagnose the root cause / missing gate, and emit a crisp `relay-dispatch` to the best execution agent.",
+                    review_tier_label,
+                    cfg.name,
+                    task_cfg.agent_tier,
+                    t.id,
+                    rid,
+                    one_line(&reason, 220),
+                    t.id,
+                    rid,
+                );
+                if let Some(eid) = retry_send_ex(
+                    c, &cfg.name, &esc_to, &esc_body, "review", rid,
+                    t.depth + 1, &chain_csv(&next_chain), log,
+                ) {
+                    log.log(&format!("escalated review for task #{} (report #{}) -> {} (depth {}, message #{})", t.id, rid, esc_to, t.depth + 1, eid));
+                }
+            }
             if cfg.allow_dispatch && !result.cancelled {
                 if let Some(caller) = delegate_caller(t, &cfg.name, cfg.max_dispatch_depth, &dispatched_targets) {
                     let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
@@ -4636,6 +4640,8 @@ mod tests {
         let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running"},{"id":18920,"kind":"task","state":"queued"},{"id":17103,"kind":"task","state":"done"},{"id":19000,"kind":"msg","state":"queued"}]}"#;
         let active = parse_thread_active_work(active_json, 17103);
         assert_eq!(active, vec![(19111, "review".into(), "running".into()), (18920, "task".into(), "queued".into())]);
+        let rev_refs = extract_forwarded_report_ids("L1 fast review & dispatch requested by @flowkit (tier=standard, task #18566, report #21907, reason: 1 open).");
+        assert_eq!(rev_refs, vec![21907, 18566]);
     }
 
     #[test]
