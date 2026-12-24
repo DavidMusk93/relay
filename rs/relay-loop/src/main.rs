@@ -4423,5 +4423,27 @@ mod tests {
         active_threads.insert(13089, 10725);
         assert!(has_active_thread_session(&active_threads, 10725));
         assert!(!has_active_thread_session(&active_threads, 4135));
+
+        // First-principles invariant: LeaseKeeper self-fence != operator stop -> SOTA Guard MUST fire
+        let ch = CancelHandle::new();
+        assert!(!ch.is_fenced() && !ch.is_requested());
+        ch.request_fence();
+        assert!(ch.is_fenced() && ch.is_requested());
+        let mut esc_cfg = Config::default();
+        esc_cfg.name = "fd".into();
+        esc_cfg.agent_tier = "standard".into();
+        esc_cfg.escalation_agent = "gpt".into();
+        let esc_task = Task {
+            id: 13091, from: "lead".into(), kind: "task".into(), body: "run e2e".into(),
+            reply_to: 10777, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
+        };
+        let fenced_res = RunResult {
+            succeeded: false, timed_out: false, cancelled: false, output: String::new(),
+            trace_tail: String::new(), spawn_error: None,
+            error_detail: "lease renewal lost (self-fenced)".into(), stderr_tail: String::new(),
+        };
+        assert_eq!(escalation_target(&esc_cfg, &esc_task, &["fd".into()], &fenced_res, false), Some("gpt".into()));
+        let op_stop_res = RunResult { cancelled: true, ..fenced_res };
+        assert_eq!(escalation_target(&esc_cfg, &esc_task, &["fd".into()], &op_stop_res, false), None);
     }
 }
