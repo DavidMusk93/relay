@@ -599,6 +599,69 @@ fn tool_usage_note(trace: &str) -> Option<String> {
     Some(format!("tools: nmem={} cbm={} grep={} total={}", nmem, cbm, grep, total))
 }
 
+/// Unwrap a leading (or multi-level) Relay report JSON envelope
+/// (`{"v":1,"status":"...","narrative":"..."}`) that an agent occasionally
+/// echoes as its own CLI text output, preserving any trailing turn text
+/// (e.g. `\n\n---\n...`) after the closing brace.
+fn unwrap_nested_report_json(raw: &str) -> String {
+    let mut current = raw.to_string();
+    for _ in 0..3 {
+        let trimmed = current.trim_start();
+        if !trimmed.starts_with('{') {
+            break;
+        }
+        let prefix: String = trimmed.chars().take(128).collect();
+        if !prefix.contains("\"narrative\"") && !(prefix.contains("\"v\"") && prefix.contains("\"status\"")) {
+            break;
+        }
+        let mut depth: i32 = 0;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end_idx: Option<usize> = None;
+        for (i, b) in trimmed.bytes().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end_idx else { break };
+        let head = &trimmed[..=end];
+        let tail = trimmed[end + 1..].trim();
+        if !(head.contains("\"v\"") && head.contains("\"status\"")) {
+            break;
+        }
+        let Some(narrative) = runner::json_str_field(head, "narrative") else {
+            break;
+        };
+        if tail.is_empty() {
+            current = narrative;
+        } else if narrative.trim().is_empty() {
+            current = tail.to_string();
+        } else {
+            current = format!("{}\n\n{}", narrative.trim_end(), tail);
+        }
+    }
+    current
+}
+
 /// One report, structured: the web layer renders fields, it never parses
 /// markers out of a body. `status` and `chip` say why a run ended the way it
 /// did, `narrative` is the agent's own text, `trace` is the tail of its
@@ -614,7 +677,8 @@ fn report_json_with_diff(
     diff: Option<&worktree::DiffSummary>,
     docs: &[worktree::DocAttachment],
 ) -> String {
-    let output = result.output.trim();
+    let unwrapped = unwrap_nested_report_json(&result.output);
+    let output = unwrapped.trim();
     let (status, chip, narrative): (&str, String, String) = if result.cancelled {
         if output.is_empty() {
             ("stopped", "stopped by operator".into(), String::new())
@@ -1015,7 +1079,11 @@ fn extract_successor_id(text: &str) -> Option<String> {
             .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '。' | '，' | '；' | '：' | '）' | '、'));
         if val.is_empty() { continue; }
         let vlow = val.to_ascii_lowercase();
-        if matches!(vlow.as_str(), "none" | "null" | "n/a" | "na" | "-") {
+        let head = vlow
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '—' | '–' | ':' | '：' | ',' | '，'))
+            .next()
+            .unwrap_or("");
+        if matches!(head, "none" | "null" | "n/a" | "na" | "-") {
             found = None;
         } else {
             found = Some(val.chars().take(80).collect());
@@ -3140,7 +3208,7 @@ fn process_task(
     let mut gate_notes: Vec<String> = Vec::new();
     let mut primary_output = String::new();
     let mut active_prompt = prompt.clone();
-    let result = loop {
+    let mut result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
         let shared_rem = remaining_rate_limit_cooldown_secs();
         if shared_rem > 0 {
@@ -3226,6 +3294,7 @@ fn process_task(
         thread::sleep(Duration::from_secs(5));
         return false;
     }
+    result.output = unwrap_nested_report_json(&result.output);
     log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={} rl_retries={}",
         t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key, rl_attempts));
 
@@ -4195,6 +4264,20 @@ mod tests {
         assert_eq!(extract_successor_id("successor_id: phase-2-rss。"), Some("phase-2-rss".into()));
         assert_eq!(extract_successor_id("- `successor_id`：沿 #15676 跟进 30684，仅在有效 worker 内复核积压。"), Some("沿 #15676 跟进 30684，仅在有效 worker 内复核积压".into()));
         assert_eq!(extract_successor_id("- **successor_id:** #13424（等待操作员授权）。"), Some("#13424（等待操作员授权".into()));
+        assert_eq!(extract_successor_id("successor_id: none（等待操作员授权，当前无可执行工作）"), None);
+    }
+
+    #[test]
+    fn unwrap_nested_report_json_extracts_narrative_and_trailing_turns() {
+        let nested = "{\"v\":1,\"status\":\"ok\",\"narrative\":\"**接 #16435**\\n\\n| 项 | 实测 |\\n| --- | --- |\\n| 测试 | OK |\\n\\nsuccessor_id: none（等待操作员授权）\"}\n\n---\n后台探针 82797 已排空。";
+        let out = unwrap_nested_report_json(nested);
+        assert!(out.starts_with("**接 #16435**\n\n| 项 | 实测 |"), "got: {}", out);
+        assert!(out.contains("后台探针 82797 已排空。"), "must keep trailing turn: {}", out);
+        assert!(!out.contains("\"narrative\""), "must not leak outer JSON: {}", out);
+        assert_eq!(extract_successor_id(&out), None);
+        // Plain non-report JSON must remain untouched.
+        let plain_json = "{\"foo\":1,\"bar\":\"baz\"}";
+        assert_eq!(unwrap_nested_report_json(plain_json), plain_json);
     }
 
     #[test]

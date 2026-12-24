@@ -1,4 +1,5 @@
 import { esc } from './text.js';
+import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
@@ -700,6 +701,10 @@ export function lintRenderedMarkdown(html: string): string[] {
     if (plain.length > 140) errs.push(`oversized heading <h${hm[1]}> (${plain.length} chars)`);
     if (/\s+#{2,6}\s+|\|\s*---/.test(plain)) errs.push(`flattened markdown block inside <h${hm[1]}>`);
   }
+  const withoutCode = html.replace(/<pre\b[\s\S]*?<\/pre>/gi, '');
+  if (/\{&quot;v&quot;:\s*1\b[^<]{0,160}&quot;narrative&quot;\s*:/.test(withoutCode)) {
+    errs.push('leaked raw report JSON envelope in rendered HTML');
+  }
   return errs;
 }
 
@@ -742,7 +747,8 @@ function renderContractCard(code: string): string | null {
 }
 
 export function fmtBody(raw: unknown): string {
-  const { fmHtml, rest: afterFm } = splitFrontmatter(String(raw ?? ''));
+  const unwrapped = unwrapNestedReportJson(String(raw ?? ''));
+  const { fmHtml, rest: afterFm } = splitFrontmatter(unwrapped);
   const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
   const parts = rest.split(/```/);
   const headings: HeadingRef[] = [];

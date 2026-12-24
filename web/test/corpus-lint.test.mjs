@@ -27,6 +27,10 @@ const CORPUS = [
     name: 'GFM nested lists, task lists, callouts, details, and hostile HTML',
     md: `## Summary\n\n> [!IMPORTANT]\n> Check **all** items before merge.\n\n- [x] Verify AST lexer\n  - nested bullet with \`path/to/file.ts\`\n- [ ] Run E2E\n\n<details>\n<summary>Diagnostics</summary>\n\n| Gate | Result |\n| --- | --- |\n| tla-ts | PASS |\n\n</details>\n\n<script>alert(1)</script>`,
   },
+  {
+    name: '#17867 nested report JSON envelope with trailing turn note',
+    md: `{"v":1,"status":"ok","narrative":"**接 #16435 续查：状态未变，!1646 最终合并 SHA \`46834e6d6\` 的私有 P1/Q8 E2E 仍未验收。**\\n\\n| 项 | 15:05 CST 实测 |\\n| --- | --- |\\n| 现场未变 | \`cq-8df8ff3ddd2b4f1c\` 最新文件仍为 \`cf-receipt.json\` |\\n| 只读测试 | harness \`tests\` 6/6 OK；flowkit 26/26 OK |\\n\\n\`\`\`relay-contract\\n- [x] corpus-admission-audit (env: d2/read-only) — #17328\\n- [ ] replay-authority (env: Relay) — 操作员明确解除停止并授权隔离补跑\\n\`\`\`\\n\\nsuccessor_id: none（等待操作员授权，当前无可执行工作）"}\n\n---\n后台探针 \`82797\` 已在本轮早些时候通过 TaskOutput 读取并排空（exit 0）。`,
+  },
 ];
 
 test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 errors', () => {
@@ -39,10 +43,23 @@ test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 e
       assert.deepEqual(errs, [], `${item.name} failed lint: ${errs.join('; ')}`);
       assert.ok(!/<script\b/i.test(html), `${item.name} must escape script tags`);
     }
+    const r17867 = fmtBody(CORPUS[CORPUS.length - 1].md);
+    assert.ok(r17867.includes('<table>'), '#17867 must render markdown table cleanly');
+    assert.ok(r17867.includes('contract-card'), '#17867 must render relay-contract card cleanly');
+    assert.ok(r17867.includes('82797'), '#17867 must preserve trailing turn note');
+    assert.ok(!r17867.includes('&quot;narrative&quot;'), '#17867 must not leak raw report JSON');
     assert.deepEqual(observed, [], 'runtime renderLintObserver should see 0 issues on clean corpus');
   } finally {
     setRenderLintObserver(null);
   }
+});
+
+test('lintRenderedMarkdown flags leaked raw report JSON outside code blocks', () => {
+  const leaked = '<p>{&quot;v&quot;:1,&quot;status&quot;:&quot;ok&quot;,&quot;narrative&quot;:&quot;hello&quot;}</p>';
+  const errs = lintRenderedMarkdown(leaked);
+  assert.ok(errs.some(e => e.includes('leaked raw report JSON')), `expected lint error, got: ${errs}`);
+  const fenced = '<pre><code>{&quot;v&quot;:1,&quot;status&quot;:&quot;ok&quot;,&quot;narrative&quot;:&quot;hello&quot;}</code></pre>';
+  assert.deepEqual(lintRenderedMarkdown(fenced), [], 'fenced code examples must not false-positive');
 });
 
 test('healChartSvg automatically expands viewBox when a label clips bottom edge', () => {
