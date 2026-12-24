@@ -475,3 +475,84 @@ export function computeRunWindowStart(totalEvents, loadedCount = RUN_LAZY_INITIA
     const count = Math.max(RUN_LAZY_INITIAL, loadedCount || RUN_LAZY_INITIAL);
     return totalEvents > count ? totalEvents - count : 0;
 }
+/**
+ * Resolve full-duplex handoff status for a `relay-dispatch` block inside a parent
+ * report/message: links the outbound dispatched task (`#childId`), the worker's
+ * live/completed reply (`#reportId` + one-line summary), and the inbound wakeup
+ * callback (`#callbackId` -> `@caller`).
+ */
+export function resolveDispatchDuplex(parentMsgId, targetRaw, messages, liveProgress) {
+    const target = String(targetRaw || '').trim().replace(/^@/, '');
+    const empty = {
+        target, childId: 0, status: 'dispatched',
+        reportId: 0, reportSummary: '', callbackId: 0, callbackTo: '',
+    };
+    if (!parentMsgId || !target)
+        return empty;
+    const list = Array.isArray(messages) ? messages : [];
+    const parent = list.find(m => Number(m.id) === parentMsgId);
+    const parentReplyTo = Number(parent?.reply_to || 0);
+    // Relay-loop dispatches child tasks with reply_to = parent task id (which is parent.reply_to for a report)
+    // or reply_to = parentMsgId directly.
+    const child = list.find(m => {
+        if (!m || m.kind === 'report' || m.kind === 'progress' || m.kind === 'control')
+            return false;
+        const rt = Number(m.reply_to || 0);
+        if (rt !== parentMsgId && (!parentReplyTo || rt !== parentReplyTo))
+            return false;
+        if (Number(m.id) === parentMsgId)
+            return false;
+        const tos = Array.isArray(m.to) ? m.to.map((x) => String(x).replace(/^@/, '')) : [];
+        return tos.includes(target);
+    });
+    if (!child)
+        return empty;
+    const childId = Number(child.id);
+    const isLive = (Array.isArray(liveProgress) ? liveProgress : []).some(lp => Number(lp.task_id) === childId && String(lp.from || '') === target);
+    const report = [...list].reverse().find(m => m && m.kind === 'report' && Number(m.reply_to) === childId && String(m.from || '') === target);
+    const callback = report
+        ? list.find(m => m && m.kind === 'msg' && Number(m.reply_to) === Number(report.id) && String(m.from || '') === target)
+        : null;
+    let reportSummary = '';
+    let reportFailed = false;
+    if (report) {
+        const raw = String(report.body || '').trim();
+        if (raw.startsWith('{')) {
+            try {
+                const j = JSON.parse(raw);
+                if (j.status && j.status !== 'ok')
+                    reportFailed = true;
+                reportSummary = String(j.narrative || j.chip || '').replace(/\s+/g, ' ').trim();
+            }
+            catch {
+                reportSummary = raw.replace(/\s+/g, ' ').trim();
+            }
+        }
+        else {
+            reportSummary = raw.replace(/\s+/g, ' ').trim();
+        }
+        if (reportSummary.length > 160)
+            reportSummary = reportSummary.slice(0, 159) + '…';
+    }
+    let status = 'dispatched';
+    if (isLive || child.state === 'running')
+        status = 'running';
+    else if (reportFailed || child.state === 'failed')
+        status = 'failed';
+    else if (report || child.state === 'done')
+        status = 'done';
+    else if (child.state === 'queued')
+        status = 'queued';
+    const cbTo = callback && Array.isArray(callback.to) && callback.to.length
+        ? String(callback.to[0]).replace(/^@/, '')
+        : '';
+    return {
+        target,
+        childId,
+        status,
+        reportId: report ? Number(report.id) : 0,
+        reportSummary,
+        callbackId: callback ? Number(callback.id) : 0,
+        callbackTo: cbTo,
+    };
+}

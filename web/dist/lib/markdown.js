@@ -383,7 +383,13 @@ function renderDispatchCard(code) {
             bodyLines.push(line);
     }
     const body = bodyLines.join('\n').trim();
-    return `<div class="dispatch-card"><div class="dispatch-head"><span class="dispatch-tag">dispatch</span>${to ? `<span class="mention" data-m="${esc(to)}">${esc(to)}</span>` : ''}<span class="kind">${esc(kind)}</span></div>${body ? `<div class="dispatch-body">${mdBlock(body)}</div>` : ''}</div>`;
+    const targetClean = to.replace(/^@/, '');
+    return `<blockquote class="dispatch-card" data-dispatch-to="${esc(targetClean)}" data-dispatch-kind="${esc(kind)}">`
+        + `<div class="dispatch-head"><span class="dispatch-dir">↗</span><span class="dispatch-tag">delegate</span>`
+        + `${to ? `<span class="mention" data-m="${esc(to)}">${esc(to)}</span>` : ''}`
+        + `<span class="kind">${esc(kind)}</span><span class="dispatch-state" data-duplex-badge></span></div>`
+        + `${body ? `<div class="dispatch-body">${mdBlock(body)}</div>` : ''}`
+        + `<div class="dispatch-duplex" data-duplex-foot hidden></div></blockquote>`;
 }
 function renderAskCard(code) {
     let question = '';

@@ -65,7 +65,7 @@
       <button class="status-pill probe-toggle" id="alertsToggle" type="button" title="Desktop notification when an agent reports while this tab is in the background">Alerts</button>
       <div class="spacer"></div>
       <button class="ghost sm hide-sm" id="paletteBtn" type="button" title="Search tasks, agents, channels or run a command">Search <span class="mono" style="opacity:.6">⌘K</span></button>
-      <button class="ghost sm hide-sm" id="inspToggle" type="button" title="Toggle Agents & Metrics drawer">Inspector</button>
+      <button class="ghost sm hide-sm" id="inspToggle" type="button" title="Toggle Agents drawer">Agents</button>
       <button class="ghost sm hide-sm" id="openGroupBtn" type="button">New channel</button>
       <button class="quiet hide-sm" id="logout" type="button">Sign out</button>
       <button class="ghost sm only-sm" id="searchBtnSm" type="button" aria-label="Search tasks and agents" title="Search">⌕</button>
@@ -128,47 +128,14 @@
     </main>
 
     <div class="insp-backdrop" id="inspBackdrop"></div>
-    <aside class="insp" aria-label="Inspector">
+    <aside class="insp" aria-label="Agents">
       <div class="insp-hd">
-        <div class="tabs" role="tablist">
-          <button type="button" class="on" id="tabAgents">Agents</button>
-          <button type="button" id="tabMetrics">Metrics</button>
-        </div>
-        <button type="button" class="ghost sm" id="inspClose" aria-label="Close inspector">×</button>
+        <span class="insp-title">Agents</span>
+        <div class="spacer"></div>
+        <button type="button" class="ghost sm" id="inspClose" aria-label="Close agents drawer">×</button>
       </div>
 
       <div class="panel show" id="panelAgents"></div>
-
-      <div class="panel" id="panelMetrics">
-        <div class="card">
-          <h4>Client link</h4>
-          <div class="kv"><span class="muted">RTT last / avg / p95</span><b id="mRtt">–</b></div>
-          <div class="kv"><span class="muted">Polls ok / err</span><b id="mPolls">0 / 0</b></div>
-          <div class="kv"><span class="muted">State payload</span><b id="mState">–</b></div>
-        </div>
-        <div class="card">
-          <h4>Client render budget</h4>
-          <div class="kv"><span class="muted">Render p50 / p95</span><b id="mRender">–</b></div>
-          <div class="kv"><span class="muted">Scroll frame p50 / p95</span><b id="mFrames">–</b></div>
-          <div class="kv"><span class="muted">Long tasks / max</span><b id="mLong">–</b></div>
-          <div class="kv"><span class="muted">DOM nodes</span><b id="mNodes">–</b></div>
-        </div>
-        <div class="card">
-          <h4>Server latency</h4>
-          <div id="mServerOps" class="muted" style="font-size:12px">Loading…</div>
-        </div>
-        <div class="card">
-          <h4>User actions</h4>
-          <div id="mUxOps" class="muted" style="font-size:12px">No actions yet</div>
-        </div>
-        <div class="card">
-          <h4>Cluster</h4>
-          <div class="kv"><span class="muted">Raft</span><b id="mRaft">–</b></div>
-          <div class="kv"><span class="muted">Messages / body</span><b id="mMsgs">–</b></div>
-          <div class="kv"><span class="muted">Active conns</span><b id="mConns">–</b></div>
-        </div>
-        <button type="button" class="ghost" id="copyMetrics">Copy metrics JSON</button>
-      </div>
     </aside>
   </div>
 
@@ -176,7 +143,6 @@
     <button type="button" class="m-tab on" data-mtab="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Signal</span></button>
     <button type="button" class="m-tab" data-mtab="queue"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span>Queue</span><i class="m-badge" id="mQueueBadge" hidden>0</i></button>
     <button type="button" class="m-tab" data-mtab="agents"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Agents</span></button>
-    <button type="button" class="m-tab" data-mtab="metrics"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Metrics</span></button>
   </nav>
 </div>
 

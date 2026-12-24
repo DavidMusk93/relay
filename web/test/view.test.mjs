@@ -15,7 +15,9 @@ import {
   RUN_LAZY_INITIAL,
   RUN_LAZY_STEP,
   computeRunWindowStart,
+  resolveDispatchDuplex,
 } from '../dist/lib/view.js';
+import { UxTelemetry } from '../dist/lib/telemetry.js';
 
 test('cleanTargets extracts unique @agent recipients and ignores #channels', () => {
   assert.deepEqual(cleanTargets({ to: ['#byte-devops', '@opencode', '@fd', '@opencode'] }), ['opencode', 'fd']);
@@ -247,4 +249,34 @@ test('computeRunWindowStart mounts latest window first and steps cleanly to full
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP), 180 - (RUN_LAZY_INITIAL + RUN_LAZY_STEP));
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP * 2), 0);
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL, true), 0);
+});
+
+test('resolveDispatchDuplex links outbound dispatch to worker report and return wakeup callback', () => {
+  const msgs = [
+    { id: 12781, kind: 'task', from: 'gpt', to: ['@flowkit'], reply_to: 12768, state: 'done' },
+    { id: 12884, kind: 'task', from: 'flowkit', to: ['@fd'], reply_to: 12781, state: 'done' },
+    { id: 12886, kind: 'report', from: 'flowkit', to: ['#byte-devops'], reply_to: 12781, state: 'done' },
+    { id: 12980, kind: 'report', from: 'fd', to: ['#byte-devops'], reply_to: 12884, state: 'done', body: JSON.stringify({ v: 1, status: 'ok', narrative: 'FringeDB !1424 merged into velox_stream.' }) },
+    { id: 12981, kind: 'msg', from: 'fd', to: ['@flowkit'], reply_to: 12980, state: 'done', body: '@flowkit Delegated subtask #12884 finished' },
+  ];
+  const info = resolveDispatchDuplex(12886, '@fd', msgs, []);
+  assert.equal(info.childId, 12884);
+  assert.equal(info.status, 'done');
+  assert.equal(info.reportId, 12980);
+  assert.equal(info.callbackId, 12981);
+  assert.equal(info.callbackTo, 'flowkit');
+  assert.match(info.reportSummary, /FringeDB !1424 merged/);
+});
+
+test('UxTelemetry tracks viewport-split counts and bounded recent interaction ring buffer', () => {
+  const tel = new UxTelemetry();
+  tel.track('task_focus', { id: 12884 }, 'desktop');
+  tel.track('task_focus', { id: 12980 }, 'mobile');
+  tel.track('dispatch_duplex_jump', { childId: 12884 }, 'desktop');
+  const s = tel.summary();
+  assert.equal(s.totalEvents, 3);
+  assert.equal(s.top[0].ev, 'task_focus');
+  assert.equal(s.top[0].desktop, 1);
+  assert.equal(s.top[0].mobile, 1);
+  assert.equal(s.recentCount, 3);
 });

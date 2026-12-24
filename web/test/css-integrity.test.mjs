@@ -22,13 +22,9 @@ test('all var(--token) references without fallback are defined in :root', () => 
   assert.deepEqual([...new Set(missing)], [], `Undefined CSS custom properties: ${[...new Set(missing)].join(', ')}`);
 });
 
-test('.tabs grid column count matches buttons in index.html', () => {
-  const tabsBlock = html.match(/<div class="tabs"[^>]*>([\s\S]*?)<\/div>/);
-  assert.ok(tabsBlock, 'missing .tabs block in index.html');
-  const htmlCount = (tabsBlock[1].match(/<button\b/g) || []).length;
-  const cssMatch = css.match(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\((\d+),\s*1fr\)/);
-  assert.ok(cssMatch, 'missing .tabs repeat(N, 1fr) in style.css');
-  assert.equal(Number(cssMatch[1]), htmlCount, `.tabs has repeat(${cssMatch[1]}, 1fr) but index.html has ${htmlCount} buttons`);
+test('Metrics UI entry is retired from HTML and CSS', () => {
+  assert.ok(!/tabMetrics|panelMetrics|data-mtab="metrics"/.test(html), 'retired Metrics UI element left in index.html');
+  assert.ok(!/data-mtab="metrics"/.test(css), 'retired Metrics selector left in style.css');
 });
 
 test('.mobile-nav grid column count matches buttons in index.html', () => {

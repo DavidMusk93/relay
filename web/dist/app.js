@@ -1,10 +1,11 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=669b85f3';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths } from './lib/markdown.js?v=53e7ae0b';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=87b23331';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart } from './lib/view.js?v=5f8d52c6';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=146b658a';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
+import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1332,28 +1333,15 @@ $('logout').onclick = async () => { try {
     await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
 }
 catch (e) { } showLogin(''); };
-/* ---------- panels ---------- */
-const uxCounts = { ...(store.get('uxMetrics', {}) || {}) };
-function trackUx(action) {
-    uxCounts[action] = (uxCounts[action] || 0) + 1;
-    store.set('uxMetrics', uxCounts);
+/* ---------- panels & UX telemetry ---------- */
+const uxTelemetry = UxTelemetry.load();
+function trackUx(action, meta) {
+    uxTelemetry.track(action, meta);
 }
 function setInspOpen(open) {
     document.body.classList.toggle('insp-open', open);
-    if (open) {
-        trackUx('inspector_open');
-        if ($('panelMetrics').classList.contains('show'))
-            refreshServerMetrics();
-    }
-}
-function setTab(tab) {
-    ['agents', 'metrics'].forEach(t => {
-        const cap = t[0].toUpperCase() + t.slice(1);
-        $('tab' + cap).classList.toggle('on', t === tab);
-        $('panel' + cap).classList.toggle('show', t === tab);
-    });
-    if (tab === 'metrics')
-        refreshServerMetrics();
+    if (open)
+        trackUx('agents_drawer_open');
 }
 if (typeof ResizeObserver === 'function') {
     const followBottom = new ResizeObserver(() => {
@@ -1375,18 +1363,19 @@ $('probeToggle').onclick = () => {
     withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
 };
 $('probeToggle').classList.toggle('off', !showProbes);
-$('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => setView(b.getAttribute('data-view')));
+$('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
+    const v = b.getAttribute('data-view');
+    trackUx('view_switch', { view: v || '' });
+    setView(v);
+});
 paintView();
-$('tabAgents').onclick = () => setTab('agents');
-$('tabMetrics').onclick = () => setTab('metrics');
 $('inspToggle')?.addEventListener('click', () => setInspOpen(!document.body.classList.contains('insp-open')));
 $('inspClose')?.addEventListener('click', () => setInspOpen(false));
 $('inspBackdrop')?.addEventListener('click', () => setInspOpen(false));
 function setMobileTab(tab) {
     document.body.setAttribute('data-mtab', tab);
     document.querySelectorAll('.m-tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === tab));
-    if (tab !== 'chat' && tab !== 'queue')
-        setTab(tab);
+    trackUx('mobile_tab_switch', { tab });
 }
 document.querySelectorAll('.m-tab').forEach(b => { b.onclick = () => setMobileTab(b.getAttribute('data-mtab')); });
 /* ---------- rooms ---------- */
@@ -3247,12 +3236,8 @@ function renderTimeline(force) {
         const isUnread = unreadNow.has(r.id);
         const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
         const rootSubj = subjectOf(r).name;
-        const isFocusedHere = focusRoot === r.id;
-        const foldPrompt = isFocusedHere && r.kind !== 'report' && (!!rootRuns || hasReport) && String(r.body || '').length > 220;
         const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
-        const bodyHtml = foldPrompt
-            ? `<details class="prompt-fold"><summary><span class="pf-lbl">Prompt</span><span class="pf-preview">${esc(oneLine(r.body, 400))}</span></summary><div class="body" id="body-${esc(r.id)}">${bodyInner}</div></details>`
-            : `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
+        const bodyHtml = `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
         return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
         style="--node:${hue(rootSubj)}">
@@ -3295,6 +3280,7 @@ function renderTimeline(force) {
     }
     bindTimeline();
     mountDepGraphs($('timeline'));
+    mountDispatchDuplex($('timeline'));
     computeRunning(fullList);
     renderAgents();
     const stick = stickBottom || (follow && atBottom);
@@ -3636,6 +3622,61 @@ function bindRunLazy(sec, key, body) {
         });
     }, { passive: true });
 }
+function mountDispatchDuplex(rootEl) {
+    if (!rootEl)
+        return;
+    const msgs = state.messages || [];
+    const lps = state.live_progress || [];
+    rootEl.querySelectorAll('.dispatch-card[data-dispatch-to]').forEach((card) => {
+        const target = card.getAttribute('data-dispatch-to') || '';
+        const host = card.closest('[data-msg-id]');
+        const parentMsgId = Number(host ? host.getAttribute('data-msg-id') : 0);
+        if (!parentMsgId || !target)
+            return;
+        const info = resolveDispatchDuplex(parentMsgId, target, msgs, lps);
+        card.classList.remove('st-running', 'st-done', 'st-failed', 'st-queued');
+        if (info.status !== 'dispatched')
+            card.classList.add('st-' + info.status);
+        const badgeEl = card.querySelector('[data-duplex-badge]');
+        const footEl = card.querySelector('[data-duplex-foot]');
+        if (!info.childId) {
+            if (badgeEl)
+                badgeEl.innerHTML = '';
+            if (footEl)
+                footEl.hidden = true;
+            return;
+        }
+        const stLabel = info.status === 'running' ? '● running'
+            : info.status === 'done' ? '✓ replied'
+                : info.status === 'failed' ? '✗ failed'
+                    : info.status === 'queued' ? '◔ queued' : '↗ sent';
+        if (badgeEl) {
+            badgeEl.innerHTML = `<span class="dispatch-pill ${esc(info.status)}">${stLabel}</span><span class="mono muted">#${info.childId}</span>`;
+        }
+        if (footEl) {
+            const retLabel = info.status === 'running'
+                ? `● @${esc(info.target)} executing #${info.childId}`
+                : info.callbackId
+                    ? `↩ replied #${info.reportId} · woke @${esc(info.callbackTo || 'caller')} (#${info.callbackId})`
+                    : info.reportId
+                        ? `↩ replied #${info.reportId}`
+                        : `↗ queued #${info.childId}`;
+            const jumpId = info.childId;
+            footEl.innerHTML = `<span class="dd-ret">${retLabel}</span>`
+                + (info.reportSummary ? `<span class="dd-sum" title="${esc(info.reportSummary)}">${esc(info.reportSummary)}</span>` : '')
+                + `<button type="button" class="dd-jump" data-duplex-open="${jumpId}">Open #${jumpId} →</button>`;
+            footEl.hidden = false;
+            const btn = footEl.querySelector('[data-duplex-open]');
+            if (btn)
+                btn.onclick = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    trackUx('dispatch_duplex_jump', { childId: jumpId, status: info.status });
+                    focusTask(jumpId);
+                };
+        }
+    });
+}
 /* live-only patch: update run bodies without rebuilding the feed */
 function patchRuns(list) {
     let needFullRender = false;
@@ -3696,6 +3737,7 @@ function patchRuns(list) {
         return;
     }
     patchDepGraphs();
+    mountDispatchDuplex($('timeline'));
     fitRunBodies();
 }
 function updateJump() {
@@ -3808,42 +3850,9 @@ function renderAgents() {
         }
     });
 }
-async function refreshServerMetrics() {
-    try {
-        serverMetrics = await api('/metrics');
-    }
-    catch (e) { }
-    const r = [...metrics.rtts], s = [...r].sort((a, b) => a - b);
-    const avg = r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length) : '–';
-    const p95 = s.length ? s[Math.min(s.length - 1, Math.floor(s.length * .95))] : '–';
-    $('mRtt').textContent = `${r.length ? r[r.length - 1] : '–'} / ${avg} / ${p95} ms`;
-    const payload = JSON.stringify(state || {}).length;
-    $('mState').textContent = `${(payload / 1024).toFixed(1)} KB`;
-    $('mRender').textContent = `${perf.p(perf.renderMs, 0.5)} / ${perf.p(perf.renderMs, 0.95)} ms`;
-    $('mFrames').textContent = `${perf.lastScrollP50 || perf.p(perf.frames, 0.5)} / ${perf.lastScrollP95 || perf.p(perf.frames, 0.95)} ms`;
-    $('mLong').textContent = `${perf.longTasks.length} / ${Math.max(0, ...perf.longTasks)} ms`;
-    $('mNodes').textContent = String(perf.nodes || document.getElementsByTagName('*').length);
-    $('mPolls').textContent = `${metrics.pollsOk} / ${metrics.pollsErr}`;
-    const c = state.cluster || {};
-    $('mRaft').textContent = `${c.role || '–'} · T${c.term ?? 0} · C${c.commit ?? 0}`;
-    if (serverMetrics && serverMetrics.mailbox) {
-        const mb = serverMetrics.mailbox;
-        $('mMsgs').textContent = `${mb.messages_total} · ${(mb.message_body_bytes / 1024).toFixed(1)} KB`;
-        $('mConns').textContent = String(mb.active_conns);
-        const ops = serverMetrics.ops || {};
-        $('mServerOps').innerHTML = ['state', 'send', 'poll', 'raft_propose', 'raft_read_index'].filter(k => ops[k])
-            .map(k => `<div class="kv"><span>${esc(k)} (${ops[k].count})</span><b>${ops[k].p50_ms}/${ops[k].p95_ms}/${ops[k].max_ms} ms</b></div>`).join('');
-    }
-    const uxEl = $('mUxOps');
-    if (uxEl) {
-        const rows = Object.entries(uxCounts).sort((a, b) => b[1] - a[1]).slice(0, 10);
-        uxEl.innerHTML = rows.length
-            ? rows.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`).join('')
-            : 'No actions yet';
-    }
-}
+/* ---------- telemetry snapshot (console / analysis hook) ---------- */
 const metricsSnapshot = () => ({
-    ux: { ...uxCounts },
+    ux: uxTelemetry.summary(),
     client: { ...metrics, rtts: [...metrics.rtts].slice(-20) },
     render: { p50: perf.p(perf.renderMs, 0.5), p95: perf.p(perf.renderMs, 0.95), samples: perf.renderMs.slice(-20) },
     scroll: { p50: perf.lastScrollP50, p95: perf.lastScrollP95, frames: perf.frames.slice(-30) },
@@ -3852,15 +3861,7 @@ const metricsSnapshot = () => ({
     domNodes: perf.nodes,
     viewport: [window.innerWidth, window.innerHeight],
     ua: navigator.userAgent,
-    server: serverMetrics,
 });
-$('copyMetrics').onclick = async () => {
-    try {
-        await navigator.clipboard.writeText(JSON.stringify(metricsSnapshot(), null, 2));
-        toast('Metrics copied');
-    }
-    catch (e) { }
-};
 /* ---------- sheets ---------- */
 $('openGroupBtn').onclick = () => {
     $('g-name').value = '';
@@ -4198,8 +4199,6 @@ function renderState(s) {
         lastAgentsKey = agKey;
         renderAgents();
     }
-    if ($('panelMetrics').classList.contains('show'))
-        refreshServerMetrics();
     renderTimeline(false);
     firstLoad = false;
 }
@@ -4272,6 +4271,7 @@ window.__relay = {
     unread: () => ({ count: unreadByTask.size, ids: [...unreadByTask.keys()], title: document.title }),
     markAllRead,
     openPalette, closePalette, paletteRows,
+    telemetry: () => metricsSnapshot(),
 };
 activeRoom = store.get('room', 'all');
 showProbes = store.get('probes', true);
@@ -4317,12 +4317,14 @@ async function checkUiUpdate() {
     catch (e) { }
 }
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden)
+    if (document.hidden) {
         browserCache.flushNow();
+        uxTelemetry.flush();
+    }
     else
         checkUiUpdate();
 });
-window.addEventListener('pagehide', () => browserCache.flushNow());
+window.addEventListener('pagehide', () => { browserCache.flushNow(); uxTelemetry.flush(); });
 setInterval(checkUiUpdate, 60000);
 fetch(base + '/api/auth/status', { credentials: 'same-origin' })
     .then(r => r.json())
