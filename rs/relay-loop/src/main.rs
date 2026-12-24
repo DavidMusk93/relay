@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod runner;
+mod scheduler;
 mod worktree;
 use runner::{Flavor, StreamState, format_progress_delta, human_tokens, trace_tail, one_line};
 use worktree::TaskWorktree;
@@ -2564,6 +2565,54 @@ fn preflight_nmem(body: &str) -> String {
     format!("\nPre-flight nmem hits for '{}' (verify against current source):\n{}", q, lines.join("\n"))
 }
 
+/// Build a real-time SquadSnapshot by merging local harness slot capacities
+/// with live running/queued counts from `GET /v1/pulse` (and `/v1/state?limit=60`).
+fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
+    let harness_dir = Path::new("/etc/relay-agents/harness");
+    let mut profiles = scheduler::load_profiles_from_harness_dir(harness_dir);
+    if profiles.is_empty() || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
+        return scheduler::SquadSnapshot { agents: profiles };
+    }
+    let mut running_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut queued_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    let url = format!("{}/v1/pulse", cfg.server.trim_end_matches('/'));
+    if let Ok(o) = Command::new("curl")
+        .args(["--noproxy", "*", "-sS", "-m", "2",
+               "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+        .output()
+    {
+        if o.status.success() {
+            let body = String::from_utf8_lossy(&o.stdout);
+            if let Some(pos) = body.find("\"live\":[") {
+                let rest = &body[pos + 8..];
+                if let Some(end) = rest.find(']') {
+                    for item in rest[..end].split("},{") {
+                        let from = runner::json_str_field(item, "from").unwrap_or_default();
+                        if !from.is_empty() {
+                            *running_counts.entry(from).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = body.find("\"queued\":[") {
+                let rest = &body[pos + 10..];
+                if let Some(end) = rest.find(']') {
+                    for item in rest[..end].split("},{") {
+                        let to = runner::json_str_field(item, "to").unwrap_or_default();
+                        let clean = to.trim().trim_start_matches('@').to_string();
+                        if !clean.is_empty() {
+                            *queued_counts.entry(clean).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scheduler::apply_live_counts(&mut profiles, &running_counts, &queued_counts);
+    scheduler::SquadSnapshot { agents: profiles }
+}
+
 /// Best-effort live team awareness from `GET /v1/pulse` (<2 KiB, 2s timeout):
 /// shows online teammates, slot utilization, active tasks, and last completions.
 /// Falls back to the static local harness roster when unreachable.
@@ -2669,6 +2718,11 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         String::new()
     };
     let roster = preflight_team_roster(cfg);
+    let capacity_board = if cfg.allow_dispatch {
+        scheduler::format_capacity_board(&fetch_squad_snapshot(cfg), &cfg.name)
+    } else {
+        String::new()
+    };
     let code_notes_hint = if t.kind == "review" {
         "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block."
     } else {
@@ -2676,8 +2730,8 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, orchestrate, code_notes_hint, nmem_ctx, pulse
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
     )
 }
 
@@ -2907,7 +2961,30 @@ fn process_task(
     let mut next_chain = t.chain.clone();
     if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
     if cfg.allow_dispatch && !result.output.trim().is_empty() {
-        for (i, d) in parse_dispatches(&result.output).into_iter().enumerate() {
+        let parsed_dispatches = parse_dispatches(&result.output);
+        let batch_pairs: Vec<(String, String)> = parsed_dispatches.iter()
+            .map(|d| (d.to.clone(), d.body.clone()))
+            .collect();
+        let sched_plan = if !batch_pairs.is_empty() {
+            scheduler::plan_dispatch_batch(&batch_pairs, &cfg.name, &fetch_squad_snapshot(cfg))
+        } else {
+            Vec::new()
+        };
+        for (i, mut d) in parsed_dispatches.into_iter().enumerate() {
+            if let Some(plan) = sched_plan.get(i) {
+                if plan.rerouted {
+                    let old_at = d.to.trim().to_string();
+                    d.to = plan.assigned_to.clone();
+                    let trimmed_body = d.body.trim_start();
+                    if let Some(rest) = trimmed_body.strip_prefix(&old_at) {
+                        d.body = format!("{}{}", plan.assigned_to, rest);
+                    } else if !trimmed_body.starts_with(&plan.assigned_to) {
+                        d.body = format!("{} {}", plan.assigned_to, trimmed_body);
+                    }
+                    log.log(&format!("scheduler rerouted dispatch: {}", plan.reason));
+                    notes.push(format!("scheduler: {}", plan.reason));
+                }
+            }
             match check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, cfg) {
                 Ok(()) => {
                     let to = d.to.trim().to_string();
