@@ -502,9 +502,12 @@ multiple item ids. References accept `#<id>` or a bare numeric id.
 Documentation placeholders such as `<item-id>`, `<id>`, `<scope>`, `...`, or
 the reserved `item-example`/`contract-example` tokens, and present-but-empty
 values such as `reference=`, are rejected as malformed (item id, covers
-entries, and typed keys alike), never matched literally. Conflicting duplicate
-scalar declarations of `contract_id`, `environment`, `scope`, or `reference`
-across the item head, `owner:`, and `evidence:` are malformed and never cover.
+entries, and typed keys alike), never matched literally. The typed keys are
+`contract_id`, `environment`, `scope`, `covers`, `reference`, `reference_valid`,
+`deferral`, `runnable_in_scope`, and task-side `read_only`. Conflicting
+duplicate scalar declarations of `contract_id`, `environment`, `scope`,
+`reference`, `deferral`, `runnable_in_scope`, or `read_only` across the item
+head, `owner:`, and `evidence:` (or a task body) are malformed and never cover.
 On the item side, `covers=` is checked for malformedness only and otherwise
 ignored; item identity uses `contract_id`, `environment`, `scope`, and
 `reference`.
@@ -556,6 +559,36 @@ An open item bound by a valid structured `relay-blocker`
 it counts as satisfied for escalation dedup without an active carrier task, but
 the item itself stays open. Removing the blocker restores the normal carrier
 requirement and escalation route.
+
+An open item may declare a typed deferral so it stays open without becoming
+executable work (#22023 / #23598 / #23600):
+
+```text
+- [ ] <item-id> (contract_id=<id> environment=<bucket> scope=<scope> deferral=approval-pending runnable_in_scope=false) — <summary>
+```
+
+- `deferral=approval-pending` marks a build or gate item waiting for explicit
+  operator approval. It is satisfied only when an active same-contract,
+  same-environment sibling `task` that covers the item also declares
+  `read_only=true`; that read-only carrier owns the preflight. A missing
+  carrier, a matching non-read-only carrier, an invalid reference, or an
+  environment or contract mismatch retains escalation.
+- `deferral=out-of-scope` and `deferral=unauthorized` mark items that remain
+  open outside the current execution scope. They are satisfied only when no
+  active carrier claims them; an active carrier covering a deferred item is a
+  contradiction and retains escalation.
+- `runnable_in_scope=false` is required. `runnable_in_scope=true`, an omitted
+  or malformed flag, or a prose-only deferral (no typed `deferral=` field) keeps
+  the item actionable, so an unowned executable item escalates. Deferral values
+  are exact hyphenated tokens (`out_of_scope` or `out-of-scope!` is
+  unrecognised and leaves the item actionable); `read_only` is task-side only.
+- A typed deferral is the reporting worker's structured claim, not independent
+  verification: it suppresses duplicate review/dispatch only for the declared
+  scope and never authorizes the deferred build, deployment, or production
+  action. The operator approval and authorization chain remain authoritative.
+- Deferred items stay open: deferral never closes acceptance, never triggers a
+  duplicate review or dispatch, and never resolves a successor that is not an
+  active `#<id>`.
 
 Thread readback is paginated from the mailbox-authoritative thread root. The
 loop adopts the response `root` for readback and diagnostics even when the
