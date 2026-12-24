@@ -99,6 +99,20 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         if (m && m.id)
             byId.set(Number(m.id), m);
     }
+    // Extract authoritative thread root: walk `reply_to` chain first; if parent fell outside
+    // the `/v1/state` sliding window, recover true root from `session: t<rootId>` in report notes
+    // so orphan sub-tasks/reports NEVER split one thread into 5+ duplicate Todo roots.
+    const sessionRootOf = (m) => {
+        if (!m || m.kind !== 'report')
+            return 0;
+        const notes = parseReportPayload(m.body).notes;
+        for (const n of notes) {
+            const sm = /^session:\s*t(\d+)\b/i.exec(String(n || '').trim());
+            if (sm)
+                return Number(sm[1]);
+        }
+        return 0;
+    };
     const rootOf = (m) => {
         let cur = m;
         let guard = 0;
@@ -107,7 +121,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         }
         return cur;
     };
-    // Group messages by thread root
+    // Group messages by true thread root (merging windowed orphans via `session: t<rootId>`)
     const threads = new Map();
     for (const m of list) {
         if (!m || !m.id || m.kind === 'progress' || m.kind === 'control' || m.kind === 'shutdown')
@@ -115,11 +129,44 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const r = rootOf(m);
         if (!r || !r.id)
             continue;
-        const rid = Number(r.id);
-        if (!threads.has(rid))
-            threads.set(rid, { root: r, replies: [] });
+        let rid = Number(r.id);
+        // If `r` itself has a non-zero reply_to (parent outside window), check session tag on m or r
+        if (Number(r.reply_to || 0) > 0) {
+            const sRoot = sessionRootOf(m) || sessionRootOf(r);
+            if (sRoot > 0)
+                rid = sRoot;
+        }
+        if (!threads.has(rid)) {
+            const trueRoot = byId.get(rid) || r;
+            threads.set(rid, { root: trueRoot, replies: [] });
+        }
         if (Number(m.id) !== rid)
             threads.get(rid).replies.push(m);
+    }
+    // Drop synthetic orphan clusters whose root is a mid-thread callback/report with no real root task
+    for (const [rid, th] of [...threads.entries()]) {
+        if (Number(th.root.reply_to || 0) > 0 && th.root.from !== 'lead' && th.root.kind !== 'task') {
+            // Check if any reply carries a known `session: t<id>` pointing to an existing real thread
+            let targetRoot = 0;
+            for (const rep of th.replies) {
+                const sr = sessionRootOf(rep);
+                if (sr > 0 && sr !== rid) {
+                    targetRoot = sr;
+                    break;
+                }
+            }
+            if (targetRoot > 0) {
+                if (!threads.has(targetRoot)) {
+                    threads.set(targetRoot, { root: byId.get(targetRoot) || th.root, replies: [] });
+                }
+                threads.get(targetRoot).replies.push(th.root, ...th.replies);
+                threads.delete(rid);
+            }
+            else {
+                // Pure orphan report/callback whose root task is outside the window -> skip to prevent duplicate spam
+                threads.delete(rid);
+            }
+        }
     }
     const liveRootTasks = new Set();
     for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
@@ -188,29 +235,32 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             }
             return reportNars[trigIdx];
         };
-        // 0. Contract-first monotonic ledger: any unclosed `- [ ] <item>` in `relay-contract`
-        //    becomes a deterministic P0 Todo that ONLY closes when `- [x] <item>` appears.
+        // 0. Contract-first monotonic ledger: aggregate all unclosed `- [ ] <item>` items of this thread
+        //    into ONE consolidated P0 Todo (instead of exploding 1 thread into 5-8 fragmented cards).
         const ledger = collectContractLedger(reports);
-        for (const entry of ledger.values()) {
-            if (entry.done)
-                continue;
-            const cid = `${rootId}:contract:${entry.id}`;
-            if (dismissed.has(cid))
-                continue;
-            const targetAgent = entry.owner || agent;
-            todos.push({
-                id: cid,
-                rootId,
-                refMsgId: entry.refId || refId,
-                category: 'contract',
-                label: CAT_META.contract.label,
-                priority: 'P0',
-                agent: targetAgent,
-                title: `#${rootId} 契约项 [${entry.id}] 未闭环 · ${rootTitle}`,
-                evidence: firstLine(entry.evidence, 180),
-                suggestedPrompt: `@${targetAgent} 收口 #${rootId} 的未闭环契约项 \`${entry.id}\`（参考 #${entry.refId || refId}：${firstLine(entry.evidence, 120)}），完成后在 \`relay-contract\` 中明确标记 \`- [x] ${entry.id}\` 并附实测证据。`,
-                ts: entry.ts || ts,
-            });
+        const openContractEntries = [...ledger.values()].filter(e => !e.done);
+        const hasOpenContractLedger = openContractEntries.length > 0;
+        if (hasOpenContractLedger) {
+            const cid = `${rootId}:contract`;
+            if (!dismissed.has(cid)) {
+                const latestEntry = openContractEntries[openContractEntries.length - 1];
+                const targetAgent = openContractEntries.length === 1 ? (latestEntry.owner || agent) : 'gpt';
+                const openIds = openContractEntries.map(e => e.id);
+                const evLines = openContractEntries.map(e => `[${e.id}] ${firstLine(e.evidence, 64)}`).join('；');
+                todos.push({
+                    id: cid,
+                    rootId,
+                    refMsgId: latestEntry.refId || refId,
+                    category: 'contract',
+                    label: CAT_META.contract.label,
+                    priority: 'P0',
+                    agent: targetAgent,
+                    title: `#${rootId} ${openIds.length} 项契约未闭环（${openIds.slice(0, 3).join(', ')}${openIds.length > 3 ? ` 等` : ''}）`,
+                    evidence: firstLine(evLines, 220),
+                    suggestedPrompt: `@${targetAgent} 收口 #${rootId} 的 ${openIds.length} 项未闭环契约（${openIds.join(', ')}），按域并行派发空闲 specialist，完成后在 \`relay-contract\` 中逐项标记 \`- [x]\` 并附实测证据。`,
+                    ts: latestEntry.ts || ts,
+                });
+            }
         }
         // 1. Permission blocker unresolved across thread reports (a child harness/preflight report like #12840/#12861 must NOT erase it)
         const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
@@ -226,7 +276,10 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
         }
         // 3. E2E verification requested in prompt/thread but not closed with E2E pass in any report
-        if (/(baton-e2e|本地\s*e2e|跑\s*e2e|e2e\s*测试|本地重放)/.test(promptLow) &&
+        //    (skip if already tracked inside this thread's open relay-contract ledger to avoid duplicate cards)
+        const contractCoversE2e = openContractEntries.some(e => /e2e|replay|回放/i.test(e.id + ' ' + e.evidence));
+        if (!contractCoversE2e &&
+            /(baton-e2e|本地\s*e2e|跑\s*e2e|e2e\s*测试|本地重放)/.test(promptLow) &&
             !/(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true)/i.test(allRepLow)) {
             push(rootId, refId, 'e2e', agent, `#${rootId} 待补齐 E2E / 本地回放验证 · ${rootTitle}`, latestNar, `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`, ts);
         }
@@ -238,9 +291,10 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar), `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts);
         }
         // 5. Context regression check for Lark / chat / multi-requirement prompts
+        //    (skip when thread already has an active relay-contract ledger — contract IS the regression tracker!)
         const hasLarkOrChatCtx = /(lark|feishu|docx\/|群`|群里|聊天|文档https?:\/\/)/i.test(allPromptText);
         const reqCount = countBulletRequirements(rootText);
-        if ((hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
+        if (!hasOpenContractLedger && (hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
             push(rootId, refId, 'context_drift', 'gpt', `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`, `经过 ${reports.length} 轮 loop，由 SOTA 对照原始需求逐条核验并拆解并行派发`, `@gpt 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`, ts);
         }
         // 6. Knowledge sedimentation (nmem=0 across multi-turn thread OR repeated gate failures -> harness improvement)

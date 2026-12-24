@@ -444,17 +444,29 @@
   .focus-todos-hd { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--rec-dim); }
   .focus-todo-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--ink); }
   .focus-todo-row .ft-ev { flex: 1 1 180px; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .qr-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px; }
+  .qr-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; padding: 2px 3px 6px 1px; }
   .qr-sec { flex: 0 0 auto; font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding: 8px 6px 2px; display: flex; align-items: center; justify-content: space-between; }
-  /* ClipVault two-channel semantic palette: honey warmth (recency) + tool blue (volume) */
+  @keyframes livePulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(15, 157, 110, .32); }
+    50% { box-shadow: 0 0 0 5px rgba(15, 157, 110, 0); }
+  }
+  /* ClipVault two-channel semantic palette + spacious, lively tactile cards */
   .qr-item {
     flex: 0 0 auto;
-    display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
-    padding: 8px 9px; border-radius: 10px; background: transparent; color: var(--ink);
-    border: 1px solid transparent;
-    transition: background .14s var(--ease), border-color .14s var(--ease), box-shadow .14s var(--ease);
+    display: flex; flex-direction: column; gap: 6px; width: 100%; text-align: left;
+    padding: 11px 13px; border-radius: 12px; background: var(--surface); color: var(--ink);
+    border: 1px solid var(--line);
+    transition: transform .18s cubic-bezier(.22, 1, .36, 1), background .16s var(--ease), border-color .16s var(--ease), box-shadow .2s var(--ease);
+    will-change: transform;
   }
-  .qr-item:hover { background: var(--surface-2); border-color: var(--line); }
+  .qr-item:hover {
+    transform: translateY(-2px);
+    background: var(--surface);
+    border-color: rgba(11, 95, 255, .32);
+    box-shadow: 0 8px 22px rgba(15, 23, 42, .08), 0 1px 3px rgba(15, 23, 42, .04);
+  }
+  .qr-item:active { transform: translateY(0) scale(.992); }
+  .qr-item:hover .qr-text { color: var(--accent); }
   .qr-item.tone-fresh { background: rgba(196, 122, 44, .06); }
   .qr-item.tone-today { background: rgba(196, 122, 44, .03); }
   /* Frequency heat channel: intensity scales with recent 1h velocity + operator focus */
@@ -472,13 +484,22 @@
     .qr-chip.freq.heat-2 { background: rgba(100, 165, 255, .32); color: #cce4ff; }
     .qr-chip.freq.heat-3 { background: rgba(100, 165, 255, .48); color: #f0f7ff; }
   }
-  .qr-item.live { background: rgba(15, 157, 110, .07); border-color: rgba(15, 157, 110, .24); box-shadow: inset 3px 0 0 rgba(15, 157, 110, .65); }
-  .qr-item.needs { background: rgba(196, 122, 44, .08); border-color: rgba(196, 122, 44, .28); box-shadow: inset 3px 0 0 var(--warn); }
+  .qr-item.live {
+    background: linear-gradient(135deg, rgba(15, 157, 110, .095) 0%, var(--surface) 64%);
+    border-color: rgba(15, 157, 110, .28);
+    box-shadow: inset 3.5px 0 0 rgba(15, 157, 110, .8), 0 2px 8px rgba(15, 157, 110, .06);
+  }
+  .qr-item.live:hover {
+    border-color: rgba(15, 157, 110, .5);
+    box-shadow: inset 3.5px 0 0 var(--ok), 0 10px 24px rgba(15, 157, 110, .12);
+  }
+  .qr-item.live .qr-stage { animation: livePulse 2.4s ease-in-out infinite; }
+  .qr-item.needs { background: rgba(196, 122, 44, .08); border-color: rgba(196, 122, 44, .28); box-shadow: inset 3.5px 0 0 var(--warn); }
   /* Selected state ALWAYS wins over .live / .needs / .tone-* for unmistakable active focus */
   .qr-item.sel, .qr-item.live.sel, .qr-item.needs.sel {
     background: var(--accent-soft);
     border-color: var(--accent);
-    box-shadow: var(--shadow-1), inset 4px 0 0 var(--accent);
+    box-shadow: 0 4px 14px rgba(11, 95, 255, .12), inset 4px 0 0 var(--accent);
   }
   .qr-item.sel .qr-text, .qr-item.live.sel .qr-text { font-weight: 600; color: var(--ink); }
   .qr-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 11px; min-width: 0; }

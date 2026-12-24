@@ -193,9 +193,10 @@ test('contract-first monotonic ledger: local_ci closing never closes daily_ci; e
     },
   ];
   const todos1 = extractAutoTodos(msgs, [], new Set());
-  assert.ok(todos1.some(t => t.id === '6834:contract:daily_ci'), 'daily_ci must stay open after local_ci & side-task pass');
-  assert.ok(todos1.some(t => t.id === '6834:contract:perm_approval'), 'perm_approval must stay open after unrelated side-task');
-  assert.ok(!todos1.some(t => t.id === '6834:contract:local_ci'), 'closed local_ci should not be emitted');
+  const ct1 = todos1.find(t => t.id === '6834:contract');
+  assert.ok(ct1, 'unclosed contract items must consolidate into 1 P0 contract Todo per thread');
+  assert.ok(ct1.title.includes('daily_ci') && ct1.title.includes('perm_approval'), 'consolidated contract must list both open items');
+  assert.ok(!ct1.title.includes('local_ci'), 'closed local_ci should not be listed');
 
   // Now an explicit `- [x] daily_ci` closes ONLY daily_ci, leaving perm_approval open
   msgs.push({
@@ -206,6 +207,8 @@ test('contract-first monotonic ledger: local_ci closing never closes daily_ci; e
     }),
   });
   const todos2 = extractAutoTodos(msgs, [], new Set());
-  assert.ok(!todos2.some(t => t.id === '6834:contract:daily_ci'), 'explicit [x] daily_ci closes daily_ci');
-  assert.ok(todos2.some(t => t.id === '6834:contract:perm_approval'), 'perm_approval still remains open');
+  const ct2 = todos2.find(t => t.id === '6834:contract');
+  assert.ok(ct2, 'contract Todo remains while perm_approval is open');
+  assert.ok(!ct2.title.includes('daily_ci'), 'explicit [x] daily_ci removes daily_ci from open contract');
+  assert.ok(ct2.title.includes('perm_approval'), 'perm_approval still remains open');
 });
