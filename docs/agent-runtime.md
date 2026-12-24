@@ -269,9 +269,12 @@ state, and a lost round-trip can no longer run the same task twice.
 | `release` returns work without running it              | a runner that cannot start hands the task back instead of failing it |
 | a closed agent is offered only `shutdown`              | pending work cannot resurrect an agent that left                     |
 
-The lease length is the turn's hard cap plus two minutes, bounded by one day, so
-a healthy worker never loses its own task and a dead one gives it back within a
-bounded time.
+The lease is three minutes (`LEASE_MS`) and the task's `LeaseKeeper` thread
+re-claims it every 55 s for as long as the task runs — across workspace prep,
+CLI execution, finalize and report posting. A healthy worker therefore never
+loses its own task, and a dead one gives it back within three minutes. Three
+failed renewals in a row self-fence the task instead of letting two processes
+execute it.
 
 ## Slots and handoff
 
@@ -296,6 +299,42 @@ Guardrails: `allow_dispatch`, `max_dispatch_depth` (default 3, hard ceiling 8),
 refuses a target already involved in the handoff (A -> B -> A stops at B). Each
 handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
 and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
+
+### Auto-update drain
+
+A loop that sees a new binary on its own executable path is an outdated image: it
+stops claiming for the rest of its life, lets its running slots and async
+watchers finish, and exits so the supervisor starts the replacement.
+
+```text
++------------------------------------------+
+| layer: detection                         |
+| executable fingerprint changes on disk   |
++------------------------------------------+
+                    |
+                    | claim gate closes, drain marker written
+                    v
++------------------------------------------+
+| layer: drain (one-way)                   |
+| in-flight slots and watchers finish      |
+| 180s deadline: escalate, never claim     |
++------------------------------------------+
+                    |
+                    | slots and async watchers idle
+                    v
++------------------------------------------+
+| layer: supervisor                        |
+| process exits, replacement registers     |
++------------------------------------------+
+```
+
+| Rule                                                         | Consequence                                                                         |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| the claim gate closes on the first detection and never opens | the outdated image cannot take work the replacement would have handled              |
+| the 180s deadline only escalates a log line                  | a stuck drain stays visible without reopening claiming                              |
+| in-flight slots and watchers finish normally                 | one owner, one report per task across the handoff                                   |
+| the process exits only when idle                             | the supervisor restarts it into the replacement image without killing work in place |
+| the drain marker stays until exit                            | the roster and pulse views keep showing the outdated image as draining              |
 
 ## Operator control
 
