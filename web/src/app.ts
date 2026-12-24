@@ -2251,12 +2251,15 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
   }
   /* "New" means an agent wrote something in a thread after you last opened it.
    * A fresh browser starts from "everything read" so first visit is calm. */
+  const UNREAD_MAX_AGE_MS = 12 * 3600 * 1000;
+  const NOTIFY_MAX_AGE_MS = 5 * 60 * 1000;
   function refreshUnread(threads) {
     if (!readMark) {
       readMark = {};
       threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
       store.set('read', readMark);
     }
+    const now = Date.now();
     const unread = new Map();
     for (const th of threads) {
       const last = latestReplyId(th);
@@ -2264,6 +2267,9 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead');
       const newest = newestReport || th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
       if (newest && newest.from && newest.from !== 'lead') {
+        const newestTs = Number(newest.ts || 0);
+        // Never count expired historical threads hydrated from browser cache as "new".
+        if (newestTs > 0 && now - newestTs > UNREAD_MAX_AGE_MS) continue;
         const targetJobId = newest.kind === 'report' ? Number(newest.reply_to || th.root.id) : Number(newest.id || th.root.id);
         unread.set(th.root.id, { lastId: last, targetJobId, rootId: th.root.id });
       }
@@ -2279,16 +2285,34 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
   }
   /* Web Notification push for every newly completed agent report: shows clean
    * narrative summary (never raw JSON) and clicking routes directly to the
-   * completed job URL (#task-<targetId>). */
+   * completed job URL (#task-<targetId>). Strictly gated by recency (<=5m) and
+   * persisted high-water mark so cached/historical reports never re-notify. */
   function notifyCompletedReports(msgs: any[]) {
     const reports = (msgs || []).filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead');
+    if (!reports.length) return;
+    const savedHigh = Number(store.get('lastNotifiedReportId', -1));
     if (lastNotifiedReportId < 0) {
-      lastNotifiedReportId = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
+      const maxNow = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
+      lastNotifiedReportId = Math.max(maxNow, Number.isFinite(savedHigh) ? savedHigh : 0);
+      store.set('lastNotifiedReportId', lastNotifiedReportId);
       return;
     }
-    const fresh = reports.filter(m => Number(m.id || 0) > lastNotifiedReportId);
+    if (Number.isFinite(savedHigh) && savedHigh > lastNotifiedReportId) {
+      lastNotifiedReportId = savedHigh;
+    }
+    const now = Date.now();
+    const fresh = reports.filter(m => {
+      const id = Number(m.id || 0);
+      if (id <= lastNotifiedReportId) return false;
+      const ts = Number(m.ts || 0);
+      return ts > 0 && now - ts <= NOTIFY_MAX_AGE_MS;
+    });
+    const maxSeen = reports.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), lastNotifiedReportId);
+    if (maxSeen > lastNotifiedReportId) {
+      lastNotifiedReportId = maxSeen;
+      store.set('lastNotifiedReportId', lastNotifiedReportId);
+    }
     if (!fresh.length) return;
-    lastNotifiedReportId = fresh.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), lastNotifiedReportId);
     if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     // Cap burst to latest 3 notifications to avoid OS flood on reconnect.
     for (const rep of fresh.slice(-3)) {
