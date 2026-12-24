@@ -4980,7 +4980,8 @@ fn open_contract_item_satisfied_ctx(
         }
         Some(DeferralKind::ApprovalMessage)
         | Some(DeferralKind::WatcherTask)
-        | Some(DeferralKind::ApprovalCard) => matching.iter().all(|task| task_is_read_only(task)),
+        | Some(DeferralKind::ApprovalCard)
+        | Some(DeferralKind::OperatorDeferred) => matching.iter().all(|task| task_is_read_only(task)),
         Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => matching.is_empty(),
         None => !matching.is_empty(),
     }
@@ -5046,7 +5047,10 @@ fn unowned_open_contract_items_in_readback<'a>(
 ///   item without granting approval; a done task whose latest direct report
 ///   registered a fenced `relay-wait` defers an item that references it; a
 ///   complete ```relay-approve card bound to the item defers it as an operator
-///   request. Every deferral keeps the item open and never counts as approval.
+///   request; narrow operator-gate prose (owner/window designation, deployment
+///   authorization, lifting an operator stop order) or `owner: operator`
+///   defers an item as an operator gate (#29038). Every deferral keeps the item
+///   open and never counts as approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeferralKind {
     ApprovalPending,
@@ -5055,6 +5059,56 @@ enum DeferralKind {
     ApprovalMessage,
     WatcherTask,
     ApprovalCard,
+    OperatorDeferred,
+}
+
+/// Recognize narrow prose that declares an operator-only gate for one item.
+/// Generic `等待操作员授权` stays actionable and escalates; owner/window
+/// designation, deployment authorization, and lifting an operator stop order
+/// (`解除 #<id> 停令`) are operator gates (#29038).
+fn text_operator_deferred(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if t.contains("操作员指定") || t.contains("待操作员指定") || t.contains("需操作员指定") {
+        return true;
+    }
+    let has_operator = t.contains("操作员") || low.contains("operator");
+    if has_operator && (t.contains("所有者") || low.contains("owner")) {
+        return true;
+    }
+    if has_operator && (t.contains("窗口") || low.contains("window")) {
+        return true;
+    }
+    if (t.contains("解除") && (t.contains("停令") || t.contains("停止") || t.contains("暂停")))
+        || (low.contains("lift") && (low.contains("stop") || low.contains("halt") || low.contains("pause")))
+        || (low.contains("release") && (low.contains("stop order") || low.contains("halt")))
+        || low.contains("stopped by operator")
+    {
+        return true;
+    }
+    if t.contains("获准部署") || t.contains("部署授权") || t.contains("批准部署") {
+        return true;
+    }
+    false
+}
+
+/// True when an open item is operator-deferred by an explicit `owner:` field
+/// or narrow operator-gate prose. The item id is stripped before prose matching
+/// so an id such as `operator-window-sync` cannot self-classify.
+fn item_operator_deferred(item: &ContractItem) -> bool {
+    let owner_low = item.owner.trim().to_ascii_lowercase();
+    if matches!(
+        owner_low.as_str(),
+        "operator" | "操作员" | "human" | "resource-owner" | "资源所有者"
+    ) {
+        return true;
+    }
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_operator_deferred(&item_text)
 }
 
 /// Typed or external deferral for one open item. Typed `deferral=` requires
@@ -5062,7 +5116,9 @@ enum DeferralKind {
 /// placeholder, or conflicting typed values keep the item actionable (fail
 /// closed). External deferrals require an explicit reference to a queued
 /// `@lead` approval message or a done-task watcher, or a complete bound
-/// `relay-approve` card; prose alone never defers.
+/// `relay-approve` card; generic prose alone never defers. Narrow
+/// operator-gate prose and explicit `owner: operator` defer an item as
+/// `OperatorDeferred` (#29038).
 fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Option<DeferralKind> {
     if item.human_approved {
         return None;
@@ -5101,6 +5157,9 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
     }
     if refs.iter().any(|id| ctx.watcher_task_ids.contains(id)) {
         return Some(DeferralKind::WatcherTask);
+    }
+    if item_operator_deferred(item) {
+        return Some(DeferralKind::OperatorDeferred);
     }
     None
 }
@@ -5166,7 +5225,8 @@ fn evaluate_open_contract_items_ctx(
             }
             Some(DeferralKind::ApprovalMessage)
             | Some(DeferralKind::WatcherTask)
-            | Some(DeferralKind::ApprovalCard) => {
+            | Some(DeferralKind::ApprovalCard)
+            | Some(DeferralKind::OperatorDeferred) => {
                 // External/human-only deferral: the item stays open with no
                 // carrier, or with read-only preflight carriers only. A
                 // matching non-read-only carrier contradicts the pending
@@ -6137,11 +6197,11 @@ fn process_task(
                     CoverageVerdict::Covered(covered_by) => {
                         if covered_by.is_empty() {
                             notes.push(format!(
-                                "escalation skipped: thread #{} open item(s) are typed deferrals with no active carrier",
+                                "escalation skipped: thread #{} open item(s) are deferred (typed, external, or operator) with no active carrier",
                                 readback_root
                             ));
                             log.log(&format!(
-                                "task #{}: skipping auto-escalation — thread #{} open item(s) are typed deferrals with no active carrier",
+                                "task #{}: skipping auto-escalation — thread #{} open item(s) are deferred (typed, external, or operator) with no active carrier",
                                 t.id, readback_root
                             ));
                         } else {
@@ -8193,6 +8253,256 @@ mod tests {
         assert_eq!(
             evaluate_acceptance_coverage(&unauthorized_only, &readback(vec![unauthorized_owner]), None, None),
             CoverageVerdict::Uncovered
+        );
+    }
+
+    /// Exact #29038 mixed operator-gated shape: both remaining open items are
+    /// operator-deferred by narrow prose, so a complete readback with no
+    /// executable uncovered item suppresses the false L1 escalation while
+    /// every item stays open. Fetch failures, incomplete readbacks, unresolved
+    /// successors, environment-scope gaps, and claiming non-read-only carriers
+    /// remain fail-closed.
+    #[test]
+    fn operator_deferred_items_suppress_false_escalation_and_keep_acceptance_open() {
+        let report = "Report.\n\n\
+            ```relay-contract\n\
+            - [x] patch-applicability (env: d2 隔离副本, `da124c7a`) — apply --check rc 0\n\
+            - [x] owner-identification (env: 只读) — 目录属操作员家目录\n\
+            - [ ] launcher-owner-apply (env: 共享私有目录) — 需操作员指定所有者、变更窗口与单一接线方案（private-entry vs entry-wiring 互斥）\n\
+            - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 需解除 #13089 停令；未启动回放\n\
+            ```\n";
+        let items = parse_contract_items(report);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items.iter().filter(|i| i.done).count(), 2);
+        let open: Vec<&ContractItem> = items.iter().filter(|i| !i.done).collect();
+        assert_eq!(open.len(), 2);
+        assert!(
+            open.iter().all(|i| item_deferral_kind_ctx(i, DeferralContext::empty())
+                == Some(DeferralKind::OperatorDeferred)),
+            "both open items must classify operator-deferred: {:?}",
+            open
+        );
+        // Classification never closes an acceptance item or grants approval.
+        assert!(open.iter().all(|i| !i.done && !i.human_approved && !i.approval_card));
+        let readback = |state: LookupState, pages: usize| {
+            let mut rb = ThreadReadback::new(29038, state);
+            rb.pages_fetched = pages;
+            rb
+        };
+        assert_eq!(
+            evaluate_open_contract_items(&items, &[]),
+            Some(OpenItemCoverage {
+                covered_by: vec![],
+                deferred: vec!["launcher-owner-apply".into(), "private-cube-final-sha".into()],
+            })
+        );
+        assert!(unowned_open_contract_items(&items, &[]).is_empty());
+        // Complete empty readback proves no executable uncovered item exists;
+        // the `#13089` reference inside the deferred item never fails coverage.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        // Fetch failure, incomplete readback, and zero-page readback stay fail-closed.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Unavailable, 0), None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Incomplete, 1), None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 0), None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        // An unresolved successor or environment-scope gap still escalates.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), Some("#13089"), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), None, Some("environment=prod")),
+            CoverageVerdict::Uncovered
+        );
+        // A claiming non-read-only carrier contradicts a pending operator gate;
+        // an explicit read-only preflight carrier is allowed and still keeps
+        // the item open.
+        let mut claimed = readback(LookupState::Available, 1);
+        claimed.active_tasks = vec![ActiveThreadTask {
+            id: 29001,
+            state: "running".into(),
+            body: "launcher-owner-apply".into(),
+        }];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &claimed, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let mut read_only = readback(LookupState::Available, 1);
+        read_only.active_tasks = vec![ActiveThreadTask {
+            id: 29001,
+            state: "queued".into(),
+            body: "launcher-owner-apply read_only=true".into(),
+        }];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &read_only, None, None),
+            CoverageVerdict::Covered(vec![29001])
+        );
+
+        // #29474 mixed shape: one operator-deferred item and one executable item.
+        // Suppression requires the executable item to be covered by a
+        // same-contract same-environment active carrier.
+        let mixed = parse_contract_items(
+            "```relay-contract\n\
+             - [x] scm-artifact-gate (env: scm) — done\n\
+             - [ ] online-cache-effect (contract_id=contract-x environment=prod scope=online-cache-effect) — 需获准部署\n\
+             - [ ] row-cache-switch (contract_id=contract-x environment=d2 scope=row-cache-switch) — pending\n\
+             ```\n",
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&mixed[1], DeferralContext::empty()),
+            Some(DeferralKind::OperatorDeferred),
+            "deployment approval item is operator-deferred"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&mixed[2], DeferralContext::empty()),
+            None,
+            "executable item stays actionable"
+        );
+        let carrier = ActiveThreadTask {
+            id: 29474,
+            state: "running".into(),
+            body: "contract_id=contract-x environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true reference=#29474".into(),
+        };
+        let with_carrier = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = readback(LookupState::Available, 1);
+            rb.active_tasks = tasks;
+            rb
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &with_carrier(vec![carrier]), None, None),
+            CoverageVerdict::Covered(vec![29474])
+        );
+        // Missing carrier, invalid reference, wrong environment, and wrong
+        // contract on the executable item all retain escalation.
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &with_carrier(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        for body in [
+            "contract_id=contract-x environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=false",
+            "contract_id=contract-x environment=prod scope=row-cache-switch covers=row-cache-switch reference_valid=true",
+            "contract_id=contract-other environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true",
+        ] {
+            let bad = ActiveThreadTask { id: 29474, state: "running".into(), body: body.into() };
+            assert_eq!(
+                evaluate_acceptance_coverage(&mixed, &with_carrier(vec![bad]), None, None),
+                CoverageVerdict::Uncovered,
+                "carrier must not suppress: {}",
+                body
+            );
+        }
+    }
+
+    /// Structured ```relay-approve cards and narrow operator-gate phrases bind
+    /// per item; malformed/unbound cards, generic `等待操作员授权`, and item ids
+    /// alone never suppress.
+    #[test]
+    fn structured_relay_approve_and_operator_gate_classification() {
+        let readback = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = ThreadReadback::new(29038, LookupState::Available);
+            rb.pages_fetched = 1;
+            rb.active_tasks = tasks;
+            rb
+        };
+        let card = "```relay-approve\n\
+            item: launcher-owner-apply\n\
+            target: shared-private-dir\n\
+            scope: launcher wiring\n\
+            risks: shared directory write\n\
+            constraints: operator window only\n\
+            ```\n";
+        let with_executable = format!(
+            "{}\n```relay-contract\n\
+             - [ ] launcher-owner-apply (env: shared) — pending wiring\n\
+             - [ ] executable-check (contract_id=c1 environment=d2 scope=executable-check) — pending test\n\
+             ```\n",
+            card
+        );
+        let items = parse_contract_items(&with_executable);
+        assert!(items[0].approval_card, "complete bound card binds its item");
+        assert_eq!(
+            item_deferral_kind_ctx(&items[0], DeferralContext::empty()),
+            Some(DeferralKind::ApprovalCard)
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&items[1], DeferralContext::empty()),
+            None,
+            "card never defers an unbound item"
+        );
+        // The card alone cannot suppress while the executable item is uncovered.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        let executable_carrier = ActiveThreadTask {
+            id: 22584,
+            state: "running".into(),
+            body: "contract_id=c1 environment=d2 scope=executable-check covers=executable-check reference_valid=true reference=#22584".into(),
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![executable_carrier]), None, None),
+            CoverageVerdict::Covered(vec![22584])
+        );
+        // Missing required card fields, empty values, or an unbound id fail closed.
+        for bad_card in [
+            "```relay-approve\nitem: launcher-owner-apply\nscope: s\nrisks: r\nconstraints: c\n```\n",
+            "```relay-approve\nitem: launcher-owner-apply\ntarget: t\nscope: s\nrisks: \nconstraints: c\n```\n",
+            "```relay-approve\nitem: some-other-item\ntarget: t\nscope: s\nrisks: r\nconstraints: c\n```\n",
+            "```relay-approve\nitem: approval\n```\n",
+        ] {
+            let report = format!(
+                "{}```relay-contract\n- [ ] launcher-owner-apply (env: shared) — pending wiring\n```\n",
+                bad_card
+            );
+            let parsed = parse_contract_items(&report);
+            assert!(!parsed[0].approval_card, "card must not bind: {}", bad_card);
+            assert_eq!(item_deferral_kind_ctx(&parsed[0], DeferralContext::empty()), None);
+            assert_eq!(
+                evaluate_acceptance_coverage(&parsed, &readback(vec![]), None, None),
+                CoverageVerdict::Uncovered
+            );
+        }
+        // Generic approval prose remains actionable; narrow operator-gate
+        // phrases classify only the matching item.
+        let prose = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] waiting-approval (env: scm) — 等待操作员授权\n\
+             - [ ] owner-window (env: shared) — 需操作员指定所有者与变更窗口\n\
+             - [ ] stop-lift (env: d2) — 需解除 #13089 停令；未启动回放\n\
+             - [ ] deploy-gate (env: prod) — 需获准部署\n\
+             - [ ] deploy-auth (env: prod) — 部署授权待确认\n\
+             - [ ] stop-lift-en (env: d2) — stopped by operator; lift stop order pending\n\
+             - [ ] pipe-owner | owner: operator | evidence: pending\n\
+             - [ ] operator-window-sync (env: d2) — pending local test\n\
+             ```\n",
+        );
+        let states: Vec<(&str, Option<DeferralKind>)> = prose
+            .iter()
+            .map(|i| (i.id.as_str(), item_deferral_kind_ctx(i, DeferralContext::empty())))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("waiting-approval", None),
+                ("owner-window", Some(DeferralKind::OperatorDeferred)),
+                ("stop-lift", Some(DeferralKind::OperatorDeferred)),
+                ("deploy-gate", Some(DeferralKind::OperatorDeferred)),
+                ("deploy-auth", Some(DeferralKind::OperatorDeferred)),
+                ("stop-lift-en", Some(DeferralKind::OperatorDeferred)),
+                ("pipe-owner", Some(DeferralKind::OperatorDeferred)),
+                ("operator-window-sync", None),
+            ]
         );
     }
 
