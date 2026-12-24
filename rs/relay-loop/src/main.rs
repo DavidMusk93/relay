@@ -1745,6 +1745,76 @@ fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
     Some(WaitSpec { check, interval_secs, timeout_secs, after_secs, resume })
 }
 
+/// Independent background lease-keeper RAII guard (mirrors `web/spec/relay_loop_resilience.ts`).
+/// Renews the 3-minute claim lease every 55s across workspace prep, CLI execution,
+/// finalize/lint, gate-repair, and report posting. If all endpoints remain unreachable
+/// for 3 consecutive cycles, self-fences by requesting cancel so split-brain never occurs.
+struct LeaseKeeper {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LeaseKeeper {
+    fn start(
+        cfg: Config,
+        task_id: i64,
+        cancel: Arc<CancelHandle>,
+        active_server_idx: Arc<AtomicUsize>,
+    ) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            let urls = parse_server_urls(&cfg.server);
+            let (cca, ccert, ckey, ccn, cname) = (
+                cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn), cstr(&cfg.name),
+            );
+            let mut consec_fail = 0u32;
+            let mut elapsed_s = 0u32;
+            while !done_bg.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(1));
+                if done_bg.load(Ordering::SeqCst) { break; }
+                elapsed_s += 1;
+                if elapsed_s < 55 { continue; }
+                elapsed_s = 0;
+                let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
+                let mut renewed = false;
+                for offset in 0..urls.len() {
+                    let try_idx = (idx + offset) % urls.len();
+                    let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+                    if raw.is_null() { continue; }
+                    let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 180_000) };
+                    unsafe { mbp_free(raw); }
+                    if rc == 0 {
+                        if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
+                        renewed = true;
+                        break;
+                    }
+                }
+                if renewed {
+                    consec_fail = 0;
+                } else {
+                    consec_fail += 1;
+                    if consec_fail >= 3 {
+                        // Self-fence before lease expiry to prevent duplicate split-brain execution.
+                        cancel.request_stop();
+                        break;
+                    }
+                }
+            }
+        });
+        LeaseKeeper { done, handle: Some(handle) }
+    }
+}
+
+impl Drop for LeaseKeeper {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn spawn_wait_watcher(
     cfg: Config,
     spec: WaitSpec,
@@ -1753,17 +1823,34 @@ fn spawn_wait_watcher(
     depth: i32,
     chain_csv_str: String,
     workdir: String,
+    active_watchers: Arc<AtomicUsize>,
+    cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: Arc<AtomicUsize>,
 ) {
+    let cancel = Arc::new(CancelHandle::new());
+    cancels.lock().unwrap().insert(task_id, Arc::clone(&cancel));
+    active_watchers.fetch_add(1, Ordering::SeqCst);
     thread::spawn(move || {
         let mut log = Logger::new(&cfg.log_file);
         let started = Instant::now();
+        let sleep_cancellable = |secs: u64, tok: &CancelHandle| -> bool {
+            for _ in 0..secs {
+                if tok.is_requested() { return true; }
+                thread::sleep(Duration::from_secs(1));
+            }
+            tok.is_requested()
+        };
         let outcome = if spec.check.is_empty() {
-            thread::sleep(Duration::from_secs(spec.after_secs));
-            format!("timer elapsed ({}s)", spec.after_secs)
+            if sleep_cancellable(spec.after_secs, &cancel) {
+                None
+            } else {
+                Some(format!("timer elapsed ({}s)", spec.after_secs))
+            }
         } else {
             let deadline = Duration::from_secs(spec.timeout_secs);
             let mut last_out: String;
             loop {
+                if cancel.is_requested() { break None; }
                 let res = Command::new("sh")
                     .arg("-c")
                     .arg(&spec.check)
@@ -1775,7 +1862,7 @@ fn spawn_wait_watcher(
                         let e = String::from_utf8_lossy(&out.stderr);
                         last_out = one_line(if s.trim().is_empty() { e.trim() } else { s.trim() }, 400);
                         if out.status.success() {
-                            break format!("check succeeded in {}s: {}", started.elapsed().as_secs(), last_out);
+                            break Some(format!("check succeeded in {}s: {}", started.elapsed().as_secs(), last_out));
                         }
                     }
                     Err(err) => {
@@ -1783,28 +1870,39 @@ fn spawn_wait_watcher(
                     }
                 }
                 if started.elapsed() >= deadline {
-                    break format!("wait timed out after {}s (last output: {})", started.elapsed().as_secs(), last_out);
+                    break Some(format!("wait timed out after {}s (last output: {})", started.elapsed().as_secs(), last_out));
                 }
-                thread::sleep(Duration::from_secs(spec.interval_secs));
+                if sleep_cancellable(spec.interval_secs, &cancel) { break None; }
             }
         };
-        let urls = parse_server_urls(&cfg.server);
-        let url = urls.first().map(|s| s.as_str()).unwrap_or(&cfg.server);
-        let (cs, cca, ccert, ckey, ccn) = (cstr(url), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
-        let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
-        if raw.is_null() {
-            log.log(&format!("relay-wait watcher for #{} failed to connect", task_id));
-            return;
+        if let Some(outcome) = outcome {
+            if !cancel.is_requested() {
+                let urls = parse_server_urls(&cfg.server);
+                let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
+                let (cca, ccert, ckey, ccn) = (cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+                let body = format!(
+                    "@{} [relay-wait settled for #{}] {}\n\nResume instructions:\n{}",
+                    cfg.name, task_id, outcome, spec.resume
+                );
+                let to = format!("@{}", cfg.name);
+                for offset in 0..urls.len() {
+                    let try_idx = (idx + offset) % urls.len();
+                    let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+                    if raw.is_null() { continue; }
+                    let sent = retry_send_ex(raw, &cfg.name, &to, &body, "msg", thread_root, depth.max(1), &chain_csv_str, &mut log);
+                    unsafe { mbp_free(raw); }
+                    if let Some(mid) = sent {
+                        if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
+                        log.log(&format!("relay-wait watcher woke @{} with message #{} ({})", cfg.name, mid, one_line(&outcome, 120)));
+                        break;
+                    }
+                }
+            }
+        } else {
+            log.log(&format!("relay-wait watcher for #{} cancelled by operator stop", task_id));
         }
-        let body = format!(
-            "@{} [relay-wait settled for #{}] {}\n\nResume instructions:\n{}",
-            cfg.name, task_id, outcome, spec.resume
-        );
-        let to = format!("@{}", cfg.name);
-        if let Some(mid) = retry_send_ex(raw, &cfg.name, &to, &body, "msg", thread_root, depth.max(1), &chain_csv_str, &mut log) {
-            log.log(&format!("relay-wait watcher woke @{} with message #{} ({})", cfg.name, mid, one_line(&outcome, 120)));
-        }
-        unsafe { mbp_free(raw); }
+        cancels.lock().unwrap().remove(&task_id);
+        active_watchers.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -2150,6 +2248,7 @@ struct JoinGroup {
 struct JoinBarrier {
     groups: std::collections::HashMap<i64, JoinGroup>, // keyed by group_id (parent task id)
     child_to_group: std::collections::HashMap<i64, i64>,
+    state_path: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2171,6 +2270,62 @@ fn parse_callback_subtask_id(body: &str) -> Option<i64> {
 }
 
 impl JoinBarrier {
+    fn load_persistent(path: String) -> Self {
+        let mut jb = JoinBarrier { state_path: Some(path.clone()), ..Default::default() };
+        let Ok(raw) = fs::read_to_string(&path) else { return jb };
+        let now = Instant::now();
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 5 { continue; }
+            let Ok(gid) = parts[0].parse::<i64>() else { continue };
+            let Ok(reply_to) = parts[1].parse::<i64>() else { continue };
+            let Ok(depth) = parts[2].parse::<i32>() else { continue };
+            let expected: std::collections::HashSet<i64> = parts[3]
+                .split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect();
+            if expected.len() < 2 { continue; }
+            let chain: Vec<String> = parts[4]
+                .split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+            let mut settled = Vec::new();
+            if parts.len() >= 6 && !parts[5].is_empty() {
+                for item in parts[5].split('\x1e') {
+                    let sp: Vec<&str> = item.splitn(3, '\x1f').collect();
+                    if sp.len() == 3 {
+                        if let Ok(cid) = sp[0].parse::<i64>() {
+                            settled.push((cid, sp[1].to_string(), sp[2].to_string()));
+                        }
+                    }
+                }
+            }
+            for &cid in &expected { jb.child_to_group.insert(cid, gid); }
+            jb.groups.insert(gid, JoinGroup {
+                expected, settled, created_at: now, last_activity_at: now,
+                reply_to, depth, chain, released: false,
+            });
+        }
+        jb
+    }
+
+    fn persist(&self) {
+        let Some(ref path) = self.state_path else { return };
+        if let Some(parent) = Path::new(path).parent() { let _ = fs::create_dir_all(parent); }
+        let mut lines = Vec::new();
+        for (&gid, g) in &self.groups {
+            if g.released { continue; }
+            let mut exp: Vec<String> = g.expected.iter().map(|id| id.to_string()).collect();
+            exp.sort();
+            let settled_s: Vec<String> = g.settled.iter().map(|(cid, from, sum)| {
+                let clean = sum.replace(['\t', '\n', '\r', '\x1e', '\x1f'], " ");
+                format!("{}\x1f{}\x1f{}", cid, from, clean)
+            }).collect();
+            lines.push(format!("{}\t{}\t{}\t{}\t{}\t{}",
+                gid, g.reply_to, g.depth, exp.join(","), g.chain.join(","), settled_s.join("\x1e")));
+        }
+        let tmp = format!("{}.tmp", path);
+        if fs::write(&tmp, lines.join("\n")).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
     fn register_fanout(
         &mut self,
         parent_id: i64,
@@ -2198,6 +2353,7 @@ impl JoinBarrier {
             chain,
             released: false,
         });
+        self.persist();
     }
 
     fn touch_active_children(&mut self, active_child_ids: &std::collections::HashSet<i64>) {
@@ -2229,16 +2385,17 @@ impl JoinBarrier {
         }
         let expected = g.expected.len();
         if g.settled.len() < expected {
-            return JoinAction::Hold { settled: g.settled.len(), expected };
+            let settled_n = g.settled.len();
+            self.persist();
+            return JoinAction::Hold { settled: settled_n, expected };
         }
         g.released = true;
         let combined_body = Self::format_release(gid, g, false);
-        JoinAction::Release {
-            combined_body,
-            reply_to: g.reply_to,
-            depth: g.depth,
-            chain: g.chain.clone(),
-        }
+        let reply_to = g.reply_to;
+        let depth = g.depth;
+        let chain = g.chain.clone();
+        self.persist();
+        JoinAction::Release { combined_body, reply_to, depth, chain }
     }
 
     fn collect_timed_out(&mut self, idle_timeout: Duration, hard_cap: Duration) -> Vec<(i64, String, i64, i32, Vec<String>)> {
@@ -2250,6 +2407,7 @@ impl JoinBarrier {
                 out.push((gid, body, g.reply_to, g.depth, g.chain.clone()));
             }
         }
+        if !out.is_empty() { self.persist(); }
         out
     }
 
@@ -2512,8 +2670,12 @@ fn process_task(
     t: &Task,
     slot: u32,
     join_barrier: &Arc<Mutex<JoinBarrier>>,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
     log: &mut Logger,
 ) -> bool {
+    let _lease_keeper = LeaseKeeper::start(cfg.clone(), t.id, Arc::clone(&t.cancel), Arc::clone(active_server_idx));
     let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
     let session_key = thread_session_key(thread_root);
 
@@ -2780,6 +2942,9 @@ fn process_task(
                 t.depth.max(1),
                 chain_csv(&next_chain),
                 task_cfg.workdir.clone(),
+                Arc::clone(active_watchers),
+                Arc::clone(cancels),
+                Arc::clone(active_server_idx),
             );
         }
     }
@@ -2880,6 +3045,7 @@ fn worker_loop(
     slot: u32,
     rx: Arc<Mutex<mpsc::Receiver<Task>>>,
     active: Arc<AtomicUsize>,
+    active_watchers: Arc<AtomicUsize>,
     turns: Arc<AtomicI64>,
     last_activity: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
@@ -2887,12 +3053,14 @@ fn worker_loop(
     cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
     threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
     join_barrier: Arc<Mutex<JoinBarrier>>,
+    active_server_idx: Arc<AtomicUsize>,
 ) {
     let urls = parse_server_urls(&cfg.server);
-    let (cs, cca, ccert, ckey, ccn) = (cstr(&urls[0]), cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
-    let raw = unsafe { mbp_new(cs.as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+    let mut cur_idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
+    let (cca, ccert, ckey, ccn) = (cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
+    let raw = unsafe { mbp_new(cstr(&urls[cur_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
     if raw.is_null() { eprintln!("worker {}: mbp_new failed", slot); return; }
-    let client = SendClient(raw);
+    let mut client = SendClient(raw);
     let mut log = Logger::new(&cfg.log_file);
     loop {
         let task = {
@@ -2900,7 +3068,16 @@ fn worker_loop(
             guard.recv()
         };
         let Ok(task) = task else { break };
-        let ok = process_task(&cfg, client.0, &task, slot, &join_barrier, &mut log);
+        let desired_idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
+        if desired_idx != cur_idx {
+            let nc = unsafe { mbp_new(cstr(&urls[desired_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+            if !nc.is_null() {
+                unsafe { mbp_free(client.0); }
+                client = SendClient(nc);
+                cur_idx = desired_idx;
+            }
+        }
+        let ok = process_task(&cfg, client.0, &task, slot, &join_barrier, &active_watchers, &cancels, &active_server_idx, &mut log);
         // process_task finishes the task itself (done/failed/released); this is
         // only the slot accounting.
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
@@ -2953,6 +3130,7 @@ fn main() {
                      cfg.name, cfg.harness_name, cfg.runner, cfg.model, cfg.server, cfg.reply_to, cfg.concurrency,
                      cfg.turn_timeout_secs, cfg.turn_silence_kill_secs, cfg.turn_cap_secs));
     let server_urls = parse_server_urls(&cfg.server);
+    let active_server_idx = Arc::new(AtomicUsize::new(0));
     let mut server_idx: usize = 0;
     let mut consec_poll_errs: u32 = 0;
     let (cca, ccert, ckey, ccn) = (cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
@@ -2973,6 +3151,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Task>();
     let rx = Arc::new(Mutex::new(rx));
     let active = Arc::new(AtomicUsize::new(0));
+    let active_watchers = Arc::new(AtomicUsize::new(0));
     let turns = Arc::new(AtomicI64::new(0));
     let last_activity = Arc::new(Mutex::new(Instant::now()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -2989,17 +3168,19 @@ fn main() {
     // every poll.
     let skipped: Arc<Mutex<std::collections::HashSet<i64>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
-    let join_barrier: Arc<Mutex<JoinBarrier>> = Arc::new(Mutex::new(JoinBarrier::default()));
+    let barrier_path = format!("{}/{}.join_barrier.tsv", cfg.session_dir, cfg.name);
+    let join_barrier: Arc<Mutex<JoinBarrier>> = Arc::new(Mutex::new(JoinBarrier::load_persistent(barrier_path)));
     let mut workers = Vec::new();
     for slot in 0..cfg.concurrency {
         let (cfg_w, rx_w) = (cfg.clone(), Arc::clone(&rx));
-        let (active_w, turns_w) = (Arc::clone(&active), Arc::clone(&turns));
+        let (active_w, watchers_w, turns_w) = (Arc::clone(&active), Arc::clone(&active_watchers), Arc::clone(&turns));
         let (act_w, stop_w) = (Arc::clone(&last_activity), Arc::clone(&stop));
         let threads_w = Arc::clone(&threads_map);
         let inflight_w = Arc::clone(&in_flight);
         let cancels_w = Arc::clone(&cancels);
         let join_w = Arc::clone(&join_barrier);
-        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w, join_w)));
+        let srv_idx_w = Arc::clone(&active_server_idx);
+        workers.push(thread::spawn(move || worker_loop(cfg_w, slot, rx_w, active_w, watchers_w, turns_w, act_w, stop_w, inflight_w, cancels_w, threads_w, join_w, srv_idx_w)));
     }
 
     unsafe { signal(SIGUSR1, handle_sigusr1); }
@@ -3029,8 +3210,8 @@ fn main() {
                 }
             }
         }
-        if update_pending && active.load(Ordering::SeqCst) == 0 {
-            log.log("all slots idle; exiting cleanly for supervisor auto-update restart");
+        if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
+            log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
             break;
         }
         let done = turns.load(Ordering::SeqCst);
@@ -3071,6 +3252,7 @@ fn main() {
                 if !nc.is_null() {
                     unsafe { mbp_free(c); }
                     c = nc;
+                    active_server_idx.store(server_idx, Ordering::SeqCst);
                     log.log(&format!("failover: switched relay endpoint -> {}", next_url));
                     let _ = unsafe { mbp_register_slots(c, cname.as_ptr(), charness.as_ptr(), ccaps.as_ptr(), cgroups.as_ptr(), ctopics.as_ptr(), cfg.concurrency as c_int) };
                 }
@@ -4039,5 +4221,30 @@ mod tests {
             error_detail: "turn timed out".into(), stderr_tail: String::new(),
         };
         assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &timed, false), Some("gpt".into()));
+    }
+
+    #[test]
+    fn join_barrier_persists_across_drain_restarts() {
+        let p = format!("/tmp/relay_jb_test_{}.tsv", std::process::id());
+        let _ = fs::remove_file(&p);
+        {
+            let mut jb = JoinBarrier::load_persistent(p.clone());
+            jb.register_fanout(500, &[601, 602], 500, 1, vec!["gpt".into()]);
+            assert_eq!(
+                jb.ingest_callback(601, "fd", "subtask 601 done"),
+                JoinAction::Hold { settled: 1, expected: 2 }
+            );
+        }
+        // Simulated process restart: reloaded barrier still holds 1/2 settled and releases cleanly on #602.
+        let mut jb2 = JoinBarrier::load_persistent(p.clone());
+        match jb2.ingest_callback(602, "se", "subtask 602 done") {
+            JoinAction::Release { combined_body, reply_to, .. } => {
+                assert_eq!(reply_to, 500);
+                assert!(combined_body.contains("#601 (@fd)"));
+                assert!(combined_body.contains("#602 (@se)"));
+            }
+            other => panic!("expected Release after restart, got {:?}", other),
+        }
+        let _ = fs::remove_file(&p);
     }
 }
