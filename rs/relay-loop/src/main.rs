@@ -1007,7 +1007,7 @@ fn supports_resume(f: Flavor) -> bool {
 fn extract_successor_id(text: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for raw in text.lines() {
-        let line = raw.trim().replace('`', "");
+        let line = raw.trim().replace('`', "").replace("**", "").replace('：', ":");
         let low = line.to_ascii_lowercase();
         let Some(pos) = low.find("successor_id:") else { continue };
         let val = line[pos + "successor_id:".len()..]
@@ -3331,7 +3331,65 @@ fn process_task(
         notes.push(cnote);
     }
     if cfg.allow_dispatch && !has_async_wait {
-        let incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some()) && dispatched_ids.is_empty();
+        let mut incomplete_without_dispatch = (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some()) && dispatched_ids.is_empty();
+        // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
+        // `successor_id` or open `relay-contract` and zero `relay-dispatch` / `relay-wait`,
+        // run a 1-shot fast continuation on the same session to emit concrete dispatches
+        // instead of silently dropping the baton.
+        if incomplete_without_dispatch && task_cfg.agent_tier == "sota" && result.succeeded && !result.cancelled {
+            let cap_board = scheduler::format_capacity_board(&fetch_squad_snapshot(&task_cfg), &cfg.name);
+            let why = incomplete_successor.as_deref()
+                .or(env_scope_gap)
+                .unwrap_or("open relay-contract items remain");
+            let repair_prompt = format!(
+                "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) without emitting any `relay-dispatch` or `relay-wait` block.\n\
+                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists (or state `successor_id: none` if genuinely no follow-up is needed).{}",
+                t.id, one_line(why, 180), cap_board
+            );
+            log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es)", t.id, one_line(why, 120)));
+            let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
+            if gate_res.succeeded && !gate_res.output.trim().is_empty() {
+                let extra = parse_dispatches(&gate_res.output);
+                let pairs: Vec<(String, String)> = extra.iter().map(|d| (d.to.clone(), d.body.clone())).collect();
+                let plan = if !pairs.is_empty() {
+                    scheduler::plan_dispatch_batch(&pairs, &cfg.name, &fetch_squad_snapshot(&task_cfg))
+                } else {
+                    Vec::new()
+                };
+                let mut added = 0usize;
+                for (i, mut d) in extra.into_iter().enumerate() {
+                    if let Some(p) = plan.get(i) {
+                        if p.rerouted {
+                            let old_at = d.to.trim().to_string();
+                            d.to = p.assigned_to.clone();
+                            let tb = d.body.trim_start();
+                            if let Some(rest) = tb.strip_prefix(&old_at) {
+                                d.body = format!("{}{}", p.assigned_to, rest);
+                            } else if !tb.starts_with(&p.assigned_to) {
+                                d.body = format!("{} {}", p.assigned_to, tb);
+                            }
+                            notes.push(format!("scheduler: {}", p.reason));
+                        }
+                    }
+                    if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
+                        let to = d.to.trim().to_string();
+                        let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
+                        let next_depth = dispatch_next_depth(&task_cfg, t.depth);
+                        if let Some(id) = retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id, next_depth, &chain_csv(&next_chain), log) {
+                            dispatched_targets.push(to.clone());
+                            dispatched_ids.push(id);
+                            added += 1;
+                            log.log(&format!("sota-closure-gate dispatched #{} -> {} (depth {})", id, to, next_depth));
+                            notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
+                        }
+                    }
+                }
+                if added > 0 {
+                    incomplete_without_dispatch = false;
+                    notes.push(format!("sota_closure_gate: recovered {} dispatch(es)", added));
+                }
+            }
+        }
         if let Some(sota) = escalation_target(&task_cfg, t, &next_chain, &result, incomplete_without_dispatch) {
             let esc_to = format!("@{}", sota);
             let incomplete_reason;
@@ -4068,6 +4126,8 @@ mod tests {
         assert_eq!(extract_successor_id("交付保持不变，`successor_id: none`。"), None);
         assert_eq!(extract_successor_id("successor_id: none，"), None);
         assert_eq!(extract_successor_id("successor_id: phase-2-rss。"), Some("phase-2-rss".into()));
+        assert_eq!(extract_successor_id("- `successor_id`：沿 #15676 跟进 30684，仅在有效 worker 内复核积压。"), Some("沿 #15676 跟进 30684，仅在有效 worker 内复核积压".into()));
+        assert_eq!(extract_successor_id("- **successor_id:** #13424（等待操作员授权）。"), Some("#13424（等待操作员授权".into()));
     }
 
     #[test]
