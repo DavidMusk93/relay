@@ -169,6 +169,13 @@ spec-mutate:
 perf-check:
 	python3 scripts/perf/measure.py
 
+# ---- agent loop runtime identity: every relay-agent@* runs the on-disk binary ----
+# Proves sha256(/proc/<pid>/exe) == sha256(ExecStart binary), start time is not
+# older than that binary, and the capability marker is present. Needs the units,
+# so it only runs on a relay host.
+runtime-check:
+	./deploy/verify-agent-runtime.sh
+
 # ---- Markdown layout gate (Flowkit md-lint) ----
 MD_LINT ?= md-lint
 DOC_PATHS := README.md AGENTS.md docs examples
@@ -185,4 +192,4 @@ ci: test verify-filc release docs-check web-build-check spec-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent web-build web-test web-build-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format ci clean
+.PHONY: all dst test test-agent web-build web-test web-build-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check ci clean

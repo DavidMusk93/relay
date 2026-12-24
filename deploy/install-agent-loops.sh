@@ -87,4 +87,17 @@ if [ $rc -ne 0 ]; then
   done
   exit 1
 fi
+
+# `is-active` only proves a process exists. A loop keeps the inode it started
+# from, so a replaced binary or a partial restart leaves old behaviour running
+# behind a green unit state; verify runtime identity (sha256, start time,
+# capability marker) for every unit this script just started.
+script_dir=$(cd "$(dirname "$0")" && pwd)
+unit_args=()
+for a in $AGENTS; do unit_args+=(--unit "$tmpl@$a.service"); done
+if ! "$script_dir/verify-agent-runtime.sh" "${unit_args[@]}"; then
+  echo "runtime identity gate failed; the installed binary is not what the loops run" >&2
+  exit 1
+fi
+
 echo "installed $unit and started: $AGENTS"
