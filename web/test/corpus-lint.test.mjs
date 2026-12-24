@@ -54,12 +54,12 @@ test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 e
     const r17867 = fmtBody(CORPUS.find(c => c.name.startsWith('#17867')).md);
     assert.ok(r17867.includes('<table>'), '#17867 must render markdown table cleanly');
     assert.ok(r17867.includes('contract-card'), '#17867 must render relay-contract card cleanly');
-    assert.ok(r17867.includes('data-approve-gate'), '#17867 open replay-authority item must render interactive approval gate');
+    assert.ok(!r17867.includes('data-approve-gate'), 'relay-contract must stay read-only (minimal approval principle)');
     assert.ok(r17867.includes('82797'), '#17867 must preserve trailing turn note');
     assert.ok(!r17867.includes('&quot;narrative&quot;'), '#17867 must not leak raw report JSON');
     const r18573 = fmtBody(CORPUS.find(c => c.name.startsWith('#18573')).md);
     assert.ok(r18573.includes('approve-card'), '#18573 must render standalone relay-approve card');
-    assert.ok((r18573.match(/data-approve-gate/g) || []).length === 2, '#18573 must render both standalone and contract approval gates');
+    assert.ok((r18573.match(/data-approve-gate/g) || []).length === 1, 'only explicit relay-approve blocks render interactive approval gates');
     const r18661 = fmtBody(CORPUS.find(c => c.name.startsWith('#18661')).md);
     assert.ok(r18661.includes('contract-card'), '#18661 must heal flattened relay-contract into contract-card');
     assert.ok(r18661.includes('<table>'), '#18661 must heal flattened pipe table into <table>');

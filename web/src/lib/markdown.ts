@@ -722,8 +722,6 @@ export function lintRenderedMarkdown(html: string): string[] {
   return errs;
 }
 
-const APPROVAL_ROW_RE = /(?:^|[\s_-])(?:approval|approve|authority|authorize|permission|lease)(?:$|[\s_-])|审批|授权|解除停止|放行|人工确认/i;
-
 function renderApproveGateHtml(item: string, agent = '', placeholder = ''): string {
   const ph = placeholder || '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
   return `<div class="ap-gate" data-approve-gate data-approve-item="${esc(item)}"${agent ? ` data-approve-agent="${esc(agent)}"` : ''}>
@@ -800,14 +798,11 @@ function renderContractCard(code: string): string | null {
   const body = rows.map(r => {
     const metaPill = r.meta ? `<span class="ct-meta">${esc(r.meta)}</span>` : '';
     const descHtml = r.desc ? `<div class="ct-desc">${mdInline(esc(r.desc))}</div>` : '';
-    const needsApprove = !r.done && APPROVAL_ROW_RE.test(`${r.id} ${r.meta} ${r.desc}`);
-    const gateHtml = needsApprove ? renderApproveGateHtml(r.id) : '';
-    return `<div class="ct-row ${r.done ? 'is-done' : 'is-open'}${needsApprove ? ' has-ap-gate' : ''}">
+    return `<div class="ct-row ${r.done ? 'is-done' : 'is-open'}">
       <span class="ct-chk" aria-hidden="true">${r.done ? '✓' : '○'}</span>
       <div class="ct-main">
         <div class="ct-top"><code class="ct-id">${esc(r.id)}</code>${metaPill}</div>
         ${descHtml}
-        ${gateHtml}
       </div>
     </div>`;
   }).join('');
