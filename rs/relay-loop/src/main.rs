@@ -1439,14 +1439,13 @@ impl CancelHandle {
 fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_key: &str,
            wt: Option<&TaskWorktree>, cancel: Arc<CancelHandle>, log: &mut Logger) -> RunResult {
     let f = flavor(cfg);
-    let preflight_targets = preflight::write_targets(
+    let slot_workdir = wt.map(|w| w.path.as_str()).unwrap_or(&cfg.workdir);
+    if let Err(failure) = preflight::check_launch(
         &cfg.runner,
-        &cfg.workdir,
+        slot_workdir,
         &cfg.session_dir,
-        preflight::trae_cli_dir().as_deref(),
-    );
-    let mut probe = preflight::probe_target;
-    if let Err(failure) = preflight::run_preflight(&preflight_targets, &mut probe) {
+        preflight::Limits::default(),
+    ) {
         let detail = failure.to_string();
         log.log(&format!("preflight failed ({}): {}", cfg.runner, detail));
         if cfg.progress_secs > 0 {
