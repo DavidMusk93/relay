@@ -162,7 +162,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const hasLarkOrChatCtx = /(lark|feishu|docx\/|群`|群里|聊天|文档https?:\/\/)/i.test(allPromptText);
         const reqCount = countBulletRequirements(rootText);
         if ((hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
-            push(rootId, refId, 'context_drift', 'opencode', `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`, `经过 ${reports.length} 轮 loop，建议对照原始需求逐条核验交付闭合度`, `@${agent} 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与最新交付报告 #${refId} 做逐条回归对比，列出已闭合项、遗漏项与偏差，并输出 \`relay-contract\` 清单。`, ts);
+            push(rootId, refId, 'context_drift', 'opencode', `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`, `经过 ${reports.length} 轮 loop，建议对照原始需求逐条核验交付闭合度`, `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，列出已闭合项、遗漏项与偏差，并输出 \`relay-contract\` 清单。`, ts);
         }
         // 6. Knowledge sedimentation (nmem=0 across multi-turn thread OR repeated gate failures -> harness improvement)
         let nmemHits = 0;

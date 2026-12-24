@@ -36,6 +36,12 @@ test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/ha
   assert.ok(cats.includes('context_drift'), 'should detect Lark context regression check');
   assert.ok(cats.includes('knowledge'), 'should detect nmem=0 & repeated gate failures for harness sedimentation');
   assert.equal(todos[0].priority, 'P0', 'P0 blockers should sort first');
+  for (const t of todos) {
+    assert.ok(
+      t.suggestedPrompt.startsWith(`@${t.agent} `),
+      `todo ${t.id} suggestedPrompt must start with @${t.agent} so mention routing never skips it: ${t.suggestedPrompt}`
+    );
+  }
 
   // Dismissed todos are excluded
   const afterDismiss = extractAutoTodos(msgs, [], new Set(['20001:permission']));
