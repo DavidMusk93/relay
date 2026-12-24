@@ -114,17 +114,23 @@ toolchain-proxy-test:
 # TLS/mTLS transport is exercised by native tests and the Zig release build.
 FILC_FLAGS := -O2 -g -pthread -Iinclude -Isrc
 FILC_BIN := $(B)/filc
-$(FILC_BIN)/dst_raft: tests/dst_raft.c src/raft/raft_core.c src/util.c | $(OBJ)
+# The pinned Fil-C clang needs glibc >= 2.34; fail with one clear line instead of
+# a dynamic-loader dump when the gate runs on an older host.
+.PHONY: filc-host-check
+filc-host-check:
+	./scripts/toolchain.sh filc-check
+
+$(FILC_BIN)/dst_raft: tests/dst_raft.c src/raft/raft_core.c src/util.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $@
-$(FILC_BIN)/otp_test: tests/otp_test.c src/otp.c src/util.c | $(OBJ)
+$(FILC_BIN)/otp_test: tests/otp_test.c src/otp.c src/util.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/otp_test.c src/otp.c src/util.c -o $@
-$(FILC_BIN)/mailbox_model_test: tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c | $(OBJ)
+$(FILC_BIN)/mailbox_model_test: tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c -o $@
 
-verify-filc: $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model_test
+verify-filc: filc-host-check $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model_test
 	./$(FILC_BIN)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
 	./$(FILC_BIN)/otp_test
 	./$(FILC_BIN)/mailbox_model_test

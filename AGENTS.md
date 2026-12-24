@@ -37,12 +37,15 @@ make spec-check        # tla-ts model of the notify planner, zero invariant viol
 make spec-mutate       # the same model must catch 7 re-introduced defects (not in ci)
 make verify-filc       # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
 make release           # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
+make toolchain-proxy-test  # pinned toolchain egress resolution (no download)
 make docs-check        # Markdown layout gate
 make perf-check        # UI performance budget (needs python Playwright + Chromium)
 ./scripts/ci.sh        # all of the above in order
 ```
 
 - A change is not ready until `make test`, `make verify-filc`, and `make docs-check` pass (plus `make release` for artifacts used in deployment).
+- `scripts/toolchain.sh` resolves its egress as environment `https_proxy` -> `git config --get http.https://github.com/.proxy` -> direct, so a host that reaches GitHub only through its git proxy needs no manual export; `make toolchain-proxy-test` pins that contract and `scripts/toolchain.sh proxy` prints the decision.
+- The pinned Fil-C 0.686 binary needs glibc >= 2.34. Run `make verify-filc` on a Debian 12 host (glibc 2.36); on a Debian 10 host (glibc 2.28) the pinned clang cannot start, which is a host limitation rather than a repository failure. `make verify-filc` fails fast through `scripts/toolchain.sh filc-check` with that one line, while `make release` keeps working because it only needs Zig.
 - Web changes also need `make web-test`, `make web-build-check` (the committed `web/dist` is what ships, so it must match `web/src`), and `make spec-check` when the change touches the notification or polling policy. State machines, retry/backoff loops and admission/eviction policy get a `tla-ts` model under `web/spec/` before the implementation, linked from the MR.
 - New behavior needs a test. Bug fixes should add a regression test or a documented reason why one is impossible.
 - Report the commands and their results in the final response. Do not claim success from compilation alone.
