@@ -6,7 +6,7 @@
 //! (`@gw`, `@velox`, `@e2e`, `@se`, `@fd`, `@flowkit`, `@opencode`) are saturated in parallel
 //! instead of piling tasks onto one busy agent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -16,6 +16,7 @@ pub struct AgentProfile {
     pub concurrency: usize,
     pub running: usize,
     pub queued: usize,
+    pub draining: bool,
     pub tier: String, // "sota" | "standard" | "specialist"
     pub domains: Vec<String>,
     pub summary: String,
@@ -23,11 +24,14 @@ pub struct AgentProfile {
 
 impl AgentProfile {
     pub fn idle_slots(&self) -> usize {
+        if self.draining {
+            return 0;
+        }
         self.concurrency.saturating_sub(self.running)
     }
 
     pub fn is_idle(&self) -> bool {
-        self.idle_slots() > 0 && self.queued == 0
+        !self.draining && self.idle_slots() > 0 && self.queued == 0
     }
 }
 
@@ -188,6 +192,7 @@ pub fn load_profiles_from_harness_dir(dir: &Path) -> Vec<AgentProfile> {
             concurrency,
             running: 0,
             queued: 0,
+            draining: false,
             tier,
             domains,
             summary,
@@ -197,15 +202,17 @@ pub fn load_profiles_from_harness_dir(dir: &Path) -> Vec<AgentProfile> {
     profiles
 }
 
-/// Apply live running/queued counts parsed from `/v1/pulse` or `/v1/state` JSON.
+/// Apply live running/queued counts and draining state parsed from `/v1/pulse` or local markers.
 pub fn apply_live_counts(
     profiles: &mut [AgentProfile],
     running_counts: &HashMap<String, usize>,
     queued_counts: &HashMap<String, usize>,
+    draining_agents: &HashSet<String>,
 ) {
     for p in profiles.iter_mut() {
         p.running = *running_counts.get(&p.name).unwrap_or(&0);
         p.queued = *queued_counts.get(&p.name).unwrap_or(&0);
+        p.draining = draining_agents.contains(&p.name);
     }
 }
 
@@ -379,7 +386,9 @@ pub fn format_capacity_board(snapshot: &SquadSnapshot, self_name: &str) -> Strin
     let total_cap: usize = peers.iter().filter(|p| p.tier != "sota").map(|p| p.concurrency).sum();
     let mut lines: Vec<String> = Vec::new();
     for p in peers {
-        let status = if p.running == 0 && p.queued == 0 {
+        let status = if p.draining {
+            format!("DRAIN ({}/{} slots, 0 free, q={})", p.running, p.concurrency, p.queued)
+        } else if p.running == 0 && p.queued == 0 {
             format!("IDLE  (0/{} slots)", p.concurrency)
         } else if p.idle_slots() > 0 {
             format!("FREE  ({}/{} slots, q={})", p.running, p.concurrency, p.queued)
@@ -402,32 +411,32 @@ mod tests {
         SquadSnapshot {
             agents: vec![
                 AgentProfile {
-                    name: "flowkit".into(), concurrency: 2, running: 2, queued: 2,
+                    name: "flowkit".into(), concurrency: 2, running: 2, queued: 2, draining: false,
                     tier: "standard".into(), domains: vec!["harness_nmem".into(), "generalist".into()],
                     summary: "harness".into(),
                 },
                 AgentProfile {
-                    name: "gw".into(), concurrency: 3, running: 0, queued: 0,
+                    name: "gw".into(), concurrency: 3, running: 0, queued: 0, draining: false,
                     tier: "standard".into(), domains: vec!["gateway".into(), "routing".into()],
                     summary: "gateway".into(),
                 },
                 AgentProfile {
-                    name: "velox".into(), concurrency: 3, running: 0, queued: 0,
+                    name: "velox".into(), concurrency: 3, running: 0, queued: 0, draining: false,
                     tier: "standard".into(), domains: vec!["velox".into(), "native_perf".into()],
                     summary: "velox".into(),
                 },
                 AgentProfile {
-                    name: "e2e".into(), concurrency: 5, running: 0, queued: 0,
+                    name: "e2e".into(), concurrency: 5, running: 0, queued: 0, draining: false,
                     tier: "standard".into(), domains: vec!["e2e".into(), "benchmark".into()],
                     summary: "e2e".into(),
                 },
                 AgentProfile {
-                    name: "opencode".into(), concurrency: 5, running: 0, queued: 0,
+                    name: "opencode".into(), concurrency: 5, running: 0, queued: 0, draining: false,
                     tier: "standard".into(), domains: vec!["audit_verify".into(), "generalist".into()],
                     summary: "fast verify".into(),
                 },
                 AgentProfile {
-                    name: "gpt".into(), concurrency: 3, running: 0, queued: 0,
+                    name: "gpt".into(), concurrency: 3, running: 0, queued: 0, draining: false,
                     tier: "sota".into(), domains: vec!["sota_review".into()],
                     summary: "sota".into(),
                 },
@@ -483,5 +492,25 @@ mod tests {
         let pos_e2e = board.find("@e2e").unwrap();
         let pos_flowkit = board.find("@flowkit").unwrap();
         assert!(pos_e2e < pos_flowkit, "IDLE specialists must appear before FULL agents");
+    }
+
+    #[test]
+    fn draining_agent_treated_as_zero_idle_and_spills_over() {
+        let mut sq = sample_squad();
+        // Make @gw look 1/3 running BUT draining=true -> 0 effective idle slots!
+        let gw = sq.agents.iter_mut().find(|p| p.name == "gw").unwrap();
+        gw.running = 1;
+        gw.draining = true;
+        assert_eq!(gw.idle_slots(), 0);
+        assert!(!gw.is_idle());
+        let board = format_capacity_board(&sq, "gpt");
+        assert!(board.contains("DRAIN (1/3 slots, 0 free"), "{}", board);
+        let plan = plan_dispatch_batch(
+            &[("@gw".into(), "检查 Gateway pre-merge CI 状态与 lint".into())],
+            "gpt",
+            &sq,
+        );
+        assert_eq!(plan[0].assigned_to, "@opencode", "draining @gw must spill over to idle peer");
+        assert!(plan[0].rerouted);
     }
 }

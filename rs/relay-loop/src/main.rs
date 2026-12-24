@@ -2575,6 +2575,21 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     }
     let mut running_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut queued_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut draining_agents: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Check local PID-verified drain markers (`/tmp/relay-draining-<name>`) on this host
+    for p in &profiles {
+        let marker = format!("/tmp/relay-draining-{}", p.name);
+        if let Ok(raw) = fs::read_to_string(&marker) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if Path::new(&format!("/proc/{}", pid)).exists() {
+                    draining_agents.insert(p.name.clone());
+                } else {
+                    let _ = fs::remove_file(&marker);
+                }
+            }
+        }
+    }
 
     let url = format!("{}/v1/pulse", cfg.server.trim_end_matches('/'));
     if let Ok(o) = Command::new("curl")
@@ -2589,8 +2604,12 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
                 if let Some(end) = rest.find(']') {
                     for item in rest[..end].split("},{") {
                         let from = runner::json_str_field(item, "from").unwrap_or_default();
+                        let head = runner::json_str_field(item, "head").unwrap_or_default();
                         if !from.is_empty() {
-                            *running_counts.entry(from).or_insert(0) += 1;
+                            *running_counts.entry(from.clone()).or_insert(0) += 1;
+                            if head.contains("draining") {
+                                draining_agents.insert(from);
+                            }
                         }
                     }
                 }
@@ -2609,7 +2628,7 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
             }
         }
     }
-    scheduler::apply_live_counts(&mut profiles, &running_counts, &queued_counts);
+    scheduler::apply_live_counts(&mut profiles, &running_counts, &queued_counts, &draining_agents);
     scheduler::SquadSnapshot { agents: profiles }
 }
 
@@ -3282,11 +3301,14 @@ fn main() {
     let exe_path = self_exe_path();
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
+    let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
+    let _ = fs::remove_file(&drain_marker);
     let mut last_update_check = Instant::now();
     let mut first_started: Option<Instant> = None;
     loop {
         if !update_pending && DRAIN_SIGNAL.load(Ordering::SeqCst) {
             update_pending = true;
+            let _ = fs::write(&drain_marker, format!("{}\n", std::process::id()));
             let cur = active.load(Ordering::SeqCst);
             log.log(&format!("SIGUSR1 drain requested — stopping new claims; waiting for {} active slot(s) to finish", cur));
         }
@@ -3295,6 +3317,7 @@ fn main() {
                 last_update_check = Instant::now();
                 if binary_update_ready(path, fp, Duration::from_secs(3)) {
                     update_pending = true;
+                    let _ = fs::write(&drain_marker, format!("{}\n", std::process::id()));
                     let cur = active.load(Ordering::SeqCst);
                     if cur > 0 {
                         log.log(&format!("binary updated on disk ({}) — draining {} active slot(s) (no new tasks will be claimed)",
@@ -3306,6 +3329,7 @@ fn main() {
             }
         }
         if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
+            let _ = fs::remove_file(&drain_marker);
             log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
             break;
         }
@@ -3454,7 +3478,9 @@ fn main() {
                 continue;
             }
             if update_pending {
-                // Draining for binary update or SIGUSR1: leave new work queued for the restarted process.
+                // Draining for binary update or SIGUSR1: leave new work queued for the restarted process
+                // and back off slightly so we don't spam poll logs.
+                thread::sleep(Duration::from_millis(1500));
                 continue;
             }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
