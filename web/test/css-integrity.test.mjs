@@ -99,9 +99,10 @@ test('desktop typography scales fluidly with viewport width via clamp() tokens',
   assert.match(css, /\.reply-body\s*\{\s*font-size:\s*var\(--fs-body\)/, '.reply-body must use fluid --fs-body');
 });
 
-test('todo cards enforce uniform 1-row meta + 2-line header + 2-line content with hover popover', () => {
+test('todo cards enforce uniform 1-row meta + 2-line header + 2-line content with tactile lift motion', () => {
   assert.match(css, /\.todo-top\s*\{[^}]*flex-wrap:\s*nowrap/, '.todo-top meta bar must stay single-row nowrap');
   assert.match(css, /\.todo-title\s*\{[^}]*-webkit-line-clamp:\s*2/, '.todo-title header must clamp to max 2 lines');
   assert.match(css, /\.todo-ev\s*\{[^}]*-webkit-line-clamp:\s*2/, '.todo-ev content must clamp to max 2 lines');
-  assert.match(css, /\.todo-hover-pop\s*\{[^}]*position:\s*fixed/, '.todo-hover-pop must use fixed positioning to avoid scroll clipping');
+  assert.match(css, /\.todo-card:hover\s*\{[^}]*translateY\(/, '.todo-card:hover should provide lively tactile lift');
+  assert.doesNotMatch(css, /\.todo-hover-pop\b/, 'retired awkward .todo-hover-pop should stay removed');
 });
