@@ -2793,6 +2793,32 @@ fn is_human_auth_blocked_only(
     true
 }
 
+/// Escalation gate inputs split into "a pending obligation exists" and
+/// "nothing was dispatched yet". A partial dispatch does not discharge the
+/// remaining unowned items (#24614): the coverage/readback gate still runs for
+/// `pending_obligation`, while the zero-dispatch-only SOTA continuation stays
+/// gated on `incomplete_without_dispatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EscalationGateState {
+    pending_obligation: bool,
+    incomplete_without_dispatch: bool,
+}
+
+fn escalation_gate_state(
+    human_auth_only: bool,
+    incomplete_successor: Option<&str>,
+    open_contract_items: usize,
+    env_scope_gap: Option<&str>,
+    dispatched_count: usize,
+) -> EscalationGateState {
+    let pending_obligation = !human_auth_only
+        && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some());
+    EscalationGateState {
+        pending_obligation,
+        incomplete_without_dispatch: pending_obligation && dispatched_count == 0,
+    }
+}
+
 fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     if items.is_empty() { return None; }
     let closed = items.iter().filter(|i| i.done).count();
@@ -5188,20 +5214,25 @@ fn process_task(
             env_scope_gap,
             &result,
         );
-        if human_auth_only && dispatched_ids.is_empty() {
+        let gate = escalation_gate_state(
+            human_auth_only,
+            incomplete_successor.as_deref(),
+            open_contract_items,
+            env_scope_gap,
+            dispatched_ids.len(),
+        );
+        let mut retain_escalation = gate.pending_obligation;
+        if human_auth_only {
             notes.push("escalation skipped: awaiting operator authorization".to_string());
             log.log(&format!("task #{}: all open items await operator authorization — keeping incomplete without auto-escalation", t.id));
         }
-        let mut incomplete_without_dispatch = !human_auth_only
-            && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
-            && dispatched_ids.is_empty();
         // Thread-level escalation dedup + hard review budget (#18508 / #24413 / #25007):
         // (1) Cap total auto-reviews per thread at MAX_THREAD_AUTO_REVIEWS (3) to eliminate 200-msg churn.
         // (2) Suppress escalation when every open contract item is genuinely covered by an active sibling `task`.
         let mut thread_review_budget_exhausted = false;
         let mut defer_review_for_lookup_unavailable = false;
         let mut deferred_lookup_unavailable: Option<(i64, usize, String)> = None;
-        if incomplete_without_dispatch || !result.succeeded {
+        if retain_escalation || !result.succeeded {
             // Read the whole thread from the mailbox-authoritative root instead of
             // trusting the local session anchor (#22591 / #23693 / #23695). A
             // transport/parse failure is lookup-unavailable: it can never prove
@@ -5225,8 +5256,8 @@ fn process_task(
                     "task #{}: halting auto-escalation — thread #{} reached auto-review budget ({}/{})",
                     t.id, readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
-                incomplete_without_dispatch = false;
-            } else if incomplete_without_dispatch && clean_incomplete {
+                retain_escalation = false;
+            } else if retain_escalation && clean_incomplete {
                 let verdict = evaluate_acceptance_coverage(
                     &contract_items,
                     &readback,
@@ -5255,7 +5286,7 @@ fn process_task(
                                 t.id, readback_root, summary.join(", ")
                             ));
                         }
-                        incomplete_without_dispatch = false;
+                        retain_escalation = false;
                     }
                     CoverageVerdict::Uncovered => {
                         log.log(&format!(
@@ -5296,18 +5327,29 @@ fn process_task(
             }
         }
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
-        // `successor_id` or open `relay-contract` and zero `relay-dispatch` / `relay-wait`,
+        // `successor_id` or open `relay-contract` and no dispatch / `relay-wait`,
         // run a 1-shot fast continuation on the same session to emit concrete dispatches
-        // instead of silently dropping the baton.
-        if incomplete_without_dispatch && task_cfg.agent_tier == "sota" && result.succeeded && !result.cancelled {
+        // instead of silently dropping the baton. A partial dispatch that left an
+        // unowned item also triggers this gate for the remaining unowned work.
+        if retain_escalation
+            && !defer_review_for_lookup_unavailable
+            && task_cfg.agent_tier == "sota"
+            && result.succeeded
+            && !result.cancelled
+        {
             let cap_board = scheduler::format_capacity_board(&fetch_squad_snapshot(&task_cfg), &cfg.name);
             let why = incomplete_successor.as_deref()
                 .or(env_scope_gap)
                 .unwrap_or("open relay-contract items remain");
+            let dispatch_context = if dispatched_ids.is_empty() {
+                "without emitting any `relay-dispatch` or `relay-wait` block"
+            } else {
+                "while a partial `relay-dispatch` left unowned open items"
+            };
             let repair_prompt = format!(
-                "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) without emitting any `relay-dispatch` or `relay-wait` block.\n\
-                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists, or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}",
-                t.id, one_line(why, 180), cap_board
+                "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) {}.\n\
+                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists for the remaining unowned items only (never re-dispatch covered or pending-owner items), or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}",
+                t.id, one_line(why, 180), dispatch_context, cap_board
             );
             log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es) or relay-wait", t.id, one_line(why, 120)));
             let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
@@ -5360,13 +5402,13 @@ fn process_task(
                 }
             }
             if closure_gate_suppresses_escalation(added, wait_registered, cancelled) {
-                incomplete_without_dispatch = false;
+                retain_escalation = false;
                 if added > 0 {
                     notes.push(format!("sota_closure_gate: recovered {} dispatch(es)", added));
                 }
             }
         }
-        if incomplete_without_dispatch {
+        if retain_escalation {
             if let Some((root, pages, detail)) = deferred_lookup_unavailable.as_ref() {
                 notes.push(format!(
                     "escalation deferred: followup: incomplete (thread #{} lookup unavailable{}; keeping existing queue without a new review, pages read: {})",
@@ -5384,7 +5426,7 @@ fn process_task(
                 t,
                 &next_chain,
                 &result,
-                incomplete_without_dispatch,
+                retain_escalation,
                 open_contract_items,
                 env_scope_gap.is_some(),
             ) {
@@ -5392,10 +5434,15 @@ fn process_task(
                 let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                     && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
                 let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
+                let dispatch_suffix = if dispatched_ids.is_empty() {
+                    "with no relay-dispatch"
+                } else {
+                    "after partial relay-dispatch"
+                };
                 let reason = if let Some(ref succ) = incomplete_successor {
-                    format!("incomplete (successor={}) with no relay-dispatch", one_line(succ, 120))
+                    format!("incomplete (successor={}) {}", one_line(succ, 120), dispatch_suffix)
                 } else if open_contract_items > 0 {
-                    format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
+                    format!("{} open relay-contract acceptance item(s) {}", open_contract_items, dispatch_suffix)
                 } else if !result.error_detail.is_empty() {
                     result.error_detail.clone()
                 } else if result.timed_out {
@@ -8463,6 +8510,51 @@ mod tests {
         // Real execution failure -> MUST still escalate even if blocker present
         let failed_res = RunResult { succeeded: false, error_detail: "exit 1".into(), ..ok_with_blockers };
         assert!(!is_human_auth_blocked_only(Some("#13424（等待操作员授权）"), &auth_only_items, None, &failed_res));
+    }
+
+    #[test]
+    fn escalation_gate_retains_partial_dispatch_obligations() {
+        // #24614 sanitized rollout case: one owner-pending item, one in-flight
+        // packaging task, one dependency probe. A partial dispatch must not
+        // discharge the remaining unowned item.
+        let gate_no_dispatch = escalation_gate_state(false, None, 3, None, 0);
+        assert!(gate_no_dispatch.pending_obligation);
+        assert!(gate_no_dispatch.incomplete_without_dispatch);
+        let gate_partial = escalation_gate_state(false, None, 3, None, 1);
+        assert!(gate_partial.pending_obligation, "partial dispatch must keep the pending obligation");
+        assert!(!gate_partial.incomplete_without_dispatch, "zero-dispatch-only SOTA continuation stays gated on no dispatch");
+        let gate_human = escalation_gate_state(true, None, 3, None, 1);
+        assert!(!gate_human.pending_obligation);
+        assert!(!gate_human.incomplete_without_dispatch);
+        let gate_clean = escalation_gate_state(false, None, 0, None, 1);
+        assert!(!gate_clean.pending_obligation);
+
+        let report = "Report.\n\n```relay-contract\n- [ ] source-host-allocation-receipt (contract_id=contract-sanitized-rollout environment=owner scope=source-host-allocation-receipt) — pending owner decision\n- [ ] final-bundle-sha256 (contract_id=contract-sanitized-rollout environment=d2 scope=final-bundle-sha256) — packaging in flight\n- [ ] candidate-readonly-probe (contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe) — probe in flight\n```\n";
+        let items = parse_contract_items(report);
+        assert_eq!(items.iter().filter(|item| !item.done).count(), 3);
+        let page_json = r#"{"root":41000,"has_more":false,"messages":[{"id":41011,"kind":"task","state":"running","body":"contract_id=contract-sanitized-rollout environment=d2 scope=final-bundle-sha256 covers=final-bundle-sha256 reference_valid=true"},{"id":41012,"kind":"task","state":"queued","body":"contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe covers=candidate-readonly-probe reference_valid=true"}]}"#;
+        let page = parse_thread_page(page_json, 41099);
+        let mut readback = ThreadReadback::new(41000, LookupState::Available);
+        readback.pages_fetched = 1;
+        assert!(merge_thread_page(&mut readback, &page, true));
+        // Owner blocker missing: partial dispatch still leaves the owner item unowned.
+        assert_eq!(evaluate_acceptance_coverage(&items, &readback, None, None), CoverageVerdict::Uncovered);
+        assert!(gate_partial.pending_obligation, "unowned owner item must still escalate after partial dispatch");
+        // Owner blocker valid: coverage is confirmed only because the gate now
+        // runs the readback after a partial dispatch.
+        let with_blocker = format!(
+            "{}```relay-blocker\nkind: human-authorization\ntarget: item:source-host-allocation-receipt\nowner: resource-owner\nreason: host allocation pending\n```\n",
+            report
+        );
+        let blocked_items = parse_contract_items(&with_blocker);
+        let verdict = evaluate_acceptance_coverage(&blocked_items, &readback, None, None);
+        assert_eq!(verdict, CoverageVerdict::Covered(vec![41011, 41012]));
+        // Removing the in-flight packaging task turns coverage back to Uncovered.
+        let only_probe = r#"{"root":41000,"has_more":false,"messages":[{"id":41012,"kind":"task","state":"queued","body":"contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe covers=candidate-readonly-probe reference_valid=true"}]}"#;
+        let mut missing_bundle = ThreadReadback::new(41000, LookupState::Available);
+        missing_bundle.pages_fetched = 1;
+        assert!(merge_thread_page(&mut missing_bundle, &parse_thread_page(only_probe, 41099), true));
+        assert_eq!(evaluate_acceptance_coverage(&blocked_items, &missing_bundle, None, None), CoverageVerdict::Uncovered);
     }
 
     #[test]
