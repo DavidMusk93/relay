@@ -16,6 +16,9 @@ import {
   RUN_LAZY_STEP,
   computeRunWindowStart,
   resolveDispatchDuplex,
+  isRoutingLine,
+  newsReplies,
+  latestNewsId,
 } from '../dist/lib/view.js';
 import { UxTelemetry } from '../dist/lib/telemetry.js';
 
@@ -280,4 +283,35 @@ test('UxTelemetry tracks viewport-split counts and bounded recent interaction ri
   assert.equal(s.top[0].desktop, 1);
   assert.equal(s.top[0].mobile, 1);
   assert.equal(s.recentCount, 3);
+});
+
+// --- routing lines are not operator news (mailbox #39185) -------------------
+
+test('isRoutingLine: delegation callbacks and wait lifecycle are routing', () => {
+  const callback = { id: 38289, kind: 'msg', from: 'fd', to: ['@gw'], reply_to: 38288,
+    body: '@gw Delegated subtask #22361 finished (report #38288, status=ok) by fd.\n\nContinue from report #38288.' };
+  assert.equal(isRoutingLine(callback), true);
+  assert.equal(isRoutingLine({ kind: 'msg', body: 'Delegated subtask #10901 finished (report #10905, status=ok)' }), true);
+  assert.equal(isRoutingLine({ kind: 'msg', body: '@gpt [Coalesced 2 subtask callbacks for the same thread]\n@x Delegated subtask #1 finished' }), true);
+  assert.equal(isRoutingLine({ kind: 'msg', body: '@se [relay-wait settled for #26294] check succeeded in 1200s' }), true);
+  assert.equal(isRoutingLine({ kind: 'msg', body: '@gw [relay-wait settled for #35140] wait timed out after 3649s' }), true);
+  assert.equal(isRoutingLine({ kind: 'progress', body: '#22361 · running' }), true);
+  assert.equal(isRoutingLine({ kind: 'control', body: 'stop 39269' }), true);
+  // Ordinary handoffs and reports stay news.
+  assert.equal(isRoutingLine({ kind: 'msg', body: '@fd #22361 / #26294：两套隔离 FringeDB reader 已启动并交付' }), false);
+  assert.equal(isRoutingLine({ kind: 'report', from: 'fd', body: '{"v":1,"status":"ok","narrative":"两套 reader 已就绪"}' }), false);
+  assert.equal(isRoutingLine(null), false);
+});
+
+test('latestNewsId: a routing line cannot open a read thread as new', () => {
+  const replies = [
+    { id: 38288, kind: 'report', from: 'fd', body: '{"v":1,"status":"ok"}' },
+    { id: 38289, kind: 'msg', from: 'fd', body: '@gw Delegated subtask #22361 finished (report #38288, status=ok) by fd.' },
+  ];
+  // The operator read through the report; the callback must not re-raise it.
+  assert.equal(latestNewsId(replies), 38288);
+  assert.ok(latestNewsId(replies) <= 38288);
+  assert.equal(latestNewsId([replies[1]]), 0);
+  assert.deepEqual(newsReplies(replies).map(r => r.id), [38288]);
+  assert.equal(latestNewsId(null), 0);
 });

@@ -3,11 +3,11 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintO
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex } from './lib/view.js?v=c95593d3';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId } from './lib/view.js?v=d089e7af';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d309051e';
-import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims } from './lib/notify.js?v=950a2317';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims } from './lib/notify.js?v=15e7f004';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -2646,11 +2646,10 @@ function withAnchor(mutate) {
         host.style.removeProperty('scroll-behavior');
     anchoring = false;
 }
+/* Attention is news-only: a delegation callback or a wait-lifecycle line is
+ * machine routing, so it must not open a thread as "new" (mailbox #39185). */
 function latestReplyId(th) {
-    let max = 0;
-    th.replies.forEach(r => { if (r.id > max)
-        max = r.id; });
-    return max;
+    return latestNewsId(th.replies);
 }
 /* "New" means an agent wrote something in a thread after you last opened it.
  * A fresh browser starts from "everything read" so first visit is calm. */
@@ -2668,8 +2667,8 @@ function refreshUnread(threads) {
         const last = latestReplyId(th);
         if (!last || last <= (readMark[th.root.id] || 0))
             continue;
-        const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead');
-        const newest = newestReport || th.replies.reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+        const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead' && !isRoutingLine(x));
+        const newest = newestReport || th.replies.filter(r => !isRoutingLine(r)).reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
         if (newest && newest.from && newest.from !== 'lead') {
             const newestTs = Number(newest.ts || 0);
             // Never count expired historical threads hydrated from browser cache as "new".
