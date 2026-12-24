@@ -3085,6 +3085,77 @@ fn dispatch_escalation_phrase(dispatched_count: usize) -> &'static str {
     }
 }
 
+/// Build the reviewer reason string for one incomplete or failed report. A
+/// successor that resolves to an active carrier (or pending approval/watcher)
+/// is already covered and must not mask genuinely uncovered contract items
+/// (#29695); cite uncovered item hints first, then open-item count, then
+/// execution detail.
+fn escalation_review_reason(
+    incomplete_successor: Option<&str>,
+    successor_covered: bool,
+    uncovered_contract_items: &[String],
+    open_contract_items: usize,
+    result: &RunResult,
+    dispatched_count: usize,
+) -> String {
+    let dispatch_suffix = dispatch_escalation_phrase(dispatched_count);
+    if let Some(succ) = incomplete_successor {
+        if !successor_covered {
+            return format!("incomplete (successor={}) {}", one_line(succ, 120), dispatch_suffix);
+        }
+    }
+    if !uncovered_contract_items.is_empty() {
+        let joined = uncovered_contract_items.join(", ");
+        return format!(
+            "uncovered relay-contract item(s) {} {}",
+            one_line(&joined, 160),
+            dispatch_suffix
+        );
+    }
+    if open_contract_items > 0 {
+        return format!(
+            "{} open relay-contract acceptance item(s) {}",
+            open_contract_items, dispatch_suffix
+        );
+    }
+    if !result.error_detail.is_empty() {
+        return result.error_detail.clone();
+    }
+    if result.timed_out {
+        return "turn timed out".into();
+    }
+    "execution failed".into()
+}
+
+/// True when an incomplete `successor_id` resolves entirely to active tasks,
+/// pending `@lead` approval requests, or done-task async watchers in a complete
+/// readback. Used only to keep an already-covered successor out of the
+/// escalation reason; it never grants coverage on its own.
+fn successor_resolves_to_readback_carrier(
+    incomplete_successor: Option<&str>,
+    readback: &ThreadReadback,
+) -> bool {
+    let Some(successor) = incomplete_successor else { return false; };
+    if readback.lookup_state != LookupState::Available || !readback.is_complete() {
+        return false;
+    }
+    let Some((ids, annotated)) = parse_successor_entries(successor) else { return false; };
+    if ids.is_empty() {
+        return false;
+    }
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let active_ids: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
+    let is_external = |id: i64| approval_ids.contains(&id) || watcher_ids.contains(&id);
+    if ids.iter().any(|id| !active_ids.contains(id) && !is_external(*id)) {
+        return false;
+    }
+    if annotated && !ids.iter().any(|id| is_external(*id)) {
+        return false;
+    }
+    true
+}
+
 fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     if items.is_empty() { return None; }
     let closed = items.iter().filter(|i| i.done).count();
@@ -4973,6 +5044,13 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
     if !ids.is_empty() {
         return ids.contains(&task.id);
     }
+    // A head summary `#<id>` normally never establishes a legacy reference,
+    // but an explicit status-only annotation naming an active carrier
+    // (`#28975（queued）`, #29695) binds this item to that active task.
+    let head_ids = head_status_annotated_task_ids(&item.head);
+    if !head_ids.is_empty() {
+        return head_ids.contains(&task.id);
+    }
     task_names_item_id(&task.body, &item_id_low)
         || task_topic_matches_item(&task.body, &item_id_low)
 }
@@ -5123,8 +5201,8 @@ enum DeferralKind {
 
 /// Recognize narrow prose that declares an operator-only gate for one item.
 /// Generic `等待操作员授权` stays actionable and escalates; owner/window
-/// designation, deployment authorization, and lifting an operator stop order
-/// (`解除 #<id> 停令`) are operator gates (#29038).
+/// designation, deployment authorization, human-authorization wording, and
+/// unresolved or lifted stop orders are operator gates (#29038 / #29695).
 fn text_operator_deferred(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -5134,11 +5212,49 @@ fn text_operator_deferred(text: &str) -> bool {
     if t.contains("操作员指定") || t.contains("待操作员指定") || t.contains("需操作员指定") {
         return true;
     }
+    // Human-authorization wording carried over from the legacy gate (#29695).
+    if t.contains("人工授权")
+        || t.contains("人工审批")
+        || t.contains("人工审核")
+        || low.contains("human authorization")
+        || low.contains("human approval")
+    {
+        return true;
+    }
     let has_operator = t.contains("操作员") || low.contains("operator");
     if has_operator && (t.contains("所有者") || low.contains("owner")) {
         return true;
     }
     if has_operator && (t.contains("窗口") || low.contains("window")) {
+        return true;
+    }
+    // Paired owner/window designation without the literal `操作员`/`operator`
+    // word (#29695: `所有者/窗口与 #13089 停令未解除`). Only the paired
+    // designation matches so an unrelated `owner #N` plus `window` in free
+    // prose cannot defer a covered item.
+    if owner_window_designation(t, &low) {
+        return true;
+    }
+    // Explicit unresolved stop order (`停令未解除`, `stop order not lifted`).
+    let halt_word = t.contains("停令")
+        || t.contains("停止令")
+        || low.contains("stop order")
+        || low.contains("stop-order")
+        || low.contains("halt");
+    let halt_unresolved = t.contains("未解除")
+        || t.contains("未撤销")
+        || t.contains("未取消")
+        || t.contains("待解除")
+        || t.contains("仍生效")
+        || t.contains("仍有效")
+        || low.contains("not lifted")
+        || low.contains("unresolved")
+        || low.contains("still in effect")
+        || low.contains("still active");
+    if halt_word && halt_unresolved {
+        return true;
+    }
+    if t.contains("操作员停令") || low.contains("operator halt") || low.contains("operator stop order") {
         return true;
     }
     if (t.contains("解除") && (t.contains("停令") || t.contains("停止") || t.contains("暂停")))
@@ -5152,6 +5268,27 @@ fn text_operator_deferred(text: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Paired owner/window designation (for example `所有者/窗口`,
+/// `所有者与窗口`, `owner/window`) that names an operator-gated scheduling
+/// choice.
+fn owner_window_designation(text: &str, low: &str) -> bool {
+    const PAIRS: &[&str] = &[
+        "所有者/窗口",
+        "所有者 / 窗口",
+        "所有者与窗口",
+        "所有者和窗口",
+        "所有者及窗口",
+        "所有者、窗口",
+        "所有者窗口",
+        "owner/window",
+        "owner / window",
+        "owner-window",
+        "owner and window",
+        "owner & window",
+    ];
+    PAIRS.iter().any(|pair| text.contains(pair) || low.contains(pair))
 }
 
 /// True when an open item is operator-deferred by an explicit `owner:` field
@@ -5425,13 +5562,165 @@ fn successor_hash_ids(text: &str) -> Option<Vec<i64>> {
     if ids.is_empty() { None } else { Some(ids) }
 }
 
+/// True when a parenthesised annotation contains only task-status tokens
+/// (for example `queued @flowkit, existing` or `运行中`). Agent handles are
+/// ignored; any prose token makes the annotation non-status.
+fn annotation_is_status_only(annotation: &str) -> bool {
+    let mut saw_status = false;
+    for raw in annotation.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '/' | '|' | '、')
+    }) {
+        let token = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '*' | '(' | ')' | '（' | '）' | '[' | ']'));
+        if token.is_empty() || token.starts_with('@') {
+            continue;
+        }
+        let low = token.to_ascii_lowercase();
+        if !annotation_status_token(&low) {
+            return false;
+        }
+        saw_status = true;
+    }
+    saw_status
+}
+
+fn annotation_status_token(low: &str) -> bool {
+    matches!(
+        low,
+        "queued"
+            | "running"
+            | "active"
+            | "existing"
+            | "open"
+            | "pending"
+            | "in_progress"
+            | "in-progress"
+            | "已排队"
+            | "排队"
+            | "运行中"
+            | "活跃"
+            | "既有"
+            | "已存在"
+            | "进行中"
+            | "待执行"
+            | "执行中"
+    )
+}
+
+/// True when an annotation names an active carrier state (`queued`, `running`,
+/// ...), as opposed to merely `existing`/`pending`.
+fn annotation_names_active_state(annotation: &str) -> bool {
+    annotation
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '/' | '|' | '、')
+        })
+        .any(|raw| {
+            let token = raw
+                .trim()
+                .trim_matches(|c: char| matches!(c, '`' | '*' | '(' | ')' | '（' | '）' | '[' | ']'));
+            if token.is_empty() || token.starts_with('@') {
+                return false;
+            }
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "queued"
+                    | "running"
+                    | "active"
+                    | "in_progress"
+                    | "in-progress"
+                    | "已排队"
+                    | "排队"
+                    | "运行中"
+                    | "活跃"
+                    | "进行中"
+                    | "待执行"
+                    | "执行中"
+            )
+        })
+}
+
+/// Active-carrier references written as `#<id>（queued）` / `#<id> (running)`
+/// in an item head. A head reference counts only when its parenthesised
+/// annotation is status-only and names an active state, so unrelated `#N`
+/// mentions or prose annotations never establish coverage.
+fn head_status_annotated_task_ids(head: &str) -> Vec<i64> {
+    let chars: Vec<char> = head.chars().collect();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start {
+            i += 1;
+            continue;
+        }
+        let digits: String = chars[start..j].iter().collect();
+        let Ok(id) = digits.parse::<i64>() else {
+            i = j;
+            continue;
+        };
+        let mut k = j;
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if id <= 0 || k >= chars.len() || !matches!(chars[k], '(' | '（') {
+            i = j;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut ann = String::new();
+        let mut closed = false;
+        while k < chars.len() {
+            let c = chars[k];
+            if matches!(c, '(' | '（') {
+                depth += 1;
+                if depth > 1 {
+                    ann.push(c);
+                }
+            } else if matches!(c, ')' | '）') {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    k += 1;
+                    break;
+                }
+                ann.push(c);
+            } else {
+                ann.push(c);
+            }
+            k += 1;
+        }
+        if closed && annotation_is_status_only(&ann) && annotation_names_active_state(&ann) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        i = if k > i { k } else { i + 1 };
+    }
+    ids
+}
+
 /// Parse an annotated successor list such as
 /// `#17105（配对采样，等 #18532）；#22693（DCDN 原语料）` (#28819). Each entry
 /// is `#<id>` optionally followed by a parenthesised annotation; ids inside
 /// annotations are collected too. An unclosed final annotation is tolerated
 /// because `parse_successor_declaration` strips the trailing closing paren
-/// from the declared value. Prose outside annotations, placeholders, or
-/// unbalanced groups fail closed. Returns `(ids, annotated)`.
+/// from the declared value. Status-only annotations such as
+/// `#28975 (queued @flowkit, existing)` (#29695) are carrier status, not
+/// prose, and do not require an external approval/watcher id. Prose outside
+/// annotations, placeholders, or unbalanced groups fail closed. Returns
+/// `(ids, annotated)`.
 fn parse_successor_entries(text: &str) -> Option<(Vec<i64>, bool)> {
     if let Some(ids) = successor_hash_ids(text) {
         return Some((ids, false));
@@ -5470,8 +5759,12 @@ fn parse_successor_entries(text: &str) -> Option<(Vec<i64>, bool)> {
             return None;
         }
         push_id(id, &mut ids);
-        if i < chars.len() && matches!(chars[i], '(' | '（') {
-            annotated = true;
+        let mut k = i;
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if k < chars.len() && matches!(chars[k], '(' | '（') {
+            i = k;
             let mut stack: Vec<char> = Vec::new();
             let mut ann = String::new();
             let mut closed = false;
@@ -5505,6 +5798,9 @@ fn parse_successor_entries(text: &str) -> Option<(Vec<i64>, bool)> {
             }
             if !closed && stack.len() != 1 {
                 return None;
+            }
+            if !annotation_is_status_only(&ann) {
+                annotated = true;
             }
             for extra in extract_hash_ids(&ann) {
                 push_id(extra, &mut ids);
@@ -6262,6 +6558,7 @@ fn process_task(
         let mut defer_review_for_lookup_unavailable = false;
         let mut deferred_lookup_unavailable: Option<(i64, usize, String)> = None;
         let mut uncovered_contract_items: Vec<String> = Vec::new();
+        let mut successor_covered = false;
         if retain_escalation || !result.succeeded {
             // Read the whole thread from the mailbox-authoritative root instead of
             // trusting the local session anchor (#22591 / #23693 / #23695). A
@@ -6273,6 +6570,8 @@ fn process_task(
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
             let clean_incomplete = coverage_eligible_report(&result);
+            successor_covered = clean_incomplete
+                && successor_resolves_to_readback_carrier(incomplete_successor.as_deref(), &readback);
             if readback.is_complete() && review_count >= MAX_THREAD_AUTO_REVIEWS {
                 thread_review_budget_exhausted = true;
                 notes.push(format!(
@@ -6496,18 +6795,14 @@ fn process_task(
                 let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                     && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
                 let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
-                let dispatch_suffix = dispatch_escalation_phrase(dispatched_ids.len());
-                let reason = if let Some(ref succ) = incomplete_successor {
-                    format!("incomplete (successor={}) {}", one_line(succ, 120), dispatch_suffix)
-                } else if open_contract_items > 0 {
-                    format!("{} open relay-contract acceptance item(s) {}", open_contract_items, dispatch_suffix)
-                } else if !result.error_detail.is_empty() {
-                    result.error_detail.clone()
-                } else if result.timed_out {
-                    "turn timed out".into()
-                } else {
-                    "execution failed".into()
-                };
+                let reason = escalation_review_reason(
+                    incomplete_successor.as_deref(),
+                    successor_covered,
+                    &uncovered_contract_items,
+                    open_contract_items,
+                    &result,
+                    dispatched_ids.len(),
+                );
                 dispatched_targets.push(esc_to.clone());
                 notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
                 pending_review = Some((esc_to, review_tier_label, reason));
@@ -8375,6 +8670,18 @@ mod tests {
             parse_successor_entries("#10（a（b））；#11（c）"),
             Some((vec![10, 11], true))
         );
+        // Status-only annotations with whitespace before the paren are carrier
+        // state, not prose (#29695: `#28975 (queued @flowkit, existing`).
+        assert_eq!(
+            parse_successor_entries("#28975 (queued @flowkit, existing"),
+            Some((vec![28975], false))
+        );
+        assert_eq!(parse_successor_entries("#28975（queued）"), Some((vec![28975], false)));
+        // A status-only entry followed by an annotated entry keeps both.
+        assert_eq!(
+            parse_successor_entries("#28975 (queued @flowkit, existing); #17105（配对采样）"),
+            Some((vec![28975, 17105], true))
+        );
         for bad in [
             "",
             "phase-2",
@@ -8688,6 +8995,171 @@ mod tests {
                 body
             );
         }
+    }
+
+    /// #29695 mixed contract: one open item covered by queued #28975 through
+    /// the status-annotated head reference `#28975（queued）`, and one
+    /// operator-halt item (`所有者/窗口`, unresolved `#13089` stop order).
+    /// The complete readback suppresses the false L1 escalation; an explicit
+    /// bound `relay-approve` card defers the halt item the same way, while a
+    /// covered successor never becomes the escalation reason for a genuinely
+    /// uncovered executable item.
+    #[test]
+    fn report_29695_covered_queued_task_and_operator_halt_mixed_contract() {
+        let items = parse_contract_items(REPORT_29695.body);
+        assert_eq!(
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["strict-type-and-seal-ownership", "private-cube-final-sha"]
+        );
+        let open: Vec<&ContractItem> = items.iter().filter(|i| !i.done).collect();
+        assert_eq!(
+            head_status_annotated_task_ids(&open[0].head),
+            vec![28975],
+            "status-annotated head reference names the queued carrier"
+        );
+        assert!(
+            head_status_annotated_task_ids(&open[1].head).is_empty(),
+            "#13089 in halt prose is not a status-annotated carrier"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(open[0], DeferralContext::empty()),
+            None,
+            "covered item stays executable for carrier matching"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(open[1], DeferralContext::empty()),
+            Some(DeferralKind::OperatorDeferred),
+            "owner/window + unresolved stop order defers the halt item"
+        );
+        let carrier = ActiveThreadTask {
+            id: 28975,
+            state: "queued".into(),
+            body: TASK_28975.into(),
+        };
+        let mut readback = ThreadReadback::new(29695, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![carrier];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Covered(vec![28975])
+        );
+        assert!(successor_resolves_to_readback_carrier(REPORT_29695.successor, &readback));
+        // Without the queued carrier the same report escalates.
+        let mut bare = ThreadReadback::new(29695, LookupState::Available);
+        bare.pages_fetched = 1;
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &bare, REPORT_29695.successor, None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(!successor_resolves_to_readback_carrier(REPORT_29695.successor, &bare));
+
+        // Head references only cover when the annotation is status-only and
+        // names an active state; plain `#N` mentions and prose stay ignored.
+        let plain = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (regression from #24413) — pending\n```\n",
+        );
+        assert!(head_status_annotated_task_ids(&plain[0].head).is_empty());
+        let prose = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (from #24413（配对采样）) — pending\n```\n",
+        );
+        assert!(head_status_annotated_task_ids(&prose[0].head).is_empty());
+        let active = ActiveThreadTask { id: 24413, state: "queued".into(), body: "other work".into() };
+        assert!(all_open_contract_items_covered(&prose, &[active]).is_empty());
+
+        // A bound relay-approve card also defers the halt item (#29695 variant).
+        let card = "```relay-approve\n\
+            item: private-cube-final-sha\n\
+            target: d2 private P1/Q8\n\
+            scope: replay binding\n\
+            risks: shared private launcher\n\
+            constraints: owner window only\n\
+            ```\n";
+        let carded = format!(
+            "{}\n```relay-contract\n\
+             - [ ] strict-type-and-seal-ownership (env: Flowkit origin/main) — @flowkit #28975（queued）\n\
+             - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 所有者/窗口与 #13089 停令未解除\n\
+             ```\n",
+            card
+        );
+        let carded_items = parse_contract_items(&carded);
+        assert!(carded_items[1].approval_card, "complete bound card binds halt item");
+        assert_eq!(
+            item_deferral_kind_ctx(&carded_items[1], DeferralContext::empty()),
+            Some(DeferralKind::ApprovalCard)
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&carded_items, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Covered(vec![28975])
+        );
+
+        // Operator-gate wording variants: paired owner/window without the word
+        // `operator`, and explicit unresolved halt phrasing. Generic
+        // `等待操作员授权` stays actionable.
+        for (text, expected) in [
+            ("所有者/窗口与 #13089 停令未解除，未启动回放", true),
+            ("owner/window designation pending", true),
+            ("停令仍生效，未启动回放", true),
+            ("stop order not lifted", true),
+            ("人工审批待确认", true),
+            ("等待操作员授权", false),
+            ("pending local test", false),
+        ] {
+            assert_eq!(text_operator_deferred(text), expected, "wording: {text}");
+        }
+        // An unrelated `owner #N` plus `window` in free prose does not defer.
+        assert!(!text_operator_deferred(
+            "(env: source-host, owner #38157 @se) — 窗口 15:30Z 结束后验证并清理"
+        ));
+
+        // Escalation reason: a covered successor must not mask the truly
+        // uncovered item; when all items are deferred/covered it stays covered.
+        let result = RunResult {
+            output: String::new(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let uncovered = vec!["executable-check (contract_id=c1 environment=d2 scope=executable-check)".to_string()];
+        let reason = escalation_review_reason(
+            REPORT_29695.successor,
+            true,
+            &uncovered,
+            1,
+            &result,
+            0,
+        );
+        assert!(
+            reason.contains("executable-check") && !reason.contains("successor="),
+            "covered successor must not become the reason: {reason}"
+        );
+        let reason_no_hint = escalation_review_reason(REPORT_29695.successor, true, &[], 2, &result, 0);
+        assert!(!reason_no_hint.contains("successor="), "{reason_no_hint}");
+        assert!(reason_no_hint.contains("2 open relay-contract"));
+        let reason_uncovered_successor =
+            escalation_review_reason(Some("#99999"), false, &[], 1, &result, 0);
+        assert!(reason_uncovered_successor.contains("successor=#99999"));
+        // A mixed report with an extra uncovered executable item still
+        // escalates, and the reason names that item rather than #28975.
+        let mixed_uncovered = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] strict-type-and-seal-ownership (env: Flowkit origin/main) — @flowkit #28975（queued）\n\
+             - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 所有者/窗口与 #13089 停令未解除\n\
+             - [ ] executable-check (env: d2) — pending test\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed_uncovered, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Uncovered
+        );
+        let hints: Vec<String> = unowned_open_contract_items_in_readback(&mixed_uncovered, &readback)
+            .into_iter()
+            .map(contract_item_dispatch_hint)
+            .collect();
+        assert_eq!(hints, vec!["executable-check".to_string()]);
     }
 
     /// Structured ```relay-approve cards and narrow operator-gate phrases bind

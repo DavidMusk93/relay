@@ -184,6 +184,50 @@ completed/106 blocks/null failure/ports free
     covered_by: &[38157],
 };
 
+/// report #29695 (task #26655, `@e2e`, 2026-12-24): mixed contract with one
+/// open item covered by the queued carrier #28975 (named in the item head as
+/// `#28975（queued）`) and one operator-halt item (`所有者/窗口` and the
+/// unresolved `#13089` stop order). The report escalated to L1 review #29701
+/// because the gate ignored the status-annotated head reference, could not
+/// parse the whitespace successor `#28975 (queued @flowkit, existing)`, and
+/// then cited that already-covered successor instead of the halt obligation.
+const TASK_28975: &str = "版本化准入/回执层严格类型与封存归属缺口（Flowkit origin/main da124c7a，\
+replay_admission.py / replay_entry.py / receipt_contract.py）。复现：在隔离副本用合法 full 夹具后仅改类型字段，\
+均被接受：(1) require_full_shape 接受 schema=true、corpus.declared=1024.0，verify_seal 对篡改 seal 通过；\
+(2) admission_identity/load_cf_admission 接受 schema=true、corpus.declared=1024.0；\
+(3) validate_cf_persisted 接受 live_occurrences=1024.0、admission.schema=true；\
+(4) validate_binding 接受 run_id=\"cq-../../evil\"，write_seal 跟随 symlink 目录写出 evidence 根；\
+(5) 仅 schema=true 漂移后 cf() 仍启动 subprocess 1 次。请补严格 int 类型校验（type(x) is int，拒绝 bool/float）\
+与 run_id 单段 cq-<16hex>+封存路径归属校验及回归测试；不改私有目录。证据副本 \
+/srv/relay-fixture/cube-entry（probe_seal_drift.py / probe_gaps3.py / probe_entry_ownership.py \
+/ probe_entry_traversal.py）。修好后回传，供 #21124 接线实跑。";
+
+pub const REPORT_29695: CoverageReplay = CoverageReplay {
+    report: 29695,
+    min_body_len: 500,
+    body: "```relay-contract
+- [x] mainline-receipt-consistency (env: Flowkit origin/main 39a2368c) — receipt 12/12 摘要与 patch sha 匹配；0b37ec3e 为祖先且后继未改场景
+- [x] suite-and-private-entry (env: d2 隔离副本) — 91 OK(skipped=26) / 含私有 91 OK / 入口绿 26 OK / 无补丁红 21F+7E
+- [x] patch-apply-rollback (env: d2 隔离副本) — apply --check/apply/-R 均 rc 0，6 文件摘要复原
+- [x] tla-ts (env: Flowkit d2) — 正例 rc 0；变异 rc 12 命中目标不变量
+- [ ] strict-type-and-seal-ownership (env: Flowkit origin/main) — @flowkit #28975（queued）；39a2368c 仍可复现，修好后供 #21124 接线
+- [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 所有者/窗口与 #13089 停令未解除，未启动回放
+```
+",
+    tasks: &[(28975, "queued", TASK_28975)],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: Some("#28975 (queued @flowkit, existing"),
+    covered_by: &[28975],
+};
+
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
-pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[&REPORT_39729, &REPORT_39856, &REPORT_23598, &REPORT_28819];
+pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
+    &REPORT_39729,
+    &REPORT_39856,
+    &REPORT_23598,
+    &REPORT_28819,
+    &REPORT_29695,
+];

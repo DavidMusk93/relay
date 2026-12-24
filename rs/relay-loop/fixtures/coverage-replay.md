@@ -13,6 +13,7 @@ implementation.
 | (L1 review)      | #39856 (task #36996, `@se`, 2026-12-24T14:57Z)    | `paired-performance-and-ablations`                                                         | #38157 queued                                                                                                       | `[38157]`             |
 | L1 review #23600 | #23598 (task #22023, `@opencode`, 2026-12-24)     | `release-artifact-abi-gate` (approval-pending), `online-effect` (out-of-scope)             | #22923 queued read-only                                                                                             | `[22923]`             |
 | (L1 review)      | #28819 (task #17922, `@velox`, 2026-12-24T10:47Z) | `source-host-allocation-receipt`, `paired-performance-and-ablations`, `dcdn-corpus`        | #18532 queued `@lead` approval, #22693 watcher (#28285 `relay-wait`), #26782 queued topic carrier; successor #17105 | `[26782, 17105]`      |
+| L1 review #29701 | #29695 (task #26655, `@e2e`, 2026-12-24)          | `strict-type-and-seal-ownership`, `private-cube-final-sha` (operator halt)                 | #28975 queued (status-annotated head `#28975（queued）`); successor `#28975 (queued @flowkit, existing)`            | `[28975]`             |
 
 Each case also replays twice as a negative control: with the carriers and
 external deferral context removed the same report must produce `Uncovered`, and

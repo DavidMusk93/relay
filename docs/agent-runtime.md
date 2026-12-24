@@ -565,6 +565,13 @@ Matching rules:
   `performance`/`性能`/`耗时`, `ablation`/`消融`). Every content token must map to
   a known group and appear in the task body; unknown tokens fail closed, so
   prose keywords never establish coverage.
+- A legacy untyped item whose head names an active carrier as a
+  status-annotated task reference (`#28975（queued）`,
+  `#28975 (running @flowkit)`) is covered by that active task (#29695). The
+  annotation must be closed, status-only (status tokens plus optional `@agent`
+  handles), and name an active state such as `queued`, `running`, or `active`;
+  plain `#N` mentions, prose annotations, and `existing`/`pending` alone never
+  cover.
 
 An open item bound by a valid structured `relay-blocker`
 (`kind: human-authorization` or `operator-authorization`, with non-empty
@@ -623,6 +630,14 @@ never close the item, and never count as a carrier:
   non-read-only-contradiction rules.
 - A complete bound `relay-approve` card defers its item as an operator request
   under the same rules; it is still never treated as approval.
+- Operator-gate prose on an open item defers it only when the gate is explicit:
+  a paired owner/window designation (`所有者/窗口`, `所有者与窗口`,
+  `owner/window`), deployment authorization, human-authorization wording
+  (`人工授权`, `人工审批`, `human authorization`), an unresolved stop order
+  (`停令未解除`, `stop order not lifted`, `halt still in effect`), or an explicit
+  `操作员停令`/`operator halt`/`operator stop order`. A bare `owner` plus
+  `window` in unrelated prose does not defer, and generic `等待操作员授权` stays
+  actionable and escalates.
 
 Thread readback is paginated from the mailbox-authoritative thread root. The
 loop adopts the response `root` for readback and diagnostics even when the
@@ -649,11 +664,23 @@ those; an annotated list such as
 `#17105（配对采样，等 #18532）；#22693（DCDN 原语料）` is accepted when every id
 resolves and at least one id is an approval request or watcher, which
 corroborates the external obligation. Ids inside annotations are collected too.
-A single unclosed final annotation is tolerated because declaration parsing
-strips the trailing closing paren; trailing prose, placeholders, unbalanced
-groups, missing carriers, or unresolved ids fail closed. Long successor lists
-are retained up to 512 characters without cutting a token; an unparseable
-successor value or an unknown task state retains the original escalation route.
+A status-only annotation with optional whitespace before the parenthesis, such
+as `#28975 (queued @flowkit, existing)`, is carrier status rather than prose
+and does not require an external approval/watcher id; it is accepted when every
+referenced id resolves to an active task. A single unclosed final annotation is
+tolerated because declaration parsing strips the trailing closing paren;
+trailing prose, placeholders, unbalanced groups, missing carriers, or
+unresolved ids fail closed. Long successor lists are retained up to 512
+characters without cutting a token; an unparseable successor value or an
+unknown task state retains the original escalation route.
+
+When a clean incomplete report still escalates but its successor resolves
+entirely to active carriers, pending approval requests, or watchers in a
+complete readback, the review reason never cites that already-covered
+`successor=` (#29695). It names the uncovered contract item hints first, then
+the open-item count, then execution detail, so a covered successor cannot mask
+a genuinely uncovered or operator-gated obligation. An unresolved successor
+keeps the `successor=` reason.
 
 A runner timeout normally retains the reviewer route. When the timeout still
 produced a structurally complete report — every fenced block closed, a closed
