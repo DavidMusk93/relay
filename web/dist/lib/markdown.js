@@ -728,6 +728,45 @@ export function lintRenderedMarkdown(html) {
     }
     return errs;
 }
+function renderContractCard(code) {
+    const rows = [];
+    for (const raw of String(code || '').split('\n')) {
+        const t = raw.trim();
+        if (!t)
+            continue;
+        const m = /^-\s*\[([ xX])\]\s*([^\s(—:]+)(?:\s*\(([^)]+)\))?(?:\s*[—:|-]\s*(.*))?$/.exec(t);
+        if (!m)
+            continue;
+        rows.push({
+            done: m[1].toLowerCase() === 'x',
+            id: m[2].trim(),
+            meta: (m[3] || '').trim(),
+            desc: (m[4] || '').trim(),
+        });
+    }
+    if (!rows.length)
+        return null;
+    const closed = rows.filter(r => r.done).length;
+    const allClosed = closed === rows.length;
+    const body = rows.map(r => {
+        const metaPill = r.meta ? `<span class="ct-meta">${esc(r.meta)}</span>` : '';
+        const descHtml = r.desc ? `<div class="ct-desc">${mdInline(esc(r.desc))}</div>` : '';
+        return `<div class="ct-row ${r.done ? 'is-done' : 'is-open'}">
+      <span class="ct-chk" aria-hidden="true">${r.done ? '✓' : '○'}</span>
+      <div class="ct-main">
+        <div class="ct-top"><code class="ct-id">${esc(r.id)}</code>${metaPill}</div>
+        ${descHtml}
+      </div>
+    </div>`;
+    }).join('');
+    return `<section class="contract-card ${allClosed ? 'all-closed' : 'has-open'}" aria-label="Acceptance contract">
+    <div class="ct-hd">
+      <span class="ct-tag">contract</span>
+      <span class="ct-stat ${allClosed ? 'ok' : 'warn'}">${closed}/${rows.length} closed</span>
+    </div>
+    <div class="ct-list">${body}</div>
+  </section>`;
+}
 export function fmtBody(raw) {
     const { fmHtml, rest: afterFm } = splitFrontmatter(String(raw ?? ''));
     const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
@@ -756,6 +795,13 @@ export function fmtBody(raw) {
             }
             const id = 'c' + (++codeSeq);
             codeStore.set(id, code);
+            if (/^relay-contract$/i.test(lang)) {
+                const contractHtml = renderContractCard(code);
+                if (contractHtml) {
+                    html += contractHtml;
+                    return;
+                }
+            }
             if (!lang || /^(text|txt)$/i.test(lang)) {
                 const receiptHtml = renderReceiptCard(code, id);
                 if (receiptHtml) {

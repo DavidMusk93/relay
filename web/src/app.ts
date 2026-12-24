@@ -79,6 +79,15 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
         secondary.push(`<span class="meta-pill sched-pill" title="Dispatch load-balancing reroute">scheduler · ${esc(sch[1].trim())}</span>`);
         continue;
       }
+      const ctm = s.match(/^contract:\s*(\d+)\/(\d+)\s+closed(?:\s*\(open:\s*([\s\S]*)\))?/i);
+      if (ctm) {
+        const closedN = Number(ctm[1]);
+        const totalN = Number(ctm[2]);
+        const allOk = totalN > 0 && closedN >= totalN;
+        const cleanOpen = (ctm[3] || '').replace(/\.\.\.\[truncated[^\]]*\]/gi, '').replace(/\)$/, '').trim();
+        primary.push(`<span class="meta-pill contract-pill ${allOk ? 'ok' : 'warn'}" title="${esc(cleanOpen ? `Open: ${cleanOpen}` : 'All contract items closed')}">contract · ${esc(closedN)}/${esc(totalN)} closed</span>`);
+        continue;
+      }
       const gm = s.match(/^gate:\s*(.+)$/i);
       if (gm) {
         const fail = /\bfail/i.test(gm[1]);

@@ -2202,7 +2202,13 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
             continue;
         };
         let parts: Vec<&str> = rest.split('|').map(|p| p.trim()).collect();
-        let id = parts.first().copied().unwrap_or("").to_string();
+        let raw_head = parts.first().copied().unwrap_or("");
+        let id = raw_head
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ':' | '—' | '–'))
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if id.is_empty() { continue; }
         let mut owner = String::new();
         let mut evidence = String::new();

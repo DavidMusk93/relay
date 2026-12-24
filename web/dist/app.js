@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=d7bc82cf';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=56b7d9d7';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=b5a25f7a';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
@@ -73,6 +73,15 @@ function reportNotes(notes, id = 0, hasDiff = false) {
         const sch = s.match(/^scheduler:\s*(.+)$/i);
         if (sch) {
             secondary.push(`<span class="meta-pill sched-pill" title="Dispatch load-balancing reroute">scheduler · ${esc(sch[1].trim())}</span>`);
+            continue;
+        }
+        const ctm = s.match(/^contract:\s*(\d+)\/(\d+)\s+closed(?:\s*\(open:\s*([\s\S]*)\))?/i);
+        if (ctm) {
+            const closedN = Number(ctm[1]);
+            const totalN = Number(ctm[2]);
+            const allOk = totalN > 0 && closedN >= totalN;
+            const cleanOpen = (ctm[3] || '').replace(/\.\.\.\[truncated[^\]]*\]/gi, '').replace(/\)$/, '').trim();
+            primary.push(`<span class="meta-pill contract-pill ${allOk ? 'ok' : 'warn'}" title="${esc(cleanOpen ? `Open: ${cleanOpen}` : 'All contract items closed')}">contract · ${esc(closedN)}/${esc(totalN)} closed</span>`);
             continue;
         }
         const gm = s.match(/^gate:\s*(.+)$/i);
