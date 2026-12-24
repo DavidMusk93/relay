@@ -3862,6 +3862,7 @@ struct ActiveThreadTask {
     id: i64,
     state: String,
     body: String,
+    owners: Vec<String>,
 }
 
 const MAX_THREAD_AUTO_REVIEWS: usize = 3;
@@ -3971,6 +3972,37 @@ fn json_str_array_field(text: &str, key: &str) -> Vec<String> {
             i += 1;
         }
         return out;
+    }
+    out
+}
+
+/// Normalized recipient owner names for one task message. `to` and
+/// `recipients` are merged, the leading `@` is stripped, names are lowercased,
+/// and empty or broadcast (`#...`) targets are ignored. Coverage binding uses
+/// these names to prove that the env-declared owner actually received the
+/// carrier task.
+fn message_owner_names(chunk: &str) -> Vec<String> {
+    fn push_owner(out: &mut Vec<String>, value: &str) {
+        let v = value.trim().trim_start_matches('@').to_ascii_lowercase();
+        if v.is_empty() || v.starts_with('#') {
+            return;
+        }
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for key in ["to", "recipients"] {
+        let values = json_str_array_field(chunk, key);
+        if values.is_empty() {
+            if let Some(value) = runner::json_str_field(chunk, key) {
+                push_owner(&mut out, &value);
+            }
+        } else {
+            for value in values {
+                push_owner(&mut out, &value);
+            }
+        }
     }
     out
 }
@@ -4231,7 +4263,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         }
         if id == current_msg_id || kind != "task" { continue; }
         if !matches!(state.as_str(), "queued" | "running") { continue; }
-        active_tasks.push(ActiveThreadTask { id, state, body });
+        active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
     ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, done_task_ids, reports, reply_parents }
 }
@@ -4900,7 +4932,7 @@ fn parse_state_active_tasks(json_text: &str, current_msg_id: i64) -> Option<Vec<
             continue;
         }
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
-        active_tasks.push(ActiveThreadTask { id, state, body });
+        active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
     Some(active_tasks)
 }
@@ -5282,6 +5314,99 @@ fn task_topic_matches_item(task_body: &str, item_id_low: &str) -> bool {
     true
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
+const CJK_STOP_CHARS: &str = "与的及和或在为是将对从到以于之其";
+
+fn ascii_tokens_lower(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn cjk_content_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| is_cjk_char(*c) && !CJK_STOP_CHARS.contains(*c))
+        .collect()
+}
+
+/// Unique CJK bigrams formed inside contiguous CJK runs. Stop characters are
+/// dropped without breaking the run so `请求与预热` still yields `求预`, while
+/// ASCII or punctuation boundaries split runs.
+fn cjk_bigrams_lower(text: &str) -> Vec<String> {
+    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+        if run.len() >= 2 {
+            for pair in run.windows(2) {
+                let bigram: String = pair.iter().collect();
+                if !out.contains(&bigram) {
+                    out.push(bigram);
+                }
+            }
+        }
+        run.clear();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if is_cjk_char(c) {
+            if !CJK_STOP_CHARS.contains(c) {
+                run.push(c);
+            }
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Normalized wording matcher for a reworded item id. All ASCII tokens from
+/// the item id must appear in the task body; when the item id also carries
+/// CJK, at least five distinct content characters are required and both
+/// character coverage (>=70%) and bigram overlap (>=2 shared, >=55%) must
+/// hold. This lets a reworded sibling task still cover an open item without
+/// turning a short shared word into coverage.
+fn task_matches_item_normalized(task_body: &str, item_id_low: &str) -> bool {
+    let item_ascii = ascii_tokens_lower(item_id_low);
+    let body_ascii = ascii_tokens_lower(task_body);
+    if !item_ascii.iter().all(|token| body_ascii.contains(token)) {
+        return false;
+    }
+    let mut item_chars = cjk_content_chars(item_id_low);
+    item_chars.sort_unstable();
+    item_chars.dedup();
+    if item_chars.is_empty() {
+        return !item_ascii.is_empty();
+    }
+    if item_chars.len() < 5 {
+        return false;
+    }
+    let body_chars = cjk_content_chars(task_body);
+    let matched_chars = item_chars.iter().filter(|c| body_chars.contains(c)).count();
+    if matched_chars * 100 < item_chars.len() * 70 {
+        return false;
+    }
+    let item_bigrams = cjk_bigrams_lower(item_id_low);
+    if item_bigrams.is_empty() {
+        return false;
+    }
+    let body_bigrams = cjk_bigrams_lower(task_body);
+    let shared = item_bigrams.iter().filter(|b| body_bigrams.contains(b)).count();
+    shared >= 2 && shared * 100 >= item_bigrams.len() * 55
+}
+
 /// Extract parenthesised metadata groups from a contract item head. Only text
 /// inside `(...)` / `（...）` is eligible as typed metadata; the surrounding
 /// free-form summary prose is ignored so `key=value`-shaped notes cannot turn a
@@ -5339,6 +5464,64 @@ fn coverage_head_env_hint(head: &str) -> String {
         }
     }
     String::new()
+}
+
+/// Explicit env-owner binding carried in the item head, e.g.
+/// `(env: #22361 @fd)`. Only an env hint that starts with `#<task-id>` is a
+/// binding; legacy hints such as `(env: local, #18532)` or
+/// `(env: source-host, owner #38089 @e2e)` keep their existing prose
+/// semantics. A binding is authoritative: malformed ids, zero ids, multiple
+/// ids or owners, and stray tokens all fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvOwnerBinding {
+    None,
+    Valid { task_id: i64, owner: Option<String> },
+    Invalid,
+}
+
+fn coverage_head_env_owner_binding(head: &str) -> EnvOwnerBinding {
+    let hint = coverage_head_env_hint(head);
+    let trimmed = hint.trim();
+    if !trimmed.starts_with('#') {
+        return EnvOwnerBinding::None;
+    }
+    let mut task_ids: Vec<i64> = Vec::new();
+    let mut owners: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | '/' | ';' | '；' | '+')
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('#') {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return EnvOwnerBinding::Invalid;
+            }
+            let Ok(id) = rest.parse::<i64>() else {
+                return EnvOwnerBinding::Invalid;
+            };
+            if id <= 0 {
+                return EnvOwnerBinding::Invalid;
+            }
+            task_ids.push(id);
+        } else if let Some(owner) = token.strip_prefix('@') {
+            if owner.is_empty() || owner.starts_with('@') || owner.starts_with('#') {
+                return EnvOwnerBinding::Invalid;
+            }
+            owners.push(owner.to_ascii_lowercase());
+        } else {
+            return EnvOwnerBinding::Invalid;
+        }
+    }
+    if task_ids.len() != 1 || owners.len() > 1 {
+        return EnvOwnerBinding::Invalid;
+    }
+    EnvOwnerBinding::Valid { task_id: task_ids[0], owner: owners.into_iter().next() }
+}
+
+fn task_owner_matches(task: &ActiveThreadTask, owner: &str) -> bool {
+    task.owners.iter().any(|candidate| candidate.eq_ignore_ascii_case(owner))
 }
 
 /// True iff an active sibling `task` genuinely covers one open contract item.
@@ -5439,6 +5622,56 @@ fn task_covers_contract_item_with_known(
         || item_env_typed.is_some()
         || item_scope.is_some()
         || item_reference.is_some();
+    match coverage_head_env_owner_binding(&item.head) {
+        EnvOwnerBinding::Invalid => return false,
+        EnvOwnerBinding::Valid { task_id, owner } => {
+            let direct = task.id == task_id;
+            if !direct {
+                // Indirect reference (#32639): the item cites a known task id
+                // and this active carrier body references it. Owner binding is
+                // enforced when the carrier exposes parsed recipients; legacy
+                // carriers without recipient metadata keep the indirect path.
+                if !known_task_ids.contains(&task_id)
+                    || !extract_hash_ids(&task.body).contains(&task_id)
+                {
+                    return false;
+                }
+                if let Some(owner) = owner.as_deref() {
+                    if !task.owners.is_empty() && !task_owner_matches(task, owner) {
+                        return false;
+                    }
+                }
+            } else if let Some(owner) = owner.as_deref() {
+                if !task_owner_matches(task, owner) {
+                    return false;
+                }
+            }
+            let evidence_ids = extract_hash_ids(item_ref_text);
+            if !evidence_ids.is_empty() && !evidence_ids.contains(&task_id) {
+                return false;
+            }
+            let head_ids = head_status_annotated_task_ids(&item.head);
+            if !head_ids.is_empty() && !head_ids.contains(&task_id) {
+                return false;
+            }
+            if let Some(reference) = item_reference.as_deref() {
+                let ids = coverage_reference_ids(reference);
+                if ids.is_empty() || !ids.contains(&task_id) {
+                    return false;
+                }
+            }
+            if let Some(task_reference) = task_reference.as_deref() {
+                let ids = coverage_reference_ids(task_reference);
+                if ids.len() != 1 || ids[0] != task.id {
+                    return false;
+                }
+            }
+            if !item_typed {
+                return true;
+            }
+        }
+        EnvOwnerBinding::None => {}
+    }
     if item_typed && coverage_reference_validity(&task.body) != Some(true) {
         // Typed items require the covering task to validate its reference
         // explicitly; an omitted flag is not an implicit pass.
@@ -5491,6 +5724,7 @@ fn task_covers_contract_item_with_known(
     }
     task_names_item_id(&task.body, &item_id_low)
         || task_topic_matches_item(&task.body, &item_id_low)
+        || task_matches_item_normalized(&task.body, &item_id_low)
         || {
             // Indirect reference (#32639): an untyped item head cites known
             // task id(s) (`(env: #24911 @fd)`) and the active carrier body
@@ -9209,7 +9443,7 @@ mod tests {
         let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[covered_item.clone(), uncovered], &active).is_empty());
         // invEnvMismatchEscalates: local task must NOT cover prod item.
-        let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into() }];
+        let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into(), owners: Vec::new()}];
         let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[prod_item], &local_only).is_empty());
         // relay-feedback parser
@@ -9268,6 +9502,7 @@ mod tests {
                 "contract_id={} environment={} scope={} reference_valid={} reference=#{} covers={}",
                 contract, env, scope, ref_valid, id, covers
             ),
+            owners: Vec::new(),
         }
     }
 
@@ -9317,6 +9552,7 @@ mod tests {
                 } else {
                     (*body).into()
                 },
+                owners: Vec::new(),
             })
             .collect();
         readback.queued_lead_msgs = TIMEOUT_QUEUED_LEAD
@@ -9514,6 +9750,7 @@ mod tests {
                     id: *id,
                     state: (*state).into(),
                     body: (*body).into(),
+                    owners: Vec::new(),
                 })
                 .collect();
             let cross_active: Vec<ActiveThreadTask> = case
@@ -9523,6 +9760,7 @@ mod tests {
                     id: *id,
                     state: (*state).into(),
                     body: (*body).into(),
+                    owners: Vec::new(),
                 })
                 .collect();
             let mut readback = ThreadReadback::new(case.report, LookupState::Available);
@@ -9628,6 +9866,7 @@ mod tests {
                     id: *id,
                     state: (*state).into(),
                     body: (*body).into(),
+                    owners: Vec::new(),
                 })
                 .collect(),
             detail: None,
@@ -9909,6 +10148,7 @@ mod tests {
             id: 29001,
             state: "running".into(),
             body: "source-host-allocation-receipt".into(),
+            owners: Vec::new(),
         });
         assert_eq!(
             evaluate_acceptance_coverage(&contradiction_items, &rb, None, None),
@@ -9919,6 +10159,7 @@ mod tests {
             id: 29001,
             state: "running".into(),
             body: "source-host-allocation-receipt read_only=true".into(),
+            owners: Vec::new(),
         });
         assert_eq!(
             evaluate_acceptance_coverage(&contradiction_items, &rb, None, None),
@@ -9955,6 +10196,7 @@ mod tests {
                     id: *id,
                     state: (*state).into(),
                     body: (*body).into(),
+                    owners: Vec::new(),
                 })
                 .collect()
         };
@@ -10224,6 +10466,7 @@ mod tests {
             id: 22923,
             state: "queued".into(),
             body: "contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true preflight".into(),
+            owners: Vec::new(),
         };
         let readback = |tasks: Vec<ActiveThreadTask>| {
             let mut rb = ThreadReadback::new(23598, LookupState::Available);
@@ -10265,6 +10508,7 @@ mod tests {
             id: 22923,
             state: "queued".into(),
             body: "contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true".into(),
+            owners: Vec::new(),
         };
         assert_eq!(
             evaluate_acceptance_coverage(&positive_items, &readback(vec![non_read_only]), Some("#22923"), None),
@@ -10276,7 +10520,7 @@ mod tests {
             "contract_id=contract-release-abi environment=local scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true",
             "contract_id=contract-other environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true",
         ] {
-            let bad = ActiveThreadTask { id: 22923, state: "queued".into(), body: body.into() };
+            let bad = ActiveThreadTask { id: 22923, state: "queued".into(), body: body.into(), owners: Vec::new()};
             assert_eq!(
                 evaluate_acceptance_coverage(&positive_items, &readback(vec![bad]), Some("#22923"), None),
                 CoverageVerdict::Uncovered,
@@ -10311,6 +10555,7 @@ mod tests {
             id: 22930,
             state: "queued".into(),
             body: "contract_id=contract-release-abi environment=prod scope=online-effect covers=online-effect reference_valid=true read_only=true".into(),
+            owners: Vec::new(),
         };
         assert_eq!(
             evaluate_acceptance_coverage(
@@ -10361,6 +10606,7 @@ mod tests {
             id: 22930,
             state: "queued".into(),
             body: "contract_id=contract-release-abi environment=prod scope=online-effect covers=online-effect reference_valid=true read_only=true".into(),
+            owners: Vec::new(),
         };
         assert_eq!(
             evaluate_acceptance_coverage(&unauthorized_only, &readback(vec![unauthorized_owner]), None, None),
@@ -10445,6 +10691,7 @@ mod tests {
             id: 29001,
             state: "running".into(),
             body: "launcher-owner-apply".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(
             evaluate_acceptance_coverage(&items, &claimed, None, None),
@@ -10455,6 +10702,7 @@ mod tests {
             id: 29001,
             state: "queued".into(),
             body: "launcher-owner-apply read_only=true".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(
             evaluate_acceptance_coverage(&items, &read_only, None, None),
@@ -10485,6 +10733,7 @@ mod tests {
             id: 29474,
             state: "running".into(),
             body: "contract_id=contract-x environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true reference=#29474".into(),
+            owners: Vec::new(),
         };
         let with_carrier = |tasks: Vec<ActiveThreadTask>| {
             let mut rb = readback(LookupState::Available, 1);
@@ -10506,7 +10755,7 @@ mod tests {
             "contract_id=contract-x environment=prod scope=row-cache-switch covers=row-cache-switch reference_valid=true",
             "contract_id=contract-other environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true",
         ] {
-            let bad = ActiveThreadTask { id: 29474, state: "running".into(), body: body.into() };
+            let bad = ActiveThreadTask { id: 29474, state: "running".into(), body: body.into(), owners: Vec::new()};
             assert_eq!(
                 evaluate_acceptance_coverage(&mixed, &with_carrier(vec![bad]), None, None),
                 CoverageVerdict::Uncovered,
@@ -10554,6 +10803,7 @@ mod tests {
             id: 28975,
             state: "queued".into(),
             body: TASK_28975.into(),
+            owners: Vec::new(),
         };
         let mut readback = ThreadReadback::new(29695, LookupState::Available);
         readback.pages_fetched = 1;
@@ -10582,7 +10832,7 @@ mod tests {
             "```relay-contract\n- [ ] perf-gate (from #24413（配对采样）) — pending\n```\n",
         );
         assert!(head_status_annotated_task_ids(&prose[0].head).is_empty());
-        let active = ActiveThreadTask { id: 24413, state: "queued".into(), body: "other work".into() };
+        let active = ActiveThreadTask { id: 24413, state: "queued".into(), body: "other work".into(), owners: Vec::new()};
         assert!(all_open_contract_items_covered(&prose, &[active]).is_empty());
 
         // A bound relay-approve card also defers the halt item (#29695 variant).
@@ -10726,6 +10976,7 @@ mod tests {
             id: 22584,
             state: "running".into(),
             body: "contract_id=c1 environment=d2 scope=executable-check covers=executable-check reference_valid=true reference=#22584".into(),
+            owners: Vec::new(),
         };
         assert_eq!(
             evaluate_acceptance_coverage(&items, &readback(vec![executable_carrier]), None, None),
@@ -10967,6 +11218,95 @@ mod tests {
         );
     }
 
+    /// Exact #32538 shape: five open items are covered when #22361 (env-owner
+    /// binding `#22361 @fd`) and #26294 (reworded CJK task body) are active.
+    /// A missing carrier, wrong owner, malformed binding, or one genuinely
+    /// unowned executable item still escalates.
+    #[test]
+    fn report_32538_env_owner_binding_and_normalized_rewording_coverage() {
+        const BODY_22361: &str = r##"接续 #16780，在已授权的非生产隔离环境启动两套真实 FringeDB reader，为两张 Frontier Cube 写入 @se 冻结的合成输入。两端使用独立目录、端口和 catalog，各持互不重叠的逻辑分片；独立读回表、分片 ID 与摘要，确认同一 SQL 分组键在两端有不同贡献。交付给 @se 和 #16780：reader 就绪回执（实例、监听地址、目录、源码 SHA、制品 digest、启动及读回命令与输出），以及按 query ID / scan task / 逻辑分片关联两端执行回执的办法。可先准备启动和采集，不必等语料。若缺隔离宿主或租约，报具体缺项及所需授权，不借用生产 reader，不重启 !1646。"##;
+        const BODY_26294: &str = r##"接 #26050，承接 #15746 的隔离 Gateway 请求矩阵。先与 @gw 的 #26055 回调确认唯一执行者；若已有人接跑则复用其回执，不并跑。复用冻结夹具，待 @fd #22361 交付 reader-ready.json 并核验两套存活实例、隔离目录/catalog、源码 SHA、运行制品摘要和分片读回后，才启动隔离 Gateway。对 SQL1/SQL2 各保留三条首请求：单地址负控必须检出 B 漏读；独立冷态首个双地址；同进程同资源组单地址预热后首个双地址（记录元数据代次，不清缓存、不重启、不以重试覆盖首请求）。逐条交付命令、query ID、实际下发地址、scan task、两端执行及合并回执；与独立 oracle 核对分片无缺失、无额外、恰好一次及逐键结果，并验证 SQL2 原生全 NULL KLL 组保留且三个分位数均为 NULL。缺回执则保留 unknown；不改生产，不启动 #13413/#14508，不接管 #13409。"##;
+        let items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #22361 @fd) — unknown，absent，任务 queued attempts=0\n\
+             - [ ] SQL1/SQL2 单地址负控 (env: 隔离 Gateway + 双 reader) — unknown，缺 reader\n\
+             - [ ] 冷缓存双地址首请求与预热后首个双地址 (env: 隔离 Gateway) — unknown\n\
+             - [ ] 逐请求身份/实际下发/scan task/两端执行/合并端逐键对账 (env: 隔离) — unknown\n\
+             - [ ] SQL2 原生全 NULL KLL 路径回执 (env: 隔离原生执行) — unknown\n\
+             ```\n",
+        );
+        assert_eq!(items.len(), 5);
+        let task_22361 = || ActiveThreadTask {
+            id: 22361,
+            state: "queued".into(),
+            body: BODY_22361.into(),
+            owners: vec!["fd".into()],
+        };
+        let task_26294 = || ActiveThreadTask {
+            id: 26294,
+            state: "queued".into(),
+            body: BODY_26294.into(),
+            owners: vec!["se".into()],
+        };
+        let readback = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = ThreadReadback::new(32538, LookupState::Available);
+            rb.pages_fetched = 1;
+            rb.active_tasks = tasks;
+            rb
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![task_22361(), task_26294()]), None, None),
+            CoverageVerdict::Covered(vec![22361, 26294])
+        );
+        // Missing #22361 leaves reader-ready.json unowned.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Wrong recipient owner cannot satisfy `(env: #22361 @fd)`.
+        let wrong_owner = ActiveThreadTask { owners: vec!["se".into()], ..task_22361() };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![wrong_owner, task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Malformed or zero env-owner bindings fail closed.
+        let malformed = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #0 @fd) — unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&malformed, &readback(vec![task_22361()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // One genuinely unowned executable item still escalates.
+        let mixed = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #22361 @fd) — unknown\n\
+             - [ ] SQL2 原生全 NULL KLL 路径回执 (env: 隔离原生执行) — unknown\n\
+             - [ ] unowned-wal-compaction-probe (env: local) — pending\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &readback(vec![task_22361(), task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Paginated readback and /v1/state snapshots both retain recipient owners.
+        let page = parse_thread_page(
+            r#"{"root":10725,"has_more":false,"messages":[{"id":10725,"kind":"msg","state":"done","body":"root"},{"id":22361,"kind":"task","state":"queued","to":["@fd"],"recipients":["fd"],"body":"reader-ready.json"}]}"#,
+            32538,
+        );
+        assert_eq!(page.active_tasks.len(), 1);
+        assert_eq!(page.active_tasks[0].owners, vec!["fd".to_string()]);
+        let state = parse_state_active_tasks(
+            r#"{"messages":[{"id":26294,"kind":"task","state":"running","to":["@se"],"recipients":["se"],"body":"gateway matrix"}]}"#,
+            32538,
+        )
+        .expect("valid state snapshot");
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].owners, vec!["se".to_string()]);
+    }
+
     #[test]
     fn coverage_reference_validity_rejects_invalid_untyped_and_stale() {
         let owners = coverage_test_owners();
@@ -10985,6 +11325,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=#1099 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &stale_task_ref).is_empty());
         // A task reference naming the task plus another id is rejected too.
@@ -10993,6 +11334,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=\"#1005,#1099\" covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &multi_ref_task).is_empty());
         // mismatched typed reference: the item's `#<id>` must name the active task.
@@ -11000,7 +11342,7 @@ mod tests {
         assert!(all_open_contract_items_covered(&mismatched_items, &owners).is_empty());
         // Typed items require typed task metadata: a bare task body cannot opt out.
         let mut bare_task = owners[..4].to_vec();
-        bare_task.push(ActiveThreadTask { id: 1005, state: "running".into(), body: "working on dcdn-archive".into() });
+        bare_task.push(ActiveThreadTask { id: 1005, state: "running".into(), body: "working on dcdn-archive".into(), owners: Vec::new()});
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &bare_task).is_empty());
         // A task with matching typed identity but no reference_valid also fails.
         let mut no_flag_task = owners[..4].to_vec();
@@ -11008,6 +11350,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         });
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &no_flag_task).is_empty());
         // A placeholder reference_valid on the item is falsey and invalidates coverage.
@@ -11021,6 +11364,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=revoked reference=#1005 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &revoked).is_empty());
         // Item-side reference_valid=false invalidates coverage too.
@@ -11058,6 +11402,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open scope=dcdn-archive reference_valid=true reference=#1005 covers=dcdn-archive — local dry run".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &prose_env).is_empty());
         // Typed environment metadata wins over contradicting prose.
@@ -11072,6 +11417,7 @@ mod tests {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference_valid=true reference=#1001 covers=worker-merge — local dry run then prod verify".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[env_item], &env_task), vec![1001]);
         // Internal bucket spellings and bold emphasis are accepted.
@@ -11086,6 +11432,7 @@ mod tests {
             id: 1001,
             state: "running".into(),
             body: "**contract_id=contract-sanitized-open** environment=remote_ci scope=worker-merge reference_valid=true covers=worker-merge".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[remote_item], &remote_task), vec![1001]);
     }
@@ -11112,12 +11459,14 @@ mod tests {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=ci reference_valid=true reference=#1001 covers=ci".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[scoped_item.clone()], &scope_ci), vec![1001]);
         let scope_id = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=mr-gate reference_valid=true reference=#1001 covers=mr-gate".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[scoped_item], &scope_id), vec![1001]);
         // Metadata is found on either owner or evidence, case-insensitively, and
@@ -11133,6 +11482,7 @@ mod tests {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=other reference_valid=true reference=#1001 covers=other covers=worker-merge".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[owner_meta], &multi_covers), vec![1001]);
         // review/msg-only and terminal tasks are excluded by parse_thread_active_work.
@@ -11156,6 +11506,7 @@ mod tests {
             id: 1200,
             state: "running".into(),
             body: "implement mr_ci_green and wait for CI".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[legacy_item.clone()], &legacy_task), vec![1200]);
         // But an explicit untyped reference on a legacy item never covers.
@@ -11170,13 +11521,14 @@ mod tests {
             id: 1200,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=mr_ci_green reference_valid=true reference=#1200 covers=mr_ci_green".into(),
+            owners: Vec::new(),
         }];
         assert!(all_open_contract_items_covered(&[legacy_stale], &legacy_stale_task).is_empty());
     }
 
     #[test]
     fn coverage_head_summary_prose_and_url_queries_are_not_typed_metadata() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // A URL query parameter in the head summary must not parse as `reference=`.
         let url_item = parse_contract_items(
             "```relay-contract\n- [ ] perf-gate (see https://ci.example.com/run?reference=%2344) — pending\n```\n",
@@ -11210,7 +11562,7 @@ mod tests {
 
     #[test]
     fn coverage_head_groups_and_legacy_env_label() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // Legacy labelled `env:` in the head still enforces the environment gate.
         for line in [
             "- [ ] perf-gate (env: prod) — pending",
@@ -11250,7 +11602,7 @@ mod tests {
 
     #[test]
     fn coverage_legacy_env_ignores_head_summary_prose() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         for line in [
             "- [ ] perf-gate (do not touch prod) — pending",
             "- [ ] perf-gate (local dry run, remote scheduled later) — pending",
@@ -11276,7 +11628,7 @@ mod tests {
 
     #[test]
     fn coverage_suppression_decision_counts_only_open_items() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         let covered_item = ContractItem {
             id: "worker-merge".into(),
             done: false,
@@ -11318,7 +11670,7 @@ mod tests {
 
     #[test]
     fn acceptance_coverage_legacy_env_metadata_grammar_and_pipe_format() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // Legacy env-scoped item: a task body without an env keyword does not
         // conflict and still dedupes by naming the item id.
         let legacy_env_item = ContractItem {
@@ -11467,7 +11819,7 @@ mod tests {
 
     #[test]
     fn acceptance_coverage_edge_cases_legacy_ids_cjk_and_conflicts() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         let item = |id: &str, evidence: &str| ContractItem {
             id: id.into(),
             done: false,
@@ -11476,7 +11828,7 @@ mod tests {
             evidence: evidence.into(), human_approved: false, approval_card: false
         };
         // Zero open items never fabricate coverage from unrelated active tasks.
-        let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into() }];
+        let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into(), owners: Vec::new()}];
         assert!(all_open_contract_items_covered(&[], &active).is_empty());
         let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[done_item], &active).is_empty());
@@ -12930,11 +13282,11 @@ mod tests {
         assert!(items[3].human_approved);
         assert!(!items[0].human_approved);
         let active = vec![
-            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
-            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=local scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
-            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=local scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
-            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
-            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=local scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=local scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into(), owners: Vec::new()},
         ];
         let covered = acceptance_coverage_suppresses_escalation(&items, &active, Some("#20576, #17105"), None);
         assert!(!covered.is_empty());
@@ -12947,11 +13299,11 @@ mod tests {
         assert!(acceptance_coverage_suppresses_escalation(&no_approval, &active, Some("#20576, #17105"), None).is_empty());
         // A wrong-environment carrier cannot satisfy a local item.
         let prod_active = vec![
-            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=prod scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
-            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=prod scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
-            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=prod scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
-            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
-            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=prod scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=prod scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=prod scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into(), owners: Vec::new()},
         ];
         assert!(acceptance_coverage_suppresses_escalation(&items, &prod_active, Some("#20576, #17105"), None).is_empty());
         // Successor prose with an incidental id fails closed.
@@ -13083,6 +13435,7 @@ mod tests {
             id: 22584,
             state: "running".into(),
             body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(),
+            owners: Vec::new(),
         });
         assert_eq!(evaluate_acceptance_coverage(&items, &covered, None, None), CoverageVerdict::Covered(vec![22584]));
         let mut empty = ThreadReadback::new(10777, LookupState::Available);
@@ -13528,6 +13881,7 @@ mod tests {
             id: 32962,
             state: "queued".into(),
             body: "接 #26782/#32053 缺口，沿既有 #20989/#24911 与 MR !1435，不另开任务或 MR。".into(),
+            owners: Vec::new(),
         };
         let mut readback = ThreadReadback::new(10777, LookupState::Available);
         readback.pages_fetched = 1;
@@ -13539,6 +13893,7 @@ mod tests {
                 id: 40000,
                 state: "running".into(),
                 body: "cross thread carrier".into(),
+                owners: Vec::new(),
             }],
             detail: None,
         };
@@ -13561,6 +13916,7 @@ mod tests {
             id: 32962,
             state: "queued".into(),
             body: "local offline continuation referencing #24911".into(),
+            owners: Vec::new(),
         };
         assert!(!task_covers_contract_item_with_known(&prod_item, &local_carrier, &[24911]));
     }
@@ -13588,6 +13944,7 @@ mod tests {
             id: 32984,
             state: "running".into(),
             body: "first item carrier".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(class_of(&items, &readback, "first"), "covered");
         assert_eq!(class_of(&items, &readback, "downstream-item"), "operator-deferred");
@@ -13608,11 +13965,13 @@ mod tests {
                 id: 32984,
                 state: "running".into(),
                 body: "first item carrier".into(),
+                owners: Vec::new(),
             },
             ActiveThreadTask {
                 id: 38089,
                 state: "running".into(),
                 body: "original DCDN 保持 unknown（外部不可恢复），不派替代样本".into(),
+                owners: Vec::new(),
             },
         ];
         assert_eq!(class_of(&items, &owned, "dcdn"), "covered");
