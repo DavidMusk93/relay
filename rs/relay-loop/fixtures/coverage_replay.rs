@@ -323,6 +323,44 @@ pub const REPORT_29887: CoverageReplay = CoverageReplay {
     covered_by: &[29077, 17105],
 };
 
+const TASK_34485_SE_CARRIER: &str = "接 report #34485：在源主机 source-host 承接 #17105 paired sampling 启动；\
+等 #32962 修复 MR !1435 Unit Test 并合并后执行并回填 #17105。不要改 TLB 冻结输入。";
+
+const TASK_34485_FD_PREREQ: &str = "接 report #34485 前置项：修复 MR !1435 Unit Test\
+（Bfi5EnvConfig.V1ToV2SealWhileAsyncBuildDelayed timeout 240s）并合入；完成后回填 #34485。";
+
+/// report #34485 (task #27748, `@opencode`, 2026-12-24T12:50–12:59Z): one open
+/// item on thread #10777. The item head explicitly references two queued tasks:
+/// `#33285 (queued)` owns paired sampling and `#32962` is the MR !1435 prereq.
+/// The default `GET /v1/messages/10777` page exceeded 3s (201 msgs / 6,249,349 B
+/// / 8.36 s / 37 reviews / has_more=true; `curl -m 3` rc=28), so the old
+/// single-page loop folded the timeout into `active=[]` and `review_count=0`,
+/// bypassing both `MAX_THREAD_AUTO_REVIEWS=3` and empty coverage and triggering
+/// the false L1 escalation #34487. Full pagination must cover the item via
+/// queued #33285; a failed read must stay explicit unknown and must not open a
+/// review.
+pub const REPORT_34485: CoverageReplay = CoverageReplay {
+    report: 34485,
+    min_body_len: 400,
+    body: "```relay-contract
+- [x] #18532 four resource fields (env: d2) — #33870 binds 4909b09d; gate_passed=true at 2026-12-24T12:46:39Z
+- [x] MR !1435 blade_cpp Unit Test result (env: CI) — failed; check 814916147623594; Bfi5EnvConfig.V1ToV2SealWhileAsyncBuildDelayed timeout 240s
+- [ ] #17105 paired sampling started (env: source-host) — owned by @se #33285 (queued); blocked on @fd #32962 fixing MR !1435 Unit Test and merging
+- [x] TLB frozen inputs unchanged (env: d2) — all 8 sha256 hashes match baseline
+```
+",
+    tasks: &[
+        (33285, "queued", TASK_34485_SE_CARRIER),
+        (32962, "queued", TASK_34485_FD_PREREQ),
+    ],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[33285],
+};
+
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
 pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
@@ -333,4 +371,5 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_29695,
     &REPORT_24372,
     &REPORT_29887,
+    &REPORT_34485,
 ];

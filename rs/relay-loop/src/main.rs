@@ -10420,6 +10420,155 @@ mod tests {
         assert!(empty_available.is_complete());
     }
 
+    /// report #34485 / L1 review #34487: the open item head explicitly cites
+    /// two queued tasks (`#33285 (queued)` carrier and `#32962` prereq). The
+    /// default single page exceeded 3s and was folded into empty coverage and
+    /// review_count=0; a failed read must stay explicit unknown and must not
+    /// open a review, while full pagination covers via queued #33285 and
+    /// suppresses the L1 auto-review.
+    #[test]
+    fn report_34485_timeout_is_unknown_and_paginated_queued_carrier_suppresses_l1_review() {
+        let items = parse_contract_items(REPORT_34485.body);
+        let open: Vec<&str> =
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["#17105"]);
+        let item = items.iter().find(|i| !i.done).expect("open item");
+        assert_eq!(head_status_annotated_task_ids(&item.head), vec![33285]);
+        let cited = extract_hash_ids(&item.head);
+        assert!(cited.contains(&33285) && cited.contains(&32962), "cited={cited:?}");
+        assert_eq!(
+            REPORT_34485.tasks.iter().map(|(id, state, _)| (*id, *state)).collect::<Vec<_>>(),
+            vec![(33285, "queued"), (32962, "queued")]
+        );
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let carrier = REPORT_34485.tasks[0].2;
+        let prereq = REPORT_34485.tasks[1].2;
+        let page1 = format!(
+            r#"{{"root":10777,"has_more":true,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":33285,"kind":"task","state":"queued","body":"{}"}},{{"id":36000,"kind":"review","state":"done","body":"prior review"}}]}}"#,
+            carrier
+        );
+        let page2 = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":32962,"kind":"task","state":"queued","body":"{}"}}]}}"#,
+            prereq
+        );
+
+        // Default page exceeds the 3s read budget: explicit unknown, never
+        // empty coverage or review_count=0, and no auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 27748, expired, |_| {
+            fetched = true;
+            Ok((200, "{}".to_string()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // A second-page transport failure also stays explicit unknown and
+        // never counts the partial page's review as budget evidence.
+        let future = Instant::now() + Duration::from_secs(30);
+        let partial = read_thread_pages_until(&urls, 10777, 27748, future, |url| {
+            if url.contains("before=33285") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.detail.as_deref(), Some("transport error"));
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // Non-2xx and truncated/missing has_more are explicit unknown too.
+        for (status, body, expected) in [
+            (503u16, "down".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#.to_string(), CoverageVerdict::ReadbackIncomplete),
+        ] {
+            let rb = read_thread_pages_until(&urls, 10777, 27748, future, |_| Ok((status, body.clone())));
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(evaluate_acceptance_coverage(&items, &rb, None, None), expected);
+        }
+
+        // Full pagination succeeds: queued #33285 covers the item and the L1
+        // auto-review is suppressed; the queued prereq #32962 is not a carrier.
+        let full = read_thread_pages_until(&urls, 10777, 27748, future, |url| {
+            if url.contains("before=33285") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.reported_review_count(), 1);
+        assert_eq!(full.active_tasks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![33285, 32962]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 27748,
+            from: "opencode".into(),
+            kind: "task".into(),
+            body: "report #34485".into(),
+            reply_to: 0,
+            depth: 1,
+            chain: vec!["flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_34485.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let gate = escalation_gate_state(false, None, open.len(), None, 0);
+        assert!(gate.pending_obligation);
+        // Covered verdict clears retain_escalation in the main loop.
+        assert!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, open.len(), false).is_none());
+        // Without coverage the same clean incomplete report still routes to L1.
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("opencode".to_string())
+        );
+
+        // Complete readback at the review budget halts auto-escalation even
+        // before coverage; an incomplete readback never proves the budget.
+        let budget_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":33285,"kind":"task","state":"queued","body":"{}"}},{{"id":36001,"kind":"review","state":"done","body":"r1"}},{{"id":36002,"kind":"review","state":"done","body":"r2"}},{{"id":36003,"kind":"review","state":"done","body":"r3"}}]}}"#,
+            carrier
+        );
+        let at_budget = read_thread_pages_until(&urls, 10777, 27748, future, |_| Ok((200, budget_page.clone())));
+        assert!(at_budget.is_complete());
+        assert_eq!(at_budget.reported_review_count(), 3);
+        assert!(!auto_review_permitted(false, at_budget.review_count >= MAX_THREAD_AUTO_REVIEWS));
+        assert_eq!(timed_out.review_count, 0);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+    }
+
     #[test]
     fn successor_entries_parse_pure_and_annotated_lists() {
         assert_eq!(parse_successor_entries("#17105, #22693"), Some((vec![17105, 22693], false)));
