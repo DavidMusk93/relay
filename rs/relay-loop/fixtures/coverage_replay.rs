@@ -26,6 +26,10 @@ pub struct CoverageReplay {
     pub body: &'static str,
     /// Sibling tasks from the paginated thread readback: (id, state, body).
     pub tasks: &'static [(i64, &'static str, &'static str)],
+    /// Active cross-thread tasks from `GET /v1/state`: (id, state, body).
+    /// Cross-thread carriers suppress duplicate dispatch only; they never close
+    /// an open acceptance item or resolve a thread-local deferral (#24373).
+    pub cross_tasks: &'static [(i64, &'static str, &'static str)],
     /// Queued `@lead` messages from the readback: (id, reply_to, body).
     pub queued_lead: &'static [(i64, Option<i64>, &'static str)],
     /// Done task ids visible in the readback.
@@ -111,6 +115,7 @@ pub const REPORT_28819: CoverageReplay = CoverageReplay {
     done_tasks: &[22693],
     reports: &[(28285, 22693, true)],
     successor: Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料"),
+    cross_tasks: &[],
     covered_by: &[26782, 17105],
 };
 
@@ -134,6 +139,7 @@ pub const REPORT_23598: CoverageReplay = CoverageReplay {
     done_tasks: &[],
     reports: &[],
     successor: Some("#22923"),
+    cross_tasks: &[],
     covered_by: &[22923],
 };
 
@@ -160,6 +166,7 @@ passed，derived-pair-r1-on 观测 hits=8/4、proof_rows>0；最终逐套件计�
     done_tasks: &[],
     reports: &[],
     successor: None,
+    cross_tasks: &[],
     covered_by: &[38157, 38089],
 };
 
@@ -181,6 +188,7 @@ completed/106 blocks/null failure/ports free
     done_tasks: &[],
     reports: &[],
     successor: None,
+    cross_tasks: &[],
     covered_by: &[38157],
 };
 
@@ -219,7 +227,48 @@ pub const REPORT_29695: CoverageReplay = CoverageReplay {
     done_tasks: &[],
     reports: &[],
     successor: Some("#28975 (queued @flowkit, existing"),
+    cross_tasks: &[],
     covered_by: &[28975],
+};
+
+const TASK_24373_25251: &str = "跨线程在途任务 #25251：在获准 TLB 源端隔离窗口完成同批交错 off/cold/build/warm 配对与三项单变量消融，\
+回填逐查询摘要、缓存计数、原始耗时与 TM user+sys CPU。\
+contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations \
+covers=paired-performance-and-ablations reference_valid=true reference=#25251";
+
+const TASK_24373_24322: &str = "跨线程在途任务 #24322：在隔离 worker 验证原生多块发布，至少两个已发布输入块原子替换为一个新输出块，\
+同一 worker 不重启、不清缓存，回填输入/输出 ID 与代际。\
+contract_id=contract-24372 environment=isolated-worker scope=native-multi-block-publication \
+covers=native-multi-block-publication reference_valid=true reference=#24322";
+
+/// report #24372 (task #19089, @e2e, 2026-12-24): off-arm probe verified; three
+/// open items. `paired-performance-and-ablations` and
+/// `native-multi-block-publication` are carried by in-flight cross-thread tasks
+/// #25251 and #24322 matching contract/environment/scope; `dcdn-original-corpus`
+/// is an explicit out-of-scope deferral. The report escalated to review #24373
+/// only because the loop that read it did not consult `GET /v1/state`, so the
+/// thread itself shows no active carrier. The sanitized case folds the
+/// #19089 -> #24372 -> #24373 chain into the same candidate lineage as #18508.
+pub const REPORT_24372: CoverageReplay = CoverageReplay {
+    report: 24372,
+    min_body_len: 500,
+    body: "```relay-contract
+- [x] off-arm-behavior (env: d2 isolated, summary 93d9f805) — 5 条 off 查询 18 个 row_selection_cache 计数全零；同构建 on 臂 hits=2 / proof_rows=128；三制品结果行集一致。
+- [ ] paired-performance-and-ablations (contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations) — 三份回执缺 elapsed_ms 与 TM user+sys CPU，不满足 pair-precheck；由跨线程在途任务承接，本任务不重派。
+- [ ] native-multi-block-publication (contract_id=contract-24372 environment=isolated-worker scope=native-multi-block-publication) — 隔离 worker 回执缺失；由跨线程在途任务承接，本任务不重派。
+- [ ] dcdn-original-corpus (contract_id=contract-24372 environment=dcdn-original scope=dcdn-original-corpus deferral=out-of-scope runnable_in_scope=false) — 外部原快照不可恢复，保持 unknown。
+```
+",
+    tasks: &[],
+    cross_tasks: &[
+        (25251, "queued", TASK_24373_25251),
+        (24322, "queued", TASK_24373_24322),
+    ],
+    queued_lead: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: Some("#25251, #24322"),
+    covered_by: &[25251, 24322],
 };
 
 /// Every replayed report. Add a case here after a real L1 review turns out to be
@@ -230,4 +279,5 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_23598,
     &REPORT_28819,
     &REPORT_29695,
+    &REPORT_24372,
 ];

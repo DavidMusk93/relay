@@ -4541,6 +4541,181 @@ fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> T
     read_thread_pages(&urls, thread_id, current_msg_id, |url| fetch_http_body(cfg, url))
 }
 
+/// Cross-thread active work read from `GET /v1/state`. The mailbox snapshot
+/// exposes queued/running `task` messages from every thread, so a report whose
+/// continuation is already in flight in another thread can suppress duplicate
+/// dispatch without closing any acceptance item (#24373). The same three-state
+/// evidence boundary applies: only a valid JSON response with a `messages`
+/// array is `Available`; transport, HTTP, non-JSON, or schema failures are
+/// `Unavailable` and fail closed.
+#[derive(Debug, Clone)]
+struct CrossThreadReadback {
+    lookup_state: LookupState,
+    active_tasks: Vec<ActiveThreadTask>,
+    detail: Option<String>,
+}
+
+impl CrossThreadReadback {
+    fn new(lookup_state: LookupState) -> Self {
+        CrossThreadReadback { lookup_state, active_tasks: Vec::new(), detail: None }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.lookup_state == LookupState::Available
+    }
+
+    fn detail_suffix(&self) -> String {
+        match &self.detail {
+            Some(detail) if !detail.is_empty() => format!(" ({})", detail),
+            _ => String::new(),
+        }
+    }
+}
+
+/// True when the JSON array starting after `[` has a matching top-level `]`.
+/// A truncated snapshot is a schema failure rather than an empty active set.
+fn json_array_terminated(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                b']' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse active (`queued` or `running`) cross-thread `kind=task` messages from
+/// a `GET /v1/state` response. Returns `None` for non-JSON, a missing
+/// `messages` array, a truncated array, or an element without an id so callers
+/// fail closed instead of reading a broken snapshot as "no active tasks".
+/// `kind=review`, `kind=msg` (including queued `@lead` approval requests),
+/// terminal tasks, the current message, and `body_cut=true` previews are never
+/// execution carriers.
+fn parse_state_active_tasks(json_text: &str, current_msg_id: i64) -> Option<Vec<ActiveThreadTask>> {
+    // The response must be a complete JSON object: a truncated outer object
+    // such as `{"messages":[]` is a schema failure, not an empty snapshot.
+    let trimmed = json_text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let bracket = find_messages_array(json_text)?;
+    let rest = &json_text[bracket + 1..];
+    if !json_array_terminated(rest) {
+        return None;
+    }
+    let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
+    for chunk in split_message_objects(rest) {
+        let id = runner::json_number_field(chunk, "id")?;
+        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        if kind != "task" || id == current_msg_id {
+            continue;
+        }
+        let state = runner::json_str_field(chunk, "state").unwrap_or_default();
+        if !matches!(state.as_str(), "queued" | "running") {
+            continue;
+        }
+        // A truncated preview may have dropped typed metadata; an uncertain
+        // carrier never proves coverage (#24373).
+        if json_bool_before(chunk, "body_cut", chunk.len()) == Some(true) {
+            continue;
+        }
+        if active_tasks.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+        active_tasks.push(ActiveThreadTask { id, state, body });
+    }
+    Some(active_tasks)
+}
+
+/// Fetch the cross-thread active-task snapshot from the first configured
+/// server that returns a valid `GET /v1/state`. Unavailable servers fall
+/// through; if all fail, the lookup is `Unavailable` (fail closed).
+fn fetch_cross_thread_readback(cfg: &Config, current_msg_id: i64) -> CrossThreadReadback {
+    let mut unavailable = CrossThreadReadback::new(LookupState::Unavailable);
+    if cfg.server.trim().is_empty()
+        || cfg.ca.trim().is_empty()
+        || cfg.cert.trim().is_empty()
+        || cfg.key.trim().is_empty()
+    {
+        unavailable.detail = Some("missing server, ca, cert or key configuration".into());
+        return unavailable;
+    }
+    for base in parse_server_urls(&cfg.server) {
+        let url = format!("{}/v1/state", base.trim_end_matches('/'));
+        let (status, body) = match fetch_http_body(cfg, &url) {
+            Ok(pair) => pair,
+            Err(()) => {
+                unavailable.detail = Some("state transport error".into());
+                continue;
+            }
+        };
+        if status != 200 {
+            unavailable.detail = Some(format!("state http status {}", status));
+            continue;
+        }
+        match parse_state_active_tasks(&body, current_msg_id) {
+            Some(active_tasks) => {
+                return CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks,
+                    detail: None,
+                };
+            }
+            None => {
+                unavailable.detail = Some("state response missing or invalid messages array".into());
+            }
+        }
+    }
+    unavailable
+}
+
+/// Merge thread-local active tasks with cross-thread active tasks. Thread
+/// entries win on id collision, and an id already terminal in the thread
+/// readback is never resurrected from a stale state snapshot.
+fn merged_active_tasks(
+    readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
+) -> Vec<ActiveThreadTask> {
+    let mut tasks = readback.active_tasks.clone();
+    if let Some(cross) = cross {
+        for task in &cross.active_tasks {
+            if readback.done_task_ids.contains(&task.id) {
+                continue;
+            }
+            if tasks.iter().any(|existing| existing.id == task.id) {
+                continue;
+            }
+            tasks.push(task.clone());
+        }
+    }
+    tasks
+}
+
 fn env_bucket(text: &str) -> Option<&'static str> {
     let low = text.to_ascii_lowercase();
     if low.contains("daily") || low.contains("scheduled") || low.contains("定期") || low.contains("remote") || low.contains("远端") {
@@ -5144,10 +5319,12 @@ fn unowned_open_contract_items<'a>(
 
 /// Unowned open items for an already-complete readback, using its queued
 /// approval messages and done-task watchers so deferred items are not listed
-/// as missing work.
-fn unowned_open_contract_items_in_readback<'a>(
+/// as missing work. Cross-thread tasks are additional active carriers; they
+/// never contribute cross-thread deferral ids, which stay thread-local.
+fn unowned_open_contract_items_in_readback_with<'a>(
     contract_items: &'a [ContractItem],
     readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
 ) -> Vec<&'a ContractItem> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
@@ -5155,7 +5332,23 @@ fn unowned_open_contract_items_in_readback<'a>(
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
     };
-    unowned_open_contract_items_ctx(contract_items, &readback.active_tasks, ctx)
+    let active_tasks = merged_active_tasks(readback, cross);
+    unowned_open_contract_items_ctx(contract_items, &active_tasks, ctx)
+}
+
+fn unowned_open_contract_items_in_readback<'a>(
+    contract_items: &'a [ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<&'a ContractItem> {
+    unowned_open_contract_items_in_readback_with(contract_items, readback, None)
+}
+
+fn unowned_open_contract_items_in_readback_cross_thread<'a>(
+    contract_items: &'a [ContractItem],
+    readback: &ThreadReadback,
+    cross: &CrossThreadReadback,
+) -> Vec<&'a ContractItem> {
+    unowned_open_contract_items_in_readback_with(contract_items, readback, Some(cross))
 }
 
 /// Precise contract-item coverage check. The executable specifications live in
@@ -5930,26 +6123,39 @@ enum CoverageVerdict {
 /// Three-state coverage decision for one paginated thread lookup. A transport
 /// or parse failure is `LookupUnavailable` and must not create a new review;
 /// only a complete readback can prove coverage or confirmed non-coverage.
-fn evaluate_acceptance_coverage(
+fn evaluate_acceptance_coverage_core(
     contract_items: &[ContractItem],
     readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> CoverageVerdict {
     match readback.lookup_state {
-        LookupState::Unavailable => CoverageVerdict::LookupUnavailable,
-        LookupState::Incomplete => CoverageVerdict::ReadbackIncomplete,
+        LookupState::Unavailable => return CoverageVerdict::LookupUnavailable,
+        LookupState::Incomplete => return CoverageVerdict::ReadbackIncomplete,
         LookupState::Available => {
             // A readback with zero fetched pages is never evidence of an empty
             // thread; fail closed instead of confirming non-coverage.
             if !readback.is_complete() {
                 return CoverageVerdict::ReadbackIncomplete;
             }
+            if let Some(cross) = cross {
+                match cross.lookup_state {
+                    LookupState::Unavailable => return CoverageVerdict::LookupUnavailable,
+                    LookupState::Incomplete => return CoverageVerdict::ReadbackIncomplete,
+                    LookupState::Available => {
+                        if !cross.is_complete() {
+                            return CoverageVerdict::ReadbackIncomplete;
+                        }
+                    }
+                }
+            }
+            let active_tasks = merged_active_tasks(readback, cross);
             let approval_ids = readback.pending_approval_msg_ids();
             let watcher_ids = readback.watcher_task_ids();
             match acceptance_coverage_decision_ctx(
                 contract_items,
-                &readback.active_tasks,
+                &active_tasks,
                 &approval_ids,
                 &watcher_ids,
                 incomplete_successor,
@@ -5960,6 +6166,28 @@ fn evaluate_acceptance_coverage(
             }
         }
     }
+}
+
+fn evaluate_acceptance_coverage(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> CoverageVerdict {
+    evaluate_acceptance_coverage_core(contract_items, readback, None, incomplete_successor, env_scope_gap)
+}
+
+/// Same verdict with cross-thread active tasks from `GET /v1/state` merged in.
+/// Cross-thread carriers suppress duplicate dispatch only; they never close an
+/// open item or resolve a thread-local deferral.
+fn evaluate_acceptance_coverage_cross_thread(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+    cross: &CrossThreadReadback,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> CoverageVerdict {
+    evaluate_acceptance_coverage_core(contract_items, readback, Some(cross), incomplete_successor, env_scope_gap)
 }
 
 /// Parse all authoritative human (`from == "lead"`) directives from one
@@ -6593,12 +6821,31 @@ fn process_task(
                         notes.push(note);
                     }
                 }
-                let verdict = evaluate_acceptance_coverage(
-                    &contract_items,
-                    &readback,
-                    incomplete_successor.as_deref(),
-                    env_scope_gap,
+                let cross_readback = if readback.is_complete() {
+                    Some(fetch_cross_thread_readback(&task_cfg, t.id))
+                } else {
+                    None
+                };
+                let detail_suffix = format!(
+                    "{}{}",
+                    readback.detail_suffix(),
+                    cross_readback.as_ref().map(CrossThreadReadback::detail_suffix).unwrap_or_default()
                 );
+                let verdict = match cross_readback.as_ref() {
+                    Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                        &contract_items,
+                        &readback,
+                        cross,
+                        incomplete_successor.as_deref(),
+                        env_scope_gap,
+                    ),
+                    None => evaluate_acceptance_coverage(
+                        &contract_items,
+                        &readback,
+                        incomplete_successor.as_deref(),
+                        env_scope_gap,
+                    ),
+                };
                 match verdict {
                     CoverageVerdict::Covered(covered_by) => {
                         if covered_by.is_empty() {
@@ -6624,16 +6871,20 @@ fn process_task(
                         retain_escalation = false;
                     }
                     CoverageVerdict::Uncovered => {
-                        uncovered_contract_items = unowned_open_contract_items_in_readback(
-                            &contract_items,
-                            &readback,
-                        )
+                        uncovered_contract_items = match cross_readback.as_ref() {
+                            Some(cross) => unowned_open_contract_items_in_readback_cross_thread(
+                                &contract_items,
+                                &readback,
+                                cross,
+                            ),
+                            None => unowned_open_contract_items_in_readback(&contract_items, &readback),
+                        }
                         .into_iter()
                         .map(contract_item_dispatch_hint)
                         .collect();
                         log.log(&format!(
                             "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
-                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                            t.id, readback_root, detail_suffix, readback.pages_fetched
                         ));
                     }
                     CoverageVerdict::LookupUnavailable => {
@@ -6646,7 +6897,7 @@ fn process_task(
                         deferred_lookup_unavailable = Some((
                             readback_root,
                             readback.pages_fetched,
-                            readback.detail_suffix(),
+                            detail_suffix.clone(),
                         ));
                     }
                     CoverageVerdict::ReadbackIncomplete => {
@@ -6657,7 +6908,7 @@ fn process_task(
                             .collect();
                         log.log(&format!(
                             "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
-                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                            t.id, readback_root, detail_suffix, readback.pages_fetched
                         ));
                     }
                 }
@@ -8406,8 +8657,24 @@ mod tests {
                     case.report, id, state
                 );
             }
+            for (id, state, _) in case.cross_tasks {
+                assert!(
+                    matches!(*state, "queued" | "running"),
+                    "report #{}: cross-thread task #{} is '{}', which never carries coverage",
+                    case.report, id, state
+                );
+            }
             let active: Vec<ActiveThreadTask> = case
                 .tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                })
+                .collect();
+            let cross_active: Vec<ActiveThreadTask> = case
+                .cross_tasks
                 .iter()
                 .map(|(id, state, body)| ActiveThreadTask {
                     id: *id,
@@ -8437,8 +8704,23 @@ mod tests {
                 })
                 .collect();
             readback.pages_fetched = 1;
+            let cross = if cross_active.is_empty() {
+                None
+            } else {
+                Some(CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks: cross_active,
+                    detail: None,
+                })
+            };
+            let verdict = match cross.as_ref() {
+                Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                    &items, &readback, cross, case.successor, None,
+                ),
+                None => evaluate_acceptance_coverage(&items, &readback, case.successor, None),
+            };
             assert_eq!(
-                evaluate_acceptance_coverage(&items, &readback, case.successor, None),
+                verdict,
                 CoverageVerdict::Covered(case.covered_by.to_vec()),
                 "report #{}: open items [{}] must be covered by {:?}",
                 case.report,
@@ -8448,8 +8730,23 @@ mod tests {
             // Negative control 1: without the carriers the same report escalates.
             let mut bare = ThreadReadback::new(case.report, LookupState::Available);
             bare.pages_fetched = 1;
+            let bare_cross = if case.cross_tasks.is_empty() {
+                None
+            } else {
+                Some(CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks: Vec::new(),
+                    detail: None,
+                })
+            };
+            let bare_verdict = match bare_cross.as_ref() {
+                Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                    &items, &bare, cross, case.successor, None,
+                ),
+                None => evaluate_acceptance_coverage(&items, &bare, case.successor, None),
+            };
             assert_eq!(
-                evaluate_acceptance_coverage(&items, &bare, case.successor, None),
+                bare_verdict,
                 CoverageVerdict::Uncovered,
                 "report #{}: must still escalate when no active task carries its open items",
                 case.report
@@ -8463,6 +8760,114 @@ mod tests {
                 case.report
             );
         }
+    }
+
+    #[test]
+    fn report_24372_cross_thread_carriers_block_duplicate_dispatch_only() {
+        let items = parse_contract_items(REPORT_24372.body);
+        assert_eq!(
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "paired-performance-and-ablations",
+                "native-multi-block-publication",
+                "dcdn-original-corpus",
+            ]
+        );
+        let mut readback = ThreadReadback::new(19088, LookupState::Available);
+        readback.pages_fetched = 1;
+        let cross_from = |tasks: &[(i64, &str, &str)]| CrossThreadReadback {
+            lookup_state: LookupState::Available,
+            active_tasks: tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                })
+                .collect(),
+            detail: None,
+        };
+        let both = cross_from(REPORT_24372.cross_tasks);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &both, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Covered(vec![25251, 24322])
+        );
+        // Suppression blocks duplicate dispatch but never closes an item.
+        assert_eq!(items.iter().filter(|i| !i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved));
+        assert_eq!(
+            unowned_open_contract_items_in_readback_cross_thread(&items, &readback, &both),
+            Vec::<&ContractItem>::new()
+        );
+
+        // Removing one carrier exposes only its corresponding continuation gap.
+        let only_24322 = cross_from(&[(24322, "queued", TASK_24373_24322)]);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &only_24322, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let gap_25251 = unowned_open_contract_items_in_readback_cross_thread(
+            &items, &readback, &only_24322,
+        );
+        assert_eq!(
+            gap_25251.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["paired-performance-and-ablations"]
+        );
+        let only_25251 = cross_from(&[(25251, "queued", TASK_24373_25251)]);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &only_25251, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let gap_24322 = unowned_open_contract_items_in_readback_cross_thread(
+            &items, &readback, &only_25251,
+        );
+        assert_eq!(
+            gap_24322.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["native-multi-block-publication"]
+        );
+
+        // An unavailable state snapshot fails closed even when thread pages succeeded.
+        let mut unavailable = both;
+        unavailable.lookup_state = LookupState::Unavailable;
+        unavailable.active_tasks.clear();
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &unavailable, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::LookupUnavailable
+        );
+    }
+
+    #[test]
+    fn parse_state_active_tasks_keeps_only_real_in_flight_tasks() {
+        let state_json = r#"{"version":"fixture","messages":[
+            {"id":25251,"kind":"task","state":"queued","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#25251"},
+            {"id":25251,"kind":"task","state":"running","body":"duplicate"},
+            {"id":24322,"kind":"task","state":"running","body":"contract_id=contract-24372 environment=isolated-worker scope=native-multi-block-publication covers=native-multi-block-publication reference_valid=true reference=#24322"},
+            {"id":17105,"kind":"task","state":"done","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#17105"},
+            {"id":24373,"kind":"review","state":"queued","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#24373"},
+            {"id":18532,"kind":"msg","state":"queued","to":["@lead"],"body":"审批申请 contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#18532"},
+            {"id":24324,"kind":"task","state":"running","body_cut":true,"body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#24324"},
+            {"id":40000,"kind":"task","state":"running","body":"current message"}
+        ]}"#;
+        let parsed = parse_state_active_tasks(state_json, 40000).expect("valid state snapshot");
+        assert_eq!(
+            parsed.iter().map(|t| (t.id, t.state.as_str())).collect::<Vec<_>>(),
+            vec![(25251, "queued"), (24322, "running")]
+        );
+        // Fail closed on malformed or truncated state snapshots.
+        assert!(parse_state_active_tasks("{}", 40000).is_none());
+        assert!(parse_state_active_tasks("not json", 40000).is_none());
+        assert!(parse_state_active_tasks(r#"{"messages":[]"#, 40000).is_none());
+        assert!(parse_state_active_tasks(r#"{"messages":[{"kind":"task","state":"queued"}]}"#, 40000).is_none());
+        // A valid empty snapshot is an available zero-carrier state.
+        assert_eq!(parse_state_active_tasks(r#"{"messages":[]}"#, 40000), Some(Vec::new()));
     }
 
 
