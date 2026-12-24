@@ -474,6 +474,19 @@ fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
 /// Whether the supervisor loop should stop on its own. A zero budget means
 /// "no limit": a long-lived agent must only exit on shutdown/410, not because
 /// it sat idle for a while.
+const MAX_AUTO_DRAIN_SECS: u64 = 180;
+
+fn should_release_auto_drain(
+    drain_claim_paused: bool,
+    drain_is_sigusr1: bool,
+    drain_started_at: Option<Instant>,
+    max_auto_drain: Duration,
+) -> bool {
+    drain_claim_paused
+        && !drain_is_sigusr1
+        && drain_started_at.map(|t| t.elapsed() >= max_auto_drain).unwrap_or(false)
+}
+
 fn self_exit_due(
     turns: i64,
     max_turns: i64,
@@ -3760,6 +3773,9 @@ fn main() {
     let exe_path = self_exe_path();
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
+    let mut drain_claim_paused = false;
+    let mut drain_is_sigusr1 = false;
+    let mut drain_started_at: Option<Instant> = None;
     let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
     let _ = fs::remove_file(&drain_marker);
     let mut last_update_check = Instant::now();
@@ -3767,6 +3783,9 @@ fn main() {
     loop {
         if !update_pending && DRAIN_SIGNAL.load(Ordering::SeqCst) {
             update_pending = true;
+            drain_claim_paused = true;
+            drain_is_sigusr1 = true;
+            drain_started_at = Some(Instant::now());
             let _ = fs::write(&drain_marker, format!("{}\n", std::process::id()));
             let cur = active.load(Ordering::SeqCst);
             log.log(&format!("SIGUSR1 drain requested — stopping new claims; waiting for {} active slot(s) to finish", cur));
@@ -3776,16 +3795,32 @@ fn main() {
                 last_update_check = Instant::now();
                 if binary_update_ready(path, fp, Duration::from_secs(3)) {
                     update_pending = true;
+                    drain_claim_paused = true;
+                    drain_started_at = Some(Instant::now());
                     let _ = fs::write(&drain_marker, format!("{}\n", std::process::id()));
                     let cur = active.load(Ordering::SeqCst);
                     if cur > 0 {
-                        log.log(&format!("binary updated on disk ({}) — draining {} active slot(s) (no new tasks will be claimed)",
-                                         path.display(), cur));
+                        log.log(&format!("binary updated on disk ({}) — bounded drain ({}s max) for {} active slot(s)",
+                                         path.display(), MAX_AUTO_DRAIN_SECS, cur));
                     } else {
                         log.log(&format!("binary updated on disk ({}) — idle, exiting for auto-restart", path.display()));
                     }
                 }
             }
+        }
+        if should_release_auto_drain(
+            drain_claim_paused,
+            drain_is_sigusr1,
+            drain_started_at,
+            Duration::from_secs(MAX_AUTO_DRAIN_SECS),
+        ) {
+            drain_claim_paused = false;
+            let _ = fs::remove_file(&drain_marker);
+            log.log(&format!(
+                "auto-update drain exceeded {}s with {} active slot(s) still running; resuming claims on free slots (will still auto-restart when naturally idle)",
+                MAX_AUTO_DRAIN_SECS,
+                active.load(Ordering::SeqCst),
+            ));
         }
         if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
             let _ = fs::remove_file(&drain_marker);
@@ -3815,7 +3850,7 @@ fn main() {
         // Always long-poll (bounded to <=15s so presence stays fresh inside the
         // 45s online window): claimed tasks are leased and skipped by the server,
         // so a saturated agent wakes immediately when a control or shutdown arrives.
-        let poll_wait = if update_pending { 1000 } else { cfg.wait_ms.clamp(0, 15000) } as c_int;
+        let poll_wait = if drain_claim_paused { 1500 } else { cfg.wait_ms.clamp(0, 15000) } as c_int;
         let rc = unsafe { mbp_poll(c, cname.as_ptr(), poll_wait, want, &mut msgs, &mut n) };
         if rc == -2 { log.log("mailbox reports agent closed (410); exiting"); break; }
         if rc != 0 {
@@ -3840,7 +3875,7 @@ fn main() {
         consec_poll_errs = 0;
         let mut dispatched = 0usize;
         // Release any fan-in barrier that exceeded idle join_timeout_secs or 2h hard cap (even when mailbox is quiet).
-        if !update_pending {
+        if !drain_claim_paused {
             let timed_out_joins = join_barrier.lock().unwrap().collect_timed_out(
                 Duration::from_secs(cfg.join_timeout_secs),
                 Duration::from_secs(7200),
@@ -3872,13 +3907,19 @@ fn main() {
                 absorbed_ids: Vec::new(),
             }
         }).collect();
-        let polled_batch = if update_pending {
+        let polled_batch = if drain_claim_paused {
             raw_batch
         } else {
             coalesce_same_thread_callbacks(raw_batch, &cfg.name, |mid, rep| resolve_thread_root(&cfg, mid, rep))
         };
+        let mut skipped_for_drain = false;
         for pm in polled_batch {
             let PolledMsg { id, from, kind, body, reply_to, depth, chain, absorbed_ids } = pm;
+            if drain_claim_paused && kind != "shutdown" && kind != "control" {
+                // Bounded drain active: leave regular work queued without spamming poll logs.
+                skipped_for_drain = true;
+                continue;
+            }
             if !absorbed_ids.is_empty() {
                 log.log(&format!("coalesced {} same-thread callback(s) {:?} into #{}", absorbed_ids.len(), absorbed_ids, id));
             }
@@ -3950,12 +3991,6 @@ fn main() {
                     None => log.log(&format!("control #{}: unrecognized body {:?}", id, body)),
                 }
                 consume(c, &cfg, id, &mut log);
-                continue;
-            }
-            if update_pending {
-                // Draining for binary update or SIGUSR1: leave new work queued for the restarted process
-                // and back off slightly so we don't spam poll logs.
-                thread::sleep(Duration::from_millis(1500));
                 continue;
             }
             if !cfg.trigger_kinds_vec().iter().any(|k| k == &kind) {
@@ -4054,7 +4089,9 @@ fn main() {
         unsafe { mbp_msgs_free(msgs, n) };
         // Every returned message was already in flight: back off instead of
         // spinning on the same queue head.
-        if dispatched == 0 { thread::sleep(Duration::from_millis(150)); }
+        if dispatched == 0 {
+            thread::sleep(Duration::from_millis(if skipped_for_drain { 1500 } else { 150 }));
+        }
         if stop.load(Ordering::SeqCst) { break; }
     }
 
@@ -4318,6 +4355,16 @@ mod tests {
         assert!(binary_update_ready(&bin, fp1, Duration::ZERO), "replaced binary must trigger");
         assert!(!binary_update_ready(&bin, fp1, Duration::from_secs(60)), "must wait for settle window");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_drain_pause_expires_after_bound_but_sigusr1_holds() {
+        let old = Some(Instant::now() - Duration::from_secs(200));
+        let fresh = Some(Instant::now());
+        assert!(should_release_auto_drain(true, false, old, Duration::from_secs(180)));
+        assert!(!should_release_auto_drain(true, false, fresh, Duration::from_secs(180)));
+        assert!(!should_release_auto_drain(true, true, old, Duration::from_secs(180)));
+        assert!(!should_release_auto_drain(false, false, old, Duration::from_secs(180)));
     }
 
     #[test]
