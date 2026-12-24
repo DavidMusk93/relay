@@ -31,6 +31,10 @@ const CORPUS = [
     name: '#17867 nested report JSON envelope with trailing turn note',
     md: `{"v":1,"status":"ok","narrative":"**接 #16435 续查：状态未变，!1646 最终合并 SHA \`46834e6d6\` 的私有 P1/Q8 E2E 仍未验收。**\\n\\n| 项 | 15:05 CST 实测 |\\n| --- | --- |\\n| 现场未变 | \`cq-8df8ff3ddd2b4f1c\` 最新文件仍为 \`cf-receipt.json\` |\\n| 只读测试 | harness \`tests\` 6/6 OK；flowkit 26/26 OK |\\n\\n\`\`\`relay-contract\\n- [x] corpus-admission-audit (env: d2/read-only) — #17328\\n- [ ] replay-authority (env: Relay) — 操作员明确解除停止并授权隔离补跑\\n\`\`\`\\n\\nsuccessor_id: none（等待操作员授权，当前无可执行工作）"}\n\n---\n后台探针 \`82797\` 已在本轮早些时候通过 TaskOutput 读取并排空（exit 0）。`,
   },
+  {
+    name: '#18573 interactive approval gate in relay-contract and standalone relay-approve card',
+    md: `\`\`\`relay-approve\nitem: approval\nagent: opencode\ntarget: fdbd:dc02:24:b2a::23 (/data24)\nscope: 旁路只读回放 106 块冻结 HDD 数据\nrisks: 共享生产主机 load ~104，需隔离端口与独立临时目录\nconstraints: 隔离端口、独立目录、低峰窗口\n\`\`\`\n\n\`\`\`relay-contract\n- [x] host-owner-identity (env: ByteBox) — 已核对\n- [ ] approval (env: operator/资源所有者) — 待人工审批\n\`\`\``,
+  },
 ];
 
 test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 errors', () => {
@@ -43,11 +47,15 @@ test('production corpus passes GFM AST rendering + lintRenderedMarkdown with 0 e
       assert.deepEqual(errs, [], `${item.name} failed lint: ${errs.join('; ')}`);
       assert.ok(!/<script\b/i.test(html), `${item.name} must escape script tags`);
     }
-    const r17867 = fmtBody(CORPUS[CORPUS.length - 1].md);
+    const r17867 = fmtBody(CORPUS.find(c => c.name.startsWith('#17867')).md);
     assert.ok(r17867.includes('<table>'), '#17867 must render markdown table cleanly');
     assert.ok(r17867.includes('contract-card'), '#17867 must render relay-contract card cleanly');
+    assert.ok(r17867.includes('data-approve-gate'), '#17867 open replay-authority item must render interactive approval gate');
     assert.ok(r17867.includes('82797'), '#17867 must preserve trailing turn note');
     assert.ok(!r17867.includes('&quot;narrative&quot;'), '#17867 must not leak raw report JSON');
+    const r18573 = fmtBody(CORPUS.find(c => c.name.startsWith('#18573')).md);
+    assert.ok(r18573.includes('approve-card'), '#18573 must render standalone relay-approve card');
+    assert.ok((r18573.match(/data-approve-gate/g) || []).length === 2, '#18573 must render both standalone and contract approval gates');
     assert.deepEqual(observed, [], 'runtime renderLintObserver should see 0 issues on clean corpus');
   } finally {
     setRenderLintObserver(null);

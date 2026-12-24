@@ -708,6 +708,63 @@ export function lintRenderedMarkdown(html: string): string[] {
   return errs;
 }
 
+const APPROVAL_ROW_RE = /(?:^|[\s_-])(?:approval|approve|authority|authorize|permission|lease)(?:$|[\s_-])|审批|授权|解除停止|放行|人工确认/i;
+
+function renderApproveGateHtml(item: string, agent = '', placeholder = ''): string {
+  const ph = placeholder || '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
+  return `<div class="ap-gate" data-approve-gate data-approve-item="${esc(item)}"${agent ? ` data-approve-agent="${esc(agent)}"` : ''}>
+    <div class="ap-actions">
+      <button type="button" class="ap-btn ap-ok" data-ap-act="approve">✓ 批准并继续</button>
+      <button type="button" class="ap-btn ap-cond" data-ap-act="constrain">⚙ 附条件批准</button>
+      <button type="button" class="ap-btn ap-no" data-ap-act="reject">✕ 拒绝</button>
+    </div>
+    <div class="ap-form" hidden>
+      <input type="text" class="ap-input" placeholder="${esc(ph)}" />
+      <button type="button" class="ap-btn ap-submit" data-ap-submit>发送</button>
+      <button type="button" class="ap-btn ap-cancel" data-ap-cancel>取消</button>
+    </div>
+    <div class="ap-status" hidden></div>
+  </div>`;
+}
+
+function renderApproveCard(code: string): string {
+  const fields: Record<string, string> = {};
+  const extras: string[] = [];
+  for (const raw of String(code || '').split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(t);
+    if (m) {
+      fields[m[1].toLowerCase()] = m[2].trim();
+    } else {
+      extras.push(t);
+    }
+  }
+  const item = fields.item || fields.id || 'approval';
+  const title = fields.title || fields.summary || extras[0] || `Approval required: ${item}`;
+  const agent = (fields.agent || fields.to || '').replace(/^@/, '');
+  const metaRows: [string, string][] = [];
+  if (fields.target || fields.host) metaRows.push(['target', fields.target || fields.host]);
+  if (fields.scope) metaRows.push(['scope', fields.scope]);
+  if (fields.risks || fields.risk) metaRows.push(['risks', fields.risks || fields.risk]);
+  if (fields.constraints || fields.isolation) metaRows.push(['constraints', fields.constraints || fields.isolation]);
+  const metaHtml = metaRows.map(([k, v]) =>
+    `<div class="ap-kv"><span class="ap-k">${esc(k)}</span><span class="ap-v">${mdInline(esc(v))}</span></div>`
+  ).join('');
+  return `<section class="approve-card" aria-label="Approval request">
+    <div class="ap-hd">
+      <span class="ap-tag">approval gate</span>
+      <code class="ct-id">${esc(item)}</code>
+      ${agent ? `<span class="ap-agent">@${esc(agent)}</span>` : ''}
+    </div>
+    <div class="ap-body">
+      <div class="ap-title">${mdInline(esc(title))}</div>
+      ${metaHtml ? `<div class="ap-meta">${metaHtml}</div>` : ''}
+      ${renderApproveGateHtml(item, agent, fields.constraints || '')}
+    </div>
+  </section>`;
+}
+
 function renderContractCard(code: string): string | null {
   type Row = { done: boolean; id: string; meta: string; desc: string };
   const rows: Row[] = [];
@@ -729,11 +786,14 @@ function renderContractCard(code: string): string | null {
   const body = rows.map(r => {
     const metaPill = r.meta ? `<span class="ct-meta">${esc(r.meta)}</span>` : '';
     const descHtml = r.desc ? `<div class="ct-desc">${mdInline(esc(r.desc))}</div>` : '';
-    return `<div class="ct-row ${r.done ? 'is-done' : 'is-open'}">
+    const needsApprove = !r.done && APPROVAL_ROW_RE.test(`${r.id} ${r.meta} ${r.desc}`);
+    const gateHtml = needsApprove ? renderApproveGateHtml(r.id) : '';
+    return `<div class="ct-row ${r.done ? 'is-done' : 'is-open'}${needsApprove ? ' has-ap-gate' : ''}">
       <span class="ct-chk" aria-hidden="true">${r.done ? '✓' : '○'}</span>
       <div class="ct-main">
         <div class="ct-top"><code class="ct-id">${esc(r.id)}</code>${metaPill}</div>
         ${descHtml}
+        ${gateHtml}
       </div>
     </div>`;
   }).join('');
@@ -764,6 +824,10 @@ export function fmtBody(raw: unknown): string {
       }
       if (/^relay-(ask|decision)$/i.test(lang)) {
         html += renderAskCard(code);
+        return;
+      }
+      if (/^relay-approve$/i.test(lang)) {
+        html += renderApproveCard(code);
         return;
       }
       if (/^relay-chart$/i.test(lang)) {

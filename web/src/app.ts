@@ -3043,6 +3043,7 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     bindTimeline();
     mountDepGraphs($('timeline'));
     mountDispatchDuplex($('timeline'));
+    mountApprovalGates($('timeline'));
     $('timeline').querySelectorAll('[data-ftodo-act]').forEach((b: any) => b.onclick = async () => {
       const tid = b.getAttribute('data-ftodo-act') || '';
       const todo = latestAutoTodos.find(x => x.id === tid);
@@ -3429,6 +3430,129 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     });
   }
 
+  function mountApprovalGates(rootEl: Element | null) {
+    if (!rootEl) return;
+    const msgs = state.messages || [];
+    const byId = new Map<number, any>(msgs.map((m: any) => [m.id, m]));
+    const agentNames = new Set((state.agents || []).map((a: any) => a.name));
+    rootEl.querySelectorAll('[data-approve-gate]').forEach((gate: any) => {
+      const host = gate.closest('[data-msg-id]');
+      const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
+      if (!msgId) return;
+      const item = gate.getAttribute('data-approve-item') || 'approval';
+      const explicitAgent = (gate.getAttribute('data-approve-agent') || '').replace(/^@/, '');
+      const srcMsg = byId.get(msgId);
+      const target = (explicitAgent && agentNames.has(explicitAgent))
+        ? explicitAgent
+        : (srcMsg && srcMsg.from && agentNames.has(srcMsg.from))
+          ? srcMsg.from
+          : 'gpt';
+
+      // Check if lead already approved or rejected this msgId + item in the feed.
+      const resolved = msgs.find((m: any) => {
+        if (m.from !== 'lead' || m.id <= msgId) return false;
+        const b = String(m.body || '');
+        const tagRe = new RegExp(`\\[(APPROVED|REJECTED)\\s+#${msgId}\\b`);
+        if (!tagRe.test(b)) return false;
+        return b.includes(`· ${item}]`) || !b.includes('· ');
+      });
+
+      const actionsEl = gate.querySelector('.ap-actions');
+      const formEl = gate.querySelector('.ap-form');
+      const statusEl = gate.querySelector('.ap-status');
+      if (resolved) {
+        const isOk = /\[APPROVED\b/.test(String(resolved.body || ''));
+        if (actionsEl) actionsEl.hidden = true;
+        if (formEl) formEl.hidden = true;
+        if (statusEl) {
+          statusEl.hidden = false;
+          statusEl.innerHTML = `<span class="ap-pill ${isOk ? 'ok' : 'no'}">${isOk ? '✓ Approved' : '✕ Rejected'} · #${resolved.id}</span>`
+            + `<button type="button" class="ap-jump" data-ap-jump="${resolved.id}">查看记录 →</button>`;
+          const jbtn = statusEl.querySelector('[data-ap-jump]');
+          if (jbtn) jbtn.onclick = (e: Event) => { e.preventDefault(); e.stopPropagation(); focusTask(resolved.id); };
+        }
+        return;
+      }
+
+      if (gate.dataset.apWired === '1') return;
+      gate.dataset.apWired = '1';
+      const inputEl = gate.querySelector('.ap-input') as HTMLInputElement | null;
+      const submitBtn = gate.querySelector('[data-ap-submit]') as HTMLButtonElement | null;
+      const cancelBtn = gate.querySelector('[data-ap-cancel]') as HTMLButtonElement | null;
+      let pendingMode: 'approve' | 'reject' = 'approve';
+
+      const dispatchDecision = async (mode: 'approve' | 'reject', note: string) => {
+        const btns = gate.querySelectorAll('button');
+        btns.forEach((b: HTMLButtonElement) => { b.disabled = true; });
+        const trimmed = note.trim();
+        const body = mode === 'approve'
+          ? `@${target} [APPROVED #${msgId} · ${item}] 操作员已批准「${item}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
+          : `@${target} [REJECTED #${msgId} · ${item}] 操作员暂不批准「${item}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
+        try {
+          await api('/messages', {
+            method: 'POST',
+            body: JSON.stringify({
+              from: 'lead',
+              to: ['@' + target],
+              kind: mode === 'approve' ? 'task' : 'msg',
+              body,
+              reply_to: msgId,
+            }),
+          });
+          trackUx(mode === 'approve' ? 'approval_gate_approve' : 'approval_gate_reject', { msgId, item, target });
+          toast(mode === 'approve' ? `已批准并派发给 @${target}` : `已拒绝并通知 @${target}`);
+          lastStructKey = '';
+          await load();
+        } catch (err: any) {
+          btns.forEach((b: HTMLButtonElement) => { b.disabled = false; });
+          toast(`提交失败: ${err?.message || err}`);
+        }
+      };
+
+      gate.querySelectorAll('[data-ap-act]').forEach((btn: HTMLButtonElement) => {
+        btn.onclick = (e: Event) => {
+          e.preventDefault(); e.stopPropagation();
+          const act = btn.getAttribute('data-ap-act');
+          if (act === 'approve') {
+            dispatchDecision('approve', '');
+          } else if (act === 'constrain' || act === 'reject') {
+            pendingMode = act === 'reject' ? 'reject' : 'approve';
+            if (formEl) formEl.hidden = false;
+            if (inputEl) {
+              inputEl.placeholder = pendingMode === 'reject'
+                ? '输入拒绝原因或替代方案（可留空直接发送）…'
+                : '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
+              inputEl.focus();
+            }
+            if (submitBtn) submitBtn.textContent = pendingMode === 'reject' ? '确认拒绝' : '批准并发送';
+          }
+        };
+      });
+      if (cancelBtn) {
+        cancelBtn.onclick = (e: Event) => {
+          e.preventDefault(); e.stopPropagation();
+          if (formEl) formEl.hidden = true;
+        };
+      }
+      if (submitBtn) {
+        submitBtn.onclick = (e: Event) => {
+          e.preventDefault(); e.stopPropagation();
+          dispatchDecision(pendingMode, inputEl ? inputEl.value : '');
+        };
+      }
+      if (inputEl) {
+        inputEl.onkeydown = (e: KeyboardEvent) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            dispatchDecision(pendingMode, inputEl.value);
+          } else if (e.key === 'Escape') {
+            if (formEl) formEl.hidden = true;
+          }
+        };
+      }
+    });
+  }
+
   /* live-only patch: update run bodies without rebuilding the feed */
   function patchRuns(list) {
     let needFullRender = false;
@@ -3480,6 +3604,7 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     }
     patchDepGraphs();
     mountDispatchDuplex($('timeline'));
+    mountApprovalGates($('timeline'));
     fitRunBodies();
   }
 
