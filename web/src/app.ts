@@ -2367,27 +2367,13 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       const isLive = th.progress.size > 0;
       const lastReport = [...th.replies].reverse().find((x: any) => x.kind === 'report');
       const hasBad = !!(lastReport && (isTimeout(lastReport.body) || (reportFields(lastReport.body).notes || []).some((n: string) => /^lint:.*\b(fail|error)\b/i.test(n))));
-      const hasAsk = !!(lastReport && /```relay-(ask|decision)\b/i.test(String(lastReport.body || '')));
-      const dismissedAt = dismissedNeeds.get(r.id) || 0;
-      const latestId = latestReplyId(th);
-      const isDismissed = dismissedAt >= latestId && latestId > 0;
-      // "Needs you" is strictly actionable, undismissed, non-terminal items.
-      const isNeeds = !isLive && !isDismissed && st !== 'done' && st !== 'abandoned' && (st === 'review' || hasBad || hasAsk);
       if (isLive) active.push(th);
-      else if (isNeeds) needs.push(th);
       else recent.push(th);
     }
     active.sort((a, b) => a.root.id - b.root.id);
-    needs.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     recent.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     const activeJobs = expandActiveJobs(active);
     const byId = new Map((state.messages || []).map((m: any) => [m.id, m]));
-    const qBadge = $('mQueueBadge');
-    if (qBadge) {
-      const cnt = activeJobs.length + needs.length;
-      qBadge.hidden = cnt === 0;
-      qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
-    }
     const rawAutoTodos = extractAutoTodos(state.messages || [], state.live_progress || [], dismissedTodos);
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, state.messages || [], state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
@@ -2397,19 +2383,22 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       tBadge.textContent = String(openTodoCount);
       tBadge.hidden = openTodoCount === 0;
     }
+    const qBadge = $('mQueueBadge');
+    if (qBadge) {
+      const cnt = activeJobs.length + openTodoCount;
+      qBadge.hidden = cnt === 0;
+      qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
+    }
     const orderedIds = queueTab === 'active'
       ? activeJobs.map(j => j.workId)
-      : queueTab === 'needs'
-        ? needs.map(th => th.root.id)
-        : queueTab === 'todos'
-          ? autoTodos.map(t => t.dispatchedTaskId || t.rootId)
-          : [...activeJobs.map(j => j.workId), ...needs.map(th => th.root.id), ...recent.slice(0, 30).map(th => th.root.id)];
+      : queueTab === 'todos'
+        ? autoTodos.map(t => t.dispatchedTaskId || t.rootId)
+        : [...activeJobs.map(j => j.workId), ...recent.slice(0, 30).map(th => th.root.id)];
     queueIds = orderedIds;
     const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + autoTodos.map(t => `${t.id}:${t.lifecycle}:${t.dispatchedTaskId || 0}:${t.refMsgId}`).join(',') + '|' +
       activeJobs.map(j => `L:${j.workId}:${j.rootId}:${j.agents.join('+')}`).join(',') + '|' +
-      [...needs, ...recent.slice(0, 30)].map(th => {
-        const dismissed = (dismissedNeeds.get(th.root.id) || 0) >= latestReplyId(th) && latestReplyId(th) > 0 ? 1 : 0;
-        return `${th.root.id}:${statusOf(th)}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}:${dismissed}`;
+      recent.slice(0, 30).map(th => {
+        return `${th.root.id}:${statusOf(th)}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}`;
       }).join(',');
     if (qKey === lastQueueKey) return;
     lastQueueKey = qKey;
@@ -2558,14 +2547,11 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     let html = '';
     if (queueTab === 'all') {
       if (activeJobs.length) html += `<div class="qr-sec"><span>Active</span><span>${activeJobs.length}</span></div>` + activeJobs.map(activeItem).join('');
-      if (needs.length) html += `<div class="qr-sec"><span>Needs you</span><span>${needs.length}</span></div>` + needs.map(t => item(t, 'needs')).join('');
       if (recent.length) html += `<div class="qr-sec"><span>Recent</span><span>${recent.length}</span></div>` + recent.slice(0, 30).map(t => item(t, 'recent')).join('');
     } else if (queueTab === 'active') {
       html = activeJobs.length ? activeJobs.map(activeItem).join('') : '<div class="qr-empty">No active slots right now.</div>';
     } else if (queueTab === 'todos') {
       html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No inferred todos — all tracked loops look closed.</div>';
-    } else {
-      html = needs.length ? needs.map(t => item(t, 'needs')).join('') : '<div class="qr-empty">All caught up.</div>';
     }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
     listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {

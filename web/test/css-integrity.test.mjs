@@ -25,6 +25,7 @@ test('all var(--token) references without fallback are defined in :root', () => 
 test('Metrics UI entry is retired from HTML and CSS', () => {
   assert.ok(!/tabMetrics|panelMetrics|data-mtab="metrics"/.test(html), 'retired Metrics UI element left in index.html');
   assert.ok(!/data-mtab="metrics"/.test(css), 'retired Metrics selector left in style.css');
+  assert.ok(!/data-qtab="needs"/.test(html), 'retired Needs queue tab left in index.html');
 });
 
 test('.mobile-nav grid column count matches buttons in index.html', () => {
