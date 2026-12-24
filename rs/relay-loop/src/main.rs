@@ -3873,9 +3873,12 @@ const MAX_THREAD_AUTO_REVIEWS: usize = 3;
 const MAX_THREAD_READBACK_PAGES: usize = 64;
 const THREAD_READBACK_PAGE_LIMIT: usize = 100;
 /// Mailbox message reads must tolerate a slow page (~4 MB took 5.45 s on
-/// 2026-12-24) without turning a healthy lookup into a false unavailable.
+/// 2026-12-24) without turning a healthy lookup into a false unavailable. The
+/// total readback deadline bounds every page of a thread and lead-directive
+/// lookup together so a slow multi-page thread cannot run past the budget.
 const MAILBOX_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAILBOX_HTTP_TIMEOUT_SECS: u64 = 30;
+const MAILBOX_HTTP_TOTAL_TIMEOUT_SECS: u64 = 30;
 
 /// Queued `kind=msg` addressed to the human operator (`@lead`). Retained so an
 /// open item or successor that waits on that message resolves to a pending
@@ -4309,20 +4312,35 @@ impl ThreadReadback {
         }
     }
 
+    /// True when a queued `@lead` message or authoritative lead directive
+    /// states that approval referencing `msg_id` was granted. A granted
+    /// approval request is no longer pending and must not seed deferral.
+    fn approval_msg_granted(&self, msg_id: i64) -> bool {
+        let grants = |body: &str| {
+            msg_grants_approval(body) && extract_hash_ids(body).contains(&msg_id)
+        };
+        self.queued_lead_msgs.iter().any(|msg| grants(&msg.body))
+            || self.lead_directives.iter().any(|(_, body)| grants(body))
+    }
+
     /// Pending operator-approval message ids: queued messages to `@lead` that
     /// request approval, plus queued `@lead` follow-ups replying into that
-    /// approval chain. A message that is no longer queued is never pending.
+    /// approval chain. A message that is no longer queued is never pending,
+    /// and an approval already granted by a lead directive or queued message
+    /// never seeds or extends the pending set.
     fn pending_approval_msg_ids(&self) -> Vec<i64> {
         let mut ids: Vec<i64> = self
             .queued_lead_msgs
             .iter()
-            .filter(|msg| msg_requests_approval(&msg.body))
+            .filter(|msg| {
+                msg_requests_approval(&msg.body) && !self.approval_msg_granted(msg.id)
+            })
             .map(|msg| msg.id)
             .collect();
         loop {
             let before = ids.len();
             for msg in &self.queued_lead_msgs {
-                if msg_grants_approval(&msg.body) {
+                if msg_grants_approval(&msg.body) || self.approval_msg_granted(msg.id) {
                     continue;
                 }
                 if let Some(parent) = msg.reply_to {
@@ -4336,6 +4354,43 @@ impl ThreadReadback {
             }
         }
         ids
+    }
+
+    /// Known task ids in the thread plus cross-thread active tasks: terminal
+    /// tasks and queued/running carriers. An open item may cite one of these
+    /// ids in its head metadata to bind indirectly to a carrier that references
+    /// the cited task; invalid ids (`#99999`) never resolve.
+    fn known_task_ids(&self, cross: Option<&CrossThreadReadback>) -> Vec<i64> {
+        let mut ids: Vec<i64> = Vec::new();
+        for task in &self.active_tasks {
+            if !ids.contains(&task.id) {
+                ids.push(task.id);
+            }
+        }
+        for id in &self.done_task_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        if let Some(cross) = cross {
+            for task in &cross.active_tasks {
+                if !ids.contains(&task.id) {
+                    ids.push(task.id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Explicit review count for logs and replay evidence. An unavailable or
+    /// incomplete readback cannot prove zero reviews, so it reports `-1`
+    /// (unknown) instead of collapsing the missing count to `0`.
+    fn reported_review_count(&self) -> i64 {
+        if self.is_complete() {
+            self.review_count as i64
+        } else {
+            -1
+        }
     }
 
     /// Terminal task ids whose latest direct report registered an async
@@ -4518,8 +4573,29 @@ enum ServerReadback {
 /// caller maps non-200 status and non-JSON or message-less bodies to
 /// `LookupState::Unavailable`.
 fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
-    let connect_timeout = MAILBOX_HTTP_CONNECT_TIMEOUT_SECS.to_string();
-    let max_time = MAILBOX_HTTP_TIMEOUT_SECS.to_string();
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    fetch_http_body_until(cfg, url, deadline)
+}
+
+/// Fetch one mailbox URL bounded by a shared total deadline. The curl
+/// per-request limits are the remaining time up to `deadline`, capped by the
+/// normal connect/request timeouts, so pagination cannot exceed the overall
+/// readback budget. An expired deadline fails before spawning curl.
+fn fetch_http_body_until(
+    cfg: &Config,
+    url: &str,
+    deadline: Instant,
+) -> Result<(u16, String), ()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(());
+    }
+    let remaining = deadline.saturating_duration_since(now).as_secs_f64().max(0.001);
+    let max_time = format!("{:.3}", remaining.min(MAILBOX_HTTP_TIMEOUT_SECS as f64));
+    let connect_timeout = format!(
+        "{:.3}",
+        remaining.min(MAILBOX_HTTP_CONNECT_TIMEOUT_SECS as f64)
+    );
     let o = Command::new("curl")
         .args([
             "--noproxy", "*", "-sS",
@@ -4543,11 +4619,26 @@ fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
 /// non-JSON bodies, and JSON without a `messages` array are `Unavailable` so
 /// the caller can retry another server or defer coverage escalation. A valid
 /// response whose root/has_more or pagination is structurally incomplete is
-/// `Incomplete` and fails closed.
+/// `Incomplete` and fails closed. Every page shares one total deadline; an
+/// expired deadline is explicit `Unavailable` with a `total timeout` detail.
 fn read_server_pages<F>(
     base: &str,
     thread_id: i64,
     current_msg_id: i64,
+    fetch: F,
+) -> ServerReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_server_pages_until(base, thread_id, current_msg_id, deadline, fetch)
+}
+
+fn read_server_pages_until<F>(
+    base: &str,
+    thread_id: i64,
+    current_msg_id: i64,
+    deadline: Instant,
     mut fetch: F,
 ) -> ServerReadback
 where
@@ -4558,6 +4649,11 @@ where
     let mut before: Option<i64> = None;
     let mut first_page = true;
     for _ in 0..MAX_THREAD_READBACK_PAGES {
+        if Instant::now() >= deadline {
+            readback.lookup_state = LookupState::Unavailable;
+            readback.detail = Some("total timeout".into());
+            return ServerReadback::Unavailable(readback);
+        }
         let url = match before {
             Some(cursor) => format!(
                 "{}/v1/messages/{}?limit={}&before={}",
@@ -4577,7 +4673,11 @@ where
             Ok(pair) => pair,
             Err(()) => {
                 readback.lookup_state = LookupState::Unavailable;
-                readback.detail = Some("transport error".into());
+                readback.detail = Some(if Instant::now() >= deadline {
+                    "total timeout".into()
+                } else {
+                    "transport error".into()
+                });
                 return ServerReadback::Unavailable(readback);
             }
         };
@@ -4635,6 +4735,20 @@ fn read_thread_pages<F>(
     urls: &[String],
     thread_id: i64,
     current_msg_id: i64,
+    fetch: F,
+) -> ThreadReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_thread_pages_until(urls, thread_id, current_msg_id, deadline, fetch)
+}
+
+fn read_thread_pages_until<F>(
+    urls: &[String],
+    thread_id: i64,
+    current_msg_id: i64,
+    deadline: Instant,
     mut fetch: F,
 ) -> ThreadReadback
 where
@@ -4643,11 +4757,14 @@ where
     let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
     unavailable.current_msg_id = current_msg_id;
     for base in urls {
-        match read_server_pages(base, thread_id, current_msg_id, &mut fetch) {
+        match read_server_pages_until(base, thread_id, current_msg_id, deadline, &mut fetch) {
             ServerReadback::Complete(readback) => return readback,
             ServerReadback::Incomplete(readback) => return readback,
             ServerReadback::Unavailable(readback) => {
-                if readback.pages_fetched > unavailable.pages_fetched {
+                if readback.pages_fetched > unavailable.pages_fetched
+                    || (readback.pages_fetched == unavailable.pages_fetched
+                        && unavailable.detail.is_none())
+                {
                     unavailable = readback;
                 }
             }
@@ -4671,7 +4788,10 @@ fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> T
         return unavailable;
     }
     let urls = parse_server_urls(&cfg.server);
-    read_thread_pages(&urls, thread_id, current_msg_id, |url| fetch_http_body(cfg, url))
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_thread_pages_until(&urls, thread_id, current_msg_id, deadline, |url| {
+        fetch_http_body_until(cfg, url, deadline)
+    })
 }
 
 /// Cross-thread active work read from `GET /v1/state`. The mailbox snapshot
@@ -5228,6 +5348,14 @@ fn coverage_head_env_hint(head: &str) -> String {
 /// When an item declares typed metadata, the covering task must also declare
 /// matching typed metadata instead of omitting fields to bypass the gate.
 fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bool {
+    task_covers_contract_item_with_known(item, task, &[])
+}
+
+fn task_covers_contract_item_with_known(
+    item: &ContractItem,
+    task: &ActiveThreadTask,
+    known_task_ids: &[i64],
+) -> bool {
     // Typed metadata in the item head is only read from the parenthesised
     // metadata group, never from free-form summary prose. Prose environment
     // hints come from explicit `owner:`/`evidence:` fields only; the head
@@ -5363,6 +5491,20 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
     }
     task_names_item_id(&task.body, &item_id_low)
         || task_topic_matches_item(&task.body, &item_id_low)
+        || {
+            // Indirect reference (#32639): an untyped item head cites known
+            // task id(s) (`(env: #24911 @fd)`) and the active carrier body
+            // references one of them (`#32962` continues `#24911`). Every cited
+            // id must resolve to a known task id so invalid references
+            // (`#99999`) fail closed; environment conflicts were rejected above.
+            let cited = extract_hash_ids(&coverage_head_metadata(&item.head));
+            !cited.is_empty()
+                && cited.iter().all(|id| known_task_ids.contains(id))
+                && {
+                    let task_refs = extract_hash_ids(&task.body);
+                    cited.iter().any(|id| task_refs.contains(id))
+                }
+        }
 }
 
 /// Typed dispatch metadata hint for one unowned contract item, extracted only
@@ -5388,19 +5530,27 @@ fn contract_item_dispatch_hint(item: &ContractItem) -> String {
     }
 }
 
-/// Pending-approval, watcher, and inherited-approval context derived from the
-/// paginated thread readback. Empty context preserves the pre-#28819 behavior
-/// for callers that only have active tasks.
+/// Pending-approval, watcher, inherited-approval, known-task, and downstream
+/// context derived from the paginated thread readback. Empty context preserves
+/// the pre-#28819 behavior for callers that only have active tasks.
 #[derive(Debug, Clone, Copy, Default)]
 struct DeferralContext<'a> {
     approval_msg_ids: &'a [i64],
     watcher_task_ids: &'a [i64],
     inherited_approval: Option<&'a InheritedApproval>,
+    known_task_ids: &'a [i64],
+    downstream_ready: bool,
 }
 
 impl<'a> DeferralContext<'a> {
     fn empty() -> Self {
-        Self { approval_msg_ids: &[], watcher_task_ids: &[], inherited_approval: None }
+        Self {
+            approval_msg_ids: &[],
+            watcher_task_ids: &[],
+            inherited_approval: None,
+            known_task_ids: &[],
+            downstream_ready: false,
+        }
     }
 }
 
@@ -5420,7 +5570,7 @@ fn open_contract_item_satisfied_ctx(
     }
     let matching: Vec<&ActiveThreadTask> = active_tasks
         .iter()
-        .filter(|task| task_covers_contract_item(item, task))
+        .filter(|task| task_covers_contract_item_with_known(item, task, ctx.known_task_ids))
         .collect();
     match item_deferral_kind_ctx(item, ctx) {
         Some(DeferralKind::ApprovalPending) => {
@@ -5430,7 +5580,9 @@ fn open_contract_item_satisfied_ctx(
         | Some(DeferralKind::WatcherTask)
         | Some(DeferralKind::ApprovalCard)
         | Some(DeferralKind::OperatorDeferred) => matching.iter().all(|task| task_is_read_only(task)),
-        Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => matching.is_empty(),
+        Some(DeferralKind::DownstreamBlocked) | Some(DeferralKind::Unrecoverable) => true,
+        Some(DeferralKind::OutOfScope)
+        | Some(DeferralKind::Unauthorized) => matching.is_empty(),
         None => !matching.is_empty(),
     }
 }
@@ -5440,10 +5592,22 @@ fn unowned_open_contract_items_ctx<'a>(
     active_tasks: &[ActiveThreadTask],
     ctx: DeferralContext<'_>,
 ) -> Vec<&'a ContractItem> {
-    contract_items
-        .iter()
-        .filter(|item| !item.done && !open_contract_item_satisfied_ctx(item, active_tasks, ctx))
-        .collect()
+    let mut unowned: Vec<&ContractItem> = Vec::new();
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
+    for item in contract_items.iter().filter(|item| !item.done) {
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let satisfied = open_contract_item_satisfied_ctx(item, active_tasks, item_ctx);
+        if !satisfied {
+            unowned.push(item);
+            prior_all_satisfied = false;
+        }
+        prior_open = true;
+    }
+    unowned
 }
 
 fn unowned_open_contract_items<'a>(
@@ -5465,10 +5629,13 @@ fn unowned_open_contract_items_in_readback_with<'a>(
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
     let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(cross);
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
         inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
     };
     let active_tasks = merged_active_tasks(readback, cross);
     unowned_open_contract_items_ctx(contract_items, &active_tasks, ctx)
@@ -5528,6 +5695,8 @@ enum DeferralKind {
     WatcherTask,
     ApprovalCard,
     OperatorDeferred,
+    DownstreamBlocked,
+    Unrecoverable,
 }
 
 /// True when `phrase` occurs as a standalone token: not glued to a metadata
@@ -5689,6 +5858,86 @@ fn owner_window_designation(text: &str, low: &str) -> bool {
     PAIRS.iter().any(|pair| text.contains(pair) || low.contains(pair))
 }
 
+/// Narrow prose that marks an item as blocked by an earlier open item in the
+/// same contract (`阻塞于上两项`, `blocked by the above`). Only recognized while
+/// every preceding open item is satisfied; otherwise the downstream item stays
+/// actionable and escalates with its prerequisite (#32639).
+fn text_downstream_blocked(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    [
+        "阻塞于上",
+        "阻塞于前",
+        "依赖上",
+        "依赖前",
+        "blocked by the above",
+        "blocked on the above",
+        "blocked by the previous",
+        "blocked on the previous",
+        "blocked by preceding",
+        "blocked on preceding",
+        "depends on the above",
+        "depends on the previous",
+    ]
+    .iter()
+    .any(|needle| t.contains(needle) || low.contains(needle))
+}
+
+/// Narrow prose that marks an item as unrecoverable rather than actionable
+/// (`原快照与 26 条查询不可恢复`). A bare `unknown` never matches, so an
+/// unexplained unknown stays actionable and escalates (#32639).
+fn text_unrecoverable(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    [
+        "不可恢复",
+        "无法恢复",
+        "不可找回",
+        "无法找回",
+        "不可复原",
+        "unrecoverable",
+        "irrecoverable",
+    ]
+    .iter()
+    .any(|needle| t.contains(needle) || low.contains(needle))
+}
+
+/// True when an item declares typed dispatch metadata (`contract_id=`,
+/// `environment=`, `scope=`, or `reference=`). Typed items stay actionable
+/// unless they carry an explicit typed `deferral=`; free-form prose such as
+/// `阻塞于上两项` or `不可恢复` must not defer them.
+fn item_has_typed_metadata(item: &ContractItem) -> bool {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    ["contract_id", "environment", "scope", "reference"]
+        .iter()
+        .any(|key| !coverage_meta_values(&meta_text, key).is_empty())
+}
+
+/// True when an open item is downstream-blocked by earlier open items.
+fn item_downstream_blocked(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_downstream_blocked(&item_text)
+}
+
+/// True when an open item is explicitly unrecoverable rather than actionable.
+fn item_unrecoverable(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_unrecoverable(&item_text)
+}
+
 /// True when an open item is operator-deferred by an explicit `owner:` field
 /// or narrow operator-gate prose. The item id is stripped before prose matching
 /// so an id such as `operator-window-sync` cannot self-classify.
@@ -5838,6 +6087,14 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
     if item_out_of_scope(item) {
         return Some(DeferralKind::OutOfScope);
     }
+    if !item_has_typed_metadata(item) {
+        if item_unrecoverable(item) {
+            return Some(DeferralKind::Unrecoverable);
+        }
+        if ctx.downstream_ready && item_downstream_blocked(item) {
+            return Some(DeferralKind::DownstreamBlocked);
+        }
+    }
     if item_operator_deferred(item) {
         return Some(DeferralKind::OperatorDeferred);
     }
@@ -5861,10 +6118,13 @@ fn pending_resource_owner_ids(
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
     let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
         inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
     };
     let mut ids: Vec<i64> = Vec::new();
     for item in contract_items.iter().filter(|item| !item.done) {
@@ -5933,7 +6193,7 @@ fn classify_open_contract_item_ctx(
     }
     let matching: Vec<&ActiveThreadTask> = active_tasks
         .iter()
-        .filter(|task| task_covers_contract_item(item, task))
+        .filter(|task| task_covers_contract_item_with_known(item, task, ctx.known_task_ids))
         .collect();
     let matching_ids: Vec<i64> = matching.iter().map(|task| task.id).collect();
     let item_refs = || extract_hash_ids(&format!("{} {} {}", item.head, item.owner, item.evidence));
@@ -6004,6 +6264,43 @@ fn classify_open_contract_item_ctx(
                 deferred: true,
             }
         }
+        Some(DeferralKind::DownstreamBlocked) => {
+            // Blocked by earlier open items: valid only while every preceding
+            // open item is satisfied. An active carrier still owns the item;
+            // without a carrier the item stays open as downstream-deferred.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "downstream",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
+        Some(DeferralKind::Unrecoverable) => {
+            // Unrecoverable prose defers only an unowned item; an active
+            // carrier that explicitly names the item still owns it.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "deferred",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
         Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => {
             // out-of-scope / unauthorized: the item stays open without a
             // carrier, but an active carrier claiming it is a contradiction.
@@ -6049,8 +6346,14 @@ fn evaluate_open_contract_items_ctx(
         return None;
     }
     let mut coverage = OpenItemCoverage { covered_by: Vec::new(), deferred: Vec::new() };
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
     for item in open_items {
-        let disposition = classify_open_contract_item_ctx(item, active_tasks, ctx);
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let disposition = classify_open_contract_item_ctx(item, active_tasks, item_ctx);
         if disposition.class == "uncovered" {
             return None;
         }
@@ -6062,6 +6365,7 @@ fn evaluate_open_contract_items_ctx(
         if disposition.deferred {
             coverage.deferred.push(item.id.clone());
         }
+        prior_open = true;
     }
     Some(coverage)
 }
@@ -6076,10 +6380,13 @@ fn classify_open_contract_items(
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
     let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
         inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
     };
     contract_items
         .iter()
@@ -6141,27 +6448,35 @@ fn classify_open_contract_items_ctx(
     active_tasks: &[ActiveThreadTask],
     ctx: DeferralContext<'_>,
 ) -> Vec<OpenItemClassification> {
-    contract_items
-        .iter()
-        .filter(|item| !item.done)
-        .map(|item| {
-            let disposition = classify_open_contract_item_ctx(item, active_tasks, ctx);
-            let label = if disposition.class == "uncovered" {
-                "uncovered"
-            } else if disposition.deferred {
-                "operator-deferred"
-            } else if disposition.class == "covered" {
-                "covered"
-            } else {
-                "operator-deferred"
-            };
-            OpenItemClassification {
-                id: item.id.clone(),
-                label,
-                carriers: disposition.covered_ids,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
+    for item in contract_items.iter().filter(|item| !item.done) {
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let disposition = classify_open_contract_item_ctx(item, active_tasks, item_ctx);
+        if disposition.class == "uncovered" {
+            prior_all_satisfied = false;
+        }
+        let label = if disposition.class == "uncovered" {
+            "uncovered"
+        } else if disposition.deferred {
+            "operator-deferred"
+        } else if disposition.class == "covered" {
+            "covered"
+        } else {
+            "operator-deferred"
+        };
+        out.push(OpenItemClassification {
+            id: item.id.clone(),
+            label,
+            carriers: disposition.covered_ids,
+        });
+        prior_open = true;
+    }
+    out
 }
 
 /// Classification for an already-fetched readback. An incomplete or
@@ -6179,10 +6494,13 @@ fn classify_contract_items_in_readback(
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
     let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
         inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
     };
     classify_open_contract_items_ctx(contract_items, &readback.active_tasks, ctx)
 }
@@ -6511,6 +6829,7 @@ fn acceptance_coverage_decision_ctx(
     approval_msg_ids: &[i64],
     watcher_task_ids: &[i64],
     inherited_approval: Option<&InheritedApproval>,
+    known_task_ids: &[i64],
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> Option<Vec<i64>> {
@@ -6519,7 +6838,13 @@ fn acceptance_coverage_decision_ctx(
     if open_contract_items == 0 || env_scope_gap.is_some() {
         return None;
     }
-    let ctx = DeferralContext { approval_msg_ids, watcher_task_ids, inherited_approval };
+    let ctx = DeferralContext {
+        approval_msg_ids,
+        watcher_task_ids,
+        inherited_approval,
+        known_task_ids,
+        downstream_ready: false,
+    };
     let coverage = evaluate_open_contract_items_ctx(contract_items, active_tasks, ctx)?;
     // All-human-approved items satisfy the item obligation (usually handled
     // earlier by `is_human_auth_blocked_only`), but a concrete resolved id is
@@ -6579,6 +6904,7 @@ fn acceptance_coverage_decision(
         &[],
         &[],
         None,
+        &[],
         incomplete_successor,
         env_scope_gap,
     )
@@ -6643,12 +6969,14 @@ fn evaluate_acceptance_coverage_core(
             let approval_ids = readback.pending_approval_msg_ids();
             let watcher_ids = readback.watcher_task_ids();
             let inherited = readback.inherited_approval();
+            let known_task_ids = readback.known_task_ids(cross);
             match acceptance_coverage_decision_ctx(
                 contract_items,
                 &active_tasks,
                 &approval_ids,
                 &watcher_ids,
                 Some(&inherited),
+                &known_task_ids,
                 incomplete_successor,
                 env_scope_gap,
             ) {
@@ -13126,6 +13454,172 @@ mod tests {
                 None,
             ),
             CoverageVerdict::Uncovered
+        );
+    }
+
+    #[test]
+    fn lookup_total_timeout_and_review_count_are_explicit_unknown() {
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let readback = read_thread_pages_until(
+            &["https://mailbox.example.com".to_string()],
+            10777,
+            9999,
+            expired,
+            |_| {
+                fetched = true;
+                Ok((200, "{}".to_string()))
+            },
+        );
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(readback.lookup_state, LookupState::Unavailable);
+        assert_eq!(readback.pages_fetched, 0);
+        assert_eq!(readback.detail.as_deref(), Some("total timeout"));
+        assert_eq!(readback.reported_review_count(), -1);
+        let cfg = Config::default();
+        assert!(fetch_http_body_until(&cfg, "https://mailbox.invalid", expired).is_err());
+        let future = Instant::now() + Duration::from_secs(30);
+        let transport = read_thread_pages_until(
+            &["https://mailbox.example.com".to_string()],
+            10777,
+            9999,
+            future,
+            |_| Err(()),
+        );
+        assert_eq!(transport.lookup_state, LookupState::Unavailable);
+        assert_eq!(transport.detail.as_deref(), Some("transport error"));
+        assert_eq!(transport.reported_review_count(), -1);
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(incomplete.reported_review_count(), -1);
+        let mut complete = ThreadReadback::new(10777, LookupState::Available);
+        complete.pages_fetched = 2;
+        complete.review_count = 3;
+        assert_eq!(complete.reported_review_count(), 3);
+    }
+
+    #[test]
+    fn approval_msg_granted_filters_pending_approval_seed() {
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.queued_lead_msgs.push(QueuedLeadMsg {
+            id: 18532,
+            reply_to: Some(16691),
+            body: "审批申请：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批。".into(),
+        });
+        assert_eq!(readback.pending_approval_msg_ids(), vec![18532]);
+        readback.lead_directives.push((
+            32984,
+            "@opencode [APPROVED #32965 · source-host-allocation-receipt (#18532)] 操作员已批准".into(),
+        ));
+        assert!(readback.approval_msg_granted(18532));
+        assert!(!readback.approval_msg_granted(99999));
+        assert!(readback.pending_approval_msg_ids().is_empty());
+    }
+
+    #[test]
+    fn indirect_known_task_reference_covers_and_invalid_fails_closed() {
+        let output = "```relay-contract\n\
+- [ ] source-host-allocation-receipt (env: #18532 @lead) — queued attempts=0；四项资源字段仍缺。\n\
+- [ ] final-switchable-worker-manifest (env: #24911 @fd) — queued；等待 fd 最终清单。\n\
+```\n";
+        let items = parse_contract_items(output);
+        let item = items.iter().find(|i| i.id == "final-switchable-worker-manifest").expect("item");
+        let carrier = ActiveThreadTask {
+            id: 32962,
+            state: "queued".into(),
+            body: "接 #26782/#32053 缺口，沿既有 #20989/#24911 与 MR !1435，不另开任务或 MR。".into(),
+        };
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![carrier.clone()];
+        readback.done_task_ids = vec![24911];
+        let cross = CrossThreadReadback {
+            lookup_state: LookupState::Available,
+            active_tasks: vec![ActiveThreadTask {
+                id: 40000,
+                state: "running".into(),
+                body: "cross thread carrier".into(),
+            }],
+            detail: None,
+        };
+        assert_eq!(readback.known_task_ids(None), vec![32962, 24911]);
+        assert_eq!(readback.known_task_ids(Some(&cross)), vec![32962, 24911, 40000]);
+        assert!(task_covers_contract_item_with_known(item, &carrier, &[24911]));
+        assert!(!task_covers_contract_item_with_known(item, &carrier, &[]));
+        // Invalid head reference fails closed even though the carrier cites a known task.
+        let invalid = ContractItem {
+            head: format!("{} (env: #99999 @fd)", item.id),
+            ..item.clone()
+        };
+        assert!(!task_covers_contract_item_with_known(&invalid, &carrier, &[24911]));
+        // Environment conflict still rejects an otherwise valid indirect reference.
+        let prod_item = ContractItem {
+            head: format!("{} (env: prod #24911)", item.id),
+            ..item.clone()
+        };
+        let local_carrier = ActiveThreadTask {
+            id: 32962,
+            state: "queued".into(),
+            body: "local offline continuation referencing #24911".into(),
+        };
+        assert!(!task_covers_contract_item_with_known(&prod_item, &local_carrier, &[24911]));
+    }
+
+    #[test]
+    fn downstream_and_unrecoverable_defer_only_unowned_untyped_items() {
+        let output = "```relay-contract\n\
+- [ ] first (env: batch) — 待交付\n\
+- [ ] downstream-item (env: batch) — unknown，阻塞于上两项；未计时\n\
+- [ ] dcdn (env: snapshot) — 原快照与 26 条查询不可恢复，不用 TLB 替代\n\
+- [ ] typed-downstream (contract_id=c1 environment=batch scope=typed-downstream) — 阻塞于上两项\n\
+- [ ] typed-dcdn (contract_id=c1 environment=snapshot scope=typed-dcdn) — 原快照不可恢复\n\
+```\n";
+        let items = parse_contract_items(output);
+        let class_of = |items: &[ContractItem], readback: &ThreadReadback, id: &str| {
+            classify_contract_items_in_readback(items, readback)
+                .into_iter()
+                .find(|c| c.id == id)
+                .expect("classified item")
+                .label
+        };
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![ActiveThreadTask {
+            id: 32984,
+            state: "running".into(),
+            body: "first item carrier".into(),
+        }];
+        assert_eq!(class_of(&items, &readback, "first"), "covered");
+        assert_eq!(class_of(&items, &readback, "downstream-item"), "operator-deferred");
+        assert_eq!(class_of(&items, &readback, "dcdn"), "operator-deferred");
+        assert_eq!(class_of(&items, &readback, "typed-downstream"), "uncovered");
+        assert_eq!(class_of(&items, &readback, "typed-dcdn"), "uncovered");
+        // Before prior items are satisfied, downstream prose stays actionable.
+        let mut bare = ThreadReadback::new(10777, LookupState::Available);
+        bare.pages_fetched = 1;
+        assert_eq!(class_of(&items, &bare, "first"), "uncovered");
+        assert_eq!(class_of(&items, &bare, "downstream-item"), "uncovered");
+        assert_eq!(class_of(&items, &bare, "dcdn"), "operator-deferred");
+        // An active carrier that names an untyped unrecoverable item still owns it.
+        let mut owned = ThreadReadback::new(10777, LookupState::Available);
+        owned.pages_fetched = 1;
+        owned.active_tasks = vec![
+            ActiveThreadTask {
+                id: 32984,
+                state: "running".into(),
+                body: "first item carrier".into(),
+            },
+            ActiveThreadTask {
+                id: 38089,
+                state: "running".into(),
+                body: "original DCDN 保持 unknown（外部不可恢复），不派替代样本".into(),
+            },
+        ];
+        assert_eq!(class_of(&items, &owned, "dcdn"), "covered");
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &owned, None, None),
+            CoverageVerdict::Uncovered,
+            "typed items without carriers must still keep escalation"
         );
     }
 
