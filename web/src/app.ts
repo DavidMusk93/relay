@@ -1011,11 +1011,26 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     html += reportNotes(f.notes, id, !!f.diff);
     return html;
   }
+  /* Hydrate legacy 600-char truncated delegation callbacks (e.g. #13814) with the
+   * full untruncated narrative from their referenced `report #<id>` when loaded. */
+  function hydrateCallbackBody(raw: string): string {
+    const s = String(raw ?? '');
+    const m = s.match(/Delegated subtask #\d+ finished \(report #(\d+),/);
+    if (!m || !s.includes('Summary:') || !s.includes('…')) return s;
+    const rid = Number(m[1]);
+    const rep = (state?.messages || []).find((x: any) => Number(x.id) === rid && x.kind === 'report');
+    if (!rep || !rep.body) return s;
+    const nar = reportFields(rep.body).narrative;
+    if (!nar || nar.length <= 20) return s;
+    const idx = s.indexOf('Summary:');
+    const head = s.slice(0, idx).trimEnd();
+    return `${head}\n\n${nar}\n\nContinue from this result.`;
+  }
   /* A reply: reports always render their full final output without truncation
    * or duplicate intermediate process text. */
   const replyHtmlCache = new Map<string, string>();
   function replyHtml(c) {
-    const raw = String(c.body ?? '');
+    const raw = c.kind !== 'report' ? hydrateCallbackBody(String(c.body ?? '')) : String(c.body ?? '');
     const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
     const hit = replyHtmlCache.get(ck);
     if (hit !== undefined) return hit;
@@ -2953,7 +2968,7 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       const isUnread = unreadNow.has(r.id);
       const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
       const rootSubj = subjectOf(r).name;
-      const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(r.body)}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
+      const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(hydrateCallbackBody(r.body))}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
       const bodyHtml = `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
       return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
