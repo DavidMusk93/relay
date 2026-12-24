@@ -1039,18 +1039,38 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
   function renderForwardCallbackStrip(raw: string, c: any): string | null {
     const s = String(raw ?? '').trim();
     const m = s.match(/^(?:@(\S+)\s+)?Delegated subtask #(\d+) finished \(report #(\d+),\s*status=([^)]+)\) by ([^\s.]+)/);
-    if (!m) return null;
-    const toAgent = m[1] || (Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '');
-    const subId = m[2];
-    const repId = m[3];
-    const status = m[4].trim();
-    const fromAgent = m[5];
-    const stCls = status === 'ok' ? 'ok' : status === 'timeout' ? 'warn' : 'err';
-    return `<div class="cb-forward-strip">
-      <span class="cb-fwd-icon" aria-hidden="true">↪</span>
-      <span class="cb-fwd-txt">Forwarded <strong>report #${esc(repId)}</strong> <span class="muted">(subtask #${esc(subId)} · <span class="cb-fwd-st ${stCls}">${esc(status)}</span> · @${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''})</span></span>
-      <button type="button" class="cb-fwd-jump" data-open="${esc(repId)}">Jump to #${esc(repId)}</button>
-    </div>`;
+    if (m) {
+      const toAgent = m[1] || (Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '');
+      const subId = m[2];
+      const repId = m[3];
+      const status = m[4].trim();
+      const fromAgent = m[5];
+      const stCls = status === 'ok' ? 'ok' : status === 'timeout' ? 'warn' : 'err';
+      return `<div class="cb-forward-strip">
+        <span class="cb-fwd-icon" aria-hidden="true">↪</span>
+        <span class="cb-fwd-txt">Forwarded <strong>report #${esc(repId)}</strong> <span class="muted">(subtask #${esc(subId)} · <span class="cb-fwd-st ${stCls}">${esc(status)}</span> · @${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''})</span></span>
+        <button type="button" class="cb-fwd-jump" data-open="${esc(repId)}">Jump to #${esc(repId)}</button>
+      </div>`;
+    }
+    const rm = s.match(/^(L1 fast review & dispatch|SOTA review & dynamic dispatch) requested by @(\S+) \(([^)]+)\)/);
+    if (rm) {
+      const tierTag = rm[1].startsWith('L1') ? 'L1 review' : 'SOTA review';
+      const fromAgent = rm[2];
+      const meta = rm[3];
+      const toAgent = Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '';
+      const repM = meta.match(/report #(\d+)/);
+      const taskM = meta.match(/task #(\d+)/);
+      const reasonM = meta.match(/reason:\s*(.+)$/);
+      const jumpId = repM ? repM[1] : (taskM ? taskM[1] : '');
+      const jumpLabel = repM ? `report #${repM[1]}` : (taskM ? `task #${taskM[1]}` : 'source');
+      const reason = reasonM ? clip(reasonM[1].trim(), 96) : '';
+      return `<div class="cb-forward-strip">
+        <span class="cb-fwd-icon" aria-hidden="true">⚑</span>
+        <span class="cb-fwd-txt"><strong>${esc(tierTag)}</strong> <span class="muted">(@${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''}${taskM ? ` · task #${esc(taskM[1])}` : ''}${reason ? ` · ${esc(reason)}` : ''})</span></span>
+        ${jumpId ? `<button type="button" class="cb-fwd-jump" data-open="${esc(jumpId)}">Jump to ${esc(jumpLabel)}</button>` : ''}
+      </div>`;
+    }
+    return null;
   }
   /* A reply: reports always render their full final output without truncation
    * or duplicate intermediate process text. */
