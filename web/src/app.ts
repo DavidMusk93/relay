@@ -2317,10 +2317,57 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     }
     return unread;
   }
+  const tabInstanceId = Math.random().toString(36).slice(2, 10);
+  const notifiedIds = new Set<number>();
+  const notifiedJobs = new Map<string, number>();
+  const notifyChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relay-notify-dedup') : null;
+  if (notifyChannel) {
+    notifyChannel.onmessage = (ev: MessageEvent) => {
+      const d = ev?.data;
+      if (!d || d.tab === tabInstanceId) return;
+      if (d.reportId) notifiedIds.add(Number(d.reportId));
+      if (d.jobKey) notifiedJobs.set(String(d.jobKey), Number(d.ts || Date.now()));
+    };
+  }
+  function loadPersistedNotified(): Record<string, number> {
+    const raw = store.get('notifiedIds', {});
+    return (raw && typeof raw === 'object') ? raw : {};
+  }
+  function claimNotificationOnce(reportId: number, jobKey: string, now: number): boolean {
+    if (notifiedIds.has(reportId)) return false;
+    const lastJobTs = notifiedJobs.get(jobKey) || 0;
+    if (now - lastJobTs < 60_000) return false;
+    const persisted = loadPersistedNotified();
+    if (persisted[String(reportId)]) {
+      notifiedIds.add(reportId);
+      return false;
+    }
+    const persistedJobTs = Number(persisted['job:' + jobKey] || 0);
+    if (persistedJobTs > 0 && now - persistedJobTs < 60_000) {
+      notifiedJobs.set(jobKey, persistedJobTs);
+      return false;
+    }
+    // Mark in-memory, localStorage (pruned), and broadcast to sibling tabs immediately.
+    notifiedIds.add(reportId);
+    notifiedJobs.set(jobKey, now);
+    persisted[String(reportId)] = now;
+    persisted['job:' + jobKey] = now;
+    const keys = Object.keys(persisted);
+    if (keys.length > 240) {
+      keys.sort((a, b) => Number(persisted[a] || 0) - Number(persisted[b] || 0));
+      for (const k of keys.slice(0, keys.length - 200)) delete persisted[k];
+    }
+    store.set('notifiedIds', persisted);
+    if (notifyChannel) {
+      try { notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, ts: now }); } catch {}
+    }
+    return true;
+  }
   /* Web Notification push for every newly completed agent report: shows clean
    * narrative summary (never raw JSON) and clicking routes directly to the
-   * completed job URL (#task-<targetId>). Strictly gated by recency (<=5m) and
-   * persisted high-water mark so cached/historical reports never re-notify. */
+   * completed job URL (#task-<targetId>). Strictly gated by recency (<=5m),
+   * persisted high-water mark, per-report/per-job dedup, and BroadcastChannel
+   * cross-tab coordination so multi-tab / reconnect never fires duplicates. */
   function notifyCompletedReports(msgs: any[]) {
     const reports = (msgs || []).filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead');
     if (!reports.length) return;
@@ -2337,7 +2384,7 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     const now = Date.now();
     const fresh = reports.filter(m => {
       const id = Number(m.id || 0);
-      if (id <= lastNotifiedReportId) return false;
+      if (id <= lastNotifiedReportId || notifiedIds.has(id)) return false;
       const ts = Number(m.ts || 0);
       return ts > 0 && now - ts <= NOTIFY_MAX_AGE_MS;
     });
@@ -2350,17 +2397,23 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     // Cap burst to latest 3 notifications to avoid OS flood on reconnect.
     for (const rep of fresh.slice(-3)) {
-      const targetId = Number(rep.reply_to || rep.id);
+      const repId = Number(rep.id || 0);
+      const targetId = Number(rep.reply_to || repId);
+      const jobKey = `${rep.from}:${targetId}`;
       // Skip if user is actively looking at this exact job in a visible foreground tab.
-      if (!document.hidden && focusRoot === targetId) continue;
+      if (!document.hidden && focusRoot === targetId) {
+        notifiedIds.add(repId);
+        continue;
+      }
+      if (!claimNotificationOnce(repId, jobKey, now)) continue;
       const f = reportParts(rep.body);
       const parsed = parseReport(rep.body);
       const failed = isTimeout(rep.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
       const title = `${failed ? '✗' : '✓'} @${rep.from} · #${targetId}`;
       const summary = plainTitle(f.narrative || f.chip || rep.body, 140);
-      const body = oneLine(summary, 140) || `Report #${rep.id} ready`;
+      const body = oneLine(summary, 140) || `Report #${repId} ready`;
       try {
-        const n = new Notification(title, { body, tag: 'relay-report-' + rep.id });
+        const n = new Notification(title, { body, tag: 'relay-job-' + targetId, renotify: false } as NotificationOptions);
         n.onclick = () => {
           window.focus();
           openTask(targetId);
