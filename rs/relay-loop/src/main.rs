@@ -3596,6 +3596,10 @@ struct ActiveThreadTask {
 
 const MAX_THREAD_AUTO_REVIEWS: usize = 3;
 
+/// Full-thread pagination bounds. The mailbox caps a page at 400 messages
+/// (`src/mailbox/mailbox.c`); 64 pages of 100 covers a 6,400-message thread
+/// with a 30 s per-request timeout, so a >4.6 MB / >400-message thread is read
+/// across every `has_more` page instead of timing out on one default page.
 const MAX_THREAD_READBACK_PAGES: usize = 64;
 const THREAD_READBACK_PAGE_LIMIT: usize = 100;
 /// Mailbox message reads must tolerate a slow page (~4 MB took 5.45 s on
@@ -3614,6 +3618,7 @@ struct ThreadPage {
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
     oldest_reply_id: Option<i64>,
+    lead_directives: Vec<(i64, String)>,
 }
 
 /// Index of the first value byte for `"key" :` within `text[..end]`, tolerating
@@ -3727,8 +3732,9 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
     let mut review_count: usize = 0;
     let mut oldest_reply_id: Option<i64> = None;
+    let mut lead_directives: Vec<(i64, String)> = Vec::new();
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
@@ -3737,7 +3743,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     if message_objects.is_empty() {
         // An empty `messages` array is a schema/availability failure, never an
         // authoritative empty thread (#25520 / #23941).
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives };
     }
     for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
@@ -3750,6 +3756,16 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
             });
         }
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        let from = runner::json_str_field(chunk, "from").unwrap_or_default();
+        if from == "lead"
+            && id != current_msg_id
+            && !matches!(kind.as_str(), "control" | "progress" | "shutdown")
+        {
+            let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+            if !body.trim().is_empty() {
+                lead_directives.push((id, body.trim().to_string()));
+            }
+        }
         if kind == "review" {
             review_count += 1;
             continue;
@@ -3760,7 +3776,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         active_tasks.push(ActiveThreadTask { id, state, body });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -3785,12 +3801,14 @@ enum LookupState {
 /// Paginated thread readback. `lookup_state` is the single source of truth for
 /// whether every `has_more` page was fetched with a stable authoritative root;
 /// `detail` carries the concrete transport/HTTP/schema cause for logs.
+#[derive(Debug)]
 struct ThreadReadback {
     root: i64,
     lookup_state: LookupState,
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
     pages_fetched: usize,
+    lead_directives: Vec<(i64, String)>,
     detail: Option<String>,
 }
 
@@ -3802,6 +3820,7 @@ impl ThreadReadback {
             active_tasks: Vec::new(),
             review_count: 0,
             pages_fetched: 0,
+            lead_directives: Vec::new(),
             detail: None,
         }
     }
@@ -3832,10 +3851,17 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
             readback.active_tasks.push(task.clone());
         }
     }
+    for (id, body) in &page.lead_directives {
+        if !readback.lead_directives.iter().any(|(existing, _)| *existing == *id) {
+            readback.lead_directives.push((*id, body.clone()));
+        }
+    }
+    readback.lead_directives.sort_by_key(|(id, _)| *id);
     readback.review_count += page.review_count;
     true
 }
 
+#[derive(Debug)]
 enum ServerReadback {
     Complete(ThreadReadback),
     Incomplete(ThreadReadback),
@@ -4831,58 +4857,67 @@ fn evaluate_acceptance_coverage(
     }
 }
 
-/// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
-/// JSON response, excluding control/progress/shutdown messages and `current_msg_id`.
+/// Parse all authoritative human (`from == "lead"`) directives from one
+/// `GET /v1/messages/<root>` page, excluding control/progress/shutdown messages
+/// and `current_msg_id`. Callers that need the whole thread merge every page
+/// through `parse_thread_page`; no root/latest truncation is applied.
 fn parse_thread_lead_directives(json_text: &str, current_msg_id: i64) -> Vec<(i64, String)> {
-    let mut out: Vec<(i64, String)> = Vec::new();
-    let Some(bracket) = find_messages_array(json_text) else { return out; };
-    let rest = &json_text[bracket + 1..];
-    for chunk in split_message_objects(rest) {
-        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
-        if id == current_msg_id { continue; }
-        let from = runner::json_str_field(chunk, "from").unwrap_or_default();
-        if from != "lead" { continue; }
-        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
-        if matches!(kind.as_str(), "control" | "progress" | "shutdown") { continue; }
-        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
-        if body.trim().is_empty() { continue; }
-        out.push((id, body.trim().to_string()));
-    }
-    // Always preserve root directive + latest 11 follow-up human directives
-    if out.len() > 12 {
-        let first = out[0].clone();
-        let tail: Vec<_> = out[out.len() - 11..].to_vec();
-        out = std::iter::once(first).chain(tail).collect();
-    }
+    let mut out = parse_thread_page(json_text, current_msg_id).lead_directives;
+    out.sort_by_key(|(id, _)| *id);
     out
+}
+
+/// Render the prompt block for authoritative human (`lead`) directives. A
+/// complete readback with no directives is the only authoritative empty case.
+/// Any incomplete/unavailable readback surfaces an explicit UNKNOWN warning
+/// (plus partial directives recovered so far) instead of silently returning
+/// an empty block.
+fn render_lead_directive_block(thread_root: i64, readback: &ThreadReadback) -> String {
+    if readback.is_complete() {
+        if readback.lead_directives.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec![format!(
+            "\nAuthoritative Human (`lead`) Directives in Thread #{} (MUST OBEY — never contradict or re-investigate constraints already decided by lead):",
+            thread_root
+        )];
+        for (id, body) in &readback.lead_directives {
+            lines.push(format!("- [#{}] {}", id, body));
+        }
+        return lines.join("\n");
+    }
+    let state = match readback.lookup_state {
+        LookupState::Unavailable => "unavailable",
+        LookupState::Incomplete => "incomplete",
+        LookupState::Available => "incomplete (no pages fetched)",
+    };
+    let mut lines = vec![format!(
+        "\nWARNING: Authoritative Human (`lead`) Directives in Thread #{} are UNKNOWN — thread readback {} (pages read: {}){}; do not assume no earlier human constraints exist and re-check the thread before contradicting prior decisions.",
+        thread_root, state, readback.pages_fetched, readback.detail_suffix()
+    )];
+    if !readback.lead_directives.is_empty() {
+        lines.push("Partial human (`lead`) directives recovered before the lookup stopped (incomplete set):".to_string());
+        for (id, body) in &readback.lead_directives {
+            lines.push(format!("- [#{}] {}", id, body));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Fetch all human (`lead`) directives in `thread_root` so delegated agents across
 /// multi-hop handoffs NEVER lose earlier user constraints (e.g. "ignore legacy nodes",
-/// "defer DDL", "use updated consume id").
+/// "defer DDL", "use updated consume id"). Uses the same paginated, bounded-timeout
+/// readback as coverage lookup so a large thread or slow response never silently
+/// drops directives; lookup failures emit an explicit UNKNOWN warning.
 fn preflight_thread_lead_directives(cfg: &Config, thread_root: i64, current_msg_id: i64) -> String {
     if thread_root <= 0 || thread_root == current_msg_id
         || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
     {
         return String::new();
     }
-    let urls = parse_server_urls(&cfg.server);
-    for base in &urls {
-        let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
-        let Ok((status, text)) = fetch_http_body(cfg, &url) else { continue };
-        if status != 200 { continue; }
-        let directives = parse_thread_lead_directives(&text, current_msg_id);
-        if directives.is_empty() { return String::new(); }
-        let mut lines = vec![format!(
-            "\nAuthoritative Human (`lead`) Directives in Thread #{} (MUST OBEY — never contradict or re-investigate constraints already decided by lead):",
-            thread_root
-        )];
-        for (id, body) in directives {
-            lines.push(format!("- [#{}] {}", id, body));
-        }
-        return lines.join("\n");
-    }
-    String::new()
+    let readback = fetch_thread_readback(cfg, thread_root, current_msg_id);
+    let root = if readback.root > 0 { readback.root } else { thread_root };
+    render_lead_directive_block(root, &readback)
 }
 
 /// Extract all `report #<id>` IDs referenced by `Delegated subtask #... finished (report #<id>, ...)`
@@ -9241,6 +9276,320 @@ mod tests {
         });
         assert_eq!(result.lookup_state, LookupState::Unavailable);
         assert_eq!(result.pages_fetched, 1);
+    }
+
+    #[test]
+    fn large_thread_pagination_preserves_active_tasks_and_all_lead_directives() {
+        let root_id: i64 = 10777;
+        let pad = "x".repeat(10_000);
+        let lead_ids: std::collections::BTreeSet<i64> = [
+            50000, 49990, 49980, 49900, 49890, 49880, 49800, 49790, 49780, 49700, 49690, 49680,
+            49600,
+        ]
+        .into_iter()
+        .collect();
+        let task_ids = [20409i64, 21722, 24322];
+        let mut pages: Vec<String> = Vec::new();
+        let mut expected_lead_ids: Vec<i64> = vec![root_id];
+        for page_index in 0..5i64 {
+            let has_more = page_index < 4;
+            let mut messages: Vec<String> = Vec::new();
+            messages.push(format!(
+                "{{\"id\":{},\"from\":\"lead\",\"kind\":\"msg\",\"state\":\"done\",\"body\":\"root human directive {}\"}}",
+                root_id, root_id
+            ));
+            let newest = 50_000 - page_index * 99;
+            for offset in 0..99i64 {
+                let (id, from, kind, state, body) = if page_index == 4 && offset < 3 {
+                    let task_id = task_ids[offset as usize];
+                    let state = if offset == 2 { "queued" } else { "running" };
+                    let body = format!(
+                        "contract_id=contract-28063 environment=local scope=multi-block-merge reference_valid=true reference=#{} covers=multi-block-merge {}",
+                        task_id, pad
+                    );
+                    (task_id, "fd", "task", state, body)
+                } else {
+                    let id = newest - offset;
+                    if lead_ids.contains(&id) {
+                        expected_lead_ids.push(id);
+                        (id, "lead", "task", "queued", format!("lead directive {}", id))
+                    } else {
+                        (id, "fd", "msg", "done", format!("worker reply {} {}", id, pad))
+                    }
+                };
+                messages.push(format!(
+                    "{{\"id\":{},\"from\":\"{}\",\"kind\":\"{}\",\"state\":\"{}\",\"body\":\"{}\"}}",
+                    id, from, kind, state, body
+                ));
+            }
+            pages.push(format!(
+                "{{\"root\":{},\"has_more\":{},\"messages\":[{}]}}",
+                root_id,
+                has_more,
+                messages.join(",")
+            ));
+        }
+        let total_bytes: usize = pages.iter().map(|page| page.len()).sum();
+        assert!(
+            total_bytes > 4_600_000,
+            "large-thread fixture must exceed 4.6 MB, got {} bytes",
+            total_bytes
+        );
+        assert_eq!(expected_lead_ids.len(), 14);
+
+        let mut calls = 0usize;
+        let result = read_server_pages("https://mailbox.example.com", root_id, 9999, |url| {
+            assert!(url.contains("limit=100"), "unexpected readback URL: {}", url);
+            let body = pages.get(calls).cloned().ok_or(())?;
+            calls += 1;
+            Ok((200, body))
+        });
+        assert_eq!(calls, 5, "every has_more page must be fetched");
+        match result {
+            ServerReadback::Complete(readback) => {
+                assert!(readback.is_complete());
+                assert_eq!(readback.pages_fetched, 5);
+                assert_eq!(readback.root, root_id);
+                let task_ids_seen: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
+                for task_id in task_ids {
+                    assert!(task_ids_seen.contains(&task_id), "missing active task #{}", task_id);
+                }
+                assert_eq!(readback.lead_directives.len(), 14, "all lead directives must be preserved");
+                expected_lead_ids.sort_unstable();
+                let directive_ids: Vec<i64> = readback.lead_directives.iter().map(|(id, _)| *id).collect();
+                assert_eq!(directive_ids, expected_lead_ids);
+                assert_eq!(readback.lead_directives[0].1, format!("root human directive {}", root_id));
+                for (id, body) in &readback.lead_directives[1..] {
+                    assert_eq!(body, &format!("lead directive {}", id));
+                }
+                let items = parse_contract_items(
+                    "```relay-contract\n- [ ] multi-block-merge (contract_id=contract-28063 environment=local scope=multi-block-merge) — pending\n```\n",
+                );
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::Covered(vec![20409])
+                );
+                let block = render_lead_directive_block(root_id, &readback);
+                assert!(!block.contains("UNKNOWN"), "complete readback must not warn: {}", block);
+                assert_eq!(block.matches("- [#").count(), 14);
+                for id in &expected_lead_ids {
+                    assert!(block.contains(&format!("[#{}]", id)), "missing directive #{}", id);
+                }
+            }
+            other => panic!("expected complete large-thread readback, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lead_prefetch_and_failed_lookup_never_silently_suppress() {
+        let items = parse_contract_items(
+            "```relay-contract\n- [ ] multi-block-merge (contract_id=contract-28063 environment=local scope=multi-block-merge) — pending\n```\n",
+        );
+        let partial_page1 = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"from":"lead","kind":"msg","state":"done","body":"root rule"},{"id":30001,"from":"fd","kind":"task","state":"running","body":"contract_id=contract-28063 environment=local scope=multi-block-merge reference_valid=true reference=#30001 covers=multi-block-merge"},{"id":30000,"from":"fd","kind":"msg","state":"done","body":"oldest"}]}"#;
+        let missing_has_more = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
+
+        // A structurally incomplete readback keeps partial evidence but must
+        // retain escalation instead of suppressing it as covered.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |url| {
+            if url.contains("before=") {
+                Ok((200, missing_has_more.into()))
+            } else {
+                Ok((200, partial_page1.into()))
+            }
+        }) {
+            ServerReadback::Incomplete(readback) => {
+                assert_eq!(readback.lookup_state, LookupState::Incomplete);
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+                assert_eq!(readback.lead_directives, vec![(10777, "root rule".to_string())]);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::ReadbackIncomplete
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("incomplete"));
+                assert!(block.contains("pages read: 1"));
+                assert!(block.contains("Partial human"));
+                assert!(block.contains("[#10777] root rule"));
+            }
+            other => panic!("expected incomplete readback, got {:?}", other),
+        }
+
+        // A later-page transport failure is lookup-unavailable: it retains the
+        // partial evidence, defers escalation, and must not suppress coverage.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |url| {
+            if url.contains("before=") {
+                Ok((503, "down".into()))
+            } else {
+                Ok((200, partial_page1.into()))
+            }
+        }) {
+            ServerReadback::Unavailable(readback) => {
+                assert_eq!(readback.lookup_state, LookupState::Unavailable);
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::LookupUnavailable
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("unavailable"));
+                assert!(block.contains("pages read: 1"));
+                assert!(block.contains("[#10777] root rule"));
+            }
+            other => panic!("expected unavailable readback, got {:?}", other),
+        }
+
+        // A first-page failure yields a warning with no partial directives.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |_| Err(())) {
+            ServerReadback::Unavailable(readback) => {
+                assert_eq!(readback.pages_fetched, 0);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::LookupUnavailable
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("unavailable"));
+                assert!(!block.contains("Partial human"));
+            }
+            other => panic!("expected unavailable readback, got {:?}", other),
+        }
+
+        // Only a complete readback with zero directives is an authoritative
+        // empty block; zero fetched pages is still unknown.
+        let mut empty = ThreadReadback::new(10777, LookupState::Available);
+        empty.pages_fetched = 1;
+        assert_eq!(render_lead_directive_block(10777, &empty), "");
+        let zero_pages = ThreadReadback::new(10777, LookupState::Available);
+        let zero_block = render_lead_directive_block(10777, &zero_pages);
+        assert!(zero_block.contains("UNKNOWN"));
+        assert!(zero_block.contains("no pages fetched"));
+
+        // 14 lead directives on a complete page are all preserved (the old
+        // root-plus-latest-11 truncation is removed) and rendered without warning.
+        let mut dir_messages = vec![
+            "{\"id\":10777,\"from\":\"lead\",\"kind\":\"msg\",\"body\":\"root\"}".to_string(),
+        ];
+        for i in 0..13i64 {
+            let id = 20000 + i;
+            dir_messages.push(format!(
+                "{{\"id\":{},\"from\":\"lead\",\"kind\":\"task\",\"body\":\"directive {}\"}}",
+                id, id
+            ));
+        }
+        let complete_json = format!(
+            "{{\"root\":10777,\"has_more\":false,\"messages\":[{}]}}",
+            dir_messages.join(",")
+        );
+        let parsed = parse_thread_lead_directives(&complete_json, 9999);
+        assert_eq!(parsed.len(), 14, "directives must not be truncated to 12");
+        assert_eq!(parsed[0], (10777, "root".to_string()));
+        assert_eq!(parsed[13], (20012, "directive 20012".to_string()));
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |_| {
+            Ok((200, complete_json.clone()))
+        }) {
+            ServerReadback::Complete(readback) => {
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(!block.contains("UNKNOWN"));
+                assert_eq!(block.matches("- [#").count(), 14);
+                assert!(block.contains("[#20012] directive 20012"));
+            }
+            other => panic!("expected complete readback, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn coverage_error_classes_never_suppress_escalation() {
+        let owners = coverage_test_owners();
+        let complete = |active: Vec<ActiveThreadTask>| {
+            let mut readback = ThreadReadback::new(10777, LookupState::Available);
+            readback.pages_fetched = 1;
+            readback.active_tasks = active;
+            readback
+        };
+        // #26206 invalid_reference: reference_valid=false cannot cover.
+        let mut invalid_reference = owners[..4].to_vec();
+        invalid_reference.push(coverage_test_task(
+            1006,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "dcdn-archive",
+            false,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1006"))),
+                &complete(invalid_reference),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 untyped_text_reference: prose reference cannot establish coverage.
+        let mut untyped = owners[..4].to_vec();
+        untyped.push(coverage_test_task(
+            1006,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "dcdn-archive",
+            true,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "stale-confirmation"))),
+                &complete(untyped),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 wrong_contract: a different contract cannot cover.
+        let mut wrong_contract = owners[..4].to_vec();
+        wrong_contract.push(coverage_test_task(
+            1010,
+            "running",
+            "contract-other",
+            "local",
+            "dcdn-archive",
+            true,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1010"))),
+                &complete(wrong_contract),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 wrong_scope: a task scoped to off-arm cannot cover dcdn-archive.
+        let mut wrong_scope = owners[..4].to_vec();
+        wrong_scope.push(coverage_test_task(
+            1011,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "off-arm",
+            true,
+            "off-arm",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1011"))),
+                &complete(wrong_scope),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
     }
 
     #[test]
