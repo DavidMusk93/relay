@@ -6,6 +6,7 @@ if ! command -v md-lint >/dev/null 2>&1; then
   echo "md-lint not found in PATH (install Flowkit md-lint)" >&2
   exit 2
 fi
+make toolchain-proxy-test
 scripts/toolchain.sh fetch
 make test
 make web-test

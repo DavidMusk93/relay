@@ -103,23 +103,34 @@ test-agent:
 toolchain:
 	./scripts/toolchain.sh fetch
 
+# Egress resolution contract: environment proxy first, then the git proxy for
+# github.com, then direct. Cheap, no build needed, runs before the fetch in CI.
+toolchain-proxy-test:
+	./tests/toolchain_proxy_test.sh
+
 # ---- Fil-C validation gate: pure-C logic + DST under Fil-C 0.686 ----
 # TLS transport uses OpenSSL (uninstrumented third-party lib), so the Fil-C gate
 # covers raft core, DST, mailbox state machine/snapshot, OTP and protocol util;
 # TLS/mTLS transport is exercised by native tests and the Zig release build.
 FILC_FLAGS := -O2 -g -pthread -Iinclude -Isrc
 FILC_BIN := $(B)/filc
-$(FILC_BIN)/dst_raft: tests/dst_raft.c src/raft/raft_core.c src/util.c | $(OBJ)
+# The pinned Fil-C clang needs glibc >= 2.34; fail with one clear line instead of
+# a dynamic-loader dump when the gate runs on an older host.
+.PHONY: filc-host-check
+filc-host-check:
+	./scripts/toolchain.sh filc-check
+
+$(FILC_BIN)/dst_raft: tests/dst_raft.c src/raft/raft_core.c src/util.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $@
-$(FILC_BIN)/otp_test: tests/otp_test.c src/otp.c src/util.c | $(OBJ)
+$(FILC_BIN)/otp_test: tests/otp_test.c src/otp.c src/util.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/otp_test.c src/otp.c src/util.c -o $@
-$(FILC_BIN)/mailbox_model_test: tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c | $(OBJ)
+$(FILC_BIN)/mailbox_model_test: tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c | filc-host-check $(OBJ)
 	mkdir -p $(FILC_BIN)
 	$(FILC) $(FILC_FLAGS) tests/mailbox_model_test.c tests/filc_stubs.c src/mailbox/mailbox.c src/otp.c src/util.c src/raft/raft_core.c src/raft/raft_store.c src/raft/raft_runtime.c -o $@
 
-verify-filc: $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model_test
+verify-filc: filc-host-check $(FILC_BIN)/dst_raft $(FILC_BIN)/otp_test $(FILC_BIN)/mailbox_model_test
 	./$(FILC_BIN)/dst_raft --seeds $(DST_SEEDS) --events $(DST_EVENTS)
 	./$(FILC_BIN)/otp_test
 	./$(FILC_BIN)/mailbox_model_test
@@ -132,7 +143,7 @@ RELEASE_SRCS := src/util.c src/feedback_ledger.c src/tls.c src/httpc.c src/otp.c
 release: toolchain
 	mkdir -p $(B)/zig
 	$(ZIG_CC) $(RELEASE_SRCS) cmd/relayd.c -o $(B)/zig/relayd $(ZIG_LINK) -Wl,--export-dynamic
-	$(ZIG_CC) src/otp.c src/util.c cmd/relay_ctl.c -o $(B)/zig/relay-ctl $(ZIG_LINK)
+	$(ZIG_CC) src/otp.c src/util.c src/feedback_ledger.c cmd/relay_ctl.c -o $(B)/zig/relay-ctl $(ZIG_LINK)
 	$(ZIG_CC) tests/dst_raft.c src/raft/raft_core.c src/util.c -o $(B)/zig/dst_raft -lpthread
 	$(ZIG_CC) tests/otp_test.c src/otp.c src/util.c -o $(B)/zig/otp_test
 	{ 	  echo "build_profile=release"; 	  echo "zig_version=$$($(ZIG) version)"; 	  echo "zig_sha256=$$(sha256sum $(ZIG) | cut -d' ' -f1)"; 	  echo "llvm_version=$$($(ZIG) cc --version | head -1)"; 	  echo "openssl_version=$$(openssl version)"; 	  echo "glibc=$$(ldd --version | head -1)"; 	  echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 	  sha256sum $(B)/zig/relayd $(B)/zig/relay-ctl $(B)/zig/dst_raft $(B)/zig/otp_test; 	} > $(B)/zig/MANIFEST.txt
