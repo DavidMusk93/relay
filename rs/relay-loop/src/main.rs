@@ -2104,7 +2104,10 @@ fn dispatch_next_depth(cfg: &Config, current_depth: i32) -> i32 {
 }
 
 fn delegate_caller(t: &Task, self_name: &str, _max_depth: u32, dispatched: &[String]) -> Option<String> {
-    if t.depth < 1 || t.chain.len() >= 16 {
+    // Only delegated subtasks (`kind == "task"`) unwind a completion callback to their caller.
+    // Upward escalations (`kind == "review"`) transfer ownership to SOTA, and callbacks (`kind == "msg"`)
+    // are terminal notifications — bouncing either back creates @gpt <-> worker ping-pong (#19159).
+    if t.kind != "task" || t.depth < 1 || t.chain.len() >= 16 {
         return None;
     }
     let caller = t.chain.last()?.trim().trim_start_matches('@');
@@ -2329,27 +2332,45 @@ fn detect_env_scope_gap(prompt: &str, output: &str, contract_items: &[ContractIt
     None
 }
 
-/// True when a text fragment explicitly names an operator/human authorization gate.
+/// True when a text fragment explicitly names an operator/human authorization gate
+/// (structured marker `env: operator` / `blocked: human` / `relay-approve` or operator approval phrasing).
 fn is_human_auth_marker(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    low.contains("等待操作员授权")
-        || low.contains("待操作员授权")
-        || low.contains("等待人工授权")
-        || low.contains("待人工审批")
+    low.contains("env: operator")
+        || low.contains("env: human")
+        || low.contains("blocked: human")
+        || low.contains("blocked_human")
+        || low.contains("human-blocker")
+        || low.contains("human_blocker")
+        || low.contains("relay-approve")
+        || low.contains("操作员授权")
+        || low.contains("等待操作员")
+        || low.contains("待操作员")
+        || low.contains("人工授权")
+        || low.contains("人工审批")
+        || low.contains("资源所有者")
+        || low.contains("解除停止")
         || low.contains("operator authorization")
         || low.contains("operator-authorization")
         || low.contains("operator_authorization")
+        || low.contains("operator approval")
         || low.contains("awaiting operator")
         || low.contains("awaiting human")
         || low.contains("waiting for operator")
-        || low.contains("human-blocker")
-        || low.contains("human_blocker")
         || low.contains("human approval")
+}
+
+fn has_relay_approve_block(output: &str) -> bool {
+    output.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-approve")
+    })
 }
 
 /// True iff the turn succeeded cleanly AND every remaining unclosed item
 /// (`successor_id` and every open `relay-contract` item) is explicitly blocked on
-/// human/operator authorization. Prevents wasteful SOTA auto-escalation loops (#15710 / #15434)
+/// human/operator authorization (or guarded by a structured `relay-approve` block).
+/// Prevents wasteful SOTA auto-escalation loops (#15710 / #15434 / #18871)
 /// while keeping normal escalation intact whenever ANY executable item remains or execution failed.
 fn is_human_auth_blocked_only(
     incomplete_successor: Option<&str>,
@@ -2367,8 +2388,9 @@ fn is_human_auth_blocked_only(
     if incomplete_successor.is_none() && open_items.is_empty() {
         return false;
     }
+    let has_approve_card = has_relay_approve_block(&res.output);
     if let Some(succ) = incomplete_successor {
-        if !is_human_auth_marker(succ) {
+        if !is_human_auth_marker(succ) && !has_approve_card {
             return false;
         }
     }
@@ -2896,6 +2918,55 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     }
     scheduler::apply_live_counts(&mut profiles, &running_counts, &queued_counts, &draining_agents);
     scheduler::SquadSnapshot { agents: profiles }
+}
+
+/// Parse active (`queued` or `running`) sibling `task` / `review` messages in a thread
+/// from `GET /v1/messages/<root>` so workers don't spam SOTA with duplicate escalations
+/// when other tasks in the same thread are already queued/running to cover open items.
+fn parse_thread_active_work(json_text: &str, current_msg_id: i64) -> Vec<(i64, String, String)> {
+    let mut out: Vec<(i64, String, String)> = Vec::new();
+    let Some(pos) = json_text.find("\"messages\":[") else { return out; };
+    let rest = &json_text[pos + 12..];
+    let mut cursor = 0usize;
+    let bytes = rest.as_bytes();
+    while cursor < bytes.len() {
+        let Some(id_off) = rest[cursor..].find("\"id\":") else { break; };
+        let start = cursor + id_off;
+        let next_start = rest[start + 5..].find(",{\"id\":").map(|o| start + 5 + o).unwrap_or(rest.len());
+        let chunk = &rest[start..next_start];
+        cursor = next_start;
+
+        let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(id) = id_str.parse::<i64>() else { continue; };
+        if id == current_msg_id { continue; }
+        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        if !matches!(kind.as_str(), "task" | "review") { continue; }
+        let state = runner::json_str_field(chunk, "state").unwrap_or_default();
+        if !matches!(state.as_str(), "queued" | "running") { continue; }
+        out.push((id, kind, state));
+    }
+    out
+}
+
+fn fetch_thread_active_work(cfg: &Config, thread_root: i64, current_msg_id: i64) -> Vec<(i64, String, String)> {
+    if thread_root <= 0
+        || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
+    {
+        return Vec::new();
+    }
+    let urls = parse_server_urls(&cfg.server);
+    for base in &urls {
+        let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
+        let Ok(o) = Command::new("curl")
+            .args(["--noproxy", "*", "-sS", "-m", "3",
+                   "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+            .output()
+        else { continue };
+        if !o.status.success() { continue; }
+        let text = String::from_utf8_lossy(&o.stdout);
+        return parse_thread_active_work(&text, current_msg_id);
+    }
+    Vec::new()
 }
 
 /// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
@@ -3481,6 +3552,20 @@ fn process_task(
         let mut incomplete_without_dispatch = !human_auth_only
             && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
             && dispatched_ids.is_empty();
+        // Thread-level escalation dedup: if the turn succeeded cleanly and other sibling tasks
+        // or a pending review are ALREADY queued/running in this thread, don't wake SOTA again
+        // just to conclude "already covered, no duplicate dispatch" (#19111 / #19524).
+        if incomplete_without_dispatch && result.succeeded && !result.timed_out && !result.cancelled && result.error_detail.is_empty() {
+            let active_siblings = fetch_thread_active_work(&task_cfg, thread_root, t.id);
+            if !active_siblings.is_empty() {
+                let summary: Vec<String> = active_siblings.iter().take(3)
+                    .map(|(id, k, s)| format!("#{}({}/{})", id, k, s))
+                    .collect();
+                notes.push(format!("escalation skipped: thread #{} already has active work {}", thread_root, summary.join(", ")));
+                log.log(&format!("task #{}: skipping auto-escalation — thread #{} already has active work {}", t.id, thread_root, summary.join(", ")));
+                incomplete_without_dispatch = false;
+            }
+        }
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
         // `successor_id` or open `relay-contract` and zero `relay-dispatch` / `relay-wait`,
         // run a 1-shot fast continuation on the same session to emit concrete dispatches
@@ -4472,10 +4557,29 @@ mod tests {
         sota_cfg.agent_tier = "sota".into();
         assert_eq!(dispatch_next_depth(&sota_cfg, 5), 1);
         assert_eq!(dispatch_next_depth(&Config::default(), 3), 4);
+        // Review escalations and callback msgs must NEVER bounce callbacks back (#19159).
+        t.depth = 1;
+        t.chain = vec!["opencode".into()];
+        t.kind = "review".into();
+        assert_eq!(delegate_caller(&t, "gpt", 5, &[]), None);
+        t.kind = "msg".into();
+        assert_eq!(delegate_caller(&t, "opencode", 5, &[]), None);
         // Chain length cap (16) still guarantees termination.
+        t.kind = "task".into();
         t.chain = (0..16).map(|i| format!("a{}", i)).collect();
         assert_eq!(delegate_caller(&t, "se", 5, &[]), None);
         assert_eq!(Config::default().max_dispatch_depth, 5);
+    }
+
+    #[test]
+    fn thread_active_work_and_structured_human_blocker_gate() {
+        assert!(is_human_auth_marker("操作员授权后才可重跑"));
+        assert!(is_human_auth_marker("env: operator"));
+        assert!(is_human_auth_marker("blocked: human"));
+        assert!(has_relay_approve_block("hello\n```relay-approve\nitem: approval\n```\n"));
+        let active_json = r#"{"messages":[{"id":19111,"kind":"review","state":"running"},{"id":18920,"kind":"task","state":"queued"},{"id":17103,"kind":"task","state":"done"},{"id":19000,"kind":"msg","state":"queued"}]}"#;
+        let active = parse_thread_active_work(active_json, 17103);
+        assert_eq!(active, vec![(19111, "review".into(), "running".into()), (18920, "task".into(), "queued".into())]);
     }
 
     #[test]
