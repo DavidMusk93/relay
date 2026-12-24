@@ -1289,6 +1289,7 @@ const POLL_TICK_MS: u64 = 50;
 /// arrives, without waiting for the worker's poll tick.
 struct CancelHandle {
     requested: AtomicBool,
+    fenced: AtomicBool,
     pgid: AtomicI32,
 }
 
@@ -1296,13 +1297,14 @@ impl CancelHandle {
     fn new() -> Self {
         CancelHandle {
             requested: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
             pgid: AtomicI32::new(0),
         }
     }
 
     fn set_pgid(&self, pgid: i32) {
         self.pgid.store(pgid, Ordering::SeqCst);
-        if self.requested.load(Ordering::SeqCst) && pgid > 0 {
+        if self.is_requested() && pgid > 0 {
             unsafe { kill(-pgid, SIGTERM) };
         }
     }
@@ -1319,8 +1321,22 @@ impl CancelHandle {
         }
     }
 
+    /// Self-fence triggered by LeaseKeeper on lost lease (distinct from operator stop
+    /// so reports are marked `error` and SOTA escalation fires automatically).
+    fn request_fence(&self) {
+        self.fenced.store(true, Ordering::SeqCst);
+        let pgid = self.pgid.load(Ordering::SeqCst);
+        if pgid > 0 {
+            unsafe { kill(-pgid, SIGTERM) };
+        }
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
     fn is_requested(&self) -> bool {
-        self.requested.load(Ordering::SeqCst)
+        self.requested.load(Ordering::SeqCst) || self.fenced.load(Ordering::SeqCst)
     }
 
     fn kill_group(&self, sig: i32) {
@@ -1589,8 +1605,9 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let (output, session_seen) = state.lock()
         .map(|g| (g.text.trim().to_string(), g.session_id.clone()))
         .unwrap_or_default();
-    let succeeded = !timed_out && status.map(|s| s.success()).unwrap_or(false);
-    let cancelled = cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out) || (cancel.is_requested() && !succeeded && !timed_out);
+    let fenced = cancel.is_fenced();
+    let succeeded = !timed_out && !fenced && status.map(|s| s.success()).unwrap_or(false);
+    let cancelled = !fenced && (cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out) || (cancel.is_requested() && !succeeded && !timed_out));
     // Persist the final trace so short runs (and reloads) still show what happened.
     // On operator stop, skip this extra HTTP round-trip: the report posted right
     // after already carries the trace tail.
@@ -1609,7 +1626,10 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
-    let error_detail = state.lock().map(|g| g.last_error.clone()).unwrap_or_default();
+    let mut error_detail = state.lock().map(|g| g.last_error.clone()).unwrap_or_default();
+    if fenced && error_detail.is_empty() {
+        error_detail = "lease renewal lost (self-fenced)".to_string();
+    }
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().filter(|l| !is_noise_stderr(l)).rev().take(6)
         .collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -1789,25 +1809,36 @@ impl LeaseKeeper {
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
-                for offset in 0..urls.len() {
-                    let try_idx = (idx + offset) % urls.len();
-                    let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
-                    if raw.is_null() { continue; }
-                    let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 180_000) };
-                    unsafe { mbp_free(raw); }
-                    if is_lease_renewed(rc) {
-                        if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
-                        renewed = true;
-                        break;
+                let mut explicit_lost = false;
+                'retry_tick: for retry in 0..3 {
+                    for offset in 0..urls.len() {
+                        let try_idx = (idx + offset) % urls.len();
+                        let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
+                        if raw.is_null() { continue; }
+                        let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 300_000) };
+                        unsafe { mbp_free(raw); }
+                        if is_lease_renewed(rc) {
+                            if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
+                            renewed = true;
+                            break 'retry_tick;
+                        }
+                        if rc == 0 {
+                            explicit_lost = true;
+                        }
                     }
+                    if explicit_lost || done_bg.load(Ordering::SeqCst) { break; }
+                    if retry < 2 { thread::sleep(Duration::from_secs(3)); }
                 }
                 if renewed {
                     consec_fail = 0;
                 } else {
                     consec_fail += 1;
-                    if consec_fail >= 3 {
-                        // Self-fence before lease expiry to prevent duplicate split-brain execution.
-                        cancel.request_stop();
+                    if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
+                        // Self-fence before lease expiry to prevent split-brain execution,
+                        // using `request_fence()` (NOT operator stop) so SOTA Guard fires.
+                        let mut flog = Logger::new(&cfg.log_file);
+                        flog.log(&format!("task #{} LeaseKeeper self-fencing after {} failed renewal(s) (explicit_lost={})", task_id, consec_fail, explicit_lost));
+                        cancel.request_fence();
                         break;
                     }
                 }
