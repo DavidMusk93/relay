@@ -101,3 +101,51 @@ test('mergeTrackedTodos reconstructs dispatched follow-up todos from server mess
   assert.equal(merged[1].lifecycle, 'done');
   assert.equal(merged[1].dispatchedTaskId, 13089);
 });
+
+test('mergeTrackedTodos enforces TLA+ invariants: never done while child tasks active or open contract remains', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Case 1: #13121 finished ok (#13237) BUT spawned #13235 which is still queued -> MUST be queued, NOT done!
+  const msgsWithQueuedChild = [
+    { id: 10725, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: nowSec - 3600, body: '@flowkit 线上可观测改造' },
+    {
+      id: 13121, kind: 'task', from: 'lead', to: ['@opencode'], reply_to: 10725, state: 'done', ts: nowSec - 600,
+      body: '@opencode 对照 #10725 原始需求做逐条回归对比，并输出 relay-contract 清单。',
+    },
+    {
+      id: 13237, kind: 'report', from: 'opencode', reply_to: 13121, ts: nowSec - 300,
+      body: JSON.stringify({
+        v: 1, status: 'ok', narrative: 'dispatched child',
+        notes: [
+          'dispatched @flowkit (depth 1, message #13235)',
+          'contract: 7/15 closed (open: gateway_derived_rate_auto_route)',
+        ],
+      }),
+    },
+    { id: 13235, kind: 'task', from: 'opencode', to: ['@flowkit'], reply_to: 13121, state: 'queued', ts: nowSec - 299, body: 'fix open items' },
+  ];
+  const r1 = mergeTrackedTodos([], {}, msgsWithQueuedChild, [], new Set());
+  assert.equal(r1[0].lifecycle, 'queued', 'queued descendant must prevent premature done');
+  assert.equal(r1[0].dispatchedTaskId, 13235, 'should point directly to active descendant #13235');
+
+  // Case 2: child #13235 starts running -> MUST be running
+  const r2 = mergeTrackedTodos([], {}, msgsWithQueuedChild, [{ task_id: 13235, from: 'flowkit' }], new Set());
+  assert.equal(r2[0].lifecycle, 'running');
+
+  // Case 3: no child spawned, report ok but open contract / followup:incomplete -> MUST stay open, NOT done
+  const msgsOpenContract = [
+    { id: 10777, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: nowSec - 3600, body: '@fd cache' },
+    {
+      id: 13122, kind: 'task', from: 'lead', to: ['@gpt'], reply_to: 10777, state: 'done', ts: nowSec - 600,
+      body: '@gpt 对照 #10777 原始需求做逐条回归对比，并输出 relay-contract 清单。',
+    },
+    {
+      id: 13261, kind: 'report', from: 'gpt', reply_to: 13122, ts: nowSec - 300,
+      body: JSON.stringify({
+        v: 1, status: 'ok', narrative: 'still open',
+        notes: ['contract: 9/15 closed (open: footer_digest_gate)'],
+      }),
+    },
+  ];
+  const r3 = mergeTrackedTodos([], {}, msgsOpenContract, [], new Set());
+  assert.equal(r3[0].lifecycle, 'open', 'open contract without closing child must never mark todo done');
+});

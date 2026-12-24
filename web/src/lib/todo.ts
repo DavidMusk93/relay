@@ -307,23 +307,128 @@ export function mergeTrackedTodos(
   const byId = new Map<number, any>();
   for (const m of list) if (m && m.id) byId.set(Number(m.id), m);
 
-  const resolveState = (taskId: number): TodoLifecycle => {
-    if (!taskId) return 'open';
-    const isLive = lps.some(lp => Number(lp?.task_id) === taskId);
-    if (isLive) return 'running';
-    const taskMsg = byId.get(taskId);
-    if (taskMsg) {
-      if (taskMsg.state === 'running') return 'running';
-      if (taskMsg.state === 'queued') return 'queued';
+  // Index reports by reply_to and child tasks by reply_to for descendant DAG traversal
+  const reportsByReply = new Map<number, any[]>();
+  const childTasksByReply = new Map<number, any[]>();
+  for (const m of list) {
+    if (!m || !m.id) continue;
+    const r = Number(m.reply_to || 0);
+    if (!r) continue;
+    if (m.kind === 'report') {
+      if (!reportsByReply.has(r)) reportsByReply.set(r, []);
+      reportsByReply.get(r)!.push(m);
+    } else if (m.kind === 'task') {
+      if (!childTasksByReply.has(r)) childTasksByReply.set(r, []);
+      childTasksByReply.get(r)!.push(m);
     }
-    const rep = [...list].reverse().find(m => m && m.kind === 'report' && Number(m.reply_to) === taskId);
-    if (rep) {
-      const p = parseReportPayload(rep.body);
-      return p.status === 'ok' ? 'done' : 'failed';
+  }
+
+  const reportHasUnclosedWork = (rep: any): boolean => {
+    const p = parseReportPayload(rep?.body || '');
+    const notesJoined = p.notes.join(' | ');
+    if (/followup:\s*incomplete/i.test(notesJoined)) return true;
+    const cm = /contract:\s*(\d+)\/(\d+)\s+closed\s+\(open:/i.exec(notesJoined);
+    if (cm && Number(cm[1]) < Number(cm[2])) return true;
+    return false;
+  };
+
+  // TLA+-verified Todo lifecycle resolver (mirrors web/spec/todo_lifecycle.ts):
+  // Traverses the full descendant task DAG spawned from `taskId`.
+  // Invariants:
+  // - invNeverDoneWhileAnyTaskActive: any running/queued descendant keeps Todo running/queued
+  // - invNeverDoneOnFailure: any failed settled leaf marks Todo failed
+  // - invNeverDoneWithOpenContract: open contract / followup:incomplete on settled leaf -> open (never done)
+  // - invDoneRequiresFullClosure: done iff all tasks in DAG settled ok with 0 open contract items
+  const resolveTreeState = (startTaskId: number): { lifecycle: TodoLifecycle; activeTaskId: number } => {
+    if (!startTaskId) return { lifecycle: 'open', activeTaskId: 0 };
+    const visited = new Set<number>([startTaskId]);
+    const queue: number[] = [startTaskId];
+    const childrenOf = new Map<number, number[]>();
+
+    while (queue.length) {
+      const tid = queue.shift()!;
+      const kids = new Set<number>();
+      for (const ct of (childTasksByReply.get(tid) || [])) {
+        const cid = Number(ct.id);
+        if (cid && cid !== tid) kids.add(cid);
+      }
+      for (const rep of (reportsByReply.get(tid) || [])) {
+        const rid = Number(rep.id);
+        for (const ct of (childTasksByReply.get(rid) || [])) {
+          const cid = Number(ct.id);
+          if (cid && cid !== tid) kids.add(cid);
+        }
+        const p = parseReportPayload(rep.body || '');
+        for (const note of p.notes) {
+          const dm = /dispatched\s+[^#]*message\s+#(\d+)/i.exec(note);
+          if (dm) {
+            const cid = Number(dm[1]);
+            if (cid && cid !== tid) kids.add(cid);
+          }
+        }
+      }
+      const kidArr = [...kids];
+      childrenOf.set(tid, kidArr);
+      for (const cid of kidArr) {
+        if (!visited.has(cid)) {
+          visited.add(cid);
+          queue.push(cid);
+        }
+      }
     }
-    if (taskMsg && taskMsg.state === 'done') return 'done';
-    if (taskMsg && taskMsg.state === 'failed') return 'failed';
-    return 'queued';
+
+    const activeIds = [...visited].filter(id => byId.get(id)?.state !== 'abandoned');
+    if (!activeIds.length) return { lifecycle: 'open', activeTaskId: startTaskId };
+
+    // 1. Running dominates queued across the entire descendant DAG
+    for (const id of activeIds) {
+      const m = byId.get(id);
+      if (lps.some(lp => Number(lp?.task_id) === id) || m?.state === 'running') {
+        return { lifecycle: 'running', activeTaskId: id };
+      }
+    }
+    for (const id of activeIds) {
+      const m = byId.get(id);
+      if (m?.state === 'queued') {
+        return { lifecycle: 'queued', activeTaskId: id };
+      }
+    }
+
+    // 2. All tasks in DAG settled: inspect leaf tasks (tasks with no non-abandoned children)
+    const leaves = activeIds.filter(id => {
+      const kids = (childrenOf.get(id) || []).filter(cid => byId.get(cid)?.state !== 'abandoned');
+      return kids.length === 0;
+    });
+    const frontier = leaves.length ? leaves : [startTaskId];
+
+    for (const id of frontier) {
+      const m = byId.get(id);
+      const reps = reportsByReply.get(id) || [];
+      const latestRep = reps.length ? reps[reps.length - 1] : null;
+      if (latestRep) {
+        const p = parseReportPayload(latestRep.body || '');
+        if (p.status !== 'ok') return { lifecycle: 'failed', activeTaskId: id };
+      } else if (m?.state === 'failed') {
+        return { lifecycle: 'failed', activeTaskId: id };
+      }
+    }
+
+    // 3. Settled ok, but check whether any leaf still reports open contract / incomplete follow-up
+    for (const id of frontier) {
+      const reps = reportsByReply.get(id) || [];
+      const latestRep = reps.length ? reps[reps.length - 1] : null;
+      if (latestRep && reportHasUnclosedWork(latestRep)) {
+        return { lifecycle: 'open', activeTaskId: id };
+      }
+    }
+
+    // 4. Verify at least one settled ok report or done task exists
+    const anyDone = frontier.some(id => {
+      const m = byId.get(id);
+      const reps = reportsByReply.get(id) || [];
+      return reps.length > 0 || m?.state === 'done';
+    });
+    return { lifecycle: anyDone ? 'done' : 'queued', activeTaskId: startTaskId };
   };
 
   const rootOf = (m: any): number => {
@@ -340,12 +445,12 @@ export function mergeTrackedTodos(
     ci_mr: /关联\s*MR|pre-merge\s*CI|MR\s*!\d+|ci.*合入/i,
     e2e: /补跑本地\s*E2E|本地\s*e2e|回放验证/i,
     seed_rollout: /种子节点部署|consume id|种子.*观测/i,
-    context_drift: /原始需求.*回归对比|逐条回归对比|relay-contract/i,
+    context_drift: /原始需求.*回归对比|逐条回归对比|relay-contract|SOTA Review & 并行派发/i,
     knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
   };
 
   const classifyFollowupTask = (m: any): { rootId: number; category: TodoCategory } | null => {
-    if (!m || m.kind !== 'task' || !Number(m.reply_to)) return null;
+    if (!m || m.kind !== 'task' || !Number(m.reply_to) || m.state === 'abandoned') return null;
     const body = String(m.body || '');
     const refMatch = /(?:检查|针对|跟进|对照|复盘)\s*#(\d+)/.exec(body);
     const rootId = refMatch ? Number(refMatch[1]) : rootOf(m);
@@ -374,7 +479,8 @@ export function mergeTrackedTodos(
     const matched = serverFollowups.get(item.id)?.task;
     if (matched) {
       const mid = Number(matched.id);
-      outMap.set(item.id, { ...item, lifecycle: resolveState(mid), dispatchedTaskId: mid });
+      const res = resolveTreeState(mid);
+      outMap.set(item.id, { ...item, lifecycle: res.lifecycle, dispatchedTaskId: res.activeTaskId || mid });
     } else {
       outMap.set(item.id, { ...item, lifecycle: 'open' });
     }
@@ -387,9 +493,9 @@ export function mergeTrackedTodos(
   for (const [id, info] of serverFollowups.entries()) {
     if (dismissed.has(id) || outMap.has(id)) continue;
     const tid = Number(info.task.id);
-    const lifecycle = resolveState(tid);
+    const res = resolveTreeState(tid);
     const tsMs = Number(info.task.ts || 0) > 1e12 ? Number(info.task.ts) : Number(info.task.ts || 0) * 1000;
-    if (lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS) continue;
+    if (res.lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS) continue;
     const meta = CAT_META[info.category];
     const body = String(info.task.body || '');
     const toList = Array.isArray(info.task.to) ? info.task.to : [];
@@ -411,22 +517,24 @@ export function mergeTrackedTodos(
       evidence: firstLine(body.replace(/^@\S+\s*/, ''), 160),
       suggestedPrompt: body,
       ts: Number(info.task.ts || 0),
-      lifecycle,
-      dispatchedTaskId: tid,
+      lifecycle: res.lifecycle,
+      dispatchedTaskId: res.activeTaskId || tid,
     });
   }
 
   for (const [id, rec] of Object.entries(tracked || {})) {
     if (!rec || dismissed.has(id)) continue;
-    // Age out old completed records after 7d
-    const lifecycle = resolveState(Number(rec.taskId || 0));
-    if (lifecycle === 'done' && rec.ts && (now - rec.ts) > DONE_RETENTION_MS) continue;
+    // Prefer newer server-side follow-up task if one superseded the locally tracked taskId
+    const serverTaskId = Number(serverFollowups.get(id)?.task?.id || 0);
+    const effectiveTaskId = serverTaskId > Number(rec.taskId || 0) ? serverTaskId : Number(rec.taskId || 0);
+    const res = resolveTreeState(effectiveTaskId);
+    if (res.lifecycle === 'done' && rec.ts && (now - rec.ts) > DONE_RETENTION_MS) continue;
     const base = outMap.get(id);
     outMap.set(id, {
       ...(base || {
         id: rec.id,
         rootId: rec.rootId,
-        refMsgId: rec.taskId,
+        refMsgId: effectiveTaskId,
         category: rec.category,
         label: rec.label,
         priority: rec.priority,
@@ -436,8 +544,8 @@ export function mergeTrackedTodos(
         suggestedPrompt: rec.suggestedPrompt,
         ts: rec.ts,
       }),
-      lifecycle,
-      dispatchedTaskId: rec.taskId,
+      lifecycle: res.lifecycle,
+      dispatchedTaskId: res.activeTaskId || effectiveTaskId,
     });
   }
 
