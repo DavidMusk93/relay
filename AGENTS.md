@@ -29,16 +29,21 @@ make docs-format   # canonically format tables and declared boxes
 ## Build and verification gates
 
 ```bash
-make test          # DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP integration
-make test-agent    # relay-loop unit tests + end-to-end execution-trace/silence-budget proof
-make verify-filc   # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
-make release       # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
-make docs-check    # Markdown layout gate
-make perf-check    # UI performance budget (needs python Playwright + Chromium)
-./scripts/ci.sh    # all of the above in order
+make test              # DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP integration
+make test-agent        # relay-loop unit tests + end-to-end execution-trace/silence-budget proof
+make web-test          # web unit suites (node --test web/test/*.test.mjs)
+make web-build-check   # web/dist must equal a fresh build of web/src (committed dist)
+make spec-check        # tla-ts model of the notify planner, zero invariant violations
+make spec-mutate       # the same model must catch 7 re-introduced defects (not in ci)
+make verify-filc       # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
+make release           # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
+make docs-check        # Markdown layout gate
+make perf-check        # UI performance budget (needs python Playwright + Chromium)
+./scripts/ci.sh        # all of the above in order
 ```
 
 - A change is not ready until `make test`, `make verify-filc`, and `make docs-check` pass (plus `make release` for artifacts used in deployment).
+- Web changes also need `make web-test`, `make web-build-check` (the committed `web/dist` is what ships, so it must match `web/src`), and `make spec-check` when the change touches the notification or polling policy. State machines, retry/backoff loops and admission/eviction policy get a `tla-ts` model under `web/spec/` before the implementation, linked from the MR.
 - New behavior needs a test. Bug fixes should add a regression test or a documented reason why one is impossible.
 - Report the commands and their results in the final response. Do not claim success from compilation alone.
 
