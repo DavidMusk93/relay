@@ -145,6 +145,25 @@ web-build:
 web-test:
 	cd web && node --test test/*.test.mjs
 
+# Build-drift gate: web/dist is committed, so a src change that is not rebuilt
+# ships a UI that disagrees with the repository (master shipped a dist without
+# lib/notify.js). Rebuild and fail on any diff.
+web-build-check:
+	@test -d web/node_modules || (cd web && npm ci --no-audit --no-fund)
+	@cd web && npm run build && { test -z "$$(git status --porcelain -- dist)" || { git status --porcelain -- dist; git diff --stat -- dist; echo "web/dist does not match web/src: run 'make web-build' and commit web/dist."; exit 1; }; }
+
+# ---- formal model gate (tla-ts) ----
+TLA ?= tla
+spec-check:
+	@command -v $(TLA) >/dev/null 2>&1 || { echo "tla-ts not found (Flowkit tla required for the spec gate)" >&2; exit 2; }
+	$(TLA) web/spec/notify_planner.ts
+
+# Mutation harness: re-introduce each defect the notify planner fix removed and
+# require the spec to report the matching invariant violation (proves the spec is
+# not vacuous). Slower than spec-check, so it stays off the default CI path.
+spec-mutate:
+	python3 web/spec/mutate_notify_planner.py
+
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:
 	python3 scripts/perf/measure.py
@@ -160,9 +179,9 @@ docs-format:
 	@command -v $(MD_LINT) >/dev/null 2>&1 || { echo "md-lint not found" >&2; exit 2; }
 	$(MD_LINT) format $(DOC_PATHS) --write
 
-ci: test verify-filc release docs-check
+ci: test verify-filc release docs-check web-build-check spec-check
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent web-build web-test perf-check toolchain verify-filc release docs-check docs-format ci clean
+.PHONY: all dst test test-agent web-build web-test web-build-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format ci clean

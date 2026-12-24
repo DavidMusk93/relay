@@ -6,3 +6,5 @@ target/
 rs/relay-loop/target/
 __pycache__/
 *.pyc
+# tla-ts writes a trace module next to the spec it checked
+web/spec/Program_TTrace_*
