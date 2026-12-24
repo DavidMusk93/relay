@@ -139,7 +139,7 @@ impl Default for Config {
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
-                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
+                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `after:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] item-example (contract_id=contract-example environment=local scope=item-example) — summary` / `- [x] item-example — evidence`; these example values are placeholders, replace them with the real item and contract ids and never copy them), where a covering ```relay-dispatch body carries `contract_id=contract-example environment=local scope=item-example covers=item-example reference_valid=true`; omit `reference=` on an item or dispatch body unless the real sibling/task id is already known (when present it must equal that task's own id, never another task's id and never your own message id); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
@@ -2176,6 +2176,7 @@ fn spawn_wait_watcher(
                     cfg.name, task_id, outcome, spec.resume
                 );
                 let to = format!("@{}", cfg.name);
+                let mut delivered = false;
                 for offset in 0..urls.len() {
                     let try_idx = (idx + offset) % urls.len();
                     let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
@@ -2185,8 +2186,12 @@ fn spawn_wait_watcher(
                     if let Some(mid) = sent {
                         if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
                         log.log(&format!("relay-wait watcher woke @{} with message #{} ({})", cfg.name, mid, one_line(&outcome, 120)));
+                        delivered = true;
                         break;
                     }
+                }
+                if !delivered {
+                    log.log(&format!("relay-wait watcher for #{} failed to deliver settle message to all {} endpoint(s) ({})", task_id, urls.len(), one_line(&outcome, 120)));
                 }
             }
         } else {
@@ -2195,6 +2200,128 @@ fn spawn_wait_watcher(
         cancels.lock().unwrap().remove(&task_id);
         active_watchers.fetch_sub(1, Ordering::SeqCst);
     });
+}
+
+/// Schedule a `relay-wait` watcher from an agent output when a valid wait
+/// directive is present and the turn was not cancelled. Returns true when a
+/// watcher was registered; callers use this to suppress auto-escalation, not
+/// for slot accounting (the slot releases at turn end regardless).
+#[allow(clippy::too_many_arguments)]
+fn schedule_relay_wait(
+    output: &str,
+    cancelled: bool,
+    cfg: &Config,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    chain_csv_str: String,
+    workdir: String,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
+    log: &mut Logger,
+    notes: &mut Vec<String>,
+) -> bool {
+    if cancelled || output.trim().is_empty() {
+        return false;
+    }
+    let Some(wspec) = parse_wait_spec(output) else {
+        return false;
+    };
+    let label = if wspec.check.is_empty() {
+        format!("timer {}s", wspec.after_secs)
+    } else {
+        format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
+    };
+    log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", task_id, label));
+    notes.push(format!("async wait scheduled ({}) — slot releases at turn end", label));
+    spawn_wait_watcher(
+        cfg.clone(),
+        wspec,
+        task_id,
+        thread_root,
+        depth.max(1),
+        chain_csv_str,
+        workdir,
+        Arc::clone(active_watchers),
+        Arc::clone(cancels),
+        Arc::clone(active_server_idx),
+    );
+    true
+}
+
+/// Output consumed from a SOTA Action-Closure retry turn.
+struct ClosureGateOutput {
+    dispatches: Vec<Dispatch>,
+    wait_registered: bool,
+    cancelled: bool,
+}
+
+/// Consume the retry turn's output for the SOTA Action-Closure gate.
+#[allow(clippy::too_many_arguments)]
+fn consume_closure_gate_output(
+    gate_res: &RunResult,
+    cfg: &Config,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    chain_csv_str: String,
+    workdir: String,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
+    log: &mut Logger,
+    notes: &mut Vec<String>,
+) -> ClosureGateOutput {
+    if gate_res.cancelled {
+        log.log(&format!(
+            "task #{}: SOTA Action-Closure retry cancelled — no dispatch or wait registered",
+            task_id
+        ));
+        notes.push("sota_closure_gate: retry cancelled".to_string());
+        return ClosureGateOutput {
+            dispatches: Vec::new(),
+            wait_registered: false,
+            cancelled: true,
+        };
+    }
+    if !gate_res.succeeded || gate_res.output.trim().is_empty() {
+        return ClosureGateOutput {
+            dispatches: Vec::new(),
+            wait_registered: false,
+            cancelled: false,
+        };
+    }
+    let dispatches = parse_dispatches(&gate_res.output);
+    let wait_registered = schedule_relay_wait(
+        &gate_res.output,
+        false,
+        cfg,
+        task_id,
+        thread_root,
+        depth,
+        chain_csv_str,
+        workdir,
+        active_watchers,
+        cancels,
+        active_server_idx,
+        log,
+        notes,
+    );
+    if wait_registered {
+        notes.push("sota_closure_gate: recovered wait".to_string());
+    }
+    ClosureGateOutput {
+        dispatches,
+        wait_registered,
+        cancelled: false,
+    }
+}
+
+/// Whether the closure-gate retry outcome releases the incomplete obligation
+/// from escalation.
+fn closure_gate_suppresses_escalation(added: usize, wait_registered: bool, cancelled: bool) -> bool {
+    added > 0 || wait_registered || cancelled
 }
 
 /// Parse every `relay-dispatch` fenced block in the agent's final text.
@@ -4796,31 +4923,21 @@ fn process_task(
         );
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
-    let mut has_async_wait = false;
-    if !result.cancelled && !result.output.trim().is_empty() {
-        if let Some(wspec) = parse_wait_spec(&result.output) {
-            has_async_wait = true;
-            let label = if wspec.check.is_empty() {
-                format!("timer {}s", wspec.after_secs)
-            } else {
-                format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
-            };
-            log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", t.id, label));
-            notes.push(format!("async wait scheduled ({}) — slot released", label));
-            spawn_wait_watcher(
-                cfg.clone(),
-                wspec,
-                t.id,
-                thread_root,
-                t.depth.max(1),
-                chain_csv(&next_chain),
-                task_cfg.workdir.clone(),
-                Arc::clone(active_watchers),
-                Arc::clone(cancels),
-                Arc::clone(active_server_idx),
-            );
-        }
-    }
+    let has_async_wait = schedule_relay_wait(
+        &result.output,
+        result.cancelled,
+        cfg,
+        t.id,
+        thread_root,
+        t.depth,
+        chain_csv(&next_chain),
+        task_cfg.workdir.clone(),
+        active_watchers,
+        cancels,
+        active_server_idx,
+        log,
+        &mut notes,
+    );
     let contract_items = parse_contract_items(&result.output);
     let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
     let env_scope_gap = detect_env_scope_gap(&t.body, &result.output, &contract_items);
@@ -4966,49 +5083,62 @@ fn process_task(
                 .unwrap_or("open relay-contract items remain");
             let repair_prompt = format!(
                 "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) without emitting any `relay-dispatch` or `relay-wait` block.\n\
-                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists (or state `successor_id: none` if genuinely no follow-up is needed).{}",
+                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists, or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}",
                 t.id, one_line(why, 180), cap_board
             );
-            log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es)", t.id, one_line(why, 120)));
+            log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es) or relay-wait", t.id, one_line(why, 120)));
             let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
-            if gate_res.succeeded && !gate_res.output.trim().is_empty() {
-                let extra = parse_dispatches(&gate_res.output);
-                let pairs: Vec<(String, String)> = extra.iter().map(|d| (d.to.clone(), d.body.clone())).collect();
-                let plan = if !pairs.is_empty() {
-                    scheduler::plan_dispatch_batch(&pairs, &cfg.name, &fetch_squad_snapshot(&task_cfg))
-                } else {
-                    Vec::new()
-                };
-                let mut added = 0usize;
-                for (i, mut d) in extra.into_iter().enumerate() {
-                    if let Some(p) = plan.get(i) {
-                        if p.rerouted {
-                            let old_at = d.to.trim().to_string();
-                            d.to = p.assigned_to.clone();
-                            let tb = d.body.trim_start();
-                            if let Some(rest) = tb.strip_prefix(&old_at) {
-                                d.body = format!("{}{}", p.assigned_to, rest);
-                            } else if !tb.starts_with(&p.assigned_to) {
-                                d.body = format!("{} {}", p.assigned_to, tb);
-                            }
-                            notes.push(format!("scheduler: {}", p.reason));
+            let ClosureGateOutput { dispatches: extra, wait_registered, cancelled } = consume_closure_gate_output(
+                &gate_res,
+                cfg,
+                t.id,
+                thread_root,
+                t.depth,
+                chain_csv(&next_chain),
+                task_cfg.workdir.clone(),
+                active_watchers,
+                cancels,
+                active_server_idx,
+                log,
+                &mut notes,
+            );
+            let pairs: Vec<(String, String)> = extra.iter().map(|d| (d.to.clone(), d.body.clone())).collect();
+            let plan = if !pairs.is_empty() {
+                scheduler::plan_dispatch_batch(&pairs, &cfg.name, &fetch_squad_snapshot(&task_cfg))
+            } else {
+                Vec::new()
+            };
+            let mut added = 0usize;
+            for (i, mut d) in extra.into_iter().enumerate() {
+                if let Some(p) = plan.get(i) {
+                    if p.rerouted {
+                        let old_at = d.to.trim().to_string();
+                        d.to = p.assigned_to.clone();
+                        let tb = d.body.trim_start();
+                        if let Some(rest) = tb.strip_prefix(&old_at) {
+                            d.body = format!("{}{}", p.assigned_to, rest);
+                        } else if !tb.starts_with(&p.assigned_to) {
+                            d.body = format!("{} {}", p.assigned_to, tb);
                         }
-                    }
-                    if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
-                        let to = d.to.trim().to_string();
-                        let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
-                        let next_depth = dispatch_next_depth(&task_cfg, t.depth);
-                        if let Some(id) = retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id, next_depth, &chain_csv(&next_chain), log) {
-                            dispatched_targets.push(to.clone());
-                            dispatched_ids.push(id);
-                            added += 1;
-                            log.log(&format!("sota-closure-gate dispatched #{} -> {} (depth {})", id, to, next_depth));
-                            notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
-                        }
+                        notes.push(format!("scheduler: {}", p.reason));
                     }
                 }
+                if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
+                    let to = d.to.trim().to_string();
+                    let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
+                    let next_depth = dispatch_next_depth(&task_cfg, t.depth);
+                    if let Some(id) = retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id, next_depth, &chain_csv(&next_chain), log) {
+                        dispatched_targets.push(to.clone());
+                        dispatched_ids.push(id);
+                        added += 1;
+                        log.log(&format!("sota-closure-gate dispatched #{} -> {} (depth {})", id, to, next_depth));
+                        notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
+                    }
+                }
+            }
+            if closure_gate_suppresses_escalation(added, wait_registered, cancelled) {
+                incomplete_without_dispatch = false;
                 if added > 0 {
-                    incomplete_without_dispatch = false;
                     notes.push(format!("sota_closure_gate: recovered {} dispatch(es)", added));
                 }
             }
@@ -7314,6 +7444,320 @@ mod tests {
         assert_eq!(poll_backoff_secs(3), 4);
         assert_eq!(poll_backoff_secs(4), 8);
         assert_eq!(poll_backoff_secs(9), 10);
+    }
+
+    fn wait_test_cfg(name: &str) -> (Config, Logger, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "relay-loop-wait-{}-{}.log",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut cfg = Config::default();
+        cfg.log_file = Some(path.to_string_lossy().into_owned());
+        let log = Logger::new(&cfg.log_file);
+        (cfg, log, path)
+    }
+
+    fn wait_test_result(output: &str, succeeded: bool, cancelled: bool) -> RunResult {
+        RunResult {
+            output: output.to_string(),
+            succeeded,
+            timed_out: false,
+            cancelled,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        }
+    }
+
+    fn stop_wait_watcher(
+        active_watchers: &Arc<AtomicUsize>,
+        cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+        task_id: i64,
+    ) {
+        if let Some(cancel) = cancels.lock().unwrap().get(&task_id).cloned() {
+            cancel.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active_watchers.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            active_watchers.load(Ordering::SeqCst),
+            0,
+            "watcher thread did not stop"
+        );
+        assert!(cancels.lock().unwrap().is_empty(), "cancel handle leaked");
+    }
+
+    #[test]
+    fn closure_gate_retry_valid_wait_registers_one_watcher_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-valid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "Waiting for CI.\n```relay-wait\nafter: 30\nresume: Verify CI and continue\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7001,
+            7001,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(consumed.wait_registered, "valid wait-only retry must register a watcher");
+        assert!(consumed.dispatches.is_empty());
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7001));
+        assert!(closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        assert!(notes.iter().any(|n| n.contains("async wait scheduled")));
+        assert!(notes.iter().any(|n| n == "sota_closure_gate: recovered wait"));
+        stop_wait_watcher(&watchers, &cancels, 7001);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_invalid_wait_registers_none_and_keeps_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-invalid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nresume: no check or after value\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7002,
+            7002,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!consumed.wait_registered);
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(!closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_cancelled_output_registers_none_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-cancelled");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n```relay-dispatch\nto: @se\nkind: task\n\nDo work\n```\n";
+        let gate_res = wait_test_result(output, true, true);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7003,
+            7003,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(consumed.cancelled);
+        assert!(!consumed.wait_registered);
+        assert!(consumed.dispatches.is_empty(), "cancelled retry must not send dispatches");
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_dispatch_only_still_dispatches_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-dispatch-only");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-dispatch\nto: @se\nkind: task\n\nRun the regression\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7004,
+            7004,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert_eq!(consumed.dispatches.len(), 1);
+        assert_eq!(consumed.dispatches[0].to, "@se");
+        assert!(!consumed.wait_registered);
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(closure_gate_suppresses_escalation(
+            consumed.dispatches.len(),
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_wait_and_dispatch_consumes_both() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-wait-and-dispatch");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n```relay-dispatch\nto: @se\nkind: task\n\nRun the regression\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7005,
+            7005,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert_eq!(consumed.dispatches.len(), 1);
+        assert!(consumed.wait_registered);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7005));
+        assert!(closure_gate_suppresses_escalation(
+            consumed.dispatches.len(),
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        stop_wait_watcher(&watchers, &cancels, 7005);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_escalation_suppression_requires_sent_dispatch_wait_or_cancel() {
+        assert!(!closure_gate_suppresses_escalation(0, false, false));
+        assert!(closure_gate_suppresses_escalation(1, false, false));
+        assert!(closure_gate_suppresses_escalation(0, true, false));
+        assert!(closure_gate_suppresses_escalation(0, false, true));
+    }
+
+    #[test]
+    fn normal_wait_path_registers_one_watcher() {
+        let (cfg, mut log, log_path) = wait_test_cfg("normal-valid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n";
+        let registered = schedule_relay_wait(
+            output,
+            false,
+            &cfg,
+            7006,
+            7006,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(registered);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7006));
+        stop_wait_watcher(&watchers, &cancels, 7006);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn normal_invalid_or_cancelled_wait_registers_none() {
+        let (cfg, mut log, log_path) = wait_test_cfg("normal-invalid-cancelled");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+        let invalid = schedule_relay_wait(
+            "```relay-wait\nresume: missing check and after\n```\n",
+            false,
+            &cfg,
+            7007,
+            7007,
+            1,
+            "flowkit".into(),
+            workdir.clone(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!invalid);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        let cancelled = schedule_relay_wait(
+            "```relay-wait\nafter: 30\nresume: continue\n```\n",
+            true,
+            &cfg,
+            7008,
+            7008,
+            1,
+            "flowkit".into(),
+            workdir,
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        let _ = fs::remove_file(log_path);
     }
 
     #[test]
