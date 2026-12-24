@@ -484,6 +484,72 @@ pub const REPORT_34941: CoverageReplay = CoverageReplay {
     covered_by: &[20409, 24322],
 };
 
+const TASK_32739_17894: &str = "接 report #32739：在 MR !1435 上完成 rebase 到 velox_stream、重跑测试、等 CI 绿后合并；不另开 MR。";
+
+const TASK_32739_32924: &str = "接 #17894 继续 MR !1435：rebase 到 velox_stream、重跑、CI 绿后合并；不要另开实现。";
+
+const TASK_32739_20989: &str = "接续 #17105 的配对采样与三项单变量消融：在冻结 TLB 批次上执行 paired performance 与 ablations，等待资源回执。";
+
+const TASK_32739_24911: &str = "接 report #32739：交付 final-switchable-worker-manifest，列出可切换 worker 清单与摘要；不要启动 worker。";
+
+const TASK_32739_30658: &str = "接 #29077：paired performance 与 ablations 的 Flowkit 侧回归与文档；保持冻结输入不变。";
+
+const TASK_32739_29077: &str = "接 #30658：paired performance 与 ablations 的 Flowkit 交付与回填；不启动 worker。";
+
+const TASK_32739_APPROVAL_REQUEST: &str = "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。";
+
+const TASK_32739_APPROVAL_FOLLOWUP: &str = "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。";
+
+const TASK_32739_APPROVAL_FOLLOWUP_2: &str = "继续更新 #28035/#18532 资源申请：候选开关 bundle 与冻结 TLB 批次摘要已登记，等待操作员确认。";
+
+/// report #32739 (task #31718, `@e2e`, 2026-12-24 12:09–12:19Z): 9 contract
+/// items, 3 closed / 6 open, zero `relay-dispatch`/`relay-wait`/`relay-approve`/
+/// `relay-blocker` blocks. The default `GET /v1/messages/10777` page took
+/// 8.80 s / 5,778,626 B / 201 msgs / has_more=true / 35 reviews and `curl -m 3`
+/// exited rc=28 on all three endpoints, folding the read into `active=[]` and
+/// `review_count=0`. Even with a complete read the old matcher missed MR
+/// !1435 -> #17894/#32924 (neither body repeats the item slug), queued
+/// `@lead` approval #18532 with follow-ups #28035/#32595, and external-owner
+/// unrecoverable `original-DCDN`. Full pagination plus MR/approval/external
+/// matching must cover all six open items via #17894, #24911, #20989 and the
+/// #18532 approval chain; partial coverage, a promoted executable item, or a
+/// failed read must still escalate.
+pub const REPORT_32739: CoverageReplay = CoverageReplay {
+    report: 32739,
+    min_body_len: 900,
+    body: "```relay-contract
+- [x] frozen-input-digests (env: d2) — 清单与两份 case/plan 摘要重算一致。
+- [x] rusage-positive-cpu-probe (env: d2 isolated) — 同一二进制 env=1：10/10 tasks user+sys > 0，58/58 assertions。
+- [x] cache-semantics-unchanged (env: d2 isolated) — off 5 queries zero counters，on-q2 proof_rows=128。
+- [ ] effective-off-arm-merged (MR !1435) — #17894 running @fd；#32924 queued task @fd（rebase 到 velox_stream、重跑、CI 绿后合并）。
+- [ ] source-host-allocation-receipt (env: 源主机 node-source / #18532) — 缺隔离目录、私有端口、只读范围、带时区独占窗口。
+- [ ] final-switchable-worker-manifest (env: d2) — #24911 queued task @fd attempts=0（不在默认 201 条页内）。
+- [ ] candidate-process-read-106 (env: 隔离 d2 worker) — 阻塞于上两项；#25251 done @se（report #31381 timeout）。
+- [ ] paired-performance-and-ablations (env: 冻结 TLB 批次) — 阻塞于上列；#30658/#29077 queued task @flowkit + #29188 queued msg @flowkit；#20989 running @fd。
+- [ ] original-DCDN (env: 原快照) — unknown，原快照与 26 条查询不可恢复；external owner（Lark task 03774c39 todo）。
+```
+",
+    tasks: &[
+        (17894, "running", TASK_32739_17894),
+        (32924, "queued", TASK_32739_32924),
+        (20989, "running", TASK_32739_20989),
+        (24911, "queued", TASK_32739_24911),
+        (30658, "queued", TASK_32739_30658),
+        (29077, "queued", TASK_32739_29077),
+    ],
+    queued_lead: &[
+        (18532, Some(16691), TASK_32739_APPROVAL_REQUEST),
+        (28035, Some(18532), TASK_32739_APPROVAL_FOLLOWUP),
+        (32595, Some(28035), TASK_32739_APPROVAL_FOLLOWUP_2),
+    ],
+    queued_receipts: &[],
+    done_tasks: &[25251, 17105, 26782, 26947, 20576],
+    reports: &[(31381, 25251, false)],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[17894, 24911, 20989],
+};
+
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
 pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
@@ -496,5 +562,6 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_29887,
     &REPORT_29810,
     &REPORT_34485,
+    &REPORT_32739,
     &REPORT_34941,
 ];

@@ -5112,6 +5112,32 @@ fn extract_hash_ids(text: &str) -> Vec<i64> {
     ids
 }
 
+/// Merge-request (`!<iid>`) references in free text. Only positive numeric
+/// iids are accepted; malformed `!abc` or `!0` never resolve. Kept separate
+/// from `#<task-id>` parsing so an MR citation cannot be mistaken for a task
+/// reference (#32739: MR !1435 -> #17894/#32924).
+fn extract_mr_iids(text: &str) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+            if j > start {
+                if let Ok(id) = text[start..j].parse::<i64>() {
+                    if id > 0 && !ids.contains(&id) { ids.push(id); }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
 /// Punctuation stripped from typed metadata keys and values in free text,
 /// including fullwidth punctuation that appears in mixed Chinese/English prose.
 const COVERAGE_META_TRIM: &[char] = &[
@@ -5932,6 +5958,28 @@ fn task_covers_contract_item_with_known(
         }
         return true;
     }
+    // MR reference (#32739): an untyped item that names `!<iid>` is carried by
+    // an active task citing the same MR even when neither side repeats the
+    // item slug (`effective-off-arm-merged` / MR !1435 -> #17894/#32924).
+    // Every `#id` cited in the item metadata must resolve to a known task so
+    // an invalid reference (`#99999`) still fails closed; environment
+    // conflicts and invalidated references were rejected above.
+    let item_mr_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    let item_mr_iids = extract_mr_iids(&item_mr_text);
+    if !item_mr_iids.is_empty() {
+        let cited = extract_hash_ids(&item_mr_text);
+        if cited.iter().all(|id| known_task_ids.contains(id)) {
+            let task_mr_iids = extract_mr_iids(&task.body);
+            if item_mr_iids.iter().any(|iid| task_mr_iids.contains(iid)) {
+                return true;
+            }
+        }
+    }
     let ids = extract_hash_ids(item_ref_text);
     if !ids.is_empty() {
         return ids.contains(&task.id);
@@ -6037,7 +6085,9 @@ fn open_contract_item_satisfied_ctx(
         | Some(DeferralKind::WatcherTask)
         | Some(DeferralKind::ApprovalCard)
         | Some(DeferralKind::OperatorDeferred) => matching.iter().all(|task| task_is_read_only(task)),
-        Some(DeferralKind::DownstreamBlocked) | Some(DeferralKind::Unrecoverable) => true,
+        Some(DeferralKind::DownstreamBlocked)
+        | Some(DeferralKind::ExternalOwner)
+        | Some(DeferralKind::Unrecoverable) => true,
         Some(DeferralKind::OutOfScope)
         | Some(DeferralKind::Unauthorized) => matching.is_empty(),
         None => !matching.is_empty(),
@@ -6154,6 +6204,7 @@ enum DeferralKind {
     WatcherTask,
     ApprovalCard,
     OperatorDeferred,
+    ExternalOwner,
     DownstreamBlocked,
     Unrecoverable,
 }
@@ -6345,6 +6396,21 @@ fn text_downstream_blocked(text: &str) -> bool {
     .any(|needle| t.contains(needle) || low.contains(needle))
 }
 
+/// Narrow prose that marks an item as owned by an external party rather than
+/// an executable Relay carrier (`external owner`, `external-owner`,
+/// `外部所有者`). Generic `unknown` or `owner #N` never matches, so an
+/// unexplained or merely cited item stays actionable and escalates (#32739).
+fn text_external_owner(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains("外部所有者")
+        || t.contains("外部 owner")
+        || contains_standalone_phrase(t, "external-owner")
+        || contains_standalone_phrase(t, "external owner")
+}
+
 /// Narrow prose that marks an item as unrecoverable rather than actionable
 /// (`原快照与 26 条查询不可恢复`). A bare `unknown` never matches, so an
 /// unexplained unknown stays actionable and escalates (#32639).
@@ -6388,6 +6454,22 @@ fn item_downstream_blocked(item: &ContractItem) -> bool {
     let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
     let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
     text_downstream_blocked(&item_text)
+}
+
+/// True when an open item declares an external owner via an explicit `owner:`
+/// field or narrow external-owner prose. The item id is stripped before prose
+/// matching so an id such as `external-owner-sync` cannot self-classify.
+fn item_external_owner(item: &ContractItem) -> bool {
+    let owner_low = item.owner.trim().to_ascii_lowercase();
+    if matches!(
+        owner_low.as_str(),
+        "external-owner" | "external owner" | "外部所有者" | "外部 owner"
+    ) {
+        return true;
+    }
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_external_owner(&item_text)
 }
 
 /// True when an open item is explicitly unrecoverable rather than actionable.
@@ -6547,6 +6629,9 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
         return Some(DeferralKind::OutOfScope);
     }
     if !item_has_typed_metadata(item) {
+        if item_external_owner(item) {
+            return Some(DeferralKind::ExternalOwner);
+        }
         if item_unrecoverable(item) {
             return Some(DeferralKind::Unrecoverable);
         }
@@ -6738,6 +6823,24 @@ fn classify_open_contract_item_ctx(
                 },
                 None => OpenItemDisposition {
                     class: "downstream",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
+        Some(DeferralKind::ExternalOwner) => {
+            // External-owner prose defers only an unowned item; an active
+            // carrier that explicitly names the item still owns it.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "external-owner",
                     covered_ids: Vec::new(),
                     external_ids: Vec::new(),
                     deferred: true,
@@ -14995,5 +15098,397 @@ mod tests {
         assert!(is_direct_recipient("opencode", &["opencode".to_string()]));
         assert!(!is_direct_recipient("opencode", &["opencode".to_string(), "se".to_string()]));
         assert!(!is_direct_recipient("opencode", &[]));
+    }
+
+    /// report #32739 / L1 review #32741: 9 contract items (3 closed / 6 open),
+    /// zero `relay-dispatch`/`relay-wait`/`relay-approve`/`relay-blocker`
+    /// blocks. The default page (201 msgs / 35 reviews / has_more=true) plus
+    /// `curl -m 3` rc=28 folded into `(active=[], review_count=0)`. Full
+    /// pagination with MR !1435 matching (#17894/#32924), the queued `@lead`
+    /// approval chain (#18532/#28035/#32595), and external-owner unrecoverable
+    /// `original-DCDN` must cover all six open items and suppress L1/SOTA;
+    /// partial coverage, promoted executable items, default-page omissions, and
+    /// failed reads must still escalate or stay explicit unknown.
+    #[test]
+    fn report_32739_mr_approval_external_coverage_and_timeout_unknown() {
+        let items = parse_contract_items(REPORT_32739.body);
+        assert_eq!(items.len(), 9);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "effective-off-arm-merged",
+                "source-host-allocation-receipt",
+                "final-switchable-worker-manifest",
+                "candidate-process-read-106",
+                "paired-performance-and-ablations",
+                "original-DCDN",
+            ]
+        );
+        assert_eq!(items.iter().filter(|i| i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved && !i.approval_card));
+        assert_eq!(REPORT_32739.body.matches("```relay-contract").count(), 1);
+        for tag in ["relay-dispatch", "relay-wait", "relay-approve", "relay-blocker"] {
+            assert!(
+                !REPORT_32739.body.contains(&format!("```{}", tag)),
+                "report #32739 has no {} block",
+                tag
+            );
+        }
+
+        let task_body = |id: i64| -> &'static str {
+            REPORT_32739.tasks.iter().find(|(tid, _, _)| *tid == id).expect("fixture task").2
+        };
+        let lead_body = |id: i64| -> &'static str {
+            REPORT_32739.queued_lead.iter().find(|(mid, _, _)| *mid == id).expect("fixture lead").2
+        };
+        // MR !1435 matching: neither #17894 nor #32924 repeats the item slug.
+        let effective = items.iter().find(|i| i.id == "effective-off-arm-merged").expect("effective item");
+        for carrier_id in [17894, 32924] {
+            let carrier = ActiveThreadTask {
+                id: carrier_id,
+                state: if carrier_id == 17894 { "running".into() } else { "queued".into() },
+                body: task_body(carrier_id).into(),
+                owners: Vec::new(),
+            };
+            assert!(!task_names_item_id(&carrier.body, "effective-off-arm-merged"));
+            assert!(task_covers_contract_item_with_known(effective, &carrier, &[17894, 32924]));
+        }
+        // An invalid cited task id fails closed even when the MR matches.
+        let invalid_mr = ContractItem {
+            head: format!("{} (MR !1435 / #99999)", effective.id),
+            ..effective.clone()
+        };
+        let fd_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: task_body(17894).into(),
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(&invalid_mr, &fd_carrier, &[17894, 32924]));
+        // Environment conflict still rejects MR matching.
+        let prod_mr = ContractItem {
+            head: format!("{} (env: prod MR !1435)", effective.id),
+            ..effective.clone()
+        };
+        let local_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: format!("local offline {}", task_body(17894)),
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(&prod_mr, &local_carrier, &[17894, 32924]));
+        // Without the MR citation the two carriers no longer cover the item.
+        let no_mr_body = task_body(17894).replace("MR !1435", "待定变更");
+        let no_mr_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: no_mr_body,
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(effective, &no_mr_carrier, &[17894, 32924]));
+
+        let fixture_readback = || {
+            let mut rb = ThreadReadback::new(32739, LookupState::Available);
+            rb.pages_fetched = 2;
+            rb.active_tasks = REPORT_32739
+                .tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect();
+            rb.queued_lead_msgs = REPORT_32739
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect();
+            rb.done_task_ids = REPORT_32739.done_tasks.to_vec();
+            rb.reports = REPORT_32739
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
+            rb
+        };
+        let full_fixture = fixture_readback();
+        assert_eq!(full_fixture.pending_approval_msg_ids(), vec![18532, 28035, 32595]);
+        let pending_owner = pending_resource_owner_ids(&items, &full_fixture);
+        assert_eq!(pending_owner, vec![18532]);
+        assert_eq!(
+            resource_owner_pending_note(&pending_owner).as_deref(),
+            Some("resource-owner pending (not execution coverage): #18532")
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full_fixture, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        let classes: Vec<(String, &'static str)> = classify_open_contract_items(&items, &full_fixture)
+            .into_iter()
+            .map(|(id, disposition)| (id, disposition.class))
+            .collect();
+        let class_of = |id: &str| classes.iter().find(|(item_id, _)| item_id == id).expect("class").1;
+        assert_eq!(class_of("effective-off-arm-merged"), "covered");
+        assert_eq!(class_of("source-host-allocation-receipt"), "external-owner");
+        assert_eq!(class_of("final-switchable-worker-manifest"), "covered");
+        assert_eq!(class_of("paired-performance-and-ablations"), "covered");
+        assert_eq!(class_of("original-DCDN"), "external-owner");
+        let labels = classify_contract_items_in_readback(&items, &full_fixture);
+        let label_of = |id: &str| labels.iter().find(|c| c.id == id).expect("label").label;
+        assert_eq!(label_of("candidate-process-read-106"), "operator-deferred");
+        assert_eq!(label_of("source-host-allocation-receipt"), "operator-deferred");
+        assert_eq!(label_of("original-DCDN"), "operator-deferred");
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 31718,
+            from: "e2e".into(),
+            kind: "task".into(),
+            body: "report #32739".into(),
+            reply_to: 0,
+            depth: 1,
+            chain: vec!["gpt".into(), "flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_32739.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let gate = escalation_gate_state(false, None, open.len(), None, 0);
+        assert!(gate.pending_obligation);
+        assert!(escalation_target_tiered(&cfg, &t, &["gpt".into(), "flowkit".into()], &clean, false, open.len(), false).is_none());
+        assert!(escalation_target_tiered(&cfg, &t, &["gpt".into(), "flowkit".into()], &clean, true, open.len(), false).is_some());
+
+        // Default page: 35 reviews, five newer carriers; #24911/#18532/#28035
+        // live outside the 201-message page (ids < min_nonroot 25520).
+        let task_msg = |id: i64, state: &str| {
+            format!(
+                r#"{{"id":{},"kind":"task","state":"{}","body":"{}"}}"#,
+                id,
+                state,
+                task_body(id)
+            )
+        };
+        let lead_msg = |id: i64, reply_to: i64| {
+            format!(
+                r#"{{"id":{},"from":"flowkit","kind":"msg","state":"queued","to":["@lead"],"reply_to":{},"body":"{}"}}"#,
+                id,
+                reply_to,
+                lead_body(id)
+            )
+        };
+        let mut page1_msgs: Vec<String> = vec![r#"{"id":10777,"kind":"msg","state":"done","body":"root"}"#.into()];
+        for i in 0..35 {
+            page1_msgs.push(format!(
+                r#"{{"id":{},"kind":"review","state":"done","body":"prior review"}}"#,
+                36000 + i
+            ));
+        }
+        for (id, state) in [(17894, "running"), (32924, "queued"), (20989, "running"), (30658, "queued"), (29077, "queued")] {
+            page1_msgs.push(task_msg(id, state));
+        }
+        let page1 = format!(r#"{{"root":10777,"has_more":true,"messages":[{}]}}"#, page1_msgs.join(","));
+        let mut page2_msgs: Vec<String> = vec![r#"{"id":10777,"kind":"msg","state":"done","body":"root"}"#.into()];
+        page2_msgs.push(task_msg(24911, "queued"));
+        page2_msgs.push(lead_msg(18532, 16691));
+        page2_msgs.push(lead_msg(28035, 18532));
+        page2_msgs.push(lead_msg(32595, 28035));
+        for id in [25251, 17105, 26782, 26947, 20576] {
+            page2_msgs.push(format!(r#"{{"id":{},"kind":"task","state":"done","body":"done"}}"#, id));
+        }
+        page2_msgs.push(r#"{"id":31381,"kind":"report","state":"done","reply_to":25251,"body":"timeout"}"#.into());
+        let page2 = format!(r#"{{"root":10777,"has_more":false,"messages":[{}]}}"#, page2_msgs.join(","));
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let future = Instant::now() + Duration::from_secs(30);
+        let full = read_thread_pages_until(&urls, 10777, 31718, future, |url| {
+            if url.contains("before=17894") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.review_count, 35);
+        assert_eq!(full.reported_review_count(), 35);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035, 32595]);
+        assert_eq!(
+            full.active_tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![17894, 32924, 20989, 30658, 29077, 24911]
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        assert!(!auto_review_permitted(full.is_complete(), full.review_count >= MAX_THREAD_AUTO_REVIEWS));
+
+        // Timeout / transport / non-2xx / non-JSON / truncated reads are
+        // explicit unknown and never clear review_count to an authoritative 0.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 31718, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        let partial = read_thread_pages_until(&urls, 10777, 31718, future, |url| {
+            if url.contains("before=17894") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.review_count, 35);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        assert!(response_structurally_truncated(&truncated_body));
+        for (status, body, expected) in [
+            (503u16, "down".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, "<html>gateway error</html>".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, truncated_body, CoverageVerdict::ReadbackIncomplete),
+        ] {
+            let rb = read_thread_pages_until(&urls, 10777, 31718, future, |_| Ok((status, body.clone())));
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(evaluate_acceptance_coverage(&items, &rb, None, None), expected);
+        }
+
+        // Default-page-only view: approval chain present, #24911 omitted ->
+        // manifest item uncovered and the report still escalates.
+        let mut default_page = ThreadReadback::new(32739, LookupState::Available);
+        default_page.pages_fetched = 1;
+        default_page.review_count = 35;
+        default_page.active_tasks = full_fixture
+            .active_tasks
+            .iter()
+            .filter(|task| task.id != 24911)
+            .cloned()
+            .collect();
+        default_page.queued_lead_msgs = full_fixture.queued_lead_msgs.clone();
+        default_page.done_task_ids = full_fixture.done_task_ids.clone();
+        assert_eq!(evaluate_acceptance_coverage(&items, &default_page, None, None), CoverageVerdict::Uncovered);
+        assert_eq!(
+            unowned_open_contract_items_in_readback(&items, &default_page)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["final-switchable-worker-manifest", "candidate-process-read-106"]
+        );
+
+        // Partial coverage: dropping the queued approval chain leaves
+        // source-host-allocation-receipt uncovered.
+        let mut no_approval = fixture_readback();
+        no_approval.queued_lead_msgs.clear();
+        assert_eq!(evaluate_acceptance_coverage(&items, &no_approval, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&items, &no_approval)
+            .iter()
+            .any(|i| i.id == "source-host-allocation-receipt"));
+        // A granted approval no longer defers the resource-owner item.
+        let mut granted = fixture_readback();
+        granted.lead_directives.push((
+            32984,
+            "@flowkit [APPROVED #32965 · source-host-allocation-receipt (#18532)] 操作员已批准".into(),
+        ));
+        assert!(granted.pending_approval_msg_ids().is_empty());
+        assert_eq!(evaluate_acceptance_coverage(&items, &granted, None, None), CoverageVerdict::Uncovered);
+
+        // Dropping the MR !1435 carriers leaves effective-off-arm-merged
+        // uncovered; terminal carriers stay terminal and cannot cover.
+        let mut no_mr = fixture_readback();
+        no_mr.active_tasks.retain(|task| task.id != 17894 && task.id != 32924);
+        assert_eq!(evaluate_acceptance_coverage(&items, &no_mr, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&items, &no_mr)
+            .iter()
+            .any(|i| i.id == "effective-off-arm-merged"));
+        let mut terminal_mr = fixture_readback();
+        terminal_mr.active_tasks.retain(|task| task.id != 17894 && task.id != 32924);
+        terminal_mr.done_task_ids.extend([17894, 32924]);
+        assert_eq!(evaluate_acceptance_coverage(&items, &terminal_mr, None, None), CoverageVerdict::Uncovered);
+
+        // A report that drops the MR citation no longer covers the item.
+        let no_mr_report = REPORT_32739
+            .body
+            .replace("effective-off-arm-merged (MR !1435)", "effective-off-arm-merged (env: d2)");
+        let no_mr_items = parse_contract_items(&no_mr_report);
+        assert_eq!(evaluate_acceptance_coverage(&no_mr_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
+        let invalid_ref_report = REPORT_32739
+            .body
+            .replace("effective-off-arm-merged (MR !1435)", "effective-off-arm-merged (MR !1435 / #99999)");
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref_report), &full_fixture, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // A promoted original-DCDN (bare unknown, no unrecoverable/external
+        // owner wording) is executable and must escalate.
+        let original_line = "- [ ] original-DCDN (env: 原快照) — unknown，原快照与 26 条查询不可恢复；external owner（Lark task 03774c39 todo）。";
+        let promoted_line = "- [ ] original-DCDN (env: 原快照) — unknown（Lark task 03774c39 todo）。";
+        let promoted_report = REPORT_32739.body.replace(original_line, promoted_line);
+        assert_ne!(promoted_report, REPORT_32739.body);
+        let promoted_items = parse_contract_items(&promoted_report);
+        assert_eq!(evaluate_acceptance_coverage(&promoted_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&promoted_items, &full_fixture)
+            .iter()
+            .any(|i| i.id == "original-DCDN"));
+        // A structured human-authorization relay-blocker bound to the promoted
+        // item still suppresses; an unbound/garbage item does not.
+        let blocked_report = format!(
+            "{}\n```relay-blocker\nkind: human-authorization\ntarget: item:original-DCDN\nowner: external-owner\nreason: original snapshot is unrecoverable\n```\n",
+            promoted_report
+        );
+        let blocked_items = parse_contract_items(&blocked_report);
+        assert!(blocked_items.iter().find(|i| i.id == "original-DCDN").expect("item").human_approved);
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &full_fixture, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        let garbage_report = format!(
+            "{}\n```relay-contract\n- [ ] unowned-executable (env: d2) — unknown\n```\n",
+            REPORT_32739.body
+        );
+        let garbage_items = parse_contract_items(&garbage_report);
+        assert_eq!(evaluate_acceptance_coverage(&garbage_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
     }
 }
