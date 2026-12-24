@@ -7181,6 +7181,52 @@ mod tests {
         assert!(miss.iter().any(|m| m == "nonexistent-fake-lint"), "must flag missing lint binary: {:?}", miss);
     }
 
+    /// Replay of report #39149 (se, 2026-12-24). One open contract item
+    /// (`release-artifact-abi-gate`, env scm) bound by a structured
+    /// `relay-blocker` must suppress L1 review; the same report without the
+    /// blocker must still escalate. The stale d2 loops were built before this
+    /// gate, which is why #39153 escalated a report that was already blocked.
+    #[test]
+    fn report_39149_item_bound_human_blocker_suppresses_l1() {
+        let report = "Release-artifact ABI gate stays open.\n\n\
+            successor_id: none\n\n\
+            ```relay-contract\n\
+            - [ ] release-artifact-abi-gate (contract_id=release-artifact environment=scm scope=release-artifact-abi-gate) — candidate identity and one SCM 92943 build/publish approval are the operator's to give\n\
+            ```\n\n\
+            ```relay-blocker\n\
+            kind: human-authorization\n\
+            target: item:release-artifact-abi-gate\n\
+            owner: operator\n\
+            reason: candidate identity confirmation and one SCM 92943 build/publish approval need operator authorization\n\
+            ```\n";
+        let blocked = RunResult {
+            output: report.into(), succeeded: true, timed_out: false, cancelled: false,
+            spawn_error: None, error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let items = parse_contract_items(&blocked.output);
+        assert_eq!(items.len(), 1, "one contract item expected: {:?}", items);
+        assert_eq!(items[0].id, "release-artifact-abi-gate");
+        assert!(!items[0].done);
+        assert!(items[0].human_approved, "item-bound blocker must mark the item human-approved");
+        assert!(
+            is_human_auth_blocked_only(None, &items, None, &blocked),
+            "item-bound human-authorization blocker must not escalate to L1"
+        );
+
+        // Regression control: without the blocker the same report must escalate,
+        // which is the behaviour the pre-`relay-blocker` d2 loops still had.
+        let unblocked = RunResult {
+            output: report.replace("```relay-blocker", "```text"),
+            ..blocked.clone()
+        };
+        let unblocked_items = parse_contract_items(&unblocked.output);
+        assert!(!unblocked_items[0].human_approved);
+        assert!(
+            !is_human_auth_blocked_only(None, &unblocked_items, None, &unblocked),
+            "an unbound open item must still escalate"
+        );
+    }
+
     #[test]
     fn fanout_join_barrier_holds_until_all_settle_and_ignores_late_callbacks() {
         assert_eq!(parse_callback_subtask_id("Delegated subtask #10901 finished (report #10905, status=ok)"), Some(10901));
