@@ -2555,18 +2555,39 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
       lastQueueKey = ''; renderQueueRail(refreshUnread(collectThreads()));
       lastStructKey = ''; renderTimeline(false);
     });
+    async function dispatchAutoTodo(todo: AutoTodoItem, btn?: any) {
+      if (!todo) return;
+      const origTxt = btn ? btn.textContent : '';
+      if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+      try {
+        const res = await api('/messages', {
+          method: 'POST',
+          body: JSON.stringify({
+            from: 'lead',
+            to: ['@' + todo.agent],
+            kind: 'task',
+            body: todo.suggestedPrompt,
+            reply_to: todo.rootId,
+          }),
+        });
+        dismissedTodos.add(todo.id);
+        saveDismissedTodos();
+        trackUx('todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent });
+        toast(`Dispatched #${res && res.id ? res.id : ''} → @${todo.agent}`);
+        lastQueueKey = '';
+        lastStructKey = '';
+        await load();
+        openTask(todo.rootId);
+      } catch (e: any) {
+        if (btn) { btn.disabled = false; btn.textContent = origTxt; }
+        toast(e && e.message ? e.message : 'Dispatch failed');
+      }
+    }
     listEl.querySelectorAll('[data-todo-act]').forEach(b => b.onclick = (ev) => {
       ev.stopPropagation(); ev.preventDefault();
       const tid = b.getAttribute('data-todo-act') || '';
       const todo = latestAutoTodos.find(x => x.id === tid);
-      if (!todo) return;
-      trackUx('todo_followup', { category: todo.category, rootId: todo.rootId });
-      openTask(todo.rootId);
-      setTimeout(() => {
-        bodyEl.value = todo.suggestedPrompt;
-        bodyEl.dispatchEvent(new Event('input'));
-        bodyEl.focus();
-      }, 60);
+      if (todo) void dispatchAutoTodo(todo, b);
     });
     listEl.querySelectorAll('[data-qr-dismiss]').forEach(x => x.onclick = (ev) => {
       ev.stopPropagation();
@@ -2943,14 +2964,34 @@ import { extractAutoTodos, AutoTodoItem } from './lib/todo.js';
     bindTimeline();
     mountDepGraphs($('timeline'));
     mountDispatchDuplex($('timeline'));
-    $('timeline').querySelectorAll('[data-ftodo-act]').forEach((b: any) => b.onclick = () => {
+    $('timeline').querySelectorAll('[data-ftodo-act]').forEach((b: any) => b.onclick = async () => {
       const tid = b.getAttribute('data-ftodo-act') || '';
       const todo = latestAutoTodos.find(x => x.id === tid);
       if (!todo) return;
-      trackUx('focus_todo_followup', { category: todo.category, rootId: todo.rootId });
-      bodyEl.value = todo.suggestedPrompt;
-      bodyEl.dispatchEvent(new Event('input'));
-      bodyEl.focus();
+      const origTxt = b.textContent;
+      b.disabled = true; b.textContent = 'Sending…';
+      try {
+        const res = await api('/messages', {
+          method: 'POST',
+          body: JSON.stringify({
+            from: 'lead',
+            to: ['@' + todo.agent],
+            kind: 'task',
+            body: todo.suggestedPrompt,
+            reply_to: todo.rootId,
+          }),
+        });
+        dismissedTodos.add(todo.id);
+        saveDismissedTodos();
+        trackUx('focus_todo_auto_dispatch', { category: todo.category, rootId: todo.rootId, agent: todo.agent });
+        toast(`Dispatched #${res && res.id ? res.id : ''} → @${todo.agent}`);
+        lastQueueKey = '';
+        lastStructKey = '';
+        await load();
+      } catch (e: any) {
+        b.disabled = false; b.textContent = origTxt;
+        toast(e && e.message ? e.message : 'Dispatch failed');
+      }
     });
     $('timeline').querySelectorAll('[data-ftodo-dismiss]').forEach((b: any) => b.onclick = () => {
       const tid = b.getAttribute('data-ftodo-dismiss') || '';
