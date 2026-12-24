@@ -380,12 +380,33 @@ const TEXT_LINE_MAX: usize = 1200;
 const TRACE_LINE_MAX: usize = 400;
 const TRACE_BUF_MAX: usize = 1000;
 
+/// Split a trace line in the producer format `"+<secs>s <tag> <body>"` into
+/// its tag and body. This is the single owner of that grammar so trace
+/// consumers never re-derive it.
+pub fn trace_tag_and_body(line: &str) -> Option<(&str, &str)> {
+    let (_, rest) = line.split_once(' ')?;
+    let (tag, body) = rest.split_once(' ')?;
+    Some((tag, body))
+}
+
 fn is_priority_trace_line(line: &str) -> bool {
-    // Format is "+<secs>s <tag> <body>"
-    if let Some((_, rest)) = line.split_once(' ') {
-        return rest.starts_with(">> ") || rest.starts_with("!! ");
-    }
-    false
+    matches!(trace_tag_and_body(line), Some((">>" | "!!", _)))
+}
+
+/// Keep only assistant-authored trace bodies (`+<secs>s >> <text>`). Tool
+/// stdout (`|`), tool-result (`<-`), tool-start (`->`), diff (`±`), usage
+/// (`::`), warning (`!!`), and untagged lifecycle lines are excluded: they may
+/// echo historical mailbox messages and must never declare the current turn's
+/// successor (#23683 / #23679).
+pub fn assistant_trace_text(trace_tail: &str) -> String {
+    trace_tail
+        .lines()
+        .filter_map(|line| match trace_tag_and_body(line) {
+            Some((">>", body)) => Some(body),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn trim_trace_buf(trace: &mut Vec<String>) {

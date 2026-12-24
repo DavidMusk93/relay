@@ -1153,26 +1153,35 @@ fn session_id_path(cfg: &Config, key: &str) -> String {
 fn supports_resume(f: Flavor) -> bool {
     matches!(f, Flavor::ClaudeJson | Flavor::CodexJson | Flavor::AgyJson)
 }
-/// Detect unfinished handoffs such as `successor_id: velox-new-clang1606-migration`
-/// in either the final narrative or the trace tail so incomplete work is never
-/// silently indistinguishable from a fully completed task.
-fn extract_successor_id(text: &str) -> Option<String> {
-    let mut found: Option<String> = None;
+/// Three-state successor declaration from assistant text. An explicit `none`
+/// is distinct from a missing field so a completed report never falls back to
+/// scanning historical trace output (#23683 / #23679).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SuccessorDeclaration {
+    Undeclared,
+    ExplicitNone,
+    Incomplete(String),
+}
+
+/// Parse the last `successor_id:` declaration in assistant text.
+fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
+    let mut found = SuccessorDeclaration::Undeclared;
     for raw in text.lines() {
         let line = raw.trim().replace('`', "").replace("**", "").replace('：', ":");
         let low = line.to_ascii_lowercase();
         let Some(pos) = low.find("successor_id:") else { continue };
         let val = line[pos + "successor_id:".len()..]
             .trim()
-            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '。' | '，' | '；' | '：' | '）' | '、'));
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '。' | '，' | '；' | '：' | '）' | '、' | '*' | ']' | '】' | '」'))
+            .trim_start_matches(|c: char| matches!(c, '(' | '（' | '[' | '【' | '「' | '—' | '–' | '*' | '…'));
         if val.is_empty() { continue; }
         let vlow = val.to_ascii_lowercase();
         let head = vlow
             .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '—' | '–' | ':' | '：' | ',' | '，'))
             .next()
             .unwrap_or("");
-        if matches!(head, "none" | "null" | "n/a" | "na" | "-") {
-            found = None;
+        if matches!(head, "none" | "null" | "n/a" | "na" | "-" | "无" | "暂无") {
+            found = SuccessorDeclaration::ExplicitNone;
         } else {
             // Keep a long successor list up to 512 chars without cutting a
             // token; 80 chars truncated long lists (#23693).
@@ -1187,13 +1196,39 @@ fn extract_successor_id(text: &str) -> Option<String> {
                 }
             }
             if kept.is_empty() {
-                found = None;
+                found = SuccessorDeclaration::ExplicitNone;
             } else {
-                found = Some(kept);
+                found = SuccessorDeclaration::Incomplete(kept);
             }
         }
     }
     found
+}
+
+/// Detect an incomplete handoff such as `successor_id: velox-new-clang1606-migration`
+/// in assistant text. An explicit `none` and an undeclared field both return
+/// `None`; callers that must distinguish them use `parse_successor_declaration`.
+fn extract_successor_id(text: &str) -> Option<String> {
+    match parse_successor_declaration(text) {
+        SuccessorDeclaration::Incomplete(successor) => Some(successor),
+        _ => None,
+    }
+}
+
+/// Resolve the incomplete successor for a finished turn. The final assistant
+/// output is authoritative: an explicit `successor_id: none` is terminal and
+/// never falls back to the trace. Only when the final output omits the field
+/// do assistant-authored trace lines (`>>`) participate; tool stdout and
+/// other non-assistant trace lines are ignored so echoed historical messages
+/// cannot trigger incomplete routing or escalation (#23683 / #23679).
+fn resolve_incomplete_successor(output: &str, trace_tail: &str) -> Option<String> {
+    match parse_successor_declaration(output) {
+        SuccessorDeclaration::Incomplete(successor) => Some(successor),
+        SuccessorDeclaration::ExplicitNone => None,
+        SuccessorDeclaration::Undeclared => {
+            extract_successor_id(&runner::assistant_trace_text(trace_tail))
+        }
+    }
 }
 
 fn should_retry_rate_limit(res: &RunResult) -> bool {
@@ -4463,8 +4498,7 @@ fn process_task(
         notes.push(format!("session: {} (pi)", session_key));
     }
     let incomplete_successor = if result.succeeded && !result.cancelled {
-        extract_successor_id(&result.output)
-            .or_else(|| extract_successor_id(&result.trace_tail))
+        resolve_incomplete_successor(&result.output, &result.trace_tail)
     } else {
         None
     };
@@ -5591,6 +5625,69 @@ mod tests {
         assert_eq!(extract_successor_id("- `successor_id`：沿 #15676 跟进 30684，仅在有效 worker 内复核积压。"), Some("沿 #15676 跟进 30684，仅在有效 worker 内复核积压".into()));
         assert_eq!(extract_successor_id("- **successor_id:** #13424（等待操作员授权）。"), Some("#13424（等待操作员授权".into()));
         assert_eq!(extract_successor_id("successor_id: none（等待操作员授权，当前无可执行工作）"), None);
+    }
+
+    #[test]
+    fn successor_declaration_tri_state_and_trace_source_filter() {
+        use SuccessorDeclaration::{ExplicitNone, Incomplete, Undeclared};
+        assert_eq!(parse_successor_declaration("report complete"), Undeclared);
+        assert_eq!(parse_successor_declaration("successor_id: none"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: pending\nsuccessor_id: none"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: none\nsuccessor_id: pending"), Incomplete("pending".into()));
+        assert_eq!(parse_successor_declaration("successor_id: #13416"), Incomplete("#13416".into()));
+        // Bracketed, starred, dash-prefixed, and CJK none spellings stay terminal.
+        assert_eq!(parse_successor_declaration("successor_id: (none)"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: *none*"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: （无）"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: —（无）"), ExplicitNone);
+
+        // #23679 shape: final output omits successor_id and tool stdout echoes
+        // an old mailbox message; the echo must not become the current successor.
+        let old_echo = "+12s >> final report posted\n+346s | successor_id: #13416 (old message #15662)\n+347s <- bash ok 120ms";
+        assert_eq!(resolve_incomplete_successor("report complete: 3/3 closed", old_echo), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+346s <- bash ok · successor_id: #13416"), None);
+        // Explicit none is terminal even when the trace carries a declaration.
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("successor_id: none", "+100s | successor_id: #13416"), None);
+        // A real assistant >> incomplete successor still routes when output omits the field.
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: #13416"), Some("#13416".into()));
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s | successor_id: none\n+200s >> successor_id: #13416"), Some("#13416".into()));
+        // Tool stdout echoes cannot override an assistant declaration in either order.
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s >> successor_id: #13416\n+200s | successor_id: none"), Some("#13416".into()));
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s >> successor_id: none\n+200s | successor_id: #13416"), None);
+        // An incomplete successor in the final output always routes.
+        assert_eq!(resolve_incomplete_successor("report incomplete\nsuccessor_id: #13416", ""), Some("#13416".into()));
+    }
+
+    #[test]
+    fn pi_json_trace_producer_keeps_tool_echo_out_of_successor_resolution() {
+        let tool_echo = r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"successor_id: #13416 (old message #15662)"}]},"isError":false,"durationMs":120}"#;
+        let mut st = runner::StreamState::new();
+        runner::Flavor::PiJson.parse_line(tool_echo, &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"report complete: 3/3 closed"}}"#,
+            &mut st);
+        let tail = runner::trace_tail(&st, 300);
+        assert!(tail.contains("| successor_id: #13416"), "{tail}");
+        assert_eq!(resolve_incomplete_successor(&st.text, &tail), None);
+
+        let mut st = runner::StreamState::new();
+        runner::Flavor::PiJson.parse_line(tool_echo, &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"successor_id: none\n"}}"#,
+            &mut st);
+        let tail = runner::trace_tail(&st, 300);
+        assert!(tail.contains(">> successor_id: none"), "{tail}");
+        assert_eq!(resolve_incomplete_successor(&st.text, &tail), None);
+
+        let mut st = runner::StreamState::new();
+        runner::Flavor::PiJson.parse_line(tool_echo, &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"successor_id: #13416\n"}}"#,
+            &mut st);
+        let tail = runner::trace_tail(&st, 300);
+        assert!(tail.contains(">> successor_id: #13416"), "{tail}");
+        assert_eq!(resolve_incomplete_successor("report complete", &tail), Some("#13416".into()));
     }
 
     #[test]
