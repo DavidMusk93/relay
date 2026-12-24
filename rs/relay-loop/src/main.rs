@@ -2228,9 +2228,12 @@ fn escalation_target(
     }
     let l1 = cfg.l1_review_agent.trim().trim_start_matches('@');
     let l2 = cfg.escalation_agent.trim().trim_start_matches('@');
-    let is_routine_l1 = !res.timed_out && res.spawn_error.is_none()
-        && (incomplete_without_dispatch || res.error_detail.starts_with("execution gate failed"));
-    if is_routine_l1 && !l1.is_empty() && l1 != cfg.name && !next_chain.iter().any(|c| c == l1) {
+    // Only pure mechanical gate failures (lint/build) may use L1 fast reviewer when configured.
+    // Complex incomplete-without-dispatch review & multi-agent fan-out dispatch MUST route directly to L2 SOTA.
+    let is_mechanical_gate_l1 = !res.timed_out && res.spawn_error.is_none()
+        && !incomplete_without_dispatch
+        && res.error_detail.starts_with("execution gate failed");
+    if is_mechanical_gate_l1 && !l1.is_empty() && l1 != cfg.name && !next_chain.iter().any(|c| c == l1) {
         return Some(l1.to_string());
     }
     if l2.is_empty() || l2 == cfg.name {
@@ -2653,9 +2656,14 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         } else {
             ""
         };
+        let sota_rule = if cfg.agent_tier == "sota" {
+            " SOTA Review & Parallel Dispatch mode: when reviewing multi-topic or cross-repo work, decompose unclosed contract items by domain/repo ownership and fan out parallel ```relay-dispatch blocks across distinct IDLE specialists (check Live squad pulse; e.g. @gw for Gateway, @velox for Velox/C++, @fd for FringeDB/Java, @se for TiView/SQL/Cube/online obs, @e2e for Baton/E2E replay, @flowkit for harness/nmem, @opencode for fast read-only checks). NEVER dump unrelated multi-repo items into one monolithic queued task on an already-busy agent."
+        } else {
+            ""
+        };
         format!(
-            "\nSelf-orchestration: you may delegate up to {} parallel sub-task(s) (depth {}/{}) to teammates by emitting fenced ```relay-dispatch blocks with `to: @agent`, `kind: task`, and `body: ...`.{}",
-            cfg.max_dispatch_per_turn, t.depth, cfg.max_dispatch_depth, infra_rule
+            "\nSelf-orchestration: you may delegate up to {} parallel sub-task(s) (depth {}/{}) to teammates by emitting fenced ```relay-dispatch blocks with `to: @agent`, `kind: task`, and `body: ...`.{}{}",
+            cfg.max_dispatch_per_turn, t.depth, cfg.max_dispatch_depth, infra_rule, sota_rule
         )
     } else {
         String::new()
@@ -4231,10 +4239,17 @@ mod tests {
             trace_tail: String::new(), spawn_error: None,
             error_detail: "execution gate failed: lint".into(), stderr_tail: String::new(),
         };
-        // Routine gate failure -> L1 (@opencode) first
+        // Mechanical gate failure -> L1 (@opencode) first when configured
         assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &gate_fail, false), Some("opencode".into()));
         // Once L1 already tried -> escalate to L2 SOTA (@gpt)
         assert_eq!(escalation_target(&cfg, &t, &["flowkit".into(), "opencode".into()], &gate_fail, false), Some("gpt".into()));
+        // Incomplete-without-dispatch (complex review & multi-agent dispatch) -> bypass L1 directly to L2 SOTA (@gpt)
+        let ok_incomplete = RunResult {
+            succeeded: true, timed_out: false, cancelled: false, output: String::new(),
+            trace_tail: String::new(), spawn_error: None,
+            error_detail: String::new(), stderr_tail: String::new(),
+        };
+        assert_eq!(escalation_target(&cfg, &t, &["flowkit".into()], &ok_incomplete, true), Some("gpt".into()));
         // Hard timeout -> bypass L1 directly to L2 SOTA (@gpt)
         let timed = RunResult {
             succeeded: false, timed_out: true, cancelled: false, output: String::new(),

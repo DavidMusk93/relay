@@ -254,10 +254,10 @@ export function extractAutoTodos(
     const reqCount = countBulletRequirements(rootText);
     if ((hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
       push(
-        rootId, refId, 'context_drift', 'opencode',
+        rootId, refId, 'context_drift', 'gpt',
         `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`,
-        `经过 ${reports.length} 轮 loop，建议对照原始需求逐条核验交付闭合度`,
-        `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，列出已闭合项、遗漏项与偏差，并输出 \`relay-contract\` 清单。`,
+        `经过 ${reports.length} 轮 loop，由 SOTA 对照原始需求逐条核验并拆解并行派发`,
+        `@gpt 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`,
         ts,
       );
     }
