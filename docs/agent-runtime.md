@@ -269,9 +269,13 @@ state, and a lost round-trip can no longer run the same task twice.
 | `release` returns work without running it              | a runner that cannot start hands the task back instead of failing it |
 | a closed agent is offered only `shutdown`              | pending work cannot resurrect an agent that left                     |
 
-The lease length is the turn's hard cap plus two minutes, bounded by one day, so
-a healthy worker never loses its own task and a dead one gives it back within a
-bounded time.
+The lease is three minutes (`LEASE_MS`) and the task's `LeaseKeeper` thread
+re-claims it every 55 s for as long as the task runs — across workspace prep,
+CLI execution, finalize and report posting. A healthy worker therefore never
+loses its own task, and a dead one gives it back within three minutes. Four
+failed renewals in a row — or two explicit `lease lost` answers — self-fence the
+task instead of letting two processes execute it, and every failed renewal is
+logged with its transport error so a lapsed lease is diagnosable.
 
 ## Slots and handoff
 
@@ -296,6 +300,49 @@ Guardrails: `allow_dispatch`, `max_dispatch_depth` (default 3, hard ceiling 8),
 refuses a target already involved in the handoff (A -> B -> A stops at B). Each
 handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
 and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
+
+### Auto-update drain
+
+A loop that sees a new binary on its own executable path is an outdated image: it
+stops claiming for the rest of its life, lets its running slots and async
+watchers finish, and exits so the supervisor starts the replacement. If the
+drain is still occupied at the 180s deadline, the outdated process also spawns
+the on-disk executable as a bounded rolling successor while it keeps finishing
+its own turns and leases, so sustained occupancy cannot keep the new image
+waiting forever.
+
+```text
+  detection   +--------------------------------------------+
+              | executable fingerprint changes on disk     |
+              +--------------------------------------------+
+                                  |
+                                  | claim gate closes, drain marker written
+                                  v
+  drain       +--------------------------------------------+
+              | in-flight slots and watchers finish        |
+              | 180s deadline: escalate, never claim       |
+              +--------------------------------------------+
+                    |                              |
+                    | 180s deadline: spawn on-disk | own slots idle: SIGUSR1
+                    | successor (max 3 attempts)   | successor, wait for exit
+                    v                              v
+  rolling     +------------------------------+   +----------------------------------+
+              | bounded rolling successor    |   | old process drains successor and |
+              | serves new work, own leases  |   | exits for supervisor restart     |
+              +------------------------------+   +----------------------------------+
+```
+
+| Rule                                                            | Consequence                                                                                                                                                                |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the claim gate closes on the first detection and never opens    | the outdated image cannot take work the replacement would have handled                                                                                                     |
+| the 180s deadline escalates and spawns a bounded successor      | a stuck drain stays visible and new work is served by the on-disk image; at most 3 spawn attempts with a 15s retry cooldown                                                |
+| the rolling successor uses the on-disk executable and same args | it runs the replacement image without waiting for the old process to reach zero active slots, turns or watchers                                                            |
+| in-flight slots and watchers finish normally                    | one owner, one report per task across the handoff; spawning the successor never kills an in-flight turn or drops its lease                                                 |
+| the old process keeps renewing leases until its slot completes  | the successor cannot claim the same task while the old owner is still working it                                                                                           |
+| the old process exits only when idle                            | once its own slots, async watchers and leases are idle it sends SIGUSR1 to the rolling successor and waits for it to drain and exit, then exits for the supervisor restart |
+| SIGUSR1 operator drain never spawns a rolling successor         | an operator-requested drain only stops claiming and exits after in-flight work; it is not an auto-update renewal                                                           |
+| the drain marker stays until exit                               | the rolling successor inherits `RELAY_ROLLING_SUCCESSOR` and does not clear the outdated parent's marker; the roster keeps showing the outdated image as draining          |
+| systemd `KillMode=control-group` may reap the child on old exit | the old process drains the successor first, so the cgroup kill after exit never interrupts a successor turn or drops its lease                                             |
 
 ## Operator control
 

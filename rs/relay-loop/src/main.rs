@@ -481,20 +481,99 @@ fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
     }
 }
 
-/// Whether the supervisor loop should stop on its own. A zero budget means
-/// "no limit": a long-lived agent must only exit on shutdown/410, not because
-/// it sat idle for a while.
+/// Supervision deadline for an auto-update drain. A binary update puts this
+/// process into a one-way drain: claiming stops on the first detection and the
+/// image on disk is already the replacement. The 180s deadline exists to report
+/// a stuck drain, not to hand new work back to the outdated image (see the
+/// RelayPromotionHandoff model); the process keeps waiting and exits when every
+/// running slot and async watcher is idle, which is what lets the supervisor
+/// start the replacement.
 const MAX_AUTO_DRAIN_SECS: u64 = 180;
 
-fn should_release_auto_drain(
+/// What the supervisor loop may do with new work on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainAction {
+    /// Not draining: poll and claim normally.
+    Claim,
+    /// Draining: leave new work queued for the replacement image.
+    HoldPaused,
+    /// Binary-update drain past its 180s deadline while still busy: same pause,
+    /// plus one escalation line so a stuck drain is visible.
+    PausedOverdue,
+}
+
+fn drain_action(
     drain_claim_paused: bool,
     drain_is_sigusr1: bool,
-    drain_started_at: Option<Instant>,
+    drain_elapsed: Option<Duration>,
     max_auto_drain: Duration,
-) -> bool {
-    drain_claim_paused
-        && !drain_is_sigusr1
-        && drain_started_at.map(|t| t.elapsed() >= max_auto_drain).unwrap_or(false)
+    overdue_logged: bool,
+) -> DrainAction {
+    if !drain_claim_paused {
+        return DrainAction::Claim;
+    }
+    let deadline_passed = drain_elapsed
+        .map(|elapsed| elapsed >= max_auto_drain)
+        .unwrap_or(false);
+    // A binary update is one-way: the image on disk is already the replacement,
+    // so this process never claims again. The 180s deadline only escalates a
+    // stuck drain; it must not reopen claiming on the outdated image.
+    if !drain_is_sigusr1 && deadline_passed && !overdue_logged {
+        return DrainAction::PausedOverdue;
+    }
+    DrainAction::HoldPaused
+}
+
+/// Bounded rolling successor: after the 180s auto-update drain deadline the
+/// outdated process spawns the on-disk executable at most
+/// `MAX_ROLLING_SPAWN_ATTEMPTS` times while it keeps draining its own in-flight
+/// turns and leases.
+const MAX_ROLLING_SPAWN_ATTEMPTS: u32 = 3;
+const ROLLING_SPAWN_RETRY_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollingAction {
+    None,
+    Spawn,
+}
+
+fn rolling_successor_action(
+    drain_is_sigusr1: bool,
+    overdue: bool,
+    spawn_attempts: u32,
+    last_attempt: Option<Duration>,
+) -> RollingAction {
+    if drain_is_sigusr1 || !overdue {
+        return RollingAction::None;
+    }
+    if spawn_attempts >= MAX_ROLLING_SPAWN_ATTEMPTS {
+        return RollingAction::None;
+    }
+    if let Some(elapsed) = last_attempt {
+        if elapsed < Duration::from_secs(ROLLING_SPAWN_RETRY_SECS) {
+            return RollingAction::None;
+        }
+    }
+    RollingAction::Spawn
+}
+
+fn drain_marker_removable(drain_step: DrainAction, is_rolling_successor: bool) -> bool {
+    drain_step == DrainAction::Claim && !is_rolling_successor
+}
+
+fn spawn_rolling_successor(
+    exe_path: &Path,
+    args: &[std::ffi::OsString],
+) -> std::io::Result<std::process::Child> {
+    Command::new(exe_path)
+        .args(args)
+        // The child must not clear the outdated parent's drain marker; the
+        // marker stays until the old image exits.
+        .env("RELAY_ROLLING_SUCCESSOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
 }
 
 fn self_exit_due(
@@ -2102,21 +2181,26 @@ impl LeaseKeeper {
             );
             let mut consec_fail = 0u32;
             let mut elapsed_s = 0u32;
+            let mut renewal_confirmed = false;
             while !done_bg.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_secs(1));
                 if done_bg.load(Ordering::SeqCst) { break; }
                 elapsed_s += 1;
-                if elapsed_s < 55 { continue; }
+                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) {
+                    continue;
+                }
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
                 let mut explicit_lost = false;
+                let mut claim_error = String::new();
                 'retry_tick: for retry in 0..3 {
                     for offset in 0..urls.len() {
                         let try_idx = (idx + offset) % urls.len();
                         let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
                         if raw.is_null() { continue; }
                         let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 300_000) };
+                        if !is_lease_renewed(rc) { claim_error = last_err(raw); }
                         unsafe { mbp_free(raw); }
                         if is_lease_renewed(rc) {
                             if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
@@ -2132,12 +2216,26 @@ impl LeaseKeeper {
                 }
                 if renewed {
                     consec_fail = 0;
+                    if !renewal_confirmed {
+                        renewal_confirmed = true;
+                        // A lapsed lease hands a running task to another process;
+                        // the first confirmation makes that visible in the log.
+                        let mut flog = Logger::new(&cfg.log_file);
+                        flog.log(&format!(
+                            "task #{} lease renewal confirmed while running",
+                            task_id
+                        ));
+                    }
                 } else {
                     consec_fail += 1;
+                    let mut flog = Logger::new(&cfg.log_file);
+                    flog.log(&format!(
+                        "task #{} lease renewal failed ({}. failure, explicit_lost={}, error={})",
+                        task_id, consec_fail, explicit_lost, claim_error,
+                    ));
                     if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
                         // Self-fence before lease expiry to prevent split-brain execution,
                         // using `request_fence()` (NOT operator stop) so SOTA Guard fires.
-                        let mut flog = Logger::new(&cfg.log_file);
                         flog.log(&format!("task #{} LeaseKeeper self-fencing after {} failed renewal(s) (explicit_lost={})", task_id, consec_fail, explicit_lost));
                         cancel.request_fence();
                         break;
@@ -3498,8 +3596,12 @@ struct ActiveThreadTask {
 
 const MAX_THREAD_AUTO_REVIEWS: usize = 3;
 
-const MAX_THREAD_READBACK_PAGES: usize = 8;
-const THREAD_READBACK_PAGE_LIMIT: usize = 400;
+const MAX_THREAD_READBACK_PAGES: usize = 64;
+const THREAD_READBACK_PAGE_LIMIT: usize = 100;
+/// Mailbox message reads must tolerate a slow page (~4 MB took 5.45 s on
+/// 2026-12-24) without turning a healthy lookup into a false unavailable.
+const MAILBOX_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
+const MAILBOX_HTTP_TIMEOUT_SECS: u64 = 30;
 
 /// One page of `GET /v1/messages/<id>`. The API always returns the thread root
 /// as the first message and resolves any message id to its canonical root, so
@@ -3631,7 +3733,13 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
     let rest = &json_text[bracket + 1..];
-    for (message_index, chunk) in split_message_objects(rest).into_iter().enumerate() {
+    let message_objects = split_message_objects(rest);
+    if message_objects.is_empty() {
+        // An empty `messages` array is a schema/availability failure, never an
+        // authoritative empty thread (#25520 / #23941).
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+    }
+    for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
         // The root is always the first message; replies bound the `before`
         // cursor for the next page.
@@ -3738,9 +3846,14 @@ enum ServerReadback {
 /// caller maps non-200 status and non-JSON or message-less bodies to
 /// `LookupState::Unavailable`.
 fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
+    let connect_timeout = MAILBOX_HTTP_CONNECT_TIMEOUT_SECS.to_string();
+    let max_time = MAILBOX_HTTP_TIMEOUT_SECS.to_string();
     let o = Command::new("curl")
         .args([
-            "--noproxy", "*", "-sS", "-m", "3", "-w", "\n%{http_code}",
+            "--noproxy", "*", "-sS",
+            "--connect-timeout", &connect_timeout,
+            "-m", &max_time,
+            "-w", "\n%{http_code}",
             "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, url,
         ])
         .output()
@@ -3803,7 +3916,7 @@ where
         let page = parse_thread_page(&body, current_msg_id);
         if !page.has_messages {
             readback.lookup_state = LookupState::Unavailable;
-            readback.detail = Some("response missing messages array".into());
+            readback.detail = Some("response missing or empty messages array".into());
             return ServerReadback::Unavailable(readback);
         }
         let Some(has_more) = page.has_more else {
@@ -4756,13 +4869,8 @@ fn preflight_thread_lead_directives(cfg: &Config, thread_root: i64, current_msg_
     let urls = parse_server_urls(&cfg.server);
     for base in &urls {
         let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
-        let Ok(o) = Command::new("curl")
-            .args(["--noproxy", "*", "-sS", "-m", "3",
-                   "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-            .output()
-        else { continue };
-        if !o.status.success() { continue; }
-        let text = String::from_utf8_lossy(&o.stdout);
+        let Ok((status, text)) = fetch_http_body(cfg, &url) else { continue };
+        if status != 200 { continue; }
         let directives = parse_thread_lead_directives(&text, current_msg_id);
         if directives.is_empty() { return String::new(); }
         let mut lines = vec![format!(
@@ -4809,13 +4917,8 @@ fn preflight_forwarded_reports(cfg: &Config, body: &str) -> String {
     for rid in rids.into_iter().take(6) {
         for base in &urls {
             let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), rid);
-            let Ok(o) = Command::new("curl")
-                .args(["--noproxy", "*", "-sS", "-m", "3",
-                       "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-                .output()
-            else { continue };
-            if !o.status.success() { continue; }
-            let text = String::from_utf8_lossy(&o.stdout);
+            let Ok((status, text)) = fetch_http_body(cfg, &url) else { continue };
+            if status != 200 { continue; }
             // Response is {"root":...,"messages":[...]} — locate the entry with `"id":<rid>`
             let id_marker = format!("\"id\":{}", rid);
             let slice = text.find(&id_marker).map(|p| &text[p..]).unwrap_or(&text);
@@ -5789,10 +5892,21 @@ fn main() {
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
     let mut drain_claim_paused = false;
+    let mut drain_overdue_logged = false;
     let mut drain_is_sigusr1 = false;
     let mut drain_started_at: Option<Instant> = None;
     let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
-    let _ = fs::remove_file(&drain_marker);
+    if env::var_os("RELAY_ROLLING_SUCCESSOR").is_none() {
+        let _ = fs::remove_file(&drain_marker);
+    }
+    let is_rolling_successor = env::var_os("RELAY_ROLLING_SUCCESSOR").is_some();
+    let rolling_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let mut rolling_spawn_attempts: u32 = 0;
+    let mut rolling_spawned = false;
+    let mut rolling_last_attempt: Option<Instant> = None;
+    let mut rolling_child: Option<std::process::Child> = None;
+    let mut rolling_spawned_at: Option<Instant> = None;
+    let mut rolling_drain_requested = false;
     let mut last_update_check = Instant::now();
     let mut last_gc_check = Instant::now() - Duration::from_secs(1800);
     let mut first_started: Option<Instant> = None;
@@ -5862,24 +5976,120 @@ fn main() {
                 }
             }
         }
-        if should_release_auto_drain(
+        // Claims never come back to an outdated image: the gate is derived from
+        // `drain_action`, so crossing the 180s deadline can only add an
+        // escalation line, never reopen claiming.
+        let drain_step = drain_action(
             drain_claim_paused,
             drain_is_sigusr1,
-            drain_started_at,
+            drain_started_at.map(|started| started.elapsed()),
             Duration::from_secs(MAX_AUTO_DRAIN_SECS),
-        ) {
-            drain_claim_paused = false;
-            let _ = fs::remove_file(&drain_marker);
+            drain_overdue_logged,
+        );
+        drain_claim_paused = drain_step != DrainAction::Claim;
+        if drain_step == DrainAction::PausedOverdue {
+            drain_overdue_logged = true;
             log.log(&format!(
-                "auto-update drain exceeded {}s with {} active slot(s) still running; resuming claims on free slots (will still auto-restart when naturally idle)",
+                "auto-update drain exceeded {}s with {} active slot(s) and {} async watcher(s) still running; claims stay paused for this outdated image, a bounded rolling successor serves new work, and this process exits once its in-flight work is idle",
                 MAX_AUTO_DRAIN_SECS,
                 active.load(Ordering::SeqCst),
+                active_watchers.load(Ordering::SeqCst),
             ));
         }
-        if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
+        if drain_marker_removable(drain_step, is_rolling_successor) {
+            // Not draining: drop a stale marker left by an earlier drain. A
+            // rolling successor inherits the outdated parent's marker until the
+            // parent exits.
             let _ = fs::remove_file(&drain_marker);
-            log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
-            break;
+        }
+        if let Some(child) = rolling_child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                log.log(&format!("rolling successor pid={} exited ({})", child.id(), status));
+                rolling_child = None;
+                rolling_spawned = false;
+                rolling_spawned_at = None;
+                rolling_last_attempt = Some(Instant::now());
+                rolling_drain_requested = false;
+            }
+        }
+        let auto_drain_overdue = !drain_is_sigusr1
+            && drain_started_at
+                .map(|started| started.elapsed() >= Duration::from_secs(MAX_AUTO_DRAIN_SECS))
+                .unwrap_or(false);
+        if !rolling_spawned
+            && rolling_successor_action(
+                drain_is_sigusr1,
+                auto_drain_overdue,
+                rolling_spawn_attempts,
+                rolling_last_attempt.map(|at| at.elapsed()),
+            ) == RollingAction::Spawn
+        {
+            rolling_spawn_attempts += 1;
+            rolling_last_attempt = Some(Instant::now());
+            match exe_path.as_deref() {
+                Some(path) => match spawn_rolling_successor(path, &rolling_args) {
+                    Ok(child) => {
+                        rolling_spawned = true;
+                        rolling_spawned_at = Some(Instant::now());
+                        log.log(&format!(
+                            "rolling successor spawned pid={} from {} (attempt {}/{}) while old image drains {} active slot(s) and {} async watcher(s)",
+                            child.id(), path.display(), rolling_spawn_attempts, MAX_ROLLING_SPAWN_ATTEMPTS,
+                            active.load(Ordering::SeqCst), active_watchers.load(Ordering::SeqCst),
+                        ));
+                        rolling_child = Some(child);
+                    }
+                    Err(error) => {
+                        log.log(&format!(
+                            "rolling successor spawn failed (attempt {}/{}): {}",
+                            rolling_spawn_attempts, MAX_ROLLING_SPAWN_ATTEMPTS, error,
+                        ));
+                    }
+                },
+                None => {
+                    log.log("rolling successor spawn skipped: current executable path unavailable");
+                }
+            }
+        }
+        if update_pending
+            && active.load(Ordering::SeqCst) == 0
+            && active_watchers.load(Ordering::SeqCst) == 0
+            && in_flight.lock().unwrap().is_empty()
+        {
+            // systemd's default KillMode=control-group reaps every process in
+            // the unit when the main process exits. Ask the rolling successor
+            // to drain and exit first so the supervisor restart never kills a
+            // turn or lease that the successor still owns.
+            let mut waiting_for_rolling = false;
+            if let Some(child) = rolling_child.as_mut() {
+                waiting_for_rolling = true;
+                // Give a freshly spawned child time to install its SIGUSR1
+                // handler before asking it to drain.
+                let signal_ready = rolling_spawned_at
+                    .map(|at| at.elapsed() >= Duration::from_secs(2))
+                    .unwrap_or(true);
+                if !rolling_drain_requested && signal_ready {
+                    rolling_drain_requested = true;
+                    let pid = child.id() as i32;
+                    // SAFETY: kill(2) with the pid of the child we spawned.
+                    let rc = unsafe { kill(pid, SIGUSR1) };
+                    if rc == 0 {
+                        log.log(&format!(
+                            "old drain idle; sent SIGUSR1 to rolling successor pid={} to finish its turns before old exit",
+                            pid
+                        ));
+                    } else {
+                        log.log(&format!(
+                            "old drain idle; failed to signal rolling successor pid={} (rc={}); waiting for it to exit",
+                            pid, rc
+                        ));
+                    }
+                }
+            }
+            if !waiting_for_rolling {
+                let _ = fs::remove_file(&drain_marker);
+                log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
+                break;
+            }
         }
         let done = turns.load(Ordering::SeqCst);
         let idle_since = *last_activity.lock().unwrap();
@@ -6525,13 +6735,92 @@ mod tests {
     }
 
     #[test]
-    fn auto_drain_pause_expires_after_bound_but_sigusr1_holds() {
-        let old = Some(Instant::now() - Duration::from_secs(200));
-        let fresh = Some(Instant::now());
-        assert!(should_release_auto_drain(true, false, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, false, fresh, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, true, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(false, false, old, Duration::from_secs(180)));
+    fn auto_drain_boundary_never_resumes_claims_on_the_outdated_image() {
+        let bound = Duration::from_secs(MAX_AUTO_DRAIN_SECS);
+        let at = |secs: u64| Some(Duration::from_secs(secs));
+        // A binary update pauses claiming from the first detection tick.
+        assert_eq!(
+            drain_action(true, false, at(0), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS - 1), bound, false),
+            DrainAction::HoldPaused
+        );
+        // At and past the 180s deadline the outdated image must never claim
+        // again: the deadline only escalates a log line. RED before the fix,
+        // where crossing it cleared `drain_claim_paused` and the old runner
+        // claimed the covered task (baseline-handoff-180.json).
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS), bound, false),
+            DrainAction::PausedOverdue
+        );
+        for secs in [
+            MAX_AUTO_DRAIN_SECS,
+            MAX_AUTO_DRAIN_SECS + 600,
+            MAX_AUTO_DRAIN_SECS + 3600,
+        ] {
+            assert_ne!(
+                drain_action(true, false, at(secs), bound, false),
+                DrainAction::Claim,
+                "outdated image resumed claiming {secs}s into a binary-update drain"
+            );
+        }
+        // The escalation is logged once; the gate stays paused afterwards.
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS + 601), bound, true),
+            DrainAction::HoldPaused
+        );
+        // An operator SIGUSR1 drain never claims either, without the auto-update
+        // escalation line, and an unknown drain age keeps the pause.
+        assert_eq!(
+            drain_action(true, true, at(MAX_AUTO_DRAIN_SECS + 60), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, None, bound, false),
+            DrainAction::HoldPaused
+        );
+        // No update detected and no operator drain: claims stay open.
+        assert_eq!(
+            drain_action(false, false, None, bound, false),
+            DrainAction::Claim
+        );
+    }
+
+    #[test]
+    fn rolling_successor_keeps_the_outdated_parent_drain_marker() {
+        // The outdated parent's marker must stay visible while its rolling
+        // successor serves new work; the successor only clears it when it is
+        // not a rolling successor and the loop is claiming.
+        assert!(drain_marker_removable(DrainAction::Claim, false));
+        assert!(!drain_marker_removable(DrainAction::Claim, true));
+        assert!(!drain_marker_removable(DrainAction::HoldPaused, false));
+        assert!(!drain_marker_removable(DrainAction::PausedOverdue, false));
+    }
+
+    #[test]
+    fn rolling_successor_is_bounded_and_skips_operator_drain() {
+        let retry = Duration::from_secs(ROLLING_SPAWN_RETRY_SECS);
+        // Operator SIGUSR1 drain and non-overdue drains never spawn a successor.
+        assert_eq!(rolling_successor_action(true, true, 0, None), RollingAction::None);
+        assert_eq!(rolling_successor_action(false, false, 0, None), RollingAction::None);
+        // Auto-update drain after the 180s boundary spawns once, then waits for
+        // the retry cooldown and stops at the bounded attempt cap.
+        assert_eq!(rolling_successor_action(false, true, 0, None), RollingAction::Spawn);
+        assert_eq!(
+            rolling_successor_action(false, true, 1, Some(Duration::from_secs(1))),
+            RollingAction::None
+        );
+        assert_eq!(rolling_successor_action(false, true, 1, Some(retry)), RollingAction::Spawn);
+        assert_eq!(
+            rolling_successor_action(false, true, MAX_ROLLING_SPAWN_ATTEMPTS, None),
+            RollingAction::None
+        );
+        assert_eq!(
+            rolling_successor_action(false, true, MAX_ROLLING_SPAWN_ATTEMPTS + 1, Some(retry)),
+            RollingAction::None
+        );
     }
 
     #[test]
@@ -8800,6 +9089,7 @@ mod tests {
             Ok((503, "service unavailable".into())),
             Ok((200, "not json".into())),
             Ok((200, r#"{"root":10777}"#.into())),
+            Ok((200, r#"{"root":10777,"has_more":false,"messages":[]}"#.into())),
         ];
         for case in unavailable_cases {
             let result = read_server_pages("https://mailbox.example.com", 10777, 22589, |_| case.clone());
@@ -8813,6 +9103,10 @@ mod tests {
             }
         }
 
+        // An empty messages array is unavailable, never an authoritative empty thread.
+        let empty_page = parse_thread_page(r#"{"root":10777,"has_more":false,"messages":[]}"#, 22589);
+        assert!(!empty_page.has_messages);
+        assert_eq!(empty_page.root, None);
         // A valid messages array with missing structural fields is Incomplete
         // (fail closed), while whitespace around the key is tolerated.
         let missing_has_more = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
