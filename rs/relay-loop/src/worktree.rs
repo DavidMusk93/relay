@@ -11,9 +11,11 @@
 //     and retained with its disposition reported.
 //   - `sync_repo_ff` keeps shared harness repos (like flowkit) fast-forwarded
 //     when clean without ever touching uncommitted edits.
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug)]
 pub struct TaskWorktree {
@@ -198,6 +200,153 @@ fn link_shared_infra(repo: &str, wt_path: &str) {
     }
 }
 
+/// Query filesystem used percentage (0..=100) for `path` via `df -P`.
+pub fn disk_usage_pct(path: &str) -> Option<u8> {
+    let out = Command::new("df").args(["-P", path]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    for tok in line.split_whitespace() {
+        if let Some(pct) = tok.strip_suffix('%') {
+            if let Ok(v) = pct.parse::<u8>() {
+                return Some(v.min(100));
+            }
+        }
+    }
+    None
+}
+
+/// Remove heavy ignored build/test/scratch artifacts inside a clean worktree
+/// without ever following symlinks into shared infra (`venvs`, `build`, `repos`, etc.).
+pub fn scrub_ignored_artifacts(wt_path: &str) {
+    let wt = Path::new(wt_path);
+    if !wt.is_dir() {
+        return;
+    }
+    const HEAVY_DIRS: &[&str] = &[
+        "target",
+        "build",
+        "bazel-out",
+        "bazel-bin",
+        "bazel-testlogs",
+        ".pytest_cache",
+        "__pycache__",
+        ".mypy_cache",
+    ];
+    for name in HEAVY_DIRS {
+        let p = wt.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+    // Inside `.tmp/`, preserve shared infra symlinks (venvs/build/bin/repos/harness/nmem)
+    // and remove any non-symlink scratch files/directories left behind by earlier tasks.
+    let tmp = wt.join(".tmp");
+    if let Ok(tmeta) = fs::symlink_metadata(&tmp) {
+        if !tmeta.file_type().is_symlink() && tmeta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&tmp) {
+                for entry in rd.flatten() {
+                    let ep = entry.path();
+                    if let Ok(emeta) = fs::symlink_metadata(&ep) {
+                        if emeta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if emeta.is_dir() {
+                            let _ = fs::remove_dir_all(&ep);
+                        } else {
+                            let _ = fs::remove_file(&ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reclaim stale `task-<tid>` worktrees older than `max_age_secs` that are not
+/// in `active_threads`, then run `git worktree prune`.
+pub fn gc_stale_worktrees(
+    repo: &str,
+    root: &str,
+    active_threads: &HashSet<i64>,
+    max_age_secs: u64,
+) -> usize {
+    let root_p = Path::new(root);
+    if !root_p.is_dir() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(max_age_secs);
+    let mut removed = 0usize;
+    if let Ok(rd) = fs::read_dir(root_p) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(tid_str) = name.strip_prefix("task-") else { continue };
+            let Ok(tid) = tid_str.parse::<i64>() else { continue };
+            if active_threads.contains(&tid) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
+            if age.map(|a| a >= max_age).unwrap_or(false) {
+                let pstr = path.to_string_lossy().to_string();
+                let _ = git_output(repo, &["worktree", "remove", "--force", &pstr]);
+                if path.exists() {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                if !path.exists() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    if removed > 0 && !repo.trim().is_empty() {
+        let _ = git_output(repo, &["worktree", "prune"]);
+    }
+    removed
+}
+
+/// Reclaim stale top-level scratch directories inside an agent's `workdir`
+/// (e.g. `/var/lib/relay-agents/work/e2e/cf-target`) older than `max_age_secs`,
+/// never touching `tasks`, `.git`, `.tmp`, or symlinks.
+pub fn gc_stale_workdir_scratch(workdir: &str, max_age_secs: u64) -> usize {
+    let wd = Path::new(workdir);
+    if !wd.is_dir() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(max_age_secs);
+    let mut removed = 0usize;
+    if let Ok(rd) = fs::read_dir(wd) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if name == "tasks" || name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
+            if age.map(|a| a >= max_age).unwrap_or(false) {
+                if fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 #[cfg(not(unix))]
 fn link_shared_infra(_repo: &str, _wt_path: &str) {}
 
@@ -301,6 +450,7 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
         if is_clean(&slot_str) {
             let head_ok = git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok();
             let _ = git_output(&slot_str, &["clean", "-fd"]);
+            scrub_ignored_artifacts(&slot_str);
             if head_ok {
                 link_shared_infra(repo, &slot_str);
                 return Ok(TaskWorktree {
@@ -365,7 +515,9 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
             .map(|n| n.starts_with("slot-"))
             .unwrap_or(false);
         if is_slot_pool {
-            // Keep warm slot worktree on disk so the next task reuses it in <1s.
+            // Keep warm slot worktree on disk so the next task reuses it in <1s,
+            // while scrubbing heavy ignored build/scratch dirs so slots never bloat.
+            scrub_ignored_artifacts(&wt.path);
             return Ok(WorktreeDisposition::Removed);
         }
         if git_output(&wt.repo, &["worktree", "remove", &wt.path]).is_err() {
@@ -1094,6 +1246,50 @@ mod tests {
         assert_eq!(diff_anchor(&wt), "HEAD", "exact remote branch commit must anchor to HEAD");
         assert!(collect_diff(&wt, 16 * 1024).is_none(), "must not sweep legacy remote branch files into diff/lint");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scrub_ignored_artifacts_removes_heavy_dirs_and_preserves_symlinks() {
+        let base = temp_dir("scrub-artifacts");
+        let shared = base.join("shared-venvs");
+        let wt = base.join("slot-0");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("keep.txt"), "ok").unwrap();
+        fs::create_dir_all(wt.join("target/debug")).unwrap();
+        fs::write(wt.join("target/debug/bin"), "blob").unwrap();
+        fs::create_dir_all(wt.join(".tmp/scratch")).unwrap();
+        fs::write(wt.join(".tmp/scratch/big.dat"), "blob").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared, wt.join(".tmp/venvs")).unwrap();
+
+        scrub_ignored_artifacts(wt.to_str().unwrap());
+
+        assert!(!wt.join("target").exists(), "target/ must be scrubbed");
+        assert!(!wt.join(".tmp/scratch").exists(), "non-symlink .tmp/scratch must be scrubbed");
+        #[cfg(unix)]
+        {
+            assert!(wt.join(".tmp/venvs").exists(), "shared infra symlink must be preserved");
+            assert!(shared.join("keep.txt").exists(), "symlink target must never be modified");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_stale_worktrees_reclaims_inactive_tasks_and_keeps_active() {
+        let base = temp_dir("gc-stale");
+        let root = base.join("tasks");
+        fs::create_dir_all(root.join("task-100")).unwrap();
+        fs::create_dir_all(root.join("task-200")).unwrap();
+        fs::create_dir_all(root.join("slot-0")).unwrap();
+        let mut active = HashSet::new();
+        active.insert(200i64);
+
+        let removed = gc_stale_worktrees("", root.to_str().unwrap(), &active, 0);
+        assert_eq!(removed, 1);
+        assert!(!root.join("task-100").exists(), "inactive stale task-100 must be reclaimed");
+        assert!(root.join("task-200").exists(), "active task-200 must be preserved");
+        assert!(root.join("slot-0").exists(), "slot-0 pool dir must be preserved");
         let _ = fs::remove_dir_all(&base);
     }
 }

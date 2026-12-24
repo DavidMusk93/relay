@@ -133,7 +133,8 @@ impl Default for Config {
                  (2) install missing tools promptly; for Python use `uv` + managed Python (shared `.tmp/venvs` across worktrees — do not hardcode per-worktree venv paths); \
                  (3) keep scratch artifacts under `flowkit/.tmp/` and promote durable value to `flowkit/{docs,scripts,src}/`; \
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
-                 (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context. \
+                 (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
+                 (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
                  Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] <id> (env: ...) — ...` / `- [x] <id> — evidence`); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) when operator approval is genuinely required (prod/shared host access, lease window, sidecar replay), emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:` noting port/dir isolation) so the operator can approve with constraints directly in the Relay UI."),
             trigger_kinds: "task,msg,review".into(),
@@ -3864,8 +3865,33 @@ fn main() {
     let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
     let _ = fs::remove_file(&drain_marker);
     let mut last_update_check = Instant::now();
+    let mut last_gc_check = Instant::now() - Duration::from_secs(1800);
     let mut first_started: Option<Instant> = None;
     loop {
+        if last_gc_check.elapsed() >= Duration::from_secs(1800) {
+            last_gc_check = Instant::now();
+            let pct = worktree::disk_usage_pct(&cfg.worktree_root)
+                .or_else(|| worktree::disk_usage_pct(&cfg.workdir))
+                .unwrap_or(0);
+            let ttl_secs: u64 = if pct >= 85 { 4 * 3600 } else { 24 * 3600 };
+            let active_roots: std::collections::HashSet<i64> = threads_map.lock().unwrap().values().copied().collect();
+            let wt_n = if !cfg.worktree_root.trim().is_empty() {
+                worktree::gc_stale_worktrees(&cfg.worktree_repo, &cfg.worktree_root, &active_roots, ttl_secs)
+            } else {
+                0
+            };
+            let wd_n = if cfg.workdir.contains("/relay-agents/work/") {
+                worktree::gc_stale_workdir_scratch(&cfg.workdir, ttl_secs)
+            } else {
+                0
+            };
+            if wt_n > 0 || wd_n > 0 || pct >= 90 {
+                log.log(&format!(
+                    "disk-gc: disk_used={}% ttl={}h reclaimed worktrees={} workdir_scratch={}",
+                    pct, ttl_secs / 3600, wt_n, wd_n
+                ));
+            }
+        }
         if !update_pending && DRAIN_SIGNAL.load(Ordering::SeqCst) {
             update_pending = true;
             drain_claim_paused = true;
