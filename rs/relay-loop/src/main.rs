@@ -2127,21 +2127,24 @@ impl LeaseKeeper {
             );
             let mut consec_fail = 0u32;
             let mut elapsed_s = 0u32;
+            let mut renewal_confirmed = false;
             while !done_bg.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_secs(1));
                 if done_bg.load(Ordering::SeqCst) { break; }
                 elapsed_s += 1;
-                if elapsed_s < 55 { continue; }
+                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) { continue; }
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
                 let mut explicit_lost = false;
+                let mut claim_error = String::new();
                 'retry_tick: for retry in 0..3 {
                     for offset in 0..urls.len() {
                         let try_idx = (idx + offset) % urls.len();
                         let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
                         if raw.is_null() { continue; }
                         let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 300_000) };
+                        if !is_lease_renewed(rc) { claim_error = last_err(raw); }
                         unsafe { mbp_free(raw); }
                         if is_lease_renewed(rc) {
                             if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
@@ -2157,12 +2160,24 @@ impl LeaseKeeper {
                 }
                 if renewed {
                     consec_fail = 0;
+                    if !renewal_confirmed {
+                        renewal_confirmed = true;
+                        // A lapsed lease hands a running task to another process;
+                        // the first confirmation makes that visible in the log.
+                        let mut flog = Logger::new(&cfg.log_file);
+                        flog.log(&format!("task #{} lease renewal confirmed while running", task_id));
+                    }
                 } else {
                     consec_fail += 1;
+                    let mut flog = Logger::new(&cfg.log_file);
+                    flog.log(&format!(
+                        "task #{} lease renewal failed ({}. failure, explicit_lost={}, error={})",
+                        task_id, consec_fail, explicit_lost,
+                        if claim_error.is_empty() { "none" } else { claim_error.as_str() },
+                    ));
                     if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
                         // Self-fence before lease expiry to prevent split-brain execution,
                         // using `request_fence()` (NOT operator stop) so SOTA Guard fires.
-                        let mut flog = Logger::new(&cfg.log_file);
                         flog.log(&format!("task #{} LeaseKeeper self-fencing after {} failed renewal(s) (explicit_lost={})", task_id, consec_fail, explicit_lost));
                         cancel.request_fence();
                         break;
