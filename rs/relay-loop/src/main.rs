@@ -2756,6 +2756,63 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     scheduler::SquadSnapshot { agents: profiles }
 }
 
+/// Extract all `report #<id>` IDs referenced by `Delegated subtask #... finished (report #<id>, ...)`
+/// callbacks (supports both single and coalesced multi-callback messages).
+fn extract_forwarded_report_ids(body: &str) -> Vec<i64> {
+    let mut ids: Vec<i64> = Vec::new();
+    let needle = "finished (report #";
+    let mut rest = body;
+    while let Some(pos) = rest.find(needle) {
+        rest = &rest[pos + needle.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<i64>() {
+            if id > 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Auto-resolve referenced `report #<id>` bodies from the mailbox over mTLS so
+/// lightweight reference callbacks carry 100% full context into the receiving agent's
+/// prompt without ever duplicating report text in Raft or the FE timeline.
+fn preflight_forwarded_reports(cfg: &Config, body: &str) -> String {
+    let rids = extract_forwarded_report_ids(body);
+    if rids.is_empty() || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
+        return String::new();
+    }
+    let urls = parse_server_urls(&cfg.server);
+    let mut blocks: Vec<String> = Vec::new();
+    for rid in rids.into_iter().take(6) {
+        for base in &urls {
+            let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), rid);
+            let Ok(o) = Command::new("curl")
+                .args(["--noproxy", "*", "-sS", "-m", "3",
+                       "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+                .output()
+            else { continue };
+            if !o.status.success() { continue; }
+            let text = String::from_utf8_lossy(&o.stdout);
+            // Response is {"root":...,"messages":[...]} — locate the entry with `"id":<rid>`
+            let id_marker = format!("\"id\":{}", rid);
+            let slice = text.find(&id_marker).map(|p| &text[p..]).unwrap_or(&text);
+            let raw_body = runner::json_str_field(slice, "body").unwrap_or_default();
+            if raw_body.is_empty() { continue; }
+            let narrative = if raw_body.trim_start().starts_with('{') {
+                runner::json_str_field(&raw_body, "narrative").unwrap_or(raw_body)
+            } else {
+                raw_body
+            };
+            if !narrative.trim().is_empty() {
+                blocks.push(format!("\n--- Auto-forwarded context from report #{} ---\n{}", rid, narrative.trim()));
+            }
+            break;
+        }
+    }
+    blocks.join("\n")
+}
+
 /// Best-effort live team awareness from `GET /v1/pulse` (<2 KiB, 2s timeout):
 /// shows online teammates, slot utilization, active tasks, and last completions.
 /// Falls back to the static local harness roster when unreachable.
@@ -2831,10 +2888,11 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         None => format!("Shared workdir: {}", cfg.workdir),
     };
     let pulse = preflight_team_pulse(cfg);
+    let forwarded_ctx = preflight_forwarded_reports(cfg, &t.body);
     if is_resume && t.kind != "review" {
         return format!(
-            "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply to {}. {}.{}",
-            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, pulse
+            "[relay mailbox message #{} from {} · kind {}{}]\n{}{}\n\n---\nReply to {}. {}.{}",
+            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, cfg.reply_to, workspace, pulse
         );
     }
     let tools = if cfg.tools_hint.trim().is_empty() {
@@ -2873,8 +2931,8 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
     )
 }
 
@@ -3248,15 +3306,17 @@ fn process_task(
             if cfg.allow_dispatch && !result.cancelled {
                 if let Some(caller) = delegate_caller(t, &cfg.name, cfg.max_dispatch_depth, &dispatched_targets) {
                     let outcome = if result.succeeded { "ok" } else if result.timed_out { "timeout" } else { "error" };
-                    let summary = markdown_summary_excerpt(result.output.trim(), rid);
+                    // Structured reference forward: point to report `#rid` via `reply_to` instead of
+                    // duplicating the report body in Raft & FE. The receiving agent's `relay-loop`
+                    // automatically resolves and injects report `#rid` into its prompt context.
                     let cb_body = format!(
-                        "@{} Delegated subtask #{} finished (report #{}, status={}) by {}.{}\n\nContinue from this result.",
+                        "@{} Delegated subtask #{} finished (report #{}, status={}) by {}.\n\nContinue from report #{}.",
                         caller,
                         t.id,
                         rid,
                         outcome,
                         cfg.name,
-                        if summary.is_empty() { String::new() } else { format!("\n\nSummary:\n{}", summary) }
+                        rid
                     );
                     let cb_to = format!("@{}", caller);
                     let cb_depth = callback_depth(t.depth);
@@ -4577,5 +4637,6 @@ mod tests {
         assert_eq!(coalesced[1].id, 15309);
         assert!(coalesced[1].absorbed_ids.is_empty());
         assert_eq!(coalesced[2].id, 15343);
+        assert_eq!(extract_forwarded_report_ids(&coalesced[0].body), vec![15300, 15304]);
     }
 }

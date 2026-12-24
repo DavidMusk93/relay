@@ -1078,36 +1078,41 @@ function fmtReport(raw, id) {
     html += reportNotes(f.notes, id, !!f.diff);
     return html;
 }
-/* Hydrate legacy 600-char truncated delegation callbacks (e.g. #13814) with the
- * full untruncated narrative from their referenced `report #<id>` when loaded. */
-function hydrateCallbackBody(raw) {
-    const s = String(raw ?? '');
-    const m = s.match(/Delegated subtask #\d+ finished \(report #(\d+),/);
-    if (!m || !s.includes('Summary:') || !s.includes('…'))
-        return s;
-    const rid = Number(m[1]);
-    const rep = (state?.messages || []).find((x) => Number(x.id) === rid && x.kind === 'report');
-    if (!rep || !rep.body)
-        return s;
-    const nar = reportFields(rep.body).narrative;
-    if (!nar || nar.length <= 20)
-        return s;
-    const idx = s.indexOf('Summary:');
-    const head = s.slice(0, idx).trimEnd();
-    return `${head}\n\n${nar}\n\nContinue from this result.`;
+/* Render structured delegation forward/wakeup callbacks (e.g. #15677 -> #15676,
+ * #13814 -> #13812) as a sleek single-line reference strip instead of duplicating
+ * the full report body a second time in the timeline. */
+function renderForwardCallbackStrip(raw, c) {
+    const s = String(raw ?? '').trim();
+    const m = s.match(/^(?:@(\S+)\s+)?Delegated subtask #(\d+) finished \(report #(\d+),\s*status=([^)]+)\) by ([^\s.]+)/);
+    if (!m)
+        return null;
+    const toAgent = m[1] || (Array.isArray(c?.to) && c.to[0] ? String(c.to[0]).replace(/^@/, '') : '');
+    const subId = m[2];
+    const repId = m[3];
+    const status = m[4].trim();
+    const fromAgent = m[5];
+    const stCls = status === 'ok' ? 'ok' : status === 'timeout' ? 'warn' : 'err';
+    return `<div class="cb-forward-strip">
+      <span class="cb-fwd-icon" aria-hidden="true">↪</span>
+      <span class="cb-fwd-txt">Forwarded <strong>report #${esc(repId)}</strong> <span class="muted">(subtask #${esc(subId)} · <span class="cb-fwd-st ${stCls}">${esc(status)}</span> · @${esc(fromAgent)}${toAgent ? ` → @${esc(toAgent)}` : ''})</span></span>
+      <button type="button" class="cb-fwd-jump" data-open="${esc(repId)}">Jump to #${esc(repId)}</button>
+    </div>`;
 }
 /* A reply: reports always render their full final output without truncation
  * or duplicate intermediate process text. */
 const replyHtmlCache = new Map();
 function replyHtml(c) {
-    const raw = c.kind !== 'report' ? hydrateCallbackBody(String(c.body ?? '')) : String(c.body ?? '');
+    const raw = String(c.body ?? '');
     const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
     const hit = replyHtmlCache.get(ck);
     if (hit !== undefined)
         return hit;
     let html;
     if (c.kind !== 'report') {
-        html = `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+        const fwdStrip = c.kind === 'msg' ? renderForwardCallbackStrip(raw, c) : null;
+        html = fwdStrip
+            ? `<div class="reply-body is-fwd-strip" id="body-${esc(c.id)}">${fwdStrip}</div>`
+            : `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
     }
     else {
         const f = reportFields(raw);
@@ -3385,7 +3390,8 @@ function renderTimeline(force) {
         const isUnread = unreadNow.has(r.id);
         const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
         const rootSubj = subjectOf(r).name;
-        const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : fmtBody(hydrateCallbackBody(r.body))}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
+        const fwdRoot = r.kind === 'msg' ? renderForwardCallbackStrip(r.body, r) : null;
+        const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : (fwdRoot || fmtBody(r.body))}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
         const bodyHtml = `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
         return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"

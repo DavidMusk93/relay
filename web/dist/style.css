@@ -357,6 +357,27 @@
   .todo-btn.primary { background: var(--accent-soft); color: var(--accent); border-color: rgba(11, 95, 255, .28); }
   .todo-btn.primary:hover { background: var(--accent); color: #fff; box-shadow: 0 3px 10px rgba(11, 95, 255, .28); }
   .focus-todo-row.st-done .ft-ev { text-decoration: line-through; opacity: .65; }
+  /* Structured forward/reply callback strip — zero duplicate report body in timeline */
+  .cb-forward-strip {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 7px 11px; border-radius: 8px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-left: 2.5px solid var(--accent);
+    font-size: var(--fs-sm); color: var(--ink-2);
+  }
+  .cb-fwd-icon { font-family: var(--mono); font-weight: 700; color: var(--accent); }
+  .cb-fwd-txt { flex: 1 1 200px; min-width: 0; line-height: 1.4; }
+  .cb-fwd-st { font-family: var(--mono); font-weight: 700; }
+  .cb-fwd-st.ok { color: var(--ok); }
+  .cb-fwd-st.warn { color: var(--warn); }
+  .cb-fwd-st.err { color: var(--danger); }
+  .cb-fwd-jump {
+    flex: 0 0 auto; padding: 2px 8px; border-radius: 6px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    background: var(--surface); color: var(--accent); border: 1px solid var(--line);
+    cursor: pointer; transition: background .12s ease, border-color .12s ease;
+  }
+  .cb-fwd-jump:hover { background: var(--accent-soft); border-color: var(--accent); }
   .focus-todos {
     margin: 8px 0 6px; padding: 8px 10px; border-radius: 10px;
     background: var(--rec); border: 1px solid var(--rec-border);
