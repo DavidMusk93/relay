@@ -3589,7 +3589,7 @@ import { planOrderedNotifications } from './lib/notify.js';
         ? explicitAgent
         : (srcMsg && srcMsg.from && agentNames.has(srcMsg.from))
           ? srcMsg.from
-          : 'gpt';
+          : 'opencode';
 
       // 1. Authoritative server resolution takes precedence.
       const resolved = msgs.find((m: any) => {
@@ -3717,7 +3717,7 @@ import { planOrderedNotifications } from './lib/notify.js';
       if (!msgId) return;
       const key = String(msgId);
       const srcMsg = byId.get(msgId);
-      const target = (srcMsg && srcMsg.from && agentNames.has(srcMsg.from)) ? srcMsg.from : 'gpt';
+      const target = (srcMsg && srcMsg.from && agentNames.has(srcMsg.from)) ? srcMsg.from : 'opencode';
 
       const lockAskCard = (choice: string, replyId?: number) => {
         card.classList.add('is-locked');
