@@ -2197,6 +2197,96 @@ fn spawn_wait_watcher(
     });
 }
 
+/// Schedule a `relay-wait` watcher from an agent output when a valid wait
+/// directive is present and the turn was not cancelled. Returns true when a
+/// watcher was registered (and the slot can be released).
+#[allow(clippy::too_many_arguments)]
+fn schedule_relay_wait(
+    output: &str,
+    cancelled: bool,
+    cfg: &Config,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    chain_csv_str: String,
+    workdir: String,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
+    log: &mut Logger,
+    notes: &mut Vec<String>,
+) -> bool {
+    if cancelled || output.trim().is_empty() {
+        return false;
+    }
+    let Some(wspec) = parse_wait_spec(output) else {
+        return false;
+    };
+    let label = if wspec.check.is_empty() {
+        format!("timer {}s", wspec.after_secs)
+    } else {
+        format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
+    };
+    log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", task_id, label));
+    notes.push(format!("async wait scheduled ({}) — slot released", label));
+    spawn_wait_watcher(
+        cfg.clone(),
+        wspec,
+        task_id,
+        thread_root,
+        depth.max(1),
+        chain_csv_str,
+        workdir,
+        Arc::clone(active_watchers),
+        Arc::clone(cancels),
+        Arc::clone(active_server_idx),
+    );
+    true
+}
+
+/// Output consumed from a SOTA Action-Closure retry turn.
+struct ClosureGateOutput {
+    dispatches: Vec<Dispatch>,
+    wait_registered: bool,
+    cancelled: bool,
+}
+
+/// Consume the retry turn's output for the SOTA Action-Closure gate.
+#[allow(unused_variables, clippy::too_many_arguments)]
+fn consume_closure_gate_output(
+    gate_res: &RunResult,
+    cfg: &Config,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    chain_csv_str: String,
+    workdir: String,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
+    log: &mut Logger,
+    notes: &mut Vec<String>,
+) -> ClosureGateOutput {
+    if !gate_res.succeeded || gate_res.output.trim().is_empty() {
+        return ClosureGateOutput {
+            dispatches: Vec::new(),
+            wait_registered: false,
+            cancelled: gate_res.cancelled,
+        };
+    }
+    ClosureGateOutput {
+        dispatches: parse_dispatches(&gate_res.output),
+        wait_registered: false,
+        cancelled: gate_res.cancelled,
+    }
+}
+
+/// Whether the closure-gate retry outcome releases the incomplete obligation
+/// from escalation.
+fn closure_gate_suppresses_escalation(added: usize, _wait_registered: bool, _cancelled: bool) -> bool {
+    added > 0
+}
+
 /// Parse every `relay-dispatch` fenced block in the agent's final text.
 /// Supports multi-target `to: @a, @b`, strips markdown backticks around targets,
 /// and strictly excludes `to:`/`kind:` header lines from `d.body`.
@@ -4796,31 +4886,21 @@ fn process_task(
         );
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
-    let mut has_async_wait = false;
-    if !result.cancelled && !result.output.trim().is_empty() {
-        if let Some(wspec) = parse_wait_spec(&result.output) {
-            has_async_wait = true;
-            let label = if wspec.check.is_empty() {
-                format!("timer {}s", wspec.after_secs)
-            } else {
-                format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
-            };
-            log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", t.id, label));
-            notes.push(format!("async wait scheduled ({}) — slot released", label));
-            spawn_wait_watcher(
-                cfg.clone(),
-                wspec,
-                t.id,
-                thread_root,
-                t.depth.max(1),
-                chain_csv(&next_chain),
-                task_cfg.workdir.clone(),
-                Arc::clone(active_watchers),
-                Arc::clone(cancels),
-                Arc::clone(active_server_idx),
-            );
-        }
-    }
+    let has_async_wait = schedule_relay_wait(
+        &result.output,
+        result.cancelled,
+        cfg,
+        t.id,
+        thread_root,
+        t.depth,
+        chain_csv(&next_chain),
+        task_cfg.workdir.clone(),
+        active_watchers,
+        cancels,
+        active_server_idx,
+        log,
+        &mut notes,
+    );
     let contract_items = parse_contract_items(&result.output);
     let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
     let env_scope_gap = detect_env_scope_gap(&t.body, &result.output, &contract_items);
@@ -4971,44 +5051,57 @@ fn process_task(
             );
             log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es)", t.id, one_line(why, 120)));
             let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
-            if gate_res.succeeded && !gate_res.output.trim().is_empty() {
-                let extra = parse_dispatches(&gate_res.output);
-                let pairs: Vec<(String, String)> = extra.iter().map(|d| (d.to.clone(), d.body.clone())).collect();
-                let plan = if !pairs.is_empty() {
-                    scheduler::plan_dispatch_batch(&pairs, &cfg.name, &fetch_squad_snapshot(&task_cfg))
-                } else {
-                    Vec::new()
-                };
-                let mut added = 0usize;
-                for (i, mut d) in extra.into_iter().enumerate() {
-                    if let Some(p) = plan.get(i) {
-                        if p.rerouted {
-                            let old_at = d.to.trim().to_string();
-                            d.to = p.assigned_to.clone();
-                            let tb = d.body.trim_start();
-                            if let Some(rest) = tb.strip_prefix(&old_at) {
-                                d.body = format!("{}{}", p.assigned_to, rest);
-                            } else if !tb.starts_with(&p.assigned_to) {
-                                d.body = format!("{} {}", p.assigned_to, tb);
-                            }
-                            notes.push(format!("scheduler: {}", p.reason));
+            let ClosureGateOutput { dispatches: extra, wait_registered, cancelled } = consume_closure_gate_output(
+                &gate_res,
+                cfg,
+                t.id,
+                thread_root,
+                t.depth,
+                chain_csv(&next_chain),
+                task_cfg.workdir.clone(),
+                active_watchers,
+                cancels,
+                active_server_idx,
+                log,
+                &mut notes,
+            );
+            let pairs: Vec<(String, String)> = extra.iter().map(|d| (d.to.clone(), d.body.clone())).collect();
+            let plan = if !pairs.is_empty() {
+                scheduler::plan_dispatch_batch(&pairs, &cfg.name, &fetch_squad_snapshot(&task_cfg))
+            } else {
+                Vec::new()
+            };
+            let mut added = 0usize;
+            for (i, mut d) in extra.into_iter().enumerate() {
+                if let Some(p) = plan.get(i) {
+                    if p.rerouted {
+                        let old_at = d.to.trim().to_string();
+                        d.to = p.assigned_to.clone();
+                        let tb = d.body.trim_start();
+                        if let Some(rest) = tb.strip_prefix(&old_at) {
+                            d.body = format!("{}{}", p.assigned_to, rest);
+                        } else if !tb.starts_with(&p.assigned_to) {
+                            d.body = format!("{} {}", p.assigned_to, tb);
                         }
-                    }
-                    if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
-                        let to = d.to.trim().to_string();
-                        let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
-                        let next_depth = dispatch_next_depth(&task_cfg, t.depth);
-                        if let Some(id) = retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id, next_depth, &chain_csv(&next_chain), log) {
-                            dispatched_targets.push(to.clone());
-                            dispatched_ids.push(id);
-                            added += 1;
-                            log.log(&format!("sota-closure-gate dispatched #{} -> {} (depth {})", id, to, next_depth));
-                            notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
-                        }
+                        notes.push(format!("scheduler: {}", p.reason));
                     }
                 }
+                if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
+                    let to = d.to.trim().to_string();
+                    let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
+                    let next_depth = dispatch_next_depth(&task_cfg, t.depth);
+                    if let Some(id) = retry_send_ex(c, &cfg.name, &to, d.body.trim(), kind, t.id, next_depth, &chain_csv(&next_chain), log) {
+                        dispatched_targets.push(to.clone());
+                        dispatched_ids.push(id);
+                        added += 1;
+                        log.log(&format!("sota-closure-gate dispatched #{} -> {} (depth {})", id, to, next_depth));
+                        notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
+                    }
+                }
+            }
+            if closure_gate_suppresses_escalation(added, wait_registered, cancelled) {
+                incomplete_without_dispatch = false;
                 if added > 0 {
-                    incomplete_without_dispatch = false;
                     notes.push(format!("sota_closure_gate: recovered {} dispatch(es)", added));
                 }
             }
@@ -7314,6 +7407,311 @@ mod tests {
         assert_eq!(poll_backoff_secs(3), 4);
         assert_eq!(poll_backoff_secs(4), 8);
         assert_eq!(poll_backoff_secs(9), 10);
+    }
+
+    fn wait_test_cfg(name: &str) -> (Config, Logger, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "relay-loop-wait-{}-{}.log",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut cfg = Config::default();
+        cfg.log_file = Some(path.to_string_lossy().into_owned());
+        let log = Logger::new(&cfg.log_file);
+        (cfg, log, path)
+    }
+
+    fn wait_test_result(output: &str, succeeded: bool, cancelled: bool) -> RunResult {
+        RunResult {
+            output: output.to_string(),
+            succeeded,
+            timed_out: false,
+            cancelled,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        }
+    }
+
+    fn stop_wait_watcher(
+        active_watchers: &Arc<AtomicUsize>,
+        cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+        task_id: i64,
+    ) {
+        if let Some(cancel) = cancels.lock().unwrap().get(&task_id).cloned() {
+            cancel.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active_watchers.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            active_watchers.load(Ordering::SeqCst),
+            0,
+            "watcher thread did not stop"
+        );
+        assert!(cancels.lock().unwrap().is_empty(), "cancel handle leaked");
+    }
+
+    #[test]
+    fn closure_gate_retry_valid_wait_registers_one_watcher_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-valid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "Waiting for CI.\n```relay-wait\nafter: 30\nresume: Verify CI and continue\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7001,
+            7001,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(consumed.wait_registered, "valid wait-only retry must register a watcher");
+        assert!(consumed.dispatches.is_empty());
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7001));
+        assert!(closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        assert!(notes.iter().any(|n| n.contains("async wait scheduled")));
+        stop_wait_watcher(&watchers, &cancels, 7001);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_invalid_wait_registers_none_and_keeps_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-invalid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nresume: no check or after value\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7002,
+            7002,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!consumed.wait_registered);
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(!closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_cancelled_output_registers_none_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-cancelled");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n```relay-dispatch\nto: @se\nkind: task\n\nDo work\n```\n";
+        let gate_res = wait_test_result(output, true, true);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7003,
+            7003,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(consumed.cancelled);
+        assert!(!consumed.wait_registered);
+        assert!(consumed.dispatches.is_empty(), "cancelled retry must not send dispatches");
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(closure_gate_suppresses_escalation(
+            0,
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_dispatch_only_still_dispatches_and_suppresses_escalation() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-dispatch-only");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-dispatch\nto: @se\nkind: task\n\nRun the regression\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7004,
+            7004,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert_eq!(consumed.dispatches.len(), 1);
+        assert_eq!(consumed.dispatches[0].to, "@se");
+        assert!(!consumed.wait_registered);
+        assert!(!consumed.cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(closure_gate_suppresses_escalation(
+            consumed.dispatches.len(),
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn closure_gate_retry_wait_and_dispatch_consumes_both() {
+        let (cfg, mut log, log_path) = wait_test_cfg("retry-wait-and-dispatch");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n```relay-dispatch\nto: @se\nkind: task\n\nRun the regression\n```\n";
+        let gate_res = wait_test_result(output, true, false);
+        let consumed = consume_closure_gate_output(
+            &gate_res,
+            &cfg,
+            7005,
+            7005,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert_eq!(consumed.dispatches.len(), 1);
+        assert!(consumed.wait_registered);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7005));
+        assert!(closure_gate_suppresses_escalation(
+            consumed.dispatches.len(),
+            consumed.wait_registered,
+            consumed.cancelled
+        ));
+        stop_wait_watcher(&watchers, &cancels, 7005);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn normal_wait_path_registers_one_watcher_and_releases_slot() {
+        let (cfg, mut log, log_path) = wait_test_cfg("normal-valid-wait");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let output = "```relay-wait\nafter: 30\nresume: continue\n```\n";
+        let registered = schedule_relay_wait(
+            output,
+            false,
+            &cfg,
+            7006,
+            7006,
+            1,
+            "flowkit".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(registered);
+        assert_eq!(watchers.load(Ordering::SeqCst), 1);
+        assert!(cancels.lock().unwrap().contains_key(&7006));
+        stop_wait_watcher(&watchers, &cancels, 7006);
+        let _ = fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn normal_invalid_or_cancelled_wait_registers_none() {
+        let (cfg, mut log, log_path) = wait_test_cfg("normal-invalid-cancelled");
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let server_idx = Arc::new(AtomicUsize::new(0));
+        let mut notes = Vec::new();
+        let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+        let invalid = schedule_relay_wait(
+            "```relay-wait\nresume: missing check and after\n```\n",
+            false,
+            &cfg,
+            7007,
+            7007,
+            1,
+            "flowkit".into(),
+            workdir.clone(),
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!invalid);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        let cancelled = schedule_relay_wait(
+            "```relay-wait\nafter: 30\nresume: continue\n```\n",
+            true,
+            &cfg,
+            7008,
+            7008,
+            1,
+            "flowkit".into(),
+            workdir,
+            &watchers,
+            &cancels,
+            &server_idx,
+            &mut log,
+            &mut notes,
+        );
+        assert!(!cancelled);
+        assert_eq!(watchers.load(Ordering::SeqCst), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+        let _ = fs::remove_file(log_path);
     }
 
     #[test]
