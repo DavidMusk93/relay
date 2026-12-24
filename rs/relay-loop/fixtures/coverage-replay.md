@@ -17,6 +17,12 @@ implementation.
 | L1 review #29811 | #29810 (task #17854, `@velox`, 2026-12-24T11:05Z)          | `source-host-allocation-receipt`, `paired-performance-and-ablations`, `dcdn-original-corpus`             | #18532→#28035 queued `@lead` approval, #17105 running topic carrier (no literal item id), #22693 watcher (#28285 `relay-wait`)                 | `[17105]`             |
 | L1 review #29701 | #29695 (task #26655, `@e2e`, 2026-12-24)                   | `strict-type-and-seal-ownership`, `private-cube-final-sha` (operator halt)                               | #28975 queued (status-annotated head `#28975（queued）`); successor `#28975 (queued @flowkit, existing)`                                       | `[28975]`             |
 | L1 review #34487 | #34485 (task #27748, `@opencode`, 2026-12-24T12:50–12:59Z) | `#17105 paired sampling started` (head cites `#33285 (queued)` and `#32962`)                             | #33285 queued carrier, #32962 queued MR !1435 prereq; default page >3s / 37 reviews / `has_more=true`                                          | `[33285]`             |
+| L1 review #34942 | #34941 (task #20788, `@flowkit`, 2026-12-24T13:00–13:15Z)  | `native-multi-block-publish-api`, `worker-trigger-and-receipt`                                           | #20409/#21722 running, #27212/#24322 queued across pages; successor #24322; default page >3s / 36 reviews / `has_more=true`                    | `[20409, 24322]`      |
+
+`queued_receipts` replays settled subtasks whose delegation callback `msg` is
+still queued in the parent inbox: an open item explicitly delegated to that
+subtask is covered so the parent does not duplicate dispatch before processing
+the receipt.
 
 Each case also replays twice as a negative control: with the carriers and
 external deferral context removed the same report must produce `Uncovered`, and

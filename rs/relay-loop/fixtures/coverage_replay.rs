@@ -32,6 +32,11 @@ pub struct CoverageReplay {
     pub cross_tasks: &'static [(i64, &'static str, &'static str)],
     /// Queued `@lead` messages from the readback: (id, reply_to, body).
     pub queued_lead: &'static [(i64, Option<i64>, &'static str)],
+    /// Queued delegation callback receipts from the readback:
+    /// (msg_id, reply_to, subtask_id, body). A settled subtask whose callback
+    /// is still queued proves the parent has not processed it yet, so the open
+    /// item it was delegated to must not trigger a duplicate dispatch.
+    pub queued_receipts: &'static [(i64, Option<i64>, i64, &'static str)],
     /// Done task ids visible in the readback.
     pub done_tasks: &'static [i64],
     /// Direct reports replying to done tasks: (id, reply_to, has_relay_wait).
@@ -113,6 +118,7 @@ pub const REPORT_28819: CoverageReplay = CoverageReplay {
         (18532, Some(16691), "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。"),
         (28035, Some(18532), "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。"),
     ],
+    queued_receipts: &[],
     done_tasks: &[22693],
     reports: &[(28285, 22693, true)],
     successor: Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料"),
@@ -137,6 +143,7 @@ pub const REPORT_23598: CoverageReplay = CoverageReplay {
 ",
     tasks: &[(22923, "queued", TASK_22923)],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: Some("#22923"),
@@ -164,6 +171,7 @@ passed，derived-pair-r1-on 观测 hits=8/4、proof_rows>0；最终逐套件计�
 ",
     tasks: &[(38157, "queued", TASK_38157), (38089, "running", TASK_38089)],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: None,
@@ -186,6 +194,7 @@ completed/106 blocks/null failure/ports free
 ",
     tasks: &[(38157, "queued", TASK_38157), (38089, "running", TASK_38089)],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: None,
@@ -225,6 +234,7 @@ pub const REPORT_29695: CoverageReplay = CoverageReplay {
 ",
     tasks: &[(28975, "queued", TASK_28975)],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: Some("#28975 (queued @flowkit, existing"),
@@ -266,6 +276,7 @@ pub const REPORT_24372: CoverageReplay = CoverageReplay {
         (24322, "queued", TASK_24373_24322),
     ],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: Some("#25251, #24322"),
@@ -316,6 +327,7 @@ pub const REPORT_29887: CoverageReplay = CoverageReplay {
         (18532, Some(16691), "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。"),
         (28035, Some(18532), "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。"),
     ],
+    queued_receipts: &[],
     done_tasks: &[22693],
     reports: &[(28285, 22693, true)],
     successor: None,
@@ -363,6 +375,7 @@ pub const REPORT_29810: CoverageReplay = CoverageReplay {
         (18532, Some(16691), TASK_29810_SOURCE_APPROVAL),
         (28035, Some(18532), TASK_29810_APPROVAL_FOLLOWUP),
     ],
+    queued_receipts: &[],
     done_tasks: &[22693],
     reports: &[(28285, 22693, true)],
     successor: None,
@@ -401,11 +414,74 @@ pub const REPORT_34485: CoverageReplay = CoverageReplay {
         (32962, "queued", TASK_34485_FD_PREREQ),
     ],
     queued_lead: &[],
+    queued_receipts: &[],
     done_tasks: &[],
     reports: &[],
     successor: None,
     cross_tasks: &[],
     covered_by: &[33285],
+};
+
+const TASK_34941_20409: &str = "Re-own #18920 from @flowkit as the FringeDB native implementation, not a duplicate harness task. \
+Implement the native publish trigger for at least two distinct blocks, preserving generation validation and stale-proof \
+rejection. Run the Flowkit tla-ts gate before changing lifecycle logic, add native regression coverage, and deliver the \
+current-SHA MR/CI and trigger contract to @se for same-process per-block worker readback. Keep #16692 cache-off and \
+ablation controls separate.";
+
+const TASK_34941_21722: &str = "Attach the missing API contract to #15657 and hand it to the existing #18920 implementation \
+owner; do not open a second publisher or rerun #17623. Require a worker-callable native V2 writer operation that takes \
+at least two distinct published block identities and expected generations in one partition, then atomically replaces \
+them with one writer-produced output. Readers see the complete old set or the new output, never a gap or overlap; \
+failed publication preserves inputs and retry cannot duplicate output. Require the Flowkit tla-ts receipt before \
+lifecycle edits. Hand the API, exact FD SHA, and receipt to @se.";
+
+const TASK_34941_27212: &str = "在现有 #20192/#20409 的 feat-native-multi-block-publish 分支或 MR 接续 #24728，不另开平行实现；\
+对齐 #21722 契约与 #18920 Flowkit 模型，先拿到 tla-ts 零违例回执。实现同分区至少两个已发布输入块到一个新输出块的\
+原生原子替换；回归证明并发读只见完整输入集或唯一输出、故障后输入不丢失、重试不重复发布。交付 MR、精确 FD SHA、\
+模型回执和可调用契约，再交给 @se 接续：绑定 FD/SE SHA 与 worker SHA-256，同进程先命中输入 proof，发布后读回输入退役\
+与新输出代际，验证首次不复用旧 proof、随后重建并命中，且行多重集一致。不重跑容量淘汰，不用脚本改 catalog 代替产品发布。";
+
+const TASK_34941_24322: &str = "接续已终止的原生入口任务，只交付 d2 worker 触发和验收，不重做 #18920 原生 API 或 #21722 契约交接。\
+先绑定 #18920 交付的 API、FD SHA 和零违规 tla-ts 回执；未就绪不模拟发布。用最小隔离 fixture 调用原生入口：同一 \
+worker 不重启、不清缓存，先命中至少两个已发布输入块的 proof；发布后读回输入退役和唯一输出 ID/代际，证明输出不复用\
+旧 proof、随后重建并再次命中，且行多重集（含重复行）不变。交付 FD/SE SHA、worker SHA-256、输入/输出 ID 与代际、\
+原始回执；如有代码改动，附回归和当前 SHA 的 MR/CI。不得以单块重写或脚本改目录替代。结果回填 #16658。";
+
+/// report #34941 (task #20788, `@flowkit`, 2026-12-24T13:00–13:15Z): two open
+/// items on thread #10777. Each item delegates explicitly in its dash prose:
+/// `native-multi-block-publish-api` names `@fd #20409/#21722/#27212`, and
+/// `worker-trigger-and-receipt` names `@se #24322`. At the time #21722/#20409
+/// were running @fd and #27212/#24322 were queued @fd/@se on older pages that
+/// the default 201-message response did not include; the default page itself
+/// took 8.97 s / 6,288,484 B and `curl -m 3` exited rc=28 at 163,840 B, so the
+/// single-page loop folded the timeout into `active=[]` / `review_count=0`,
+/// bypassed `MAX_THREAD_AUTO_REVIEWS=3`, and raised the false L1 review
+/// #34942. Full pagination plus dash-prose delegation must cover both items
+/// via #20409 and #24322; a timeout/truncated read must stay explicit unknown
+/// and a truly uncovered report must still escalate.
+pub const REPORT_34941: CoverageReplay = CoverageReplay {
+    report: 34941,
+    min_body_len: 300,
+    body: "```relay-contract
+- [x] tla-model-and-receipt (env: Flowkit origin/main e465afa8) — 正向模型 11529/1441/0；receipt verifier valid:true；md-lint 与 ascii 检查通过。
+- [x] missing-native-api-evidence (env: d2 read-only) — #20787/#21729 与 se #29398 均确认 FringeDB/SE tip 无原生多块发布入口。
+- [ ] native-multi-block-publish-api (env: FringeDB) — 由 @fd #20409/#21722/#27212 承接（running/queued）。
+- [ ] worker-trigger-and-receipt (env: 隔离 d2 worker) — 由 @se #24322 承接，等待原生入口与精确 FD SHA。
+```
+",
+    tasks: &[
+        (20409, "running", TASK_34941_20409),
+        (21722, "running", TASK_34941_21722),
+        (27212, "queued", TASK_34941_27212),
+        (24322, "queued", TASK_34941_24322),
+    ],
+    queued_lead: &[],
+    queued_receipts: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: Some("#24322"),
+    cross_tasks: &[],
+    covered_by: &[20409, 24322],
 };
 
 /// Every replayed report. Add a case here after a real L1 review turns out to be
@@ -420,4 +496,5 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_29887,
     &REPORT_29810,
     &REPORT_34485,
+    &REPORT_34941,
 ];
