@@ -1104,6 +1104,8 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
   let alertsOn = false;
   let lastUnreadCount = 0;
   let lastNotifiedReportId = -1;
+  let apLocks: Record<string, { mode: 'approve' | 'reject'; act: string; label: string; note: string; replyId?: number; ts: number }> = {};
+  let askLocks: Record<string, { choice: string; replyId?: number; ts: number }> = {};
   let follow = true;
   /* Only an explicit "go to latest" may move the feed: a local toggle or a poll
    * with the reader mid-feed must not yank the view. */
@@ -1150,6 +1152,8 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     set(k, v) { try { localStorage.setItem('relay.' + k, JSON.stringify(v)); } catch (e) {} },
   };
   readMark = store.get('read', null);
+  apLocks = store.get('apLocks', {}) || {};
+  askLocks = store.get('askLocks', {}) || {};
   const dismissedNeeds = new Map<number, number>(Object.entries(store.get('dismissedNeeds', {}) || {}).map(([k, v]) => [Number(k), Number(v)]));
   function saveDismissedNeeds() {
     store.set('dismissedNeeds', Object.fromEntries([...dismissedNeeds.entries()].slice(-300)));
@@ -3166,18 +3170,9 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     });
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m) setReply(m); });
-    tl.querySelectorAll('[data-ask-reply]').forEach(b => b.onclick = () => {
-      const host = b.closest('[data-msg-id]');
-      const mid = host ? Number(host.getAttribute('data-msg-id')) : 0;
-      const m = mid ? byId.get(mid) : null;
-      const choice = b.getAttribute('data-ask-reply') || '';
-      if (m) setReply(m, false);
-      const who = (m && m.from && m.from !== 'lead' && m.from !== 'system') ? '@' + m.from + ' ' : '';
-      bodyEl.value = `${who}${choice}`;
-      bodyEl.focus();
-      bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
-      syncInput();
-      toast('Decision ready — press Enter to send');
+    tl.querySelectorAll('[data-ask-reply]').forEach(b => {
+      // Handled with lock + persistence in mountApprovalGates().
+      if ((b as HTMLElement).dataset.askWired === '1') return;
     });
     tl.querySelectorAll('[data-forward]').forEach(b => b.onclick = () => {
       const m = byId.get(Number(b.getAttribute('data-forward')));
@@ -3459,11 +3454,44 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
     const msgs = state.messages || [];
     const byId = new Map<number, any>(msgs.map((m: any) => [m.id, m]));
     const agentNames = new Set((state.agents || []).map((a: any) => a.name));
+
+    const lockApproveGate = (
+      gate: HTMLElement,
+      act: string,
+      isOk: boolean,
+      label: string,
+      note: string,
+      replyId?: number,
+    ) => {
+      gate.classList.add('is-locked');
+      gate.querySelectorAll('button').forEach((b: HTMLButtonElement) => {
+        b.disabled = true;
+        b.classList.toggle('is-chosen', b.getAttribute('data-ap-act') === act);
+      });
+      const formEl = gate.querySelector('.ap-form') as HTMLElement | null;
+      if (formEl) formEl.hidden = true;
+      const statusEl = gate.querySelector('.ap-status') as HTMLElement | null;
+      if (statusEl) {
+        statusEl.hidden = false;
+        const idTag = replyId ? ` · #${replyId}` : ' · 提交中…';
+        const noteHtml = note ? `<span class="ap-note">${esc(note)}</span>` : '';
+        const jumpHtml = replyId ? `<button type="button" class="ap-jump" data-ap-jump="${replyId}">查看记录 →</button>` : '';
+        statusEl.innerHTML = `<span class="ap-pill ${isOk ? 'ok' : 'no'}">${esc(label)}${idTag}</span>${noteHtml}${jumpHtml}`;
+        const jbtn = statusEl.querySelector('[data-ap-jump]') as HTMLButtonElement | null;
+        if (jbtn && replyId) {
+          jbtn.disabled = false;
+          jbtn.style.pointerEvents = 'auto';
+          jbtn.onclick = (e: Event) => { e.preventDefault(); e.stopPropagation(); focusTask(replyId); };
+        }
+      }
+    };
+
     rootEl.querySelectorAll('[data-approve-gate]').forEach((gate: any) => {
       const host = gate.closest('[data-msg-id]');
       const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
       if (!msgId) return;
       const item = gate.getAttribute('data-approve-item') || 'approval';
+      const lockKey = `${msgId}:${item}`;
       const explicitAgent = (gate.getAttribute('data-approve-agent') || '').replace(/^@/, '');
       const srcMsg = byId.get(msgId);
       const target = (explicitAgent && agentNames.has(explicitAgent))
@@ -3472,7 +3500,7 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
           ? srcMsg.from
           : 'gpt';
 
-      // Check if lead already approved or rejected this msgId + item in the feed.
+      // 1. Authoritative server resolution takes precedence.
       const resolved = msgs.find((m: any) => {
         if (m.from !== 'lead' || m.id <= msgId) return false;
         const b = String(m.body || '');
@@ -3481,39 +3509,44 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
         return b.includes(`· ${item}]`) || !b.includes('· ');
       });
 
-      const actionsEl = gate.querySelector('.ap-actions');
-      const formEl = gate.querySelector('.ap-form');
-      const statusEl = gate.querySelector('.ap-status');
       if (resolved) {
-        const isOk = /\[APPROVED\b/.test(String(resolved.body || ''));
-        if (actionsEl) actionsEl.hidden = true;
-        if (formEl) formEl.hidden = true;
-        if (statusEl) {
-          statusEl.hidden = false;
-          statusEl.innerHTML = `<span class="ap-pill ${isOk ? 'ok' : 'no'}">${isOk ? '✓ Approved' : '✕ Rejected'} · #${resolved.id}</span>`
-            + `<button type="button" class="ap-jump" data-ap-jump="${resolved.id}">查看记录 →</button>`;
-          const jbtn = statusEl.querySelector('[data-ap-jump]');
-          if (jbtn) jbtn.onclick = (e: Event) => { e.preventDefault(); e.stopPropagation(); focusTask(resolved.id); };
-        }
+        const rb = String(resolved.body || '');
+        const isOk = /\[APPROVED\b/.test(rb);
+        const noteM = /(?:约束条件|原因)：([^。\n]+)/.exec(rb);
+        const note = noteM ? noteM[1].trim() : '';
+        const act = !isOk ? 'reject' : (note ? 'constrain' : 'approve');
+        const label = !isOk ? '✕ 已拒绝' : (note ? '⚙ 已附条件批准' : '✓ 已批准');
+        lockApproveGate(gate, act, isOk, label, note, resolved.id);
+        return;
+      }
+
+      // 2. Local optimistic lock prevents double-click while in-flight or across fast reloads.
+      const localLock = apLocks[lockKey];
+      if (localLock && Date.now() - localLock.ts < 24 * 3600 * 1000) {
+        lockApproveGate(gate, localLock.act, localLock.mode === 'approve', localLock.label, localLock.note, localLock.replyId);
         return;
       }
 
       if (gate.dataset.apWired === '1') return;
       gate.dataset.apWired = '1';
+      const formEl = gate.querySelector('.ap-form') as HTMLElement | null;
       const inputEl = gate.querySelector('.ap-input') as HTMLInputElement | null;
       const submitBtn = gate.querySelector('[data-ap-submit]') as HTMLButtonElement | null;
       const cancelBtn = gate.querySelector('[data-ap-cancel]') as HTMLButtonElement | null;
       let pendingMode: 'approve' | 'reject' = 'approve';
 
-      const dispatchDecision = async (mode: 'approve' | 'reject', note: string) => {
-        const btns = gate.querySelectorAll('button');
-        btns.forEach((b: HTMLButtonElement) => { b.disabled = true; });
+      const dispatchDecision = async (mode: 'approve' | 'reject', act: string, note: string) => {
+        if (gate.classList.contains('is-locked')) return;
         const trimmed = note.trim();
+        const label = mode === 'reject' ? '✕ 已拒绝' : (trimmed ? '⚙ 已附条件批准' : '✓ 已批准');
+        apLocks[lockKey] = { mode, act, label, note: trimmed, ts: Date.now() };
+        store.set('apLocks', apLocks);
+        lockApproveGate(gate, act, mode === 'approve', label, trimmed);
         const body = mode === 'approve'
           ? `@${target} [APPROVED #${msgId} · ${item}] 操作员已批准「${item}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
           : `@${target} [REJECTED #${msgId} · ${item}] 操作员暂不批准「${item}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
         try {
-          await api('/messages', {
+          const res = await api('/messages', {
             method: 'POST',
             body: JSON.stringify({
               from: 'lead',
@@ -3523,12 +3556,22 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
               reply_to: msgId,
             }),
           });
+          if (res && res.id) {
+            apLocks[lockKey].replyId = Number(res.id);
+            store.set('apLocks', apLocks);
+            lockApproveGate(gate, act, mode === 'approve', label, trimmed, Number(res.id));
+          }
           trackUx(mode === 'approve' ? 'approval_gate_approve' : 'approval_gate_reject', { msgId, item, target });
           toast(mode === 'approve' ? `已批准并派发给 @${target}` : `已拒绝并通知 @${target}`);
           lastStructKey = '';
           await load();
         } catch (err: any) {
-          btns.forEach((b: HTMLButtonElement) => { b.disabled = false; });
+          delete apLocks[lockKey];
+          store.set('apLocks', apLocks);
+          gate.classList.remove('is-locked');
+          gate.querySelectorAll('button').forEach((b: HTMLButtonElement) => { b.disabled = false; b.classList.remove('is-chosen'); });
+          const st = gate.querySelector('.ap-status') as HTMLElement | null;
+          if (st) st.hidden = true;
           toast(`提交失败: ${err?.message || err}`);
         }
       };
@@ -3536,9 +3579,9 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       gate.querySelectorAll('[data-ap-act]').forEach((btn: HTMLButtonElement) => {
         btn.onclick = (e: Event) => {
           e.preventDefault(); e.stopPropagation();
-          const act = btn.getAttribute('data-ap-act');
+          const act = btn.getAttribute('data-ap-act') || 'approve';
           if (act === 'approve') {
-            dispatchDecision('approve', '');
+            dispatchDecision('approve', 'approve', '');
           } else if (act === 'constrain' || act === 'reject') {
             pendingMode = act === 'reject' ? 'reject' : 'approve';
             if (formEl) formEl.hidden = false;
@@ -3561,19 +3604,107 @@ import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } 
       if (submitBtn) {
         submitBtn.onclick = (e: Event) => {
           e.preventDefault(); e.stopPropagation();
-          dispatchDecision(pendingMode, inputEl ? inputEl.value : '');
+          dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl ? inputEl.value : '');
         };
       }
       if (inputEl) {
         inputEl.onkeydown = (e: KeyboardEvent) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            dispatchDecision(pendingMode, inputEl.value);
+            dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl.value);
           } else if (e.key === 'Escape') {
             if (formEl) formEl.hidden = true;
           }
         };
       }
+    });
+
+    // Hydrate and lock relay-ask / relay-decision cards too.
+    rootEl.querySelectorAll('.ask-card').forEach((card: any) => {
+      const host = card.closest('[data-msg-id]');
+      const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
+      if (!msgId) return;
+      const key = String(msgId);
+      const srcMsg = byId.get(msgId);
+      const target = (srcMsg && srcMsg.from && agentNames.has(srcMsg.from)) ? srcMsg.from : 'gpt';
+
+      const lockAskCard = (choice: string, replyId?: number) => {
+        card.classList.add('is-locked');
+        card.querySelectorAll('.ask-opt').forEach((b: HTMLButtonElement) => {
+          b.disabled = true;
+          const v = b.getAttribute('data-ask-reply') || '';
+          const match = v === choice || (choice && choice.includes(v));
+          b.classList.toggle('is-chosen', !!match);
+        });
+        let st = card.querySelector('.ask-status') as HTMLElement | null;
+        if (!st) {
+          st = document.createElement('div');
+          st.className = 'ask-status';
+          card.appendChild(st);
+        }
+        const idTag = replyId ? ` · #${replyId}` : ' · 提交中…';
+        const jumpHtml = replyId ? `<button type="button" class="ap-jump" data-ask-jump="${replyId}">查看记录 →</button>` : '';
+        st.innerHTML = `<span class="ap-pill ok">✓ 已选择：${esc(clip(choice, 80))}${idTag}</span>${jumpHtml}`;
+        const jbtn = st.querySelector('[data-ask-jump]') as HTMLButtonElement | null;
+        if (jbtn && replyId) {
+          jbtn.onclick = (e: Event) => { e.preventDefault(); e.stopPropagation(); focusTask(replyId); };
+        }
+      };
+
+      const resolved = msgs.find((m: any) =>
+        m.from === 'lead' && m.id > msgId && (m.reply_to === msgId || String(m.body || '').includes(`[DECISION #${msgId}]`))
+      );
+      if (resolved) {
+        const rb = String(resolved.body || '').replace(/^@\S+\s*/, '').replace(/^\[DECISION\s+#\d+\]\s*/, '').trim();
+        lockAskCard(rb || '已回复', resolved.id);
+        return;
+      }
+      const localAsk = askLocks[key];
+      if (localAsk && Date.now() - localAsk.ts < 24 * 3600 * 1000) {
+        lockAskCard(localAsk.choice, localAsk.replyId);
+        return;
+      }
+      card.querySelectorAll('[data-ask-reply]').forEach((b: HTMLButtonElement) => {
+        if (b.dataset.askWired === '1') return;
+        b.dataset.askWired = '1';
+        b.onclick = async (e: Event) => {
+          e.preventDefault(); e.stopPropagation();
+          if (card.classList.contains('is-locked')) return;
+          const choice = b.getAttribute('data-ask-reply') || '';
+          askLocks[key] = { choice, ts: Date.now() };
+          store.set('askLocks', askLocks);
+          lockAskCard(choice);
+          try {
+            const res = await api('/messages', {
+              method: 'POST',
+              body: JSON.stringify({
+                from: 'lead',
+                to: ['@' + target],
+                kind: 'task',
+                body: `@${target} [DECISION #${msgId}] ${choice}`,
+                reply_to: msgId,
+              }),
+            });
+            if (res && res.id) {
+              askLocks[key].replyId = Number(res.id);
+              store.set('askLocks', askLocks);
+              lockAskCard(choice, Number(res.id));
+            }
+            trackUx('ask_card_choose', { msgId, target });
+            toast(`已选择「${clip(choice, 40)}」并发送给 @${target}`);
+            lastStructKey = '';
+            await load();
+          } catch (err: any) {
+            delete askLocks[key];
+            store.set('askLocks', askLocks);
+            card.classList.remove('is-locked');
+            card.querySelectorAll('.ask-opt').forEach((btn: HTMLButtonElement) => { btn.disabled = false; btn.classList.remove('is-chosen'); });
+            const st = card.querySelector('.ask-status');
+            if (st) st.remove();
+            toast(`提交失败: ${err?.message || err}`);
+          }
+        };
+      });
     });
   }
 

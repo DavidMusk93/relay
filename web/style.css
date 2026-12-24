@@ -487,6 +487,14 @@
   }
   .ap-pill.ok { background: var(--ok-soft); color: var(--ok); }
   .ap-pill.no { background: var(--danger-soft); color: var(--danger); }
+  .ap-gate.is-locked .ap-btn { cursor: default; pointer-events: none; opacity: .42; }
+  .ap-gate.is-locked .ap-btn.is-chosen {
+    opacity: 1; box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .ap-gate.is-locked .ap-btn.ap-ok.is-chosen { background: var(--ok); color: var(--surface); border-color: var(--ok); }
+  .ap-gate.is-locked .ap-btn.ap-cond.is-chosen { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+  .ap-gate.is-locked .ap-btn.ap-no.is-chosen { background: var(--danger); color: var(--surface); border-color: var(--danger); }
+  .ap-note { font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
   .ap-jump {
     appearance: none; border: none; background: transparent; color: var(--accent);
     font-family: var(--mono); font-size: 11px; cursor: pointer; padding: 0; text-decoration: underline;
@@ -885,7 +893,12 @@
     background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1);
     cursor: pointer; transition: background .12s var(--ease), color .12s var(--ease);
   }
-  .ask-opt:hover { background: var(--accent); color: #fff; }
+  .ask-opt:hover:not(:disabled) { background: var(--accent); color: #fff; }
+  .ask-card.is-locked .ask-opt { cursor: default; pointer-events: none; opacity: .42; }
+  .ask-card.is-locked .ask-opt.is-chosen {
+    opacity: 1; background: var(--ok); color: var(--surface); box-shadow: none;
+  }
+  .ask-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; margin-top: 2px; }
   .outcome-bar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
     margin: 0 0 8px; padding: 5px 8px; border-radius: 8px;
