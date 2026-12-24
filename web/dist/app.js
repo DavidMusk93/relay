@@ -7,7 +7,7 @@ import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVi
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=d309051e';
-import { planOrderedNotifications } from './lib/notify.js?v=acdcc72a';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS } from './lib/notify.js?v=9c3c1d0f';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1336,7 +1336,11 @@ function scheduleNext() {
         $('offlineBar').classList.toggle('show', failing);
         if (failing)
             $('offlineTxt').textContent = `Reconnecting… (${metrics.pollsErr} failed polls)`;
-        pollDelay = failing ? Math.min(pollDelay * 2, 10000) : 1500;
+        // A hidden tab polls slowly on purpose: desktop notifications are the only
+        // consumer of a background poll, so 20s keeps them timely while cutting
+        // the poll rate by >10x against the foreground cadence.
+        const idle = document.hidden ? 20000 : 1500;
+        pollDelay = failing ? Math.min(pollDelay * 2, 10000) : idle;
         if (authenticated)
             scheduleNext();
     }, pollDelay);
@@ -2682,6 +2686,7 @@ function refreshUnread(threads) {
 const tabInstanceId = Math.random().toString(36).slice(2, 10);
 const notifiedIds = new Set();
 const notifiedJobs = new Map();
+const notifiedContent = new Set();
 const notifyChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relay-notify-dedup') : null;
 if (notifyChannel) {
     notifyChannel.onmessage = (ev) => {
@@ -2692,33 +2697,49 @@ if (notifyChannel) {
             notifiedIds.add(Number(d.reportId));
         if (d.jobKey)
             notifiedJobs.set(String(d.jobKey), Number(d.ts || Date.now()));
+        if (d.contentKey)
+            notifiedContent.add(String(d.contentKey));
     };
 }
 function loadPersistedNotified() {
     const raw = store.get('notifiedIds', {});
     return (raw && typeof raw === 'object') ? raw : {};
 }
-function claimNotificationOnce(reportId, jobKey, now) {
+function claimNotificationOnce(reportId, jobKey, contentKey, now) {
     if (notifiedIds.has(reportId))
         return false;
+    if (notifiedContent.has(contentKey))
+        return false;
     const lastJobTs = notifiedJobs.get(jobKey) || 0;
-    if (now - lastJobTs < 60000)
+    if (now - lastJobTs < NOTIFY_JOB_COOLDOWN_MS)
         return false;
     const persisted = loadPersistedNotified();
     if (persisted[String(reportId)]) {
         notifiedIds.add(reportId);
         return false;
     }
+    if (persisted['c:' + contentKey]) {
+        notifiedContent.add(contentKey);
+        return false;
+    }
     const persistedJobTs = Number(persisted['job:' + jobKey] || 0);
-    if (persistedJobTs > 0 && now - persistedJobTs < 60000) {
+    if (persistedJobTs > 0 && now - persistedJobTs < NOTIFY_JOB_COOLDOWN_MS) {
         notifiedJobs.set(jobKey, persistedJobTs);
         return false;
     }
     // Mark in-memory, localStorage (pruned), and broadcast to sibling tabs immediately.
     notifiedIds.add(reportId);
     notifiedJobs.set(jobKey, now);
+    notifiedContent.add(contentKey);
+    // Bound the in-memory sets: the pruned localStorage map is the durable
+    // dedup layer, so dropping the in-memory view only costs one lookup.
+    if (notifiedContent.size > 500)
+        notifiedContent.clear();
+    if (notifiedIds.size > 500)
+        notifiedIds.clear();
     persisted[String(reportId)] = now;
     persisted['job:' + jobKey] = now;
+    persisted['c:' + contentKey] = now;
     const keys = Object.keys(persisted);
     if (keys.length > 240) {
         keys.sort((a, b) => Number(persisted[a] || 0) - Number(persisted[b] || 0));
@@ -2728,13 +2749,16 @@ function claimNotificationOnce(reportId, jobKey, now) {
     store.set('notifiedIds', persisted);
     if (notifyChannel) {
         try {
-            notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, ts: now });
+            notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, contentKey, ts: now });
         }
         catch { }
     }
     return true;
 }
 let notifyQueue = Promise.resolve();
+/* One live OS notification per thread: a newer report for the same thread
+ * replaces the previous bubble instead of stacking a second one. */
+const liveNotifications = new Map();
 function runNotifyCriticalSection(msgs) {
     const savedHigh = Number(store.get('lastNotifiedReportId', -1));
     const effectiveHigh = Math.max(lastNotifiedReportId, Number.isFinite(savedHigh) ? savedHigh : -1);
@@ -2744,10 +2768,14 @@ function runNotifyCriticalSection(msgs) {
         highWater: effectiveHigh,
         now,
         maxAgeMs: NOTIFY_MAX_AGE_MS,
+        jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS,
         notifiedIds,
         notifiedJobs,
+        notifiedContent,
         persisted,
-        activeFocusRoot: focusRoot || 0,
+        // Notifications are the "you were away" signal: while the tab is in the
+        // foreground the feed already shows the report, so pushing a popup for it
+        // is pure noise.
         isVisible: !document.hidden,
     });
     if (plan.nextHighWater > lastNotifiedReportId) {
@@ -2760,7 +2788,7 @@ function runNotifyCriticalSection(msgs) {
         return;
     // Claim all planned items atomically inside the lock before staggered OS delivery
     // so sibling tabs immediately see them as claimed and never duplicate.
-    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, now));
+    const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, item.contentKey, now));
     if (!claimed.length)
         return;
     // Deliver strictly in ascending Raft ID order with 120ms spacing so the OS
@@ -2774,7 +2802,17 @@ function runNotifyCriticalSection(msgs) {
             const summary = plainTitle(f.narrative || f.chip || item.body, 140);
             const body = oneLine(summary, 140) || `Report #${item.id} ready`;
             try {
-                const n = new Notification(title, { body, tag: 'relay-job-' + item.targetId, renotify: false });
+                const prev = liveNotifications.get(item.tag);
+                if (prev) {
+                    try {
+                        prev.close();
+                    }
+                    catch (e) { }
+                }
+                const n = new Notification(title, { body, tag: item.tag, renotify: false });
+                liveNotifications.set(item.tag, n);
+                n.onclose = () => { if (liveNotifications.get(item.tag) === n)
+                    liveNotifications.delete(item.tag); };
                 n.onclick = () => {
                     window.focus();
                     openTask(item.targetId);
@@ -2789,10 +2827,11 @@ function runNotifyCriticalSection(msgs) {
             setTimeout(fire, idx * 120);
     });
 }
-/* Web Notification push for every newly completed agent report:
+/* Web Notification push for newly completed agent reports:
+ * - Background only: the planner returns nothing while the tab is visible.
  * - Cross-tab serialized via Web Locks API (`navigator.locks`) + BroadcastChannel + localStorage
  * - Strictly ordered by ascending Raft message ID with 120ms OS-order pacing
- * - Deduplicated by report ID and per-job key (60s cooldown + in-batch latest-only) */
+ * - Deduplicated by report ID, by content identity, and per-thread cooldown */
 function notifyCompletedReports(msgs) {
     const snap = Array.isArray(msgs) ? msgs.slice() : [];
     const locks = (typeof navigator !== 'undefined' && navigator.locks) ? navigator.locks : null;
@@ -4829,7 +4868,7 @@ function renderState(s) {
 }
 let pendingReload = false;
 async function load() {
-    if (!authenticated || document.hidden)
+    if (!authenticated)
         return;
     if (busy) {
         pendingReload = true;
@@ -4847,7 +4886,7 @@ async function load() {
     }
     finally {
         busy = false;
-        if (pendingReload && authenticated && !document.hidden) {
+        if (pendingReload && authenticated) {
             pendingReload = false;
             void load();
         }
@@ -4945,9 +4984,15 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         browserCache.flushNow();
         uxTelemetry.flush();
+        return;
     }
-    else
-        checkUiUpdate();
+    checkUiUpdate();
+    // Foreground again: a hidden tab polls every 20s, so refresh now instead of
+    // waiting for the next background tick, and drop the background cadence.
+    pollDelay = 1500;
+    if (authenticated && !timer)
+        scheduleNext();
+    void load();
 });
 window.addEventListener('pagehide', () => { browserCache.flushNow(); uxTelemetry.flush(); });
 setInterval(checkUiUpdate, 60000);
