@@ -2756,6 +2756,75 @@ fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
     scheduler::SquadSnapshot { agents: profiles }
 }
 
+/// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
+/// JSON response, excluding control/progress/shutdown messages and `current_msg_id`.
+fn parse_thread_lead_directives(json_text: &str, current_msg_id: i64) -> Vec<(i64, String)> {
+    let mut out: Vec<(i64, String)> = Vec::new();
+    let Some(pos) = json_text.find("\"messages\":[") else { return out; };
+    let rest = &json_text[pos + 12..];
+    // Split message objects cleanly at `},{"id":` boundaries
+    let mut cursor = 0usize;
+    let bytes = rest.as_bytes();
+    while cursor < bytes.len() {
+        let Some(id_off) = rest[cursor..].find("\"id\":") else { break; };
+        let start = cursor + id_off;
+        let next_start = rest[start + 5..].find(",{\"id\":").map(|o| start + 5 + o).unwrap_or(rest.len());
+        let chunk = &rest[start..next_start];
+        cursor = next_start;
+
+        let id_str: String = chunk[5..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(id) = id_str.parse::<i64>() else { continue; };
+        if id == current_msg_id { continue; }
+        let from = runner::json_str_field(chunk, "from").unwrap_or_default();
+        if from != "lead" { continue; }
+        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        if matches!(kind.as_str(), "control" | "progress" | "shutdown") { continue; }
+        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+        if body.trim().is_empty() { continue; }
+        out.push((id, body.trim().to_string()));
+    }
+    // Always preserve root directive + latest 11 follow-up human directives
+    if out.len() > 12 {
+        let first = out[0].clone();
+        let tail: Vec<_> = out[out.len() - 11..].to_vec();
+        out = std::iter::once(first).chain(tail).collect();
+    }
+    out
+}
+
+/// Fetch all human (`lead`) directives in `thread_root` so delegated agents across
+/// multi-hop handoffs NEVER lose earlier user constraints (e.g. "ignore legacy nodes",
+/// "defer DDL", "use updated consume id").
+fn preflight_thread_lead_directives(cfg: &Config, thread_root: i64, current_msg_id: i64) -> String {
+    if thread_root <= 0 || thread_root == current_msg_id
+        || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
+    {
+        return String::new();
+    }
+    let urls = parse_server_urls(&cfg.server);
+    for base in &urls {
+        let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
+        let Ok(o) = Command::new("curl")
+            .args(["--noproxy", "*", "-sS", "-m", "3",
+                   "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
+            .output()
+        else { continue };
+        if !o.status.success() { continue; }
+        let text = String::from_utf8_lossy(&o.stdout);
+        let directives = parse_thread_lead_directives(&text, current_msg_id);
+        if directives.is_empty() { return String::new(); }
+        let mut lines = vec![format!(
+            "\nAuthoritative Human (`lead`) Directives in Thread #{} (MUST OBEY — never contradict or re-investigate constraints already decided by lead):",
+            thread_root
+        )];
+        for (id, body) in directives {
+            lines.push(format!("- [#{}] {}", id, body));
+        }
+        return lines.join("\n");
+    }
+    String::new()
+}
+
 /// Extract all `report #<id>` IDs referenced by `Delegated subtask #... finished (report #<id>, ...)`
 /// callbacks (supports both single and coalesced multi-callback messages).
 fn extract_forwarded_report_ids(body: &str) -> Vec<i64> {
@@ -2889,10 +2958,12 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     };
     let pulse = preflight_team_pulse(cfg);
     let forwarded_ctx = preflight_forwarded_reports(cfg, &t.body);
+    let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
+    let lead_directives = preflight_thread_lead_directives(cfg, thread_root, t.id);
     if is_resume && t.kind != "review" {
         return format!(
-            "[relay mailbox message #{} from {} · kind {}{}]\n{}{}\n\n---\nReply to {}. {}.{}",
-            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, cfg.reply_to, workspace, pulse
+            "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply to {}. {}.{}",
+            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, pulse
         );
     }
     let tools = if cfg.tools_hint.trim().is_empty() {
@@ -2931,8 +3002,8 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
     )
 }
 
@@ -4638,5 +4709,12 @@ mod tests {
         assert!(coalesced[1].absorbed_ids.is_empty());
         assert_eq!(coalesced[2].id, 15343);
         assert_eq!(extract_forwarded_report_ids(&coalesced[0].body), vec![15300, 15304]);
+
+        // Thread lead directive extraction invariant: keeps all human directives, skips control & worker msgs
+        let sample_thread = r#"{"root":10725,"messages":[{"id":10725,"from":"lead","kind":"task","body":"Root req"},{"id":10800,"from":"flowkit","kind":"report","body":"worker report"},{"id":10966,"from":"lead","kind":"task","body":"忽略旧版本节点，cube ddl 暂缓"},{"id":11019,"from":"lead","kind":"control","body":"stop 10966"},{"id":14846,"from":"se","kind":"task","body":"current"}]}"#;
+        let dirs = parse_thread_lead_directives(sample_thread, 14846);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], (10725, "Root req".into()));
+        assert_eq!(dirs[1], (10966, "忽略旧版本节点，cube ddl 暂缓".into()));
     }
 }
