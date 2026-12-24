@@ -248,6 +248,10 @@ const STATUS_ONLY_MARKERS: RegExp[] = [
   /(?:仍|保持|依然)(?:为|是)?\s*`?unknown`?/i,
   /全部\s*`?unknown`/i,
   /仍(?:然)?阻塞|阻塞在/,
+  /状态未变|仍(?:缺|未变)/,
+  /无(?:新增|新的)?(?:代码)?改动/,
+  /未(?:新增|创建)(?:任何)?(?:提交|代码|worker|端口)/,
+  /重复批准/,
   /等待(?:操作员|operator)?授权|未获授权|尚未获得[^。\n]{0,24}授权/i,
   /waiting (?:on|for) (?:the )?(?:operator|approval)/i,
   /只读(?:核验|复核)/,
@@ -266,10 +270,19 @@ const DELIVERY_MARKERS: RegExp[] = [
   /\brelay-chart\b/,
 ];
 
-function reportText(body: unknown): string {
+/**
+ * The conclusion zone of a report: its chip plus the head of the narrative.
+ * Reports in this board lead with the conclusion, so a "this round changed
+ * nothing" statement is read there — not from a stray `unknown` inside a table
+ * three paragraphs down, which would otherwise suppress a real delivery.
+ */
+function reportText(body: unknown): { full: string; head: string } {
   const parts = reportParts(body);
-  const text = `${parts.chip || ''}\n${parts.narrative || ''}`.trim();
-  return text || String(body ?? '');
+  const chip = String(parts.chip || '');
+  const narrative = String(parts.narrative || '');
+  const full = `${chip}\n${narrative}`.trim() || String(body ?? '');
+  const head = `${chip}\n${narrative.slice(0, 240)}`.trim() || full;
+  return { full, head };
 }
 
 /**
@@ -281,8 +294,8 @@ export function reportSignal(body: unknown): ReportSignal {
   const parsed = parseReport(body);
   const status = String((parsed && parsed.status) || '').toLowerCase();
   if (status === 'error' || status === 'stopped' || status === 'timeout') return 'failure';
-  const text = reportText(body);
-  if (STATUS_ONLY_MARKERS.some(re => re.test(text))) return 'status';
-  if (DELIVERY_MARKERS.some(re => re.test(text))) return 'delivery';
+  const { full, head } = reportText(body);
+  if (STATUS_ONLY_MARKERS.some(re => re.test(head))) return 'status';
+  if (DELIVERY_MARKERS.some(re => re.test(full))) return 'delivery';
   return 'status';
 }

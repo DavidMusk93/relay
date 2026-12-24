@@ -304,3 +304,18 @@ test('planner: agent-to-agent routing never notifies, even when labelled a repor
   assert.deepEqual(plan.toDeliver.map(c => c.id), []);
   assert.equal(plan.nextHighWater, 222);
 });
+
+test('reportSignal: an incidental "unknown" deep in the body does not suppress a delivery', () => {
+  // The conclusion zone says what shipped; a table row further down still has
+  // an open unknown item. Reading the conclusion zone (chip + head) keeps the
+  // wake-up, while the whole-body scan would have swallowed it (measured on
+  // #37096 / #37729 of the live log).
+  const body = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative:
+      '已完成 #35144：并行派发 @velox（独立复核）与 @e2e（源主机只读探针），三项契约均以实测证据闭合。\n\n' +
+      '**派发与结果**\n\n| item | state |\n| --- | --- |\n| ' + 'x'.repeat(200) + ' | unknown |\n',
+  });
+  assert.equal(reportSignal(body), 'delivery');
+});
