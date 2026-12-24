@@ -169,12 +169,14 @@ spec-check:
 	@command -v $(TLA) >/dev/null 2>&1 || { echo "tla-ts not found (Flowkit tla required for the spec gate)" >&2; exit 2; }
 	$(TLA) web/spec/notify_planner.ts
 	$(TLA) web/spec/notify_value_gate.ts
+	$(TLA) web/spec/relay_loop_resilience.ts
 
 # Mutation harness: re-introduce each defect the notify planner fix removed and
 # require the spec to report the matching invariant violation (proves the spec is
 # not vacuous). Slower than spec-check, so it stays off the default CI path.
 spec-mutate:
 	python3 web/spec/mutate_notify_planner.py
+	python3 web/spec/mutate_relay_loop_resilience.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:

@@ -704,6 +704,45 @@ struct RunResult {
     trace_tail: String,
 }
 
+/// Final failure detail for one runner invocation (`RunResult.error_detail`).
+///
+/// A non-fatal warning is never a failure. `error_detail` being non-empty
+/// disables both the `human-authorization` gate (`is_human_auth_blocked_only`)
+/// and the clean-incomplete deferral (`clean_incomplete`), so recording a
+/// harness notice here escalates a report whose open items are already bound by
+/// valid `relay-blocker` blocks (#46658). Only a real `turn.failed`, a self
+/// fence, or a non-zero runner exit may populate it; warnings stay in the trace
+/// and in `StreamState.warning`.
+fn resolve_error_detail(
+    last_error: &str,
+    warning: &str,
+    fenced: bool,
+    succeeded: bool,
+    cancelled: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+) -> String {
+    let mut detail = last_error.trim().to_string();
+    if fenced && detail.is_empty() {
+        detail = "lease renewal lost (self-fenced)".to_string();
+    }
+    // A non-zero runner exit is a real failure even when the CLI printed no
+    // `turn.failed` event. The trailing warning is context: it often carries the
+    // provider/limit cause the retry classification looks for.
+    if detail.is_empty() && !succeeded && !cancelled && !timed_out {
+        detail = match exit_code {
+            Some(0) => String::new(),
+            Some(code) => format!("runner exited with status {}", code),
+            None => "runner exited without a status".to_string(),
+        };
+        let context = warning.trim();
+        if !detail.is_empty() && !context.is_empty() {
+            detail = format!("{}: {}", detail, one_line(context, 180));
+        }
+    }
+    detail
+}
+
 fn runner_binary(cfg: &Config) -> &str {
     cfg.runner.as_str()
 }
@@ -2006,9 +2045,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
-    let mut error_detail = state.lock().map(|g| g.last_error.clone()).unwrap_or_default();
-    if fenced && error_detail.is_empty() {
-        error_detail = "lease renewal lost (self-fenced)".to_string();
+    let (last_error, warning) = state.lock()
+        .map(|g| (g.last_error.clone(), g.warning.clone()))
+        .unwrap_or_default();
+    let error_detail = resolve_error_detail(
+        &last_error,
+        &warning,
+        fenced,
+        succeeded,
+        cancelled,
+        timed_out,
+        status.and_then(|s| s.code()),
+    );
+    if !warning.trim().is_empty() {
+        log.log(&format!("runner warning (non-fatal, not a failure): {}", one_line(&warning, 180)));
     }
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().filter(|l| !is_noise_stderr(l)).rev().take(6)
@@ -2915,6 +2965,27 @@ fn escalation_gate_state(
         pending_obligation,
         incomplete_without_dispatch: pending_obligation && dispatched_count == 0,
     }
+}
+
+/// Report note recorded when every open obligation is bound by a valid
+/// `human-authorization` blocker. The report is complete, so no review is opened
+/// and the operator gate stays visible in the notes instead.
+const HUMAN_AUTH_SKIP_NOTE: &str = "escalation skipped: awaiting operator authorization";
+
+fn human_auth_skip_note(human_auth_only: bool, dispatched_count: usize) -> Option<&'static str> {
+    if human_auth_only && dispatched_count == 0 { Some(HUMAN_AUTH_SKIP_NOTE) } else { None }
+}
+
+/// Auto-escalation may open a new review only while the thread review budget is
+/// not exhausted and the readback did not defer. A clean incomplete report whose
+/// thread could not be read can never prove coverage or fabricate "no active
+/// carrier", so it keeps the existing queue instead of opening a review
+/// (#23941 / #46658).
+fn auto_review_permitted(
+    defer_review_for_lookup_unavailable: bool,
+    thread_review_budget_exhausted: bool,
+) -> bool {
+    !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable
 }
 
 /// SOTA Action-Closure Gate eligibility. A zero-dispatch incomplete report
@@ -5442,8 +5513,8 @@ fn process_task(
             dispatched_ids.len(),
         );
         let mut retain_escalation = gate.pending_obligation;
-        if human_auth_only && dispatched_ids.is_empty() {
-            notes.push("escalation skipped: awaiting operator authorization".to_string());
+        if let Some(note) = human_auth_skip_note(human_auth_only, dispatched_ids.len()) {
+            notes.push(note.to_string());
             log.log(&format!("task #{}: all open items await operator authorization — keeping incomplete without auto-escalation", t.id));
         }
         // Thread-level escalation dedup + hard review budget (#18508 / #24413 / #25007):
@@ -5667,7 +5738,7 @@ fn process_task(
                 ));
             }
         }
-        if !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable {
+        if auto_review_permitted(defer_review_for_lookup_unavailable, thread_review_budget_exhausted) {
             if let Some(reviewer) = escalation_target_tiered(
                 &task_cfg,
                 t,
@@ -9045,6 +9116,213 @@ mod tests {
         assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &ok_res));
         assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &ok_res));
         assert!(!sota_closure_gate_enabled(&gate_partial, true, false, "standard", &ok_res));
+    }
+
+    /// Report #46657 fixture: two open `external-owner` items in one contract,
+    /// optionally each bound by a valid `human-authorization` blocker.
+    fn report_46657_output(blockers: usize) -> String {
+        let mut out = String::from(
+            "Report: the carrier task is still todo, nothing is dispatchable.\n\n\
+             ```relay-contract\n\
+             - [ ] original-snapshot (contract_id=contract-dcdn-origin environment=external-owner scope=original-snapshot) — owner has not replied\n\
+             - [ ] original-queries (contract_id=contract-dcdn-origin environment=external-owner scope=original-queries) — owner has not replied\n\
+             ```\n",
+        );
+        if blockers >= 1 {
+            out.push_str("```relay-blocker\nkind: human-authorization\ntarget: item:original-snapshot\nowner: resource-owner\nreason: original snapshot export is not authorized\n```\n");
+        }
+        if blockers >= 2 {
+            out.push_str("```relay-blocker\nkind: human-authorization\ntarget: item:original-queries\nowner: resource-owner\nreason: query list export is not authorized\n```\n");
+        }
+        out
+    }
+
+    /// The codex/traex stream behind #46657: one non-fatal hooks-config warning
+    /// arrives as `item type=error`, the turn still completes.
+    fn report_46657_stream_state() -> runner::StreamState {
+        let mut st = runner::StreamState::new();
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"thread.started","thread_id":"01a2b3c4"}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(r#"{"type":"turn.started"}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config /work/.trae/cli/hooks.json: unknown field SessionStart, expected one of description, version, hooks"}}"#,
+            &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Report."}}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":90000,"cached_input_tokens":0,"output_tokens":900}}"#, &mut st);
+        st
+    }
+
+    fn escalation_fixture() -> (Config, Task) {
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 46657, from: "flowkit".into(), kind: "task".into(),
+            body: "contract_id=contract-dcdn-origin environment=external-owner scope=original-snapshot covers=original-snapshot reference_valid=true".into(),
+            reply_to: 28287, depth: 2, chain: vec!["gpt".into(), "opencode".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        (cfg, t)
+    }
+
+    /// #46658 red/green: a successful turn that only produced a non-fatal
+    /// warning must keep `error_detail` empty so the two open items bound by
+    /// valid `relay-blocker` blocks suppress escalation, as they did before the
+    /// warning was misread as an execution failure.
+    #[test]
+    fn nonfatal_warning_keeps_human_authorized_items_suppressed() {
+        let (cfg, t) = escalation_fixture();
+        let st = report_46657_stream_state();
+        assert!(st.last_error.is_empty(), "warning became last_error: {}", st.last_error);
+        assert!(st.warning.contains("failed to parse hooks config"), "{}", st.warning);
+        let error_detail = resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0));
+        assert!(error_detail.is_empty(), "clean successful run reported a failure: {}", error_detail);
+
+        let output = report_46657_output(2);
+        let items = parse_contract_items(&output);
+        assert_eq!(items.iter().filter(|item| !item.done).count(), 2);
+        assert!(items.iter().all(|item| item.human_approved), "both items are bound by a valid blocker");
+        let res = RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail,
+            stderr_tail: String::new(),
+            trace_tail: st.trace.join("\n"),
+        };
+        assert!(is_human_auth_blocked_only(None, &items, None, &res));
+        let gate = escalation_gate_state(true, None, 2, None, 0);
+        assert!(!gate.pending_obligation);
+        assert_eq!(
+            human_auth_skip_note(true, 0),
+            Some("escalation skipped: awaiting operator authorization")
+        );
+        assert_eq!(human_auth_skip_note(false, 0), None);
+        // The report notes the operator gate and opens no L1 review.
+        assert!(escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_none());
+        // The pre-fix state: the same warning in error_detail defeats both gates.
+        let poisoned = RunResult { error_detail: "failed to parse hooks config".into(), ..res.clone() };
+        assert!(!is_human_auth_blocked_only(None, &items, None, &poisoned));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &poisoned, true, 2, false).is_some());
+    }
+
+    /// Missing or partially missing blockers must still escalate: only a fully
+    /// bound report suppresses the review.
+    #[test]
+    fn unbound_or_mixed_items_still_escalate() {
+        let (cfg, t) = escalation_fixture();
+        let clean = |output: String| RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        for blockers in [0usize, 1] {
+            let res = clean(report_46657_output(blockers));
+            let items = parse_contract_items(&res.output);
+            assert!(!is_human_auth_blocked_only(None, &items, None, &res), "blockers={}", blockers);
+            let gate = escalation_gate_state(false, None, 2, None, 0);
+            assert!(gate.pending_obligation && gate.incomplete_without_dispatch);
+            assert_eq!(human_auth_skip_note(false, 0), None);
+            assert!(
+                escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_some(),
+                "blockers={} must still reach a reviewer",
+                blockers
+            );
+        }
+    }
+
+    /// A real failure still escalates even when every item carries a valid
+    /// blocker, and non-fatal warnings never fake one.
+    #[test]
+    fn real_failure_still_escalates_but_warnings_do_not() {
+        let (cfg, t) = escalation_fixture();
+        let mut st = runner::StreamState::new();
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config"}}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.failed","error":{"message":"provider returned 402 insufficient_balance"}}"#, &mut st);
+        assert_eq!(st.last_error, "provider returned 402 insufficient_balance");
+        let error_detail = resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0));
+        assert_eq!(error_detail, "provider returned 402 insufficient_balance");
+        let res = RunResult {
+            output: report_46657_output(2),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail,
+            stderr_tail: String::new(),
+            trace_tail: st.trace.join("\n"),
+        };
+        let items = parse_contract_items(&res.output);
+        assert!(!is_human_auth_blocked_only(None, &items, None, &res));
+        let gate = escalation_gate_state(false, None, 2, None, 0);
+        assert!(gate.pending_obligation);
+        assert!(escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_some());
+
+        // A non-zero exit is a real failure even without `turn.failed`; the last
+        // warning is kept as context so rate-limit classification still works.
+        let exit = resolve_error_detail("", "429 Too Many Requests", false, false, false, false, Some(1));
+        assert!(exit.starts_with("runner exited with status 1"), "{}", exit);
+        assert!(is_rate_limit_error(&exit));
+        // Operator stop and timeout keep their own routes and are not rewritten.
+        assert!(resolve_error_detail("", "warn", false, false, true, false, None).is_empty());
+        assert!(resolve_error_detail("", "warn", false, false, false, true, None).is_empty());
+        // A self fence always reports its own detail.
+        assert_eq!(
+            resolve_error_detail("", "warn", true, false, false, false, None),
+            "lease renewal lost (self-fenced)"
+        );
+    }
+
+    /// An unavailable thread readback defers a clean incomplete report instead of
+    /// opening a review, while a complete readback in budget still may review.
+    #[test]
+    fn unavailable_lookup_defers_clean_incomplete() {
+        let output = report_46657_output(2);
+        let items = parse_contract_items(&output);
+        let mut readback = ThreadReadback::new(28285, LookupState::Unavailable);
+        readback.detail = Some("transport timeout".into());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        let st = report_46657_stream_state();
+        let res = RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0)),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let clean_incomplete = res.succeeded && !res.timed_out && !res.cancelled && res.error_detail.is_empty();
+        assert!(clean_incomplete, "a warning-only successful turn is clean incomplete work");
+        // Defer: keep the existing queue without a new review.
+        assert!(!auto_review_permitted(true, false));
+        // A complete readback inside budget may review; an exhausted budget never does.
+        assert!(auto_review_permitted(false, false));
+        assert!(!auto_review_permitted(false, true));
+        // No SOTA closure-gate repair dispatch on an unavailable lookup either:
+        // a standard-tier report never runs the gate, and a partial dispatch that
+        // cannot verify coverage defers rather than re-dispatching.
+        let gate = escalation_gate_state(false, None, 2, None, 0);
+        assert!(!sota_closure_gate_enabled(&gate, true, true, "standard", &res));
+        let gate_partial = escalation_gate_state(false, None, 2, None, 1);
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &res));
+        assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &res));
     }
 
     #[test]
