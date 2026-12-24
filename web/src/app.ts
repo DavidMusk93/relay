@@ -1579,8 +1579,10 @@ import { planOrderedNotifications } from './lib/notify.js';
     // Ephemeral live progress comes from relayd's in-memory table,
     // augmented by Raft-authoritative `state === 'running'` tasks so restarts
     // or quiet intervals between heartbeats never drop active jobs from the UI.
+    const closedAgents = new Set((state.agents || []).filter((a: any) => a && a.closed).map((a: any) => a.name));
     const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
     liveList.forEach((lp: any) => {
+      if (closedAgents.has(lp.from)) return;
       const tid = Number(lp.task_id || 0);
       if (!tid || !byId.has(tid)) return;
       const r = rootOf(byId.get(tid));
@@ -1600,7 +1602,7 @@ import { planOrderedNotifications } from './lib/notify.js';
       const th = threads.get(r.id);
       if (th.progressByTarget.has(tid)) return;
       const ag = String(m.claimed_by || subjectOf(m).name || m.from || '');
-      if (!ag) return;
+      if (!ag || closedAgents.has(ag)) return;
       const synthetic = { id: 0, from: ag, kind: 'progress', body: `#${tid} · running`, ts: m.ts, reply_to: tid };
       if (!th.progress.has(ag)) th.progress.set(ag, synthetic);
       th.progressByTarget.set(tid, new Map([[ag, synthetic]]));
