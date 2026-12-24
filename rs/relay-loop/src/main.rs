@@ -5002,7 +5002,9 @@ fn task_names_item_id(task_body: &str, item_id_low: &str) -> bool {
 const TOPIC_SYNONYM_GROUPS: &[&[&str]] = &[
     &["paired", "pairing", "配对", "成对", "交错"],
     &["performance", "perf", "性能", "耗时"],
-    &["ablation", "ablations", "消融"],
+    &["ablation", "ablations", "消融", "单变量", "只切换", "量化各自收益", "single-variable"],
+    &["probe", "探针"],
+    &["upstreaming", "upstream", "收编", "接管", "take over", "admit"],
 ];
 
 fn task_topic_matches_item(task_body: &str, item_id_low: &str) -> bool {
@@ -5602,6 +5604,140 @@ fn resource_owner_pending_note(ids: &[i64]) -> Option<String> {
     ))
 }
 
+/// Per-item acceptance classification. `covered` means an active (queued or
+/// running) task carries the item; `external-owner` means a queued `@lead`
+/// approval request or complete operator gate owns it; `downstream` means a
+/// done task registered an async `relay-wait` report; `deferred` covers typed
+/// out-of-scope/unauthorized deferrals; `human-approved` is an explicit
+/// structured operator blocker; `uncovered` is actionable and keeps escalation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemDisposition {
+    class: &'static str,
+    covered_ids: Vec<i64>,
+    external_ids: Vec<i64>,
+    deferred: bool,
+}
+
+impl OpenItemDisposition {
+    fn uncovered() -> Self {
+        Self { class: "uncovered", covered_ids: Vec::new(), external_ids: Vec::new(), deferred: false }
+    }
+}
+
+fn classify_open_contract_item_ctx(
+    item: &ContractItem,
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> OpenItemDisposition {
+    if item.human_approved {
+        // A valid structured ```relay-blocker human-authorization block bound
+        // to `item:<id>` keeps the item open without an active carrier
+        // (#22591 / #23693 / #23695). It never closes the item.
+        return OpenItemDisposition {
+            class: "human-approved",
+            covered_ids: Vec::new(),
+            external_ids: Vec::new(),
+            deferred: false,
+        };
+    }
+    let matching: Vec<&ActiveThreadTask> = active_tasks
+        .iter()
+        .filter(|task| task_covers_contract_item(item, task))
+        .collect();
+    let matching_ids: Vec<i64> = matching.iter().map(|task| task.id).collect();
+    let item_refs = || extract_hash_ids(&format!("{} {} {}", item.head, item.owner, item.evidence));
+    match item_deferral_kind_ctx(item, ctx) {
+        Some(DeferralKind::ApprovalPending) => {
+            // Preflight must be owned by an active same-contract
+            // same-environment read-only task. A matching non-read-only
+            // carrier is a contradiction, and a missing carrier leaves
+            // executable preflight unowned; both retain escalation.
+            let read_only: Vec<i64> = matching
+                .iter()
+                .copied()
+                .filter(|task| task_is_read_only(task))
+                .map(|task| task.id)
+                .collect();
+            if read_only.is_empty() || read_only.len() != matching.len() {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: read_only,
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::ApprovalMessage) => {
+            // External/human-only deferral: the item stays open with no
+            // carrier, or with read-only preflight carriers only. A matching
+            // non-read-only carrier contradicts the pending approval and fails
+            // closed.
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            let external_ids: Vec<i64> = item_refs()
+                .into_iter()
+                .filter(|id| ctx.approval_msg_ids.contains(id))
+                .collect();
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: matching_ids,
+                external_ids,
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::WatcherTask) => {
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            let external_ids: Vec<i64> = item_refs()
+                .into_iter()
+                .filter(|id| ctx.watcher_task_ids.contains(id))
+                .collect();
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: matching_ids,
+                external_ids,
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::ApprovalCard) | Some(DeferralKind::OperatorDeferred) => {
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: matching_ids,
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => {
+            // out-of-scope / unauthorized: the item stays open without a
+            // carrier, but an active carrier claiming it is a contradiction.
+            if !matching.is_empty() {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "deferred",
+                covered_ids: Vec::new(),
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        None => match matching.first() {
+            Some(task) => OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![task.id],
+                external_ids: Vec::new(),
+                deferred: false,
+            },
+            None => OpenItemDisposition::uncovered(),
+        },
+    }
+}
+
 /// Satisfied open-item summary: `covered_by` lists active carrier ids that own
 /// actionable items or read-only approval-pending preflight; `deferred` lists
 /// typed-deferred item ids that stay open. `None` means at least one open item
@@ -5623,74 +5759,65 @@ fn evaluate_open_contract_items_ctx(
     }
     let mut coverage = OpenItemCoverage { covered_by: Vec::new(), deferred: Vec::new() };
     for item in open_items {
-        if item.human_approved {
-            // A valid structured ```relay-blocker human-authorization block
-            // bound to `item:<id>` keeps the item open without an active
-            // carrier (#22591 / #23693 / #23695). It never closes the item.
-            continue;
+        let disposition = classify_open_contract_item_ctx(item, active_tasks, ctx);
+        if disposition.class == "uncovered" {
+            return None;
         }
-        let matching: Vec<&ActiveThreadTask> = active_tasks
-            .iter()
-            .filter(|task| task_covers_contract_item(item, task))
-            .collect();
-        match item_deferral_kind_ctx(item, ctx) {
-            Some(DeferralKind::ApprovalPending) => {
-                // Preflight must be owned by an active same-contract
-                // same-environment read-only task. A matching non-read-only
-                // carrier is a contradiction, and a missing carrier leaves
-                // executable preflight unowned; both retain escalation.
-                let read_only: Vec<&ActiveThreadTask> = matching
-                    .iter()
-                    .copied()
-                    .filter(|task| task_is_read_only(task))
-                    .collect();
-                if read_only.is_empty() || read_only.len() != matching.len() {
-                    return None;
-                }
-                for task in read_only {
-                    if !coverage.covered_by.contains(&task.id) {
-                        coverage.covered_by.push(task.id);
-                    }
-                }
-                coverage.deferred.push(item.id.clone());
+        for id in disposition.covered_ids {
+            if !coverage.covered_by.contains(&id) {
+                coverage.covered_by.push(id);
             }
-            Some(DeferralKind::ApprovalMessage)
-            | Some(DeferralKind::WatcherTask)
-            | Some(DeferralKind::ApprovalCard)
-            | Some(DeferralKind::OperatorDeferred) => {
-                // External/human-only deferral: the item stays open with no
-                // carrier, or with read-only preflight carriers only. A
-                // matching non-read-only carrier contradicts the pending
-                // approval or async wait and fails closed.
-                if matching.iter().any(|task| !task_is_read_only(task)) {
-                    return None;
-                }
-                for task in matching {
-                    if !coverage.covered_by.contains(&task.id) {
-                        coverage.covered_by.push(task.id);
-                    }
-                }
-                coverage.deferred.push(item.id.clone());
-            }
-            Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => {
-                // out-of-scope / unauthorized: the item stays open without a
-                // carrier, but an active carrier claiming it is a contradiction.
-                if !matching.is_empty() {
-                    return None;
-                }
-                coverage.deferred.push(item.id.clone());
-            }
-            None => match matching.first() {
-                Some(task) => {
-                    if !coverage.covered_by.contains(&task.id) {
-                        coverage.covered_by.push(task.id);
-                    }
-                }
-                None => return None,
-            },
+        }
+        if disposition.deferred {
+            coverage.deferred.push(item.id.clone());
         }
     }
     Some(coverage)
+}
+
+/// Per-item classification over a complete readback. Used for escalation notes
+/// and tests so covered / external-owner / downstream obligations are visible
+/// without closing any open item.
+fn classify_open_contract_items(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<(String, OpenItemDisposition)> {
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let ctx = DeferralContext { approval_msg_ids: &approval_ids, watcher_task_ids: &watcher_ids };
+    contract_items
+        .iter()
+        .filter(|item| !item.done)
+        .map(|item| {
+            (
+                item.id.clone(),
+                classify_open_contract_item_ctx(item, &readback.active_tasks, ctx),
+            )
+        })
+        .collect()
+}
+
+fn coverage_classification_summary(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> String {
+    classify_open_contract_items(contract_items, readback)
+        .into_iter()
+        .map(|(id, disposition)| {
+            let ids = if !disposition.external_ids.is_empty() {
+                disposition.external_ids
+            } else {
+                disposition.covered_ids
+            };
+            if ids.is_empty() {
+                format!("{}={}", id, disposition.class)
+            } else {
+                let refs: Vec<String> = ids.iter().map(|value| format!("#{}", value)).collect();
+                format!("{}={}({})", id, disposition.class, refs.join(","))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn evaluate_open_contract_items(
@@ -6848,6 +6975,16 @@ fn process_task(
                 };
                 match verdict {
                     CoverageVerdict::Covered(covered_by) => {
+                        let classification =
+                            coverage_classification_summary(&contract_items, &readback);
+                        notes.push(format!(
+                            "coverage classification: thread #{} {}",
+                            readback_root, classification
+                        ));
+                        log.log(&format!(
+                            "task #{}: coverage classification thread #{} — {}",
+                            t.id, readback_root, classification
+                        ));
                         if covered_by.is_empty() {
                             notes.push(format!(
                                 "escalation skipped: thread #{} open item(s) are deferred (typed, external, or operator) with no active carrier",
@@ -6871,6 +7008,12 @@ fn process_task(
                         retain_escalation = false;
                     }
                     CoverageVerdict::Uncovered => {
+                        let classification =
+                            coverage_classification_summary(&contract_items, &readback);
+                        notes.push(format!(
+                            "coverage classification: thread #{} {} (actionable uncovered items retain escalation)",
+                            readback_root, classification
+                        ));
                         uncovered_contract_items = match cross_readback.as_ref() {
                             Some(cross) => unowned_open_contract_items_in_readback_cross_thread(
                                 &contract_items,
@@ -6883,8 +7026,8 @@ fn process_task(
                         .map(contract_item_dispatch_hint)
                         .collect();
                         log.log(&format!(
-                            "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
-                            t.id, readback_root, detail_suffix, readback.pages_fetched
+                            "task #{}: thread #{} lookup complete{} — coverage classification {} — no active carrier covers open items, retaining escalation route (pages read: {})",
+                            t.id, readback_root, detail_suffix, classification, readback.pages_fetched
                         ));
                     }
                     CoverageVerdict::LookupUnavailable => {
@@ -6894,6 +7037,10 @@ fn process_task(
                             .filter(|item| !item.done && !item.human_approved)
                             .map(contract_item_dispatch_hint)
                             .collect();
+                        notes.push(format!(
+                            "coverage classification: thread #{} unknown — lookup unavailable{} (pages read: {}; not empty coverage or review_count=0)",
+                            readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
                         deferred_lookup_unavailable = Some((
                             readback_root,
                             readback.pages_fetched,
@@ -6906,8 +7053,12 @@ fn process_task(
                             .filter(|item| !item.done && !item.human_approved)
                             .map(contract_item_dispatch_hint)
                             .collect();
+                        notes.push(format!(
+                            "coverage classification: thread #{} unknown — readback incomplete{} (pages read: {}; retaining escalation route)",
+                            readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
                         log.log(&format!(
-                            "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
+                            "task #{}: thread #{} readback incomplete{} — coverage classification unknown, retaining escalation route (pages read: {})",
                             t.id, readback_root, detail_suffix, readback.pages_fetched
                         ));
                     }
@@ -8927,13 +9078,14 @@ mod tests {
         let successor = Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料");
         assert_eq!(
             evaluate_acceptance_coverage(&items, &readback, successor, None),
-            CoverageVerdict::Covered(vec![26782, 17105])
+            CoverageVerdict::Covered(vec![17105])
         );
-        // Without the annotated successor only the topic carrier resolves, and
-        // every acceptance item stays open with approval never granted.
+        // Without the annotated successor the running parent #17105 still
+        // covers the paired item through topic synonyms, and every acceptance
+        // item stays open with approval never granted.
         assert_eq!(
             evaluate_acceptance_coverage(&items, &readback, None, None),
-            CoverageVerdict::Covered(vec![26782])
+            CoverageVerdict::Covered(vec![17105])
         );
         assert_eq!(items.iter().filter(|i| !i.done).count(), 3);
         assert!(items.iter().all(|i| !i.human_approved));
@@ -9001,7 +9153,8 @@ mod tests {
             evaluate_acceptance_coverage(&items, &readback_from(&newer_settled), successor, None),
             CoverageVerdict::Uncovered
         );
-        // Removing the topic-only carrier leaves the paired item unowned.
+        // The running parent alone still carries the paired item when the
+        // queued topic-only sibling is absent.
         let no_topic_carrier = page_json.replace(
             &format!(r#"{{"id":26782,"from":"gpt","kind":"task","state":"queued","body":"{}"}},"#, TASK_26782),
             "",
@@ -9009,6 +9162,27 @@ mod tests {
         assert_ne!(no_topic_carrier, page_json);
         assert_eq!(
             evaluate_acceptance_coverage(&items, &readback_from(&no_topic_carrier), successor, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // With the running parent removed, the queued topic-only carrier
+        // #26782 resolves the paired item by itself.
+        let no_parent_carrier = page_json.replace(
+            &format!(r#"{{"id":17105,"from":"velox","kind":"task","state":"running","body":"{}"}},"#, TASK_17105),
+            "",
+        );
+        assert_ne!(no_parent_carrier, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_parent_carrier), None, None),
+            CoverageVerdict::Covered(vec![26782])
+        );
+        // Removing both paired-item carriers leaves it unowned and escalates.
+        let no_paired_carrier = no_parent_carrier.replace(
+            &format!(r#"{{"id":26782,"from":"gpt","kind":"task","state":"queued","body":"{}"}},"#, TASK_26782),
+            "",
+        );
+        assert_ne!(no_paired_carrier, no_parent_carrier);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_paired_carrier), None, None),
             CoverageVerdict::Uncovered
         );
         // An annotated successor without any external approval/watcher id fails
@@ -9030,7 +9204,7 @@ mod tests {
         // Pure successor lists may resolve to active, approval, or watcher ids.
         assert_eq!(
             evaluate_acceptance_coverage(&items, &readback, Some("#18532, #22693"), None),
-            CoverageVerdict::Covered(vec![26782])
+            CoverageVerdict::Covered(vec![17105])
         );
         // A non-read-only carrier contradicting a pending approval fails closed.
         let contradiction_items = parse_contract_items(
@@ -9062,6 +9236,250 @@ mod tests {
             evaluate_acceptance_coverage(&items, &unavailable, successor, None),
             CoverageVerdict::LookupUnavailable
         );
+    }
+
+    #[test]
+    fn report_29887_coverage_classification_parse_and_fail_closed() {
+        let items = parse_contract_items(REPORT_29887.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "probe-upstreaming",
+                "source-host-allocation-receipt",
+                "paired-performance-and-ablations",
+                "dcdn-corpus",
+            ]
+        );
+        assert_eq!(open.len(), 4);
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        let active = |tasks: &[(i64, &str, &str)]| -> Vec<ActiveThreadTask> {
+            tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                })
+                .collect()
+        };
+        let queued_lead = || -> Vec<QueuedLeadMsg> {
+            REPORT_29887
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect()
+        };
+        let readback = |tasks: &[(i64, &str, &str)], lead: Vec<QueuedLeadMsg>, watcher: bool| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks = active(tasks);
+            rb.queued_lead_msgs = lead;
+            rb.done_task_ids = REPORT_29887.done_tasks.to_vec();
+            rb.reports = REPORT_29887
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait && watcher,
+                })
+                .collect();
+            rb.pages_fetched = 2;
+            rb
+        };
+        let full = readback(REPORT_29887.tasks, queued_lead(), true);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035]);
+        assert_eq!(full.watcher_task_ids(), vec![22693]);
+        // Both queued probe tasks cover the first item; the running parent
+        // #17105 covers the paired/ablation item without an evidence reference.
+        let probe_item = items.iter().find(|i| i.id == "probe-upstreaming").expect("probe item");
+        let paired_item =
+            items.iter().find(|i| i.id == "paired-performance-and-ablations").expect("paired item");
+        let matching: Vec<i64> = full
+            .active_tasks
+            .iter()
+            .filter(|task| task_covers_contract_item(probe_item, task))
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(matching, vec![29077, 30658]);
+        let paired_matching: Vec<i64> = full
+            .active_tasks
+            .iter()
+            .filter(|task| task_covers_contract_item(paired_item, task))
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(paired_matching, vec![17105]);
+        let classes = classify_open_contract_items(&items, &full);
+        let class_of = |id: &str| -> OpenItemDisposition {
+            classes.iter().find(|(item, _)| item == id).expect("classified item").1.clone()
+        };
+        assert_eq!(
+            class_of("probe-upstreaming"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![29077],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("source-host-allocation-receipt"),
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![18532],
+                deferred: true,
+            }
+        );
+        assert_eq!(
+            class_of("paired-performance-and-ablations"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![17105],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("dcdn-corpus"),
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: vec![],
+                external_ids: vec![22693],
+                deferred: true,
+            }
+        );
+        let summary = coverage_classification_summary(&items, &full);
+        for expected in [
+            "probe-upstreaming=covered(#29077)",
+            "source-host-allocation-receipt=external-owner(#18532)",
+            "paired-performance-and-ablations=covered(#17105)",
+            "dcdn-corpus=downstream(#22693)",
+        ] {
+            assert!(summary.contains(expected), "missing classification {expected} in {summary}");
+        }
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![29077, 17105])
+        );
+        // Every open item stays open after classification; no approval granted.
+        assert_eq!(parse_contract_items(REPORT_29887.body).iter().filter(|i| !i.done).count(), 4);
+
+        // Partial coverage: removing the running parent leaves one actionable item.
+        let no_parent: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| *id != 17105)
+            .collect();
+        let partial = readback(&no_parent, queued_lead(), true);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let partial_classes = classify_open_contract_items(&items, &partial);
+        assert_eq!(
+            partial_classes
+                .iter()
+                .find(|(id, _)| id == "paired-performance-and-ablations")
+                .expect("paired class")
+                .1
+                .class,
+            "uncovered"
+        );
+        // Partial coverage: removing both queued probe tasks leaves probe-upstreaming unowned.
+        let no_probe: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| !matches!(*id, 29077 | 30658))
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(&no_probe, queued_lead(), true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Invalid reference: reference_valid=false on the only paired carrier escalates.
+        let invalid_tasks: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "paired 交错配对 performance 只切换 量化各自收益 reference_valid=false")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(&invalid_tasks, queued_lead(), true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Wrong environment: local item cannot be covered by a prod carrier.
+        let wrong_env_output = REPORT_29887.body.replace("env: 冻结 TLB 批次", "env: local");
+        assert_ne!(wrong_env_output, REPORT_29887.body);
+        let wrong_env_items = parse_contract_items(&wrong_env_output);
+        let wrong_env_tasks: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 environment=prod")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &wrong_env_items,
+                &readback(&wrong_env_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Settled approval message is no longer a pending external owner.
+        let no_approval: Vec<QueuedLeadMsg> = queued_lead()
+            .into_iter()
+            .filter(|msg| !matches!(msg.id, 18532 | 28035))
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(REPORT_29887.tasks, no_approval, true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // A watcher whose latest report has no relay-wait is not downstream.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(REPORT_29887.tasks, queued_lead(), false), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Lookup timeout/HTTP/non-JSON/empty are explicit unknown states, never
+        // authoritative empty coverage or review_count=0.
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!unavailable.is_complete());
+        assert!(!auto_review_permitted(true, false));
+        // Structural truncation/readback gap retains escalation (fail closed).
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        let mut empty_available = ThreadReadback::new(10777, LookupState::Available);
+        assert!(!empty_available.is_complete());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &empty_available, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        empty_available.pages_fetched = 1;
+        assert!(empty_available.is_complete());
     }
 
     #[test]

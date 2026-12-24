@@ -84,13 +84,14 @@ const TASK_27748: &str = "接 #17105/#18532：新的自包含单二进制开关 
 /// report #28819 (task #17922, @velox, 2026-12-24T10:47Z): three open items.
 /// `source-host-allocation-receipt` references the queued `@lead` approval
 /// request #18532; `dcdn-corpus` references done task #22693 whose latest
-/// direct report #28285 registered a fenced `relay-wait`; only
-/// `paired-performance-and-ablations` is carried, by queued #26782 through
-/// topic synonyms (running #17105 and queued #27748 do not cover all three
-/// tokens). The annotated successor references #17105 (running), #18532
-/// (pending approval), and #22693 (async watcher). It escalated to L1 review
-/// only because the single-page `curl -m 3` readback timed out and the gate
-/// did not understand external deferrals.
+/// direct report #28285 registered a fenced `relay-wait`;
+/// `paired-performance-and-ablations` is carried by running #17105 (paired
+/// sampling, ablations, `--mode performance`) and by queued #26782 through
+/// topic synonyms; the first active carrier in mailbox order is #17105. The
+/// annotated successor references #17105 (running), #18532 (pending approval),
+/// and #22693 (async watcher). It escalated to L1 review only because the
+/// single-page `curl -m 3` readback timed out and the gate did not understand
+/// external deferrals.
 pub const REPORT_28819: CoverageReplay = CoverageReplay {
     report: 28819,
     min_body_len: 500,
@@ -116,7 +117,7 @@ pub const REPORT_28819: CoverageReplay = CoverageReplay {
     reports: &[(28285, 22693, true)],
     successor: Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料"),
     cross_tasks: &[],
-    covered_by: &[26782, 17105],
+    covered_by: &[17105],
 };
 
 /// report #23598 (task #22023, @opencode, 2026-12-24): two open items. The
@@ -271,6 +272,57 @@ pub const REPORT_24372: CoverageReplay = CoverageReplay {
     covered_by: &[25251, 24322],
 };
 
+const TASK_29077: &str = "将行选择缓存探针脚本收编到 Flowkit `e2e/scenarios/row-selection-cache/`，不另开产品任务、不启动 worker。\
+探针默认带 `TIDE_VELOX_COLLECT_RUSAGE=1`，回执 query 记录包含 `id`/`metrics`/`elapsed_ms`/`cpu_user_ms`/\
+`cpu_sys_ms`，补红绿回归并同步更新 `e2e/scenarios/row-selection-cache/README.md` 与 runbook 采样模板。不要放宽预检的正 CPU 判据。";
+
+const TASK_30658: &str = "Take over #29077 + #29188 (currently queued, attempts=0) and land one coherent Flowkit change; \
+no product-code fix, no worker start, no bundle transfer, no production write. Goal: admit the row-selection-cache \
+probe into the tracked Flowkit scenario and make its receipt directly consumable by `scripts/selection_cache_pair_precheck.py`. \
+Required: 1. Add the probe script under `e2e/scenarios/row-selection-cache/` with default `TIDE_VELOX_COLLECT_RUSAGE=1`. \
+2. Emit query fields matching the precheck contract. 3. Add red/green regressions. 4. Update README and runbook.";
+
+/// report #29887 (task #18056, @velox, 2026-12-24): four open items on
+/// thread #10777. `probe-upstreaming` references queued tasks
+/// #29077/#29188 and is carried by queued #29077/#30658; the queued `@lead`
+/// approval #18532 (follow-up #28035) owns `source-host-allocation-receipt`;
+/// running #17105 carries `paired-performance-and-ablations` through topic
+/// synonyms without any item evidence reference; done #22693 whose latest
+/// direct report #28285 registered a fenced `relay-wait` owns `dcdn-corpus`.
+/// It escalated to L1 review #29891 only because the single-page 3s readback
+/// timed out on the >200-message thread and the gate could not classify the
+/// external-owner and downstream obligations.
+pub const REPORT_29887: CoverageReplay = CoverageReplay {
+    report: 29887,
+    min_body_len: 500,
+    body: "```relay-contract
+- [x] flowkit-gate-recheck (env: d2 offline) — 抽取后 156 项单测通过（66+51+39）。
+- [x] frozen-input-digests (env: d2) — 清单与两份 case/plan 摘要重算一致。
+- [x] probe-receipt-contract-gap (env: d2 offline) — 映射后 timing/metrics 9/9，但整份作 off 臂被拒；拆臂通过但跨臂同 id 不满足。
+- [x] mr-1435-premerge (env: SCM) — 9 checks / 0 failed，未等待合并。
+- [x] finding-backfilled (env: Relay) — 消息 #29859 已发到 #29077 线程。
+- [ ] probe-upstreaming (env: Flowkit) — #29077/#29188 queued，等 @flowkit 交付。
+- [ ] source-host-allocation-receipt (env: 源主机 node-source / #18532) — 缺绑定 `092d70f1…` 的隔离目录、私有端口、只读范围、带时区独占窗口。
+- [ ] paired-performance-and-ablations (env: 冻结 TLB 批次) — 缺双臂采样模板与资源回执；本轮未传包、未启动 worker、未计时。
+- [ ] dcdn-corpus (env: 原快照) — #22693 无归档指针，保持 unknown。
+```
+",
+    tasks: &[
+        (17105, "running", TASK_17105),
+        (29077, "queued", TASK_29077),
+        (30658, "queued", TASK_30658),
+    ],
+    queued_lead: &[
+        (18532, Some(16691), "审批申请（Relay #17626 / 回填 #16691）：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批；尚无审批编号、获准环境或租约窗口。"),
+        (28035, Some(18532), "更新 #18532 资源申请绑定的最终制品摘要：旧 worker 摘要作废，改为自包含单二进制开关 bundle。"),
+    ],
+    done_tasks: &[22693],
+    reports: &[(28285, 22693, true)],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[29077, 17105],
+};
+
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
 pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
@@ -280,4 +332,5 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_28819,
     &REPORT_29695,
     &REPORT_24372,
+    &REPORT_29887,
 ];
