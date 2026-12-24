@@ -1745,6 +1745,12 @@ fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
     Some(WaitSpec { check, interval_secs, timeout_secs, after_secs, resume })
 }
 
+/// `mbp_claim` returns `1` when the lease is ours, `0` when held elsewhere/terminal,
+/// and `-1` on transport/API error.
+fn is_lease_renewed(rc: c_int) -> bool {
+    rc == 1
+}
+
 /// Independent background lease-keeper RAII guard (mirrors `web/spec/relay_loop_resilience.ts`).
 /// Renews the 3-minute claim lease every 55s across workspace prep, CLI execution,
 /// finalize/lint, gate-repair, and report posting. If all endpoints remain unreachable
@@ -1784,7 +1790,7 @@ impl LeaseKeeper {
                     if raw.is_null() { continue; }
                     let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 180_000) };
                     unsafe { mbp_free(raw); }
-                    if rc == 0 {
+                    if is_lease_renewed(rc) {
                         if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
                         renewed = true;
                         break;
@@ -4246,5 +4252,8 @@ mod tests {
             other => panic!("expected Release after restart, got {:?}", other),
         }
         let _ = fs::remove_file(&p);
+        assert!(is_lease_renewed(1));
+        assert!(!is_lease_renewed(0));
+        assert!(!is_lease_renewed(-1));
     }
 }
