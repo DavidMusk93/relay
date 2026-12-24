@@ -444,6 +444,9 @@ CAP_MS=$(( $(python3 -c "import time; print(int(time.time()*1000))") - CAP_T0 ))
 echo "turn_cap wall clock: ${CAP_MS}ms (cap=3000ms, sleep=30000ms)"
 
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
+# Progress is ephemeral: it never enters the Raft log, so the live view is the
+# only place a turn's streamed trace can be read back (mailbox 461398c).
+api https://127.0.0.1:18911/team/v1/state > "$T/state.json"
 python3 - "$T" "$PAR_SECS" "$STOP_MS" "$CAP_MS" <<'PY'
 import json, sys, pathlib
 T = pathlib.Path(sys.argv[1])
@@ -451,7 +454,19 @@ PAR_SECS = int(sys.argv[2])
 STOP_MS = int(sys.argv[3])
 CAP_MS = int(sys.argv[4])
 msgs = json.load(open(T / "log.json"))["messages"]
+state = json.load(open(T / "state.json"))
 prog = [m["body"] for m in msgs if m["kind"] == "progress"]
+prog += [lp["body"] for lp in state.get("live_progress", []) if lp.get("body")]
+# A finished turn's streamed trace survives in its report, so the trace grammar
+# of a turn that already reported is still checkable after the ephemeral
+# progress entry was cleared.
+for m in msgs:
+    if m["kind"] != "report":
+        continue
+    try:
+        prog.append("\n".join(json.loads(m["body"]).get("trace") or []))
+    except (ValueError, TypeError):
+        pass
 reps = [m["body"] for m in msgs if m["kind"] == "report"]
 argv = (T / "argv.log").read_text().splitlines()
 checks = {}
