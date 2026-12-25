@@ -8148,13 +8148,24 @@ fn process_task(
         post_progress(c, &cfg.name, &cfg.reply_to, &note, t.id);
     }
 
-    // Keep shared harness repos (e.g. flowkit) fast-forwarded when clean.
-    for repo in cfg.sync_repos.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|s| !s.trim().is_empty()) {
-        match worktree::sync_repo_ff(repo.trim()) {
+    // Keep shared harness repos (e.g. flowkit) fast-forwarded when clean, and
+    // remember which were fetched so worktree preparation does not fetch the
+    // same repository a second time in one task.
+    let synced_repos: Vec<String> = cfg
+        .sync_repos
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .collect();
+    for repo in &synced_repos {
+        match worktree::sync_repo_ff(repo) {
             Ok(msg) => log.log(&format!("task #{} slot {}: {}", t.id, slot, msg)),
-            Err(e) => log.log(&format!("task #{} slot {}: sync {} warning: {}", t.id, slot, repo.trim(), e)),
+            Err(e) => log.log(&format!("task #{} slot {}: sync {} warning: {}", t.id, slot, repo, e)),
         }
     }
+    let worktree_repo_fetched = synced_repos
+        .iter()
+        .any(|repo| worktree::repos_match(repo, &cfg.worktree_repo));
 
     let mut task_cfg = cfg.clone();
     let task_wt = if !cfg.worktree_repo.trim().is_empty() {
@@ -8163,7 +8174,12 @@ fn process_task(
         } else {
             cfg.worktree_root.clone()
         };
-        match worktree::prepare_for_slot(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root, slot) {
+        let wt_result = if worktree_repo_fetched {
+            worktree::prepare_for_slot_after_fetch(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root, slot)
+        } else {
+            worktree::prepare_for_slot(&cfg.worktree_repo, &cfg.worktree_base, &root, thread_root, slot)
+        };
+        match wt_result {
             Ok(wt) => {
                 let short = &wt.base_oid[..wt.base_oid.len().min(12)];
                 log.log(&format!("task #{} slot {} (session {}): worktree {} at {} (base {})",
