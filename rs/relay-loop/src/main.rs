@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod preflight;
 mod runner;
 mod scheduler;
+mod sha256;
 mod worktree;
 use runner::{Flavor, StreamState, format_progress_delta, human_tokens, trace_tail, one_line};
 use worktree::TaskWorktree;
@@ -1551,24 +1552,51 @@ fn compact_pi_session(cfg: &Config, key: &str, workdir: &str, log: &mut Logger) 
     }
 }
 
-/// Marker proving the team preamble has already entered this session's context.
+/// Marker proving which team-preamble *revision* already entered this
+/// session's context: the file holds the sha256 of the injected text.
 fn seed_path(cfg: &Config, key: &str) -> String {
     format!("{}/{}.{}.seeded", cfg.session_dir, cfg.name, key)
 }
 
+/// Fingerprint of everything Relay injects as team context: the harness
+/// `preamble`, any `preamble_file` body folded into it, and the `nmem_hint`.
+fn preamble_hash(cfg: &Config) -> String {
+    sha256::hex(full_preamble(cfg).as_bytes())
+}
+
+/// The revision recorded by a seed marker, or `None` when the marker is absent
+/// or carries a legacy `1\n` flag that says nothing about the rule content.
+fn seeded_revision(cfg: &Config, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(seed_path(cfg, key)).ok()?;
+    let marker = raw.trim();
+    if marker.is_empty() || marker == "1" || marker == "0" { return None; }
+    Some(marker.to_string())
+}
+
+/// Preambles are injected on the first turn of a session and again whenever the
+/// rule text changes, so an already seeded session never keeps running on stale
+/// rules. `every` re-injects on each turn, `never` suppresses injection.
 fn preamble_due(cfg: &Config, key: &str) -> bool {
     let pre = full_preamble(cfg);
     if pre.trim().is_empty() { return false; }
     match cfg.preamble_mode.as_str() {
         "never" => false,
         "every" => true,
-        _ => !Path::new(&seed_path(cfg, key)).exists(),
+        _ => match seeded_revision(cfg, key) {
+            Some(marker) => marker != preamble_hash(cfg),
+            None => true,
+        },
     }
 }
 
-fn mark_seeded(cfg: &Config, key: &str) {
+/// Short form of a preamble digest for logs and reports.
+fn short_revision(revision: &str) -> String {
+    revision.chars().take(12).collect()
+}
+
+fn mark_seeded(cfg: &Config, key: &str, revision: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
-    let _ = fs::write(seed_path(cfg, key), "1\n");
+    let _ = fs::write(seed_path(cfg, key), format!("{}\n", revision));
 }
 
 /// Build the runner command for one turn. Every adapter keeps the same
@@ -1878,6 +1906,19 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         }
     }
     let resume_sid = if supports_resume(f) { read_session_id(cfg, session_key) } else { None };
+    // Capture the revision *before* the turn runs: the rule files may change
+    // while it executes, and the marker must record what was actually injected.
+    let injected_revision = if preamble_due(cfg, session_key) {
+        let previous = seeded_revision(cfg, session_key);
+        let revision = preamble_hash(cfg);
+        // Observable re-seed: every already-seeded session logs the revision it
+        // is about to receive, so a fleet-wide rule update can be verified from
+        // the loop logs instead of guessing which sessions saw which rules.
+        log.log(&format!("session {}: inject preamble revision {} (marker {})",
+                         session_key, short_revision(&revision),
+                         previous.as_deref().map(short_revision).unwrap_or_else(|| "absent".to_string())));
+        Some(revision)
+    } else { None };
     let (mut cmd, stdin_prompt) = build_command(cfg, session_key, resume_sid.as_deref(), prompt);
     cmd.current_dir(&cfg.workdir)
         .env("RELAY_NAME", &cfg.name)
@@ -2137,7 +2178,7 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     if supports_resume(f) {
         if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, session_key, sid); }
     }
-    if preamble_due(cfg, session_key) { mark_seeded(cfg, session_key); }
+    if let Some(revision) = injected_revision.as_deref() { mark_seeded(cfg, session_key, revision); }
     if supports_resume(f) || f == Flavor::PiJson {
         let (turns, _last) = read_budget(cfg, session_key);
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
@@ -11339,6 +11380,121 @@ mod tests {
             CoverageVerdict::ReadbackIncomplete
         );
     }
+
+    /// Isolated session dir for preamble-revision tests. The caller removes it.
+    fn preamble_cfg(tag: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.name = "pre".into();
+        cfg.runner = "pi".into();
+        cfg.runner_format = "pi-json".into();
+        cfg.preamble = "Team rule v1.".into();
+        cfg.nmem_hint = String::new();
+        cfg.preamble_mode = "first".into();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = env::temp_dir().join(format!("relay-preamble-{}-{}-{}", std::process::id(), tag, nanos));
+        let _ = fs::remove_dir_all(&dir);
+        cfg.session_dir = dir.to_string_lossy().into_owned();
+        cfg
+    }
+
+    fn preamble_args(cfg: &Config, resume: Option<&str>) -> Vec<String> {
+        let (cmd, _) = build_command(cfg, "t24199", resume, "task body");
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn preamble_is_due_without_a_marker_and_not_due_after_seeding() {
+        let cfg = preamble_cfg("due");
+        assert!(preamble_due(&cfg, "t24199"), "an unseeded session must receive the preamble");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"), "an unchanged revision must not be re-injected");
+        assert_eq!(seeded_revision(&cfg, "t24199").as_deref(), Some(preamble_hash(&cfg).as_str()));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn mark_seeded_records_the_full_preamble_digest() {
+        let cfg = preamble_cfg("marker");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        let raw = fs::read_to_string(seed_path(&cfg, "t24199")).expect("marker file missing");
+        let hash = preamble_hash(&cfg);
+        assert_eq!(raw, format!("{}\n", hash));
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{}", hash);
+        // The digest covers the harness preamble *and* the nmem hint and any preamble_file body.
+        assert_eq!(hash, sha256::hex(full_preamble(&cfg).as_bytes()));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn a_rule_change_makes_a_seeded_session_due_again() {
+        let mut cfg = preamble_cfg("revise");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.preamble = "Team rule v2.".into();
+        assert!(preamble_due(&cfg, "t24199"), "changed rules must be re-injected into a seeded session");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"));
+        // A preamble_file body folded into `preamble` and the nmem hint both count.
+        cfg.preamble = "Team rule v2.\nfile body".into();
+        assert!(preamble_due(&cfg, "t24199"));
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.nmem_hint = "Use nmem.".into();
+        assert!(preamble_due(&cfg, "t24199"));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn legacy_flag_marker_is_stale_and_reseeds_once() {
+        let cfg = preamble_cfg("legacy");
+        let _ = fs::create_dir_all(&cfg.session_dir);
+        fs::write(seed_path(&cfg, "t24199"), "1\n").expect("write legacy marker");
+        assert!(preamble_due(&cfg, "t24199"), "a legacy `1` marker proves nothing about rule revision");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn preamble_modes_every_and_never_keep_their_meaning() {
+        let mut cfg = preamble_cfg("modes");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.preamble_mode = "every".into();
+        assert!(preamble_due(&cfg, "t24199"), "every re-injects even on an unchanged revision");
+        cfg.preamble_mode = "never".into();
+        assert!(!preamble_due(&cfg, "t24199"), "never suppresses injection even without a marker");
+        cfg.preamble_mode = "first".into();
+        cfg.preamble = "   ".into();
+        cfg.nmem_hint = String::new();
+        assert!(!preamble_due(&cfg, "t24199"), "an empty preamble needs no marker");
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn pi_and_codex_commands_carry_the_new_revision_after_a_rule_change() {
+        let mut cfg = preamble_cfg("commands");
+        // pi-json: first turn appends the system prompt, the seeded second turn does not.
+        assert!(preamble_args(&cfg, None).iter().any(|a| a == "--append-system-prompt"));
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_args(&cfg, Some("sess-1")).iter().any(|a| a == "--append-system-prompt"));
+        cfg.preamble = "Team rule v2.".into();
+        let args = preamble_args(&cfg, Some("sess-1"));
+        let idx = args.iter().position(|a| a == "--append-system-prompt").expect("revision change must re-append");
+        assert!(args[idx + 1].contains("Team rule v2."), "{:?}", args);
+
+        // codex-json: the preamble rides on the prompt, so a rule change re-injects it there.
+        cfg.runner = "traex".into();
+        cfg.runner_format = "codex-json".into();
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        let (unchanged, unchanged_stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
+        let unchanged_blob = format!("{:?}{:?}", unchanged.get_args().collect::<Vec<_>>(), unchanged_stdin.is_some());
+        assert!(!unchanged_blob.contains("Team rule"), "an unchanged revision stays out of the prompt: {}", unchanged_blob);
+        cfg.preamble = "Team rule v3.".into();
+        let (resumed, stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
+        let resumed_blob = format!("{:?}{:?}", resumed.get_args().collect::<Vec<_>>(), stdin);
+        assert!(resumed_blob.contains("Team rule v3."), "codex re-injection: {}", resumed_blob);
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
 
     /// report #34485 / L1 review #34487: the open item head explicitly cites
     /// two queued tasks (`#33285 (queued)` carrier and `#32962` prereq). The

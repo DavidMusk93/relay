@@ -7,13 +7,13 @@ messages, the web timeline — speaks one normalized event stream.
 
 ## Principles
 
-| Principle                                            | Consequence                                                                                                            |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| The user must be able to see what the agent is doing | Every tool call, result, diff and text delta becomes a typed trace line, streamed as progress while the turn runs      |
-| Sessions belong to Relay, not to the CLI             | Relay owns the agent identity, the session id and the team preamble; a runner may be swapped without losing the thread |
-| Context is a budget                                  | The team preamble is injected once per session (`preamble_mode = first`), not on every turn                            |
-| Long work is not failed work                         | A turn is bounded by silence (`turn_timeout`) and a hard cap (`turn_cap`), never by a single wall-clock number         |
-| Adding a runner is configuration                     | `runner` + `runner_format` (or `runner_args`) is enough for any CLI; no core changes                                   |
+| Principle                                            | Consequence                                                                                                                         |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| The user must be able to see what the agent is doing | Every tool call, result, diff and text delta becomes a typed trace line, streamed as progress while the turn runs                   |
+| Sessions belong to Relay, not to the CLI             | Relay owns the agent identity, the session id and the team preamble; a runner may be swapped without losing the thread              |
+| Context is a budget                                  | The team preamble is injected once per session *revision* (`preamble_mode = first`), not on every turn; a rule change re-injects it |
+| Long work is not failed work                         | A turn is bounded by silence (`turn_timeout`) and a hard cap (`turn_cap`), never by a single wall-clock number                      |
+| Adding a runner is configuration                     | `runner` + `runner_format` (or `runner_args`) is enough for any CLI; no core changes                                                |
 
 ## Event flow
 
@@ -217,8 +217,57 @@ Each target behavior:
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Identity          | One certificate, one agent name, one mailbox queue                                                                                                                                                |
 | Session           | `pi` keeps a stable `--session-id`; `claude` resumes the stored session id; `codex` resumes the captured thread id with `exec resume`; a failed resume drops the id so the next turn starts clean |
-| Preamble          | Injected on the first turn of a session only (`preamble_mode = first`); `every` and `never` remain available                                                                                      |
+| Preamble          | Injected on the first turn of a session and again whenever the injected text changes (`preamble_mode = first`); `every` and `never` remain available                                              |
 | Capability growth | Skills, memory and tools live in the CLI and accumulate across turns because the session is reused, not rebuilt                                                                                   |
+
+## Preamble revisions
+
+A session outlives the rules it was started with. Relay therefore keys the seed
+marker on the *content* of the injected team context — the harness `preamble`,
+the `preamble_file` body folded into it, and the `nmem_hint` — instead of on the
+mere existence of a marker file. Editing the rules reaches every live session on
+its next turn; rotating a session always re-injects, because rotation deletes the
+marker with the session id.
+
+```text
++---------------------------+
+| team context              |
+| preamble + file + hint    |
++---------------------------+
+             | sha256
+             v
++---------------------------+        +---------------------------+
+| this turn's revision      | compare| seed marker               |
+| 64 hex chars              |------->| <session_dir>/<agent>.    |
++---------------------------+        | <key>.seeded              |
+             |                       +---------------------------+
+             | marker missing, legacy `1`, or a different digest
+             v
++---------------------------+
+| inject into the turn      |
+| pi: --append-system-prompt|
+| codex: prompt prefix      |
++---------------------------+
+             | turn finished
+             v
++---------------------------+
+| marker := this revision   |
++---------------------------+
+```
+
+| Marker state                             | `preamble_mode = first`                        |
+| ---------------------------------------- | ---------------------------------------------- |
+| absent                                   | inject, then record the digest                 |
+| digest matches the rule text             | no injection                                   |
+| digest differs (rules or hint edited)    | inject the new revision, then record it        |
+| legacy `1` flag from an older relay-loop | treated as stale: inject and record the digest |
+| rule text empty                          | no injection and no marker                     |
+
+`every` still injects on every turn and `never` still suppresses injection; the
+revision check only replaces the "does the marker file exist" test inside
+`first`. The digest is captured *before* the turn starts, so a rule edit in the
+middle of a turn is injected on the following turn instead of being recorded as
+if it had been delivered.
 
 ## Prior art
 
@@ -804,7 +853,7 @@ task. Rotate before that curve gets steep.
 The end-to-end test proves, against a real `relayd`:
 
 - pi and claude produce the same typed trace (tool start/end, text, usage);
-- the preamble appears on the first turn only;
+- the preamble appears on the first turn of a session;
 - claude's second turn is launched with `--resume <captured session>`;
 - a runner silent past `turn_timeout` is reported as stalled and still finishes;
 - a plain CLI works with no parser at all.
