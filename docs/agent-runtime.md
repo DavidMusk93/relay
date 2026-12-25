@@ -871,6 +871,24 @@ The formal contract is `web/spec/review_rounds.ts` (3-round cap, 10-minute
 window, fail never becomes passed); the review priority lane is covered by the
 mailbox model and integration tests.
 
+### Structured verdict and human escalation
+
+A `review` task's final output is parsed deterministically (last explicit
+verdict wins):
+
+- fenced ```relay-verdict block with `verdict: pass|fail` or JSON
+  `{"verdict":"pass|fail","findings":[...]}`;
+- a line `VERDICT: PASS` / `VERDICT: FAIL` (markdown markers and trace
+  `+Ns >>` prefixes tolerated);
+- generic prose containing the word "fail" is not a verdict.
+
+The verdict is written into the reviewer's report JSON as
+`verdict: {result, source}` and logged. A `fail` or `unknown` verdict at round 3
+(thread review count >= 3), and a thread whose executor hits the auto-review
+budget, records one `review_escalation` in the thread so it surfaces as a P0
+`review_sla` Todo for the operator. A missing verdict is never treated as a
+pass.
+
 ## Structured feedback ledger
 
 The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP

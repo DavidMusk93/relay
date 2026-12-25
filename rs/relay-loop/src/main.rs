@@ -1534,6 +1534,99 @@ fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
     found
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewVerdict { Pass, Fail, Unknown }
+
+impl ReviewVerdict {
+    fn as_str(self) -> &'static str {
+        match self { ReviewVerdict::Pass => "pass", ReviewVerdict::Fail => "fail", ReviewVerdict::Unknown => "unknown" }
+    }
+}
+
+fn verdict_from_token(tok: &str) -> Option<ReviewVerdict> {
+    let t = tok.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '.' | ')' | '(' | ':' | '*' | ' ')).to_ascii_lowercase();
+    if t.starts_with("pass") || t.starts_with("approve") || t == "lgtm" || t == "ok" { return Some(ReviewVerdict::Pass); }
+    if t.starts_with("fail") || t.starts_with("reject") || t.starts_with("request changes") || t.starts_with("request_changes") || t == "changes_requested" { return Some(ReviewVerdict::Fail); }
+    None
+}
+
+fn verdict_from_inline_field(line: &str) -> Option<ReviewVerdict> {
+    // JSON-ish: "verdict": "pass" / "verdict":"fail"
+    let lower = line.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\"verdict\"") {
+        let rest = &line[pos + "\"verdict\"".len()..];
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        if let Some(rest) = rest.strip_prefix('"') {
+            let end = rest.find('"').unwrap_or(rest.len());
+            return verdict_from_token(&rest[..end]);
+        }
+        return verdict_from_token(rest);
+    }
+    None
+}
+
+/// Parse a reviewer's structured verdict from its final output (and trace tail
+/// as fallback). Accepted forms, last one wins:
+///   - a fenced ```relay-verdict block containing `verdict: pass|fail` or JSON
+///     `{"verdict":"pass|fail", ...}`;
+///   - an explicit line `VERDICT: PASS` / `VERDICT: FAIL` (markdown markers ok);
+///   - a JSON field `"verdict":"pass|fail"` anywhere.
+/// No explicit verdict returns Unknown (callers escalate rather than guess).
+fn parse_review_verdict(output: &str, trace_tail: &str) -> (ReviewVerdict, &'static str) {
+    let mut verdict = ReviewVerdict::Unknown;
+    let mut source = "missing";
+    let mut in_block = false;
+    for raw in output.lines().chain(trace_tail.lines()) {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            let tag = line.trim_start_matches('`').trim();
+            if !in_block && tag.starts_with("relay-verdict") {
+                in_block = true;
+                continue;
+            }
+            if in_block {
+                in_block = false;
+                continue;
+            }
+        }
+        if let Some(v) = verdict_from_inline_field(line) {
+            verdict = v;
+            source = if in_block { "block" } else { "json" };
+            continue;
+        }
+        let mut clean = line.trim();
+        if clean.starts_with('+') {
+            if let Some(sp) = clean.find(' ') { clean = &clean[sp + 1..]; }
+        }
+        if let Some(rest) = clean.strip_prefix(">>") { clean = rest.trim_start(); }
+        let mut clean = clean.trim_start_matches(|c: char| matches!(c, '-' | '*' | '>' | '`' | '#' | ' '));
+        let lower = clean.to_ascii_lowercase();
+        for prefix in ["verdict:", "review verdict:", "review_verdict:", "relay-verdict:"] {
+            if lower.starts_with(prefix) {
+                clean = clean[prefix.len()..].trim();
+                if let Some(v) = verdict_from_token(clean) {
+                    verdict = v;
+                    source = if in_block { "block" } else { "line" };
+                }
+                break;
+            }
+        }
+    }
+    (verdict, source)
+}
+
+fn attach_review_verdict_json(mut report: String, verdict: ReviewVerdict, source: &str) -> String {
+    let field = format!(
+        ",\"verdict\":{{\"result\":{},\"source\":{}}}",
+        json_string(verdict.as_str()),
+        json_string(source),
+    );
+    if let Some(pos) = report.rfind('}') {
+        report.insert_str(pos, &field);
+    }
+    report
+}
+
 /// Detect an incomplete handoff such as `successor_id: velox-new-clang1606-migration`
 /// in assistant text. An explicit `none` and an undeclared field both return
 /// `None`; callers that must distinguish them use `parse_successor_declaration`.
@@ -4211,6 +4304,9 @@ struct ThreadPage {
     /// explicit `after:` delay, i.e. a time-deferred wait rather than a
     /// condition-polling watcher.
     time_deferred_wait: bool,
+    /// True when the thread already carries a `review_escalation` record, so
+    /// budget-exhausted loops do not escalate the same thread twice.
+    review_escalated: bool,
 }
 
 /// Parse a JSON string array field (e.g. `"to":["@lead"]`), tolerating
@@ -4490,8 +4586,9 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut reports: Vec<ThreadReportRef> = Vec::new();
     let mut reply_parents: Vec<(i64, i64)> = Vec::new();
     let mut time_deferred_wait = false;
+    let mut review_escalated = false;
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
@@ -4500,7 +4597,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     if message_objects.is_empty() {
         // An empty `messages` array is a schema/availability failure, never an
         // authoritative empty thread (#25520 / #23941).
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
     }
     for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
@@ -4530,6 +4627,10 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         if kind == "review" {
             review_count += 1;
+            continue;
+        }
+        if kind == "review_escalation" {
+            review_escalated = true;
             continue;
         }
         if kind == "msg" && state == "queued" && thread_msg_to_lead(chunk) {
@@ -4583,7 +4684,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -4644,6 +4745,7 @@ struct ThreadReadback {
     reply_parents: Vec<(i64, i64)>,
     current_msg_id: i64,
     time_deferred_wait: bool,
+    review_escalated: bool,
 }
 
 impl ThreadReadback {
@@ -4663,6 +4765,7 @@ impl ThreadReadback {
             reply_parents: Vec::new(),
             current_msg_id: 0,
             time_deferred_wait: false,
+            review_escalated: false,
         }
     }
 
@@ -4963,6 +5066,9 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
     readback.review_count += page.review_count;
     if page.time_deferred_wait {
         readback.time_deferred_wait = true;
+    }
+    if page.review_escalated {
+        readback.review_escalated = true;
     }
     true
 }
@@ -8477,7 +8583,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         String::new()
     };
     let code_notes_hint = if t.kind == "review" {
-        "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block."
+        "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block. End your reply with an explicit line `VERDICT: PASS` or `VERDICT: FAIL` (or a ```relay-verdict JSON block `{\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}`); a missing verdict is escalated to the human."
     } else {
         "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`). For benchmarks/comparisons, emit a fenced ```relay-chart JSON block (`{\"type\":\"bar\"|\"line\"|\"stat\",\"title\":\"...\",\"unit\":\"ms\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}`) for interactive visualization."
     };
@@ -8867,6 +8973,7 @@ fn process_task(
         }
     }
     let mut pending_review: Option<(String, &'static str, String)> = None;
+    let mut budget_human_escalation: Option<(i64, usize)> = None;
     if cfg.allow_dispatch && !has_async_wait && billing_detail.is_none() {
         let human_auth_only = is_human_auth_blocked_only(
             incomplete_successor.as_deref(),
@@ -8917,6 +9024,9 @@ fn process_task(
                     "task #{}: halting auto-escalation — thread #{} reached auto-review budget ({}/{})",
                     t.id, readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
+                if !readback.review_escalated {
+                    budget_human_escalation = Some((readback_root, review_count));
+                }
                 retain_escalation = false;
             } else if retain_escalation && clean_incomplete {
                 if result.timed_out {
@@ -9192,6 +9302,14 @@ fn process_task(
         }
     }
 
+    let review_verdict: Option<(ReviewVerdict, &'static str)> = if t.kind == "review" {
+        let (verdict, source) = parse_review_verdict(&result.output, &result.trace_tail);
+        notes.push(format!("verdict: {} ({})", verdict.as_str(), source));
+        log.log(&format!("task #{} review verdict={} source={}", t.id, verdict.as_str(), source));
+        Some((verdict, source))
+    } else {
+        None
+    };
     if let Some(note) = tool_usage_note(&result.trace_tail) {
         notes.push(note);
     }
@@ -9200,7 +9318,10 @@ fn process_task(
         // for the restarted agent, so skip posting a spurious "stopped by operator" report.
         return false;
     }
-    let reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
+    let mut reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
+    if let Some((verdict, source)) = review_verdict {
+        reply = attach_review_verdict_json(reply, verdict, source);
+    }
     match retry_send(c, &cfg.name, &cfg.reply_to, &reply, "report", t.id, log) {
         Some(rid) => {
             log.log(&format!("posted report #{} replying to #{}", rid, t.id));
@@ -9254,6 +9375,35 @@ fn process_task(
                 }
             }
             finish_task(c, &cfg.name, t.id, true, log);
+            if let Some((verdict, _source)) = review_verdict {
+                if verdict != ReviewVerdict::Pass {
+                    let rb = fetch_thread_readback(&task_cfg, thread_root, t.id);
+                    let rounds = rb.review_count.max(1);
+                    let human_due = rounds >= MAX_THREAD_AUTO_REVIEWS || verdict == ReviewVerdict::Unknown;
+                    log.log(&format!(
+                        "review #{} verdict={} rounds={}/{} human_due={}",
+                        t.id, verdict.as_str(), rounds, MAX_THREAD_AUTO_REVIEWS, human_due
+                    ));
+                    if human_due && !rb.review_escalated {
+                        let body = format!(
+                            "review #{} verdict {} ({} of {} rounds, report #{}); human decision required.",
+                            t.id, verdict.as_str(), rounds, MAX_THREAD_AUTO_REVIEWS, rid
+                        );
+                        if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
+                            log.log(&format!("review escalation #{} for review #{} (verdict {})", eid, t.id, verdict.as_str()));
+                        }
+                    }
+                }
+            }
+            if let Some((root, rounds)) = budget_human_escalation {
+                let body = format!(
+                    "thread #{} reached auto-review budget ({}/{}); human decision required (report #{}).",
+                    root, rounds, MAX_THREAD_AUTO_REVIEWS, rid
+                );
+                if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
+                    log.log(&format!("review budget escalation #{} for thread #{} ({}/{})", eid, root, rounds, MAX_THREAD_AUTO_REVIEWS));
+                }
+            }
             true
         }
         None => {
@@ -10095,6 +10245,36 @@ mod tests {
         assert!(should_retry_rate_limit(&res));
         let cancelled = RunResult { cancelled: true, ..res };
         assert!(!should_retry_rate_limit(&cancelled));
+    }
+
+    #[test]
+    fn review_verdict_parses_explicit_lines_blocks_and_json() {
+        assert_eq!(parse_review_verdict("All green.\nVERDICT: PASS", ""), (ReviewVerdict::Pass, "line"));
+        assert_eq!(parse_review_verdict("- **VERDICT: FAIL** \npath:1 bug", ""), (ReviewVerdict::Fail, "line"));
+        let block = "findings...\n```relay-verdict\n{\"verdict\":\"fail\",\"findings\":[]}\n```";
+        assert_eq!(parse_review_verdict(block, ""), (ReviewVerdict::Fail, "block"));
+        assert_eq!(parse_review_verdict("no explicit verdict here", ""), (ReviewVerdict::Unknown, "missing"));
+        // Trace tail fallback only participates when the final output omits a verdict.
+        assert_eq!(parse_review_verdict("", "+1s >> VERDICT: PASS"), (ReviewVerdict::Pass, "line"));
+        // Generic prose containing the word fail must not be misread as a verdict.
+        assert_eq!(parse_review_verdict("I could not fail to notice the bug", ""), (ReviewVerdict::Unknown, "missing"));
+    }
+
+    #[test]
+    fn review_report_json_carries_machine_readable_verdict() {
+        let report = String::from("{\"v\":1,\"status\":\"ok\",\"notes\":[]}");
+        let out = attach_review_verdict_json(report, ReviewVerdict::Fail, "line");
+        assert!(out.contains("\"verdict\":{\"result\":\"fail\",\"source\":\"line\"}"), "{}", out);
+        assert!(out.ends_with("}"));
+    }
+
+    #[test]
+    fn thread_page_marks_review_escalation_records() {
+        let page = r#"{"root":1,"has_more":false,"messages":[{"id":1,"from":"lead","kind":"task","state":"done","body":"go"},{"id":2,"from":"opencode","kind":"report","state":"done","reply_to":1,"body":"{}"},{"id":3,"from":"opencode","kind":"review","state":"done","reply_to":2,"body":"rev"},{"id":4,"from":"system","kind":"review_escalation","state":"done","reply_to":3,"body":"SLA"}]}"#;
+        let p = parse_thread_page(page, 0);
+        assert!(p.has_messages);
+        assert_eq!(p.review_count, 1);
+        assert!(p.review_escalated);
     }
 
     #[test]
