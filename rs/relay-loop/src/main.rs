@@ -8486,7 +8486,13 @@ fn process_task(
 ) -> bool {
     let _lease_keeper = LeaseKeeper::start(cfg.clone(), t.id, Arc::clone(&t.cancel), Arc::clone(active_server_idx));
     let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
-    let session_key = thread_session_key(thread_root);
+    // Review tasks are stateless: every review gets its own fresh runner session so
+    // historical review context from earlier rounds never leaks into a new review.
+    let session_key = if t.kind == "review" {
+        format!("review-{}", t.id)
+    } else {
+        thread_session_key(thread_root)
+    };
 
     // Emit an immediate heartbeat before sync/worktree prep so the FE shows the task right away.
     if cfg.progress_secs > 0 {
