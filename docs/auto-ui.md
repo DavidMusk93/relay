@@ -195,9 +195,34 @@ before classification:
 | directive chips   | inline `relay-*` tokens render as `.md-directive-chip` tokens with data attribute |
 | checklist         | progress bar, done/total chip, and a Hide done / Show done toggle                 |
 | table             | alignment-aware table with auto Chart toggle                                      |
+| chart             | expression switcher: Bar / Line / Area / H-Bar / Stacked / Donut + Table + JSON   |
 | code / diff / log | copy button, language badge, tinted diff lines, severity pills                    |
 | diagram / kv      | lossless monospace diagram or key-value card                                      |
 | trace-noise       | collapsed `<details>` with raw text preserved                                     |
+
+## Intelligent UI charts
+
+Chart specs accept `type: bar | line | area | hbar | donut | stat` (plus aliases
+`pie`, `barh`) and `stacked: true` for cumulative bars. Every chart card exposes
+its applicable expression modes as a switcher, keeps shared X-column hover
+tooltips, and supports Table and JSON views:
+
+| Expression | Best for                    | Notes                                         |
+| ---------- | --------------------------- | --------------------------------------------- |
+| Bar        | grouped comparisons         | grouped series or unit-split subplots         |
+| Stacked    | composition across groups   | cumulative totals with per-series tooltips    |
+| Line       | ordered time series         | all visible curves revealed per X column      |
+| Area       | magnitude + trend           | translucent band under each curve             |
+| H-Bar      | long labels and rankings    | full untruncated labels on the left           |
+| Donut      | parts of a whole (1 series) | slice share, center total, legend percentages |
+| Stat       | headline KPIs               | delta chip + sparkline + min-max range        |
+
+Auto-detected Markdown tables choose `line` for temporal/index labels, `donut`
+for share/percent distributions summing to ~100, `hbar` for long or numerous
+labels, and `bar` otherwise; mixed units and >20x scale skew automatically split
+into independent-scale subplots. As with all Auto-UI blocks, unsupported kinds
+fall back safely and generated SVGs are healed/linted for zero clipping, zero
+label overlap, and zero rotated X labels.
 
 ## Integration
 

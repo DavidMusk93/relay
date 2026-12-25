@@ -26,7 +26,18 @@ export function parseChartSpec(raw) {
     }
     if (!obj || typeof obj !== 'object')
         return null;
-    const type = obj.type === 'line' || obj.type === 'stat' ? obj.type : 'bar';
+    const rawType = String(obj.type || '').toLowerCase();
+    const type = rawType === 'line'
+        ? 'line'
+        : rawType === 'area'
+            ? 'area'
+            : rawType === 'donut' || rawType === 'pie' || rawType === 'doughnut'
+                ? 'donut'
+                : rawType === 'hbar' || rawType === 'barh'
+                    ? 'hbar'
+                    : rawType === 'stat'
+                        ? 'stat'
+                        : 'bar';
     const rawSeries = Array.isArray(obj.series) ? obj.series : [];
     const series = [];
     for (const s of rawSeries) {
@@ -56,6 +67,7 @@ export function parseChartSpec(raw) {
         unit: typeof obj.unit === 'string' ? obj.unit : '',
         labels,
         series,
+        stacked: !!obj.stacked,
     };
 }
 function fmtVal(n, unit = '') {
@@ -311,8 +323,10 @@ export function lintChartSvg(svgHtml) {
 function renderSingleBarSvg(spec, colorIndices) {
     const labels = spec.labels || [];
     const active = spec.series.map((s, i) => ({ s, idx: colorIndices[i] ?? i }));
+    const stacked = !!spec.stacked && active.length > 1;
     const allVals = active.flatMap(x => x.s.values);
-    const maxV = Math.max(1e-9, ...allVals, 0);
+    const totals = labels.map((_, i) => active.reduce((sum, x) => sum + Math.max(0, x.s.values[i] ?? 0), 0));
+    const maxV = Math.max(1e-9, ...(stacked ? totals : allVals), 0);
     const yMax = maxV * 1.1;
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => fmtVal(yMax * f));
     const maxYTickW = Math.max(24, ...yTicks.map(t => estTextW(t, 10.5)));
@@ -320,8 +334,8 @@ function renderSingleBarSvg(spec, colorIndices) {
     const nSeries = Math.max(1, active.length);
     const barGap = 4;
     const barW = nSeries <= 2 ? 32 : nSeries <= 4 ? 22 : 16;
-    const groupContentW = nSeries * barW + (nSeries - 1) * barGap;
-    const minGroupW = Math.max(groupContentW + 20, 56);
+    const groupContentW = stacked ? 34 : nSeries * barW + (nSeries - 1) * barGap;
+    const minGroupW = Math.max(groupContentW + 20, stacked ? 46 : 56);
     const plotW = Math.max(200, Math.min(640, nGroups * minGroupW));
     const groupW = plotW / nGroups;
     const padL0 = Math.ceil(Math.max(44, maxYTickW + 14));
@@ -340,7 +354,9 @@ function renderSingleBarSvg(spec, colorIndices) {
     const H = padT + plotH + padB;
     const plotRight = padL + plotW;
     const W = Math.max(Math.round(plotRight + 16), Math.ceil(xAxis.maxRightX));
-    const effBarW = Math.max(8, Math.min(barW, (groupW - 12 - barGap * (nSeries - 1)) / nSeries));
+    const effBarW = stacked
+        ? Math.max(10, Math.min(42, groupW - 18))
+        : Math.max(8, Math.min(barW, (groupW - 12 - barGap * (nSeries - 1)) / nSeries));
     const grid = [0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
         const y = padT + plotH * (1 - f);
         return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${plotRight.toFixed(1)}" y2="${y.toFixed(1)}" class="rc-grid"/>` +
@@ -349,18 +365,28 @@ function renderSingleBarSvg(spec, colorIndices) {
     const bars = [];
     for (let i = 0; i < labels.length; i++) {
         const colX = padL + i * groupW;
-        const gx = colX + (groupW - (nSeries * effBarW + (nSeries - 1) * barGap)) / 2;
+        const gx = colX + (groupW - (stacked ? effBarW : (nSeries * effBarW + (nSeries - 1) * barGap))) / 2;
         const items = [];
         const groupBars = [];
+        let base = 0;
         active.forEach(({ s, idx }, si) => {
-            const v = s.values[i] ?? 0;
-            const h = Math.max(1.5, (Math.max(0, v) / yMax) * plotH);
-            const x = gx + si * (effBarW + barGap);
-            const y = padT + plotH - h;
+            const rawV = s.values[i] ?? 0;
+            const v = stacked ? Math.max(0, rawV) : rawV;
             const color = s.color || PALETTE[idx % PALETTE.length];
             const valStr = fmtVal(v, s.unit || spec.unit);
             items.push({ n: s.name, v: valStr, c: color });
-            groupBars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar"/>`);
+            if (stacked) {
+                const h = Math.max(1.5, (v / yMax) * plotH);
+                const y = padT + plotH - ((base + v) / yMax) * plotH;
+                groupBars.push(`<rect x="${gx.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${Math.max(0, h).toFixed(1)}" rx="2" fill="${color}" class="rc-bar"/>`);
+                base += v;
+            }
+            else {
+                const h = Math.max(1.5, (Math.max(0, v) / yMax) * plotH);
+                const x = gx + si * (effBarW + barGap);
+                const y = padT + plotH - h;
+                groupBars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${effBarW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" class="rc-bar"/>`);
+            }
         });
         const tip = `${labels[i]} · ${items.map(it => `${it.n}: ${it.v}`).join(' · ')}`;
         bars.push(`<g class="rc-bar-col">` +
@@ -369,11 +395,39 @@ function renderSingleBarSvg(spec, colorIndices) {
             `<rect x="${colX.toFixed(1)}" y="${padT}" width="${groupW.toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
             `</g>`);
     }
-    return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Bar chart')}">${grid}${bars.join('')}${xAxis.svg}</svg>`;
+    return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || (stacked ? 'Stacked bar chart' : 'Bar chart'))}">${grid}${bars.join('')}${xAxis.svg}</svg>`;
 }
-export function renderLineSvg(spec, hidden = new Set()) {
+function renderLineLikeSvg(spec, hidden, area, allowSplit = true) {
     const labels = spec.labels || [];
     const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
+    if (!active.length)
+        return '';
+    if (allowSplit) {
+        const seriesUnits = active.map(x => x.s.unit || inferDimUnit(x.s.name, spec.unit || ''));
+        const uniqueUnits = [...new Set(seriesUnits)];
+        const maxes = active.map(x => Math.max(0, ...x.s.values.map(v => Math.abs(v || 0))));
+        const maxS = Math.max(1e-9, ...maxes);
+        const minP = Math.min(...maxes.filter(v => v > 0), maxS);
+        const scaleSkew = active.length > 1 && maxS / Math.max(1e-9, minP) >= 20;
+        if (uniqueUnits.length > 1 || scaleSkew) {
+            const groups = [];
+            if (uniqueUnits.length > 1) {
+                for (const u of uniqueUnits) {
+                    const items = active.filter((_, i) => seriesUnits[i] === u);
+                    groups.push({ label: u, items, unit: u });
+                }
+            }
+            else {
+                for (const item of active)
+                    groups.push({ label: item.s.name, items: [item], unit: item.s.unit || spec.unit || '' });
+            }
+            return `<div class="rc-subplots">${groups.map(g => {
+                const subSpec = { ...spec, unit: g.unit, series: g.items.map(x => x.s) };
+                const subLbl = g.label ? `<div class="rc-sub-lbl">${esc(g.label)}</div>` : '';
+                return `<div class="rc-subplot">${subLbl}${renderLineLikeSvg(subSpec, new Set(), area, false)}</div>`;
+            }).join('')}</div>`;
+        }
+    }
     const allVals = active.flatMap(x => x.s.values);
     const rawMax = allVals.length ? Math.max(...allVals) : 1;
     const rawMin = allVals.length ? Math.min(...allVals) : 0;
@@ -418,7 +472,17 @@ export function renderLineSvg(spec, hidden = new Set()) {
             return { x, y, v, lbl: labels[i] || `#${i + 1}` };
         });
         const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-        paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`);
+        if (area && pts.length) {
+            const baseY = padT + plotH;
+            const areaD = `M${pts[0].x.toFixed(1)},${baseY.toFixed(1)} ` +
+                pts.map(p => `L${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ') +
+                ` L${pts[pts.length - 1].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+            paths.push(`<path d="${areaD}" fill="${color}" fill-opacity="0.16" stroke="none" class="rc-area"/>`);
+            paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>`);
+        }
+        else {
+            paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`);
+        }
         pts.forEach((p, i) => {
             if (i < colPts.length) {
                 colPts[i].push({ name: s.name, color, val: fmtVal(p.v, s.unit || spec.unit), y: p.y });
@@ -442,7 +506,149 @@ export function renderLineSvg(spec, hidden = new Set()) {
             `<rect x="${hitX.toFixed(1)}" y="${padT}" width="${Math.max(12, hitW).toFixed(1)}" height="${plotH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
             `</g>`);
     }
-    return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Line chart')}">${grid}${paths.join('')}${cols.join('')}${xAxis.svg}</svg>`;
+    return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || (area ? 'Area chart' : 'Line chart'))}">${grid}${paths.join('')}${cols.join('')}${xAxis.svg}</svg>`;
+}
+export function renderLineSvg(spec, hidden = new Set()) {
+    return renderLineLikeSvg(spec, hidden, false);
+}
+export function renderAreaSvg(spec, hidden = new Set()) {
+    return renderLineLikeSvg(spec, hidden, true);
+}
+/** Horizontal bars — natural for long category names and rankings. */
+function renderSingleHBarSvg(spec, colorIndices) {
+    const labels = spec.labels || [];
+    const active = spec.series.map((s, i) => ({ s, idx: colorIndices[i] ?? i }));
+    const n = Math.max(1, labels.length);
+    const nSeries = Math.max(1, active.length);
+    const values = active.flatMap(x => x.s.values.map(v => Math.abs(v || 0)));
+    const maxV = Math.max(1e-9, ...values, 0);
+    const maxUnit = spec.unit || active[0]?.s.unit || '';
+    const labelW = Math.max(36, ...labels.map(l => Math.ceil(estTextW(String(l ?? ''), 10.5)))) + 12;
+    const maxValStrW = Math.max(24, ...active.flatMap(x => x.s.values.map(v => estTextW(fmtVal(v, x.s.unit || maxUnit), 10.5))));
+    const padL = labelW + 10;
+    const padR = Math.ceil(maxValStrW) + 18;
+    const padT = 22;
+    const padB = 18;
+    const plotW = Math.max(180, Math.min(420, 150 + n * 24));
+    const rowH = Math.max(22, nSeries * 12 + 10);
+    const plotH = n * rowH;
+    const H = padT + plotH + padB;
+    const W = padL + plotW + padR;
+    const gridLines = [0, 0.25, 0.5, 0.75, 1].map(f => {
+        const x = padL + plotW * f;
+        return `<line x1="${x.toFixed(1)}" y1="${padT - 4}" x2="${x.toFixed(1)}" y2="${padT + plotH}" class="rc-grid"/>`;
+    }).join('');
+    const gridLabels = [[0, 'start'], [0.5, 'middle'], [1, 'end']].map(([f, anchor]) => {
+        const x = padL + plotW * f;
+        return `<text x="${x.toFixed(1)}" y="${padT - 8}" class="rc-axis" text-anchor="${anchor}">${esc(fmtVal(maxV * f, maxUnit))}</text>`;
+    }).join('');
+    const grid = gridLines + gridLabels;
+    const rows = [];
+    for (let i = 0; i < labels.length; i++) {
+        const top = padT + i * rowH;
+        const cy = top + rowH / 2;
+        const items = [];
+        const barH = nSeries <= 2 ? 11 : 8;
+        const barsH = nSeries * barH + (nSeries - 1) * 2;
+        const startY = cy - barsH / 2;
+        const barEls = [];
+        active.forEach(({ s, idx }, si) => {
+            const v = s.values[i] ?? 0;
+            const color = s.color || PALETTE[idx % PALETTE.length];
+            const valStr = fmtVal(v, s.unit || spec.unit);
+            items.push({ n: s.name, v: valStr, c: color });
+            const bw = Math.max(1.5, (Math.max(0, v) / maxV) * plotW);
+            const y = startY + si * (barH + 2);
+            barEls.push(`<rect x="${padL}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH}" rx="3" fill="${color}" class="rc-bar"/>`);
+            if (nSeries === 1) {
+                barEls.push(`<text x="${(padL + bw + 5).toFixed(1)}" y="${(y + barH - 1).toFixed(1)}" class="rc-axis">${esc(valStr)}</text>`);
+            }
+        });
+        const tip = `${labels[i]} · ${items.map(it => `${it.n}: ${it.v}`).join(' · ')}`;
+        rows.push(`<g class="rc-hbar-row">` +
+            `<rect x="${padL}" y="${top.toFixed(1)}" width="${plotW}" height="${rowH}" class="rc-col-hl"/>` +
+            `<text x="${padL - 8}" y="${(cy + 4).toFixed(1)}" class="rc-axis" text-anchor="end">${esc(labels[i])}</text>` +
+            barEls.join('') +
+            `<rect x="${padL}" y="${top.toFixed(1)}" width="${plotW}" height="${rowH}" fill="transparent" class="rc-col-hit" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(labels[i])}" data-rc-items="${esc(JSON.stringify(items))}"><title>${esc(tip)}</title></rect>` +
+            `</g>`);
+    }
+    return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="max-width:${W}px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Horizontal bar chart')}">${grid}${rows.join('')}</svg>`;
+}
+export function renderHBarSvg(spec, hidden = new Set()) {
+    const active = spec.series.map((s, idx) => ({ s, idx })).filter(x => !hidden.has(x.idx));
+    if (!active.length)
+        return '';
+    const seriesUnits = active.map(x => x.s.unit || inferDimUnit(x.s.name, spec.unit || ''));
+    const uniqueSeriesUnits = [...new Set(seriesUnits)];
+    const seriesMaxes = active.map(x => Math.max(0, ...x.s.values.map(v => Math.abs(v || 0))));
+    const maxS = Math.max(1e-9, ...seriesMaxes);
+    const minPosS = Math.min(...seriesMaxes.filter(v => v > 0), maxS);
+    const scaleSkew = active.length > 1 && maxS / Math.max(1e-9, minPosS) >= 20;
+    if (uniqueSeriesUnits.length > 1 || scaleSkew) {
+        const groups = [];
+        if (uniqueSeriesUnits.length > 1) {
+            for (const u of uniqueSeriesUnits) {
+                const items = active.filter((_, i) => seriesUnits[i] === u);
+                groups.push({ label: u, items, unit: u });
+            }
+        }
+        else {
+            for (const item of active)
+                groups.push({ label: item.s.name, items: [item], unit: item.s.unit || spec.unit || '' });
+        }
+        return `<div class="rc-subplots">${groups.map(g => {
+            const subSpec = { ...spec, unit: g.unit, series: g.items.map(x => x.s) };
+            return `<div class="rc-subplot"><div class="rc-sub-lbl">${esc(g.label)}</div>${renderSingleHBarSvg(subSpec, g.items.map(x => x.idx))}</div>`;
+        }).join('')}</div>`;
+    }
+    return renderSingleHBarSvg({ ...spec, unit: uniqueSeriesUnits[0] || spec.unit, series: active.map(x => x.s) }, active.map(x => x.idx));
+}
+function donutSlicePath(cx, cy, r0, r1, a0, a1) {
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const x0o = cx + Math.cos(a0) * r1, y0o = cy + Math.sin(a0) * r1;
+    const x1o = cx + Math.cos(a1) * r1, y1o = cy + Math.sin(a1) * r1;
+    const x1i = cx + Math.cos(a1) * r0, y1i = cy + Math.sin(a1) * r0;
+    const x0i = cx + Math.cos(a0) * r0, y0i = cy + Math.sin(a0) * r0;
+    return `M${x0o.toFixed(1)},${y0o.toFixed(1)} A${r1},${r1} 0 ${large} 1 ${x1o.toFixed(1)},${y1o.toFixed(1)} L${x1i.toFixed(1)},${y1i.toFixed(1)} A${r0},${r0} 0 ${large} 0 ${x0i.toFixed(1)},${y0i.toFixed(1)} Z`;
+}
+/** Donut / pie view for a single series; slice hover exposes value and share. */
+export function renderDonutSvg(spec, hidden = new Set()) {
+    const labels = spec.labels || [];
+    const activePair = spec.series.map((s, i) => ({ s, i })).find(x => !hidden.has(x.i));
+    if (!activePair)
+        return '';
+    const series = activePair.s;
+    const unit = series.unit || spec.unit || '';
+    const vals = labels.map((_, i) => Math.max(0, Number(series.values[i] ?? 0)));
+    const total = vals.reduce((a, b) => a + b, 0);
+    if (total <= 0)
+        return `<div class="rc-empty">No positive values available for a donut chart.</div>`;
+    const cx = 96, cy = 96, r0 = 44, r1 = 70;
+    let angle = -Math.PI / 2;
+    const slices = [];
+    const legend = [];
+    labels.forEach((lbl, i) => {
+        const v = vals[i];
+        if (v <= 0)
+            return;
+        const rawSpan = (v / total) * Math.PI * 2;
+        const span = Math.min(rawSpan, Math.PI * 2 - 0.001);
+        const a1 = angle + span;
+        const color = PALETTE[i % PALETTE.length];
+        const pct = ((v / total) * 100).toFixed(1);
+        const valStr = fmtVal(v, unit);
+        const tip = `${lbl} · ${series.name}: ${valStr} (${pct}%)`;
+        const items = JSON.stringify([{ n: series.name, v: `${valStr} (${pct}%)`, c: color }]);
+        slices.push(`<path d="${donutSlicePath(cx, cy, r0, r1, angle, a1)}" fill="${color}" class="rc-donut-slice" data-rc-tip="${esc(tip)}" data-rc-lbl="${esc(lbl)}" data-rc-items="${esc(items)}"><title>${esc(tip)}</title></path>`);
+        legend.push(`<div class="rc-donut-leg"><span class="rc-swatch" style="background:${color}"></span><span class="rc-donut-leg-lbl">${esc(lbl)}</span><span class="rc-donut-leg-val">${esc(valStr)} · ${pct}%</span></div>`);
+        angle += rawSpan;
+    });
+    return `<div class="rc-donut-wrap">` +
+        `<svg viewBox="0 0 192 192" width="192" height="192" style="max-width:192px" class="rc-svg" role="img" aria-label="${esc(spec.title || 'Donut chart')}">` +
+        slices.join('') +
+        `<text x="96" y="92" text-anchor="middle" class="rc-donut-total">${esc(fmtVal(total, unit))}</text>` +
+        `<text x="96" y="108" text-anchor="middle" class="rc-donut-sub">${esc(series.name)}</text>` +
+        `</svg><div class="rc-donut-legend">${legend.join('')}</div></div>`;
 }
 export function renderStatCards(spec) {
     const labels = spec.labels || [];
@@ -453,10 +659,28 @@ export function renderStatCards(spec) {
         const color = s.color || PALETTE[idx % PALETTE.length];
         const unit = s.unit || spec.unit;
         const dCls = delta !== null ? (delta <= 0 ? 'rc-stat-delta down' : 'rc-stat-delta up') : '';
+        let spark = '';
+        if (s.values.length >= 3) {
+            const vals = s.values;
+            const mn = Math.min(...vals);
+            const mx = Math.max(...vals);
+            const span = Math.max(1e-9, mx - mn);
+            const pts = vals.map((n, i) => {
+                const x = (i / (vals.length - 1)) * 116 + 2;
+                const y = 24 - ((n - mn) / span) * 20;
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+            }).join(' ');
+            spark = `<svg class="rc-stat-spark" viewBox="0 0 120 28" width="120" height="28" aria-hidden="true">` +
+                `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>` +
+                `<circle cx="${(116 + 2).toFixed(1)}" cy="${(24 - ((vals[vals.length - 1] - mn) / span) * 20).toFixed(1)}" r="2.4" fill="${color}"/>` +
+                `</svg>` +
+                `<div class="rc-stat-range">${esc(fmtVal(mn, unit))} – ${esc(fmtVal(mx, unit))}</div>`;
+        }
         return `<div class="rc-stat">
       <div class="rc-stat-lbl"><span class="rc-swatch" style="background:${color}"></span>${esc(s.name)}</div>
       <div class="rc-stat-val">${esc(fmtVal(v, unit))}</div>
       ${delta !== null ? `<div class="${dCls}">${delta >= 0 ? '+' : ''}${delta.toFixed(1)}% vs ${esc(labels[1] || 'base')}</div>` : ''}
+      ${spark}
     </div>`;
     }).join('');
     return `<div class="rc-stats">${cards}</div>`;
@@ -517,6 +741,55 @@ export function healChartSvg(svg) {
 function healAllChartSvgs(html) {
     return html.replace(/<svg\b[^>]*class="rc-svg"[\s\S]*?<\/svg>/g, (m) => healChartSvg(m).svg);
 }
+export function chartKindsForSpec(spec) {
+    if (spec.type === 'stat')
+        return [{ kind: 'stat', label: 'Stat' }];
+    const kinds = [
+        { kind: 'bar', label: 'Bar' },
+        { kind: 'line', label: 'Line' },
+        { kind: 'area', label: 'Area' },
+        { kind: 'hbar', label: 'H-Bar' },
+    ];
+    if (spec.series.length >= 2)
+        kinds.push({ kind: 'stacked', label: 'Stacked' });
+    if (spec.series.length === 1)
+        kinds.push({ kind: 'donut', label: 'Donut' });
+    return kinds;
+}
+export function defaultChartKind(spec) {
+    if (spec.type === 'stat')
+        return 'stat';
+    if (spec.stacked && spec.series.length >= 2)
+        return 'stacked';
+    if (spec.type === 'donut')
+        return 'donut';
+    if (spec.type === 'hbar')
+        return 'hbar';
+    if (spec.type === 'area')
+        return 'area';
+    if (spec.type === 'line')
+        return 'line';
+    return 'bar';
+}
+/** Render chart body HTML for a chosen expression kind (shared by FE and tests). */
+export function renderChartBody(spec, kind, hidden = new Set()) {
+    let raw = '';
+    if (kind === 'stat')
+        raw = renderStatCards(spec);
+    else if (kind === 'donut')
+        raw = renderDonutSvg(spec, hidden);
+    else if (kind === 'hbar')
+        raw = renderHBarSvg(spec, hidden);
+    else if (kind === 'line')
+        raw = renderLineSvg(spec, hidden);
+    else if (kind === 'area')
+        raw = renderAreaSvg(spec, hidden);
+    else if (kind === 'stacked')
+        raw = renderBarSvg({ ...spec, stacked: true }, hidden);
+    else
+        raw = renderBarSvg({ ...spec, stacked: false }, hidden);
+    return kind === 'stat' ? raw : healAllChartSvgs(raw);
+}
 function renderChartFromSpec(spec) {
     const id = `rc-${++chartSeq}`;
     chartStore.set(id, spec);
@@ -531,13 +804,13 @@ function renderChartFromSpec(spec) {
       <span class="rc-swatch" style="background:${color}"></span>${esc(s.name)}
     </button>`;
     }).join('');
-    const rawBody = spec.type === 'line'
-        ? renderLineSvg(spec)
-        : spec.type === 'stat'
-            ? renderStatCards(spec)
-            : renderBarSvg(spec);
-    const body = spec.type === 'stat' ? rawBody : healAllChartSvgs(rawBody);
-    return `<div class="rc-card" data-rc-id="${esc(id)}" data-rc-view="chart">
+    const kinds = chartKindsForSpec(spec);
+    const defaultKind = defaultChartKind(spec);
+    const body = renderChartBody(spec, defaultKind);
+    const kindBar = kinds.length > 1
+        ? `<div class="rc-renders" role="group" aria-label="Chart expression">${kinds.map(k => `<button type="button" class="rc-kind${k.kind === defaultKind ? ' on' : ''}" data-rc-kind-btn="${k.kind}" data-rc-for="${esc(id)}">${k.label}</button>`).join('')}</div>`
+        : '';
+    return `<div class="rc-card" data-rc-id="${esc(id)}" data-rc-view="chart" data-rc-kind="${defaultKind}">
     <div class="rc-hd">
       <span class="rc-title">${esc(spec.title || 'Interactive Chart')}${spec.unit ? ` <span class="rc-unit">(${esc(spec.unit)})</span>` : ''}</span>
       <span class="rc-actions">
@@ -546,6 +819,7 @@ function renderChartFromSpec(spec) {
         <button type="button" class="rc-mode" data-rc-mode="json" data-rc-for="${esc(id)}">JSON</button>
       </span>
     </div>
+    ${kindBar}
     ${legend ? `<div class="rc-legend">${legend}</div>` : ''}
     <div class="rc-body" id="${esc(id)}-body">${body}</div>
     <div class="rc-float-tip" id="${esc(id)}-ftip" aria-hidden="true"></div>
@@ -589,8 +863,34 @@ export function tableToChartSpec(header, rows) {
     if (!series.length)
         return null;
     const distinctUnits = new Set(series.map(s => s.unit).filter(Boolean));
+    const single = series.length === 1;
+    const allPositive = series.every(s => s.values.every(v => v >= 0));
+    const numericLabels = labels.map(l => Number(l.replace(/,/g, '')));
+    const labelsAscendingNumeric = numericLabels.length >= 2 && numericLabels.every(n => Number.isFinite(n)) &&
+        numericLabels.every((n, i) => i === 0 || n >= numericLabels[i - 1]);
+    const temporalLabels = labels.length >= 2 && (labels.every(l => /^(?:\d{4}[-/]\d{1,2}|\d{1,2}:\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|Q[1-4]|W\d+|\d{4}年?|\d+月)/i.test(l)) ||
+        labelsAscendingNumeric);
+    const longLabels = labels.length > 8 || labels.some(l => estTextW(l, 10.5) > 120);
+    const sum = single ? series[0].values.reduce((a, b) => a + Math.max(0, b), 0) : 0;
+    const shareHint = single && allPositive && sum > 0 && Math.abs(sum - 100) <= 8 &&
+        /(?:share|percent|ratio|占比|比例|份额|%|分布|distribution)/i.test(`${header.join(' ')} ${series[0].name} ${labels.join(' ')}`);
+    const scaleSkew = series.length > 1 && (() => {
+        const maxes = series.map(s => Math.max(0, ...s.values.map(v => Math.abs(v || 0))));
+        const maxS = Math.max(1e-9, ...maxes);
+        const minP = Math.min(...maxes.filter(v => v > 0), maxS);
+        return maxS / Math.max(1e-9, minP) >= 20;
+    })();
+    let type = 'bar';
+    if (shareHint)
+        type = 'donut';
+    else if (distinctUnits.size > 1 || scaleSkew)
+        type = 'bar';
+    else if (temporalLabels)
+        type = 'line';
+    else if (longLabels)
+        type = 'hbar';
     return {
-        type: 'bar',
+        type,
         title: 'Comparison',
         unit: distinctUnits.size === 1 ? detectedUnit : '',
         labels,

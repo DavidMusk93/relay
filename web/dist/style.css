@@ -2040,3 +2040,54 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
   .aui-check-toggle:hover { border-color: var(--accent); color: var(--accent); }
   .aui-checklist-wrap .aui-checklist { margin: 0; padding: 8px 12px; }
   .aui-checklist-wrap.hide-done .task-item.done { display: none; }
+
+  /* ---------- Intelligent UI charts: expression switcher, donut, hbar, sparkline ---------- */
+  .rc-renders {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 0 0 7px;
+  }
+  .rc-kind {
+    padding: 2px 9px;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .rc-kind:hover { color: var(--ink); background: var(--surface-2); }
+  .rc-kind.on {
+    color: var(--accent);
+    background: var(--surface-2);
+    border-color: var(--accent);
+  }
+  .rc-donut-wrap {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .rc-donut-legend {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 150px;
+    font-size: 11.5px;
+  }
+  .rc-donut-leg { display: flex; align-items: center; gap: 6px; }
+  .rc-donut-leg-lbl { color: var(--ink-2); max-width: 220px; overflow-wrap: anywhere; }
+  .rc-donut-leg-val { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .rc-donut-slice { cursor: pointer; transition: opacity .12s var(--ease); }
+  .rc-donut-slice:hover { opacity: .82; stroke: var(--surface); stroke-width: 1.5; }
+  .rc-donut-total { font-family: var(--mono); font-size: 15px; font-weight: 700; fill: var(--ink); }
+  .rc-donut-sub { font-family: var(--mono); font-size: 9.5px; fill: var(--muted); }
+  .rc-empty { padding: 18px 6px; color: var(--muted); font-size: 12px; }
+  .rc-stat-spark { display: block; margin-top: 4px; }
+  .rc-stat-range { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-top: 1px; }
+  .rc-hbar-row { cursor: crosshair; }
+  .rc-hbar-row:hover .rc-col-hl { opacity: .07; }
+  .rc-hbar-row:hover .rc-bar { filter: brightness(1.06); }

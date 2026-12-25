@@ -1,6 +1,6 @@
 import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=48bce44f';
-import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=9c14bc90';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=61574a75';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=3f22eb2b';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs

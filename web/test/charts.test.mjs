@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseChartSpec, renderChartCard, renderBarSvg, renderLineSvg, renderDataTable, tableToChartSpec, autoChartButtonForTable, lintChartSvg } from '../dist/lib/charts.js';
+import { parseChartSpec, renderChartCard, renderChartBody, renderBarSvg, renderLineSvg, renderAreaSvg, renderHBarSvg, renderDonutSvg, renderStatCards, renderDataTable, tableToChartSpec, autoChartButtonForTable, chartKindsForSpec, defaultChartKind, lintChartSvg } from '../dist/lib/charts.js';
 
 test('parseChartSpec validates bar/line/stat payloads and rejects invalid JSON', () => {
   assert.equal(parseChartSpec('not json'), null);
@@ -190,3 +190,122 @@ test('mixed CPU (%) and Memory (GiB/bytes) charts automatically split into indep
   const serHtml = renderBarSvg(serMixed);
   assert.ok(serHtml.includes('rc-subplots'), 'mixed bytes/RSS series must split into separate subplots');
 });
+
+test('parseChartSpec accepts area/donut/hbar aliases and stacked flag', () => {
+  const mk = (o) => parseChartSpec(JSON.stringify({ labels: ['a', 'b'], series: [{ name: 's', values: [1, 2] }], ...o }));
+  assert.equal(mk({ type: 'area' }).type, 'area');
+  assert.equal(mk({ type: 'donut' }).type, 'donut');
+  assert.equal(mk({ type: 'pie' }).type, 'donut');
+  assert.equal(mk({ type: 'hbar' }).type, 'hbar');
+  assert.equal(mk({ type: 'barh' }).type, 'hbar');
+  assert.equal(mk({ type: 'bar', stacked: true }).stacked, true);
+  assert.equal(mk({ type: 'unknown' }).type, 'bar');
+});
+
+test('chart card exposes expression switcher for bar/line/area/hbar/stacked/donut', () => {
+  const single = parseChartSpec(JSON.stringify({
+    type: 'bar', unit: 'ms', labels: ['A', 'B', 'C'],
+    series: [{ name: 'p95', values: [12, 28, 19] }],
+  }));
+  assert.deepEqual(chartKindsForSpec(single).map(k => k.kind), ['bar', 'line', 'area', 'hbar', 'donut']);
+  assert.equal(defaultChartKind(single), 'bar');
+  const card = renderChartCard(JSON.stringify({
+    type: 'bar', unit: 'ms', labels: ['A', 'B', 'C'],
+    series: [{ name: 'p95', values: [12, 28, 19] }],
+  }));
+  assert.match(card, /data-rc-kind="bar"/);
+  for (const kind of ['bar', 'line', 'area', 'hbar', 'donut']) {
+    assert.ok(card.includes(`data-rc-kind-btn="${kind}"`), `missing ${kind} switcher`);
+  }
+
+  const multi = parseChartSpec(JSON.stringify({
+    type: 'bar', unit: 'ms', labels: ['A', 'B'],
+    series: [{ name: 'p50', values: [7, 12] }, { name: 'p95', values: [15, 30] }],
+  }));
+  assert.ok(chartKindsForSpec(multi).some(k => k.kind === 'stacked'));
+  assert.ok(!chartKindsForSpec(multi).some(k => k.kind === 'donut'));
+  assert.equal(defaultChartKind({ ...multi, stacked: true }), 'stacked');
+  const grouped = renderChartBody(multi, 'bar');
+  const stacked = renderChartBody(multi, 'stacked');
+  const xs = (html) => [...html.matchAll(/<rect x="([0-9.]+)" y="[0-9.]+" width="[0-9.]+" height="[0-9.]+" rx="[23]" fill="(?:var\([^)]+\)|#[0-9a-fA-F]+)" class="rc-bar"/g)].map(m => m[1]);
+  const gx = xs(grouped).slice(0, 2);
+  const sx = xs(stacked).slice(0, 2);
+  assert.equal(gx.length, 2);
+  assert.ok(sx[0] === sx[1], 'stacked bars share one X baseline');
+  assert.ok(gx[0] !== gx[1], 'grouped bars sit side by side');
+});
+
+test('area and horizontal bar views keep lossless labels and hover data', () => {
+  const spec = parseChartSpec(JSON.stringify({
+    type: 'line', unit: 'ms', labels: ['kernel', 'duckdb', 'stream_engine'],
+    series: [{ name: 'p50', values: [7.3, 45.6, 31.2] }],
+  }));
+  const area = renderAreaSvg(spec);
+  assert.match(area, /class="rc-area"/);
+  assert.match(area, /fill-opacity="0\.16"/);
+  assert.match(area, /data-rc-tip="kernel · p50: 7\.3 ms"/);
+  assert.deepEqual(lintChartSvg(area), []);
+
+  const longSpec = parseChartSpec(JSON.stringify({
+    type: 'hbar', unit: 'ms',
+    labels: ['a-very-long-service-name-that-must-stay-untruncated', 'stream_engine'],
+    series: [{ name: 'p99', values: [123.4, 56.7] }],
+  }));
+  const hbar = renderHBarSvg(longSpec);
+  assert.match(hbar, /class="rc-hbar-row"/);
+  assert.ok(hbar.includes('a-very-long-service-name-that-must-stay-untruncated'), 'horizontal bars must keep full labels');
+  assert.ok(hbar.includes('data-rc-tip='));
+  assert.ok(hbar.includes('p99: 123.4 ms'));
+  assert.deepEqual(lintChartSvg(hbar), []);
+
+  const mixed = parseChartSpec(JSON.stringify({
+    type: 'line', unit: 'ms', labels: ['A', 'B'],
+    series: [
+      { name: 'lat', unit: 'ms', values: [7, 45] },
+      { name: 'mem', unit: 'GiB', values: [1.2, 3.4] },
+    ],
+  }));
+  const splitLine = renderChartBody(mixed, 'line');
+  assert.ok(splitLine.includes('rc-subplots'), 'mixed-unit line view must split into independent subplots');
+  assert.ok(splitLine.includes('rc-sub-lbl">ms<') && splitLine.includes('rc-sub-lbl">GiB<'));
+});
+
+test('donut view, stat sparkline, and table auto-type heuristics', () => {
+  const donutSpec = parseChartSpec(JSON.stringify({
+    type: 'donut', title: 'Share', unit: 'tests',
+    labels: ['unit', 'e2e', 'ci'],
+    series: [{ name: 'passed', values: [60, 30, 10] }],
+  }));
+  const donut = renderDonutSvg(donutSpec);
+  assert.equal((donut.match(/class="rc-donut-slice"/g) || []).length, 3);
+  assert.ok(donut.includes('60.0%'));
+  assert.ok(donut.includes('100 tests'));
+  assert.ok(donut.includes('data-rc-tip='));
+  assert.ok(donut.includes('class="rc-donut-legend"'));
+  const svg = donut.match(/<svg[\s\S]*?<\/svg>/)[0];
+  assert.deepEqual(lintChartSvg(svg), []);
+
+  const statSpec = parseChartSpec(JSON.stringify({
+    type: 'stat', unit: 'ms', labels: ['t1', 't2', 't3', 't4'],
+    series: [{ name: 'p95', values: [12, 18, 15, 22] }],
+  }));
+  const stat = renderStatCards(statSpec);
+  assert.match(stat, /class="rc-stat-spark"/);
+  assert.match(stat, /class="rc-stat-range"/);
+  const statCard = renderChartCard(JSON.stringify({
+    type: 'stat', unit: 'ms', labels: ['t1', 't2', 't3', 't4'],
+    series: [{ name: 'p95', values: [12, 18, 15, 22] }],
+  }));
+  assert.match(statCard, /data-rc-kind="stat"/);
+  assert.ok(!/data-rc-kind-btn=/.test(statCard), 'stat cards do not need expression switcher');
+
+  const temporal = tableToChartSpec(['day', 'count'], [['2026-12-20', '10'], ['2026-12-21', '20'], ['2026-12-22', '15']]);
+  assert.equal(temporal.type, 'line');
+  const share = tableToChartSpec(['item', 'share %'], [['a', '60'], ['b', '30'], ['c', '10']]);
+  assert.equal(share.type, 'donut');
+  const longRows = Array.from({ length: 5 }, (_, i) => [`very-long-category-label-${i}`, String(10 + i)]);
+  assert.equal(tableToChartSpec(['service', 'score'], longRows).type, 'hbar');
+  const mixed = tableToChartSpec(['Engine', 'median', 'ns/row'], [['Kernel', '7.35 ms', '12.24 ns/row'], ['DuckDB', '45.62 ms', '75.97 ns/row']]);
+  assert.equal(mixed.type, 'bar');
+});
+

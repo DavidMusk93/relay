@@ -1,7 +1,7 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
-import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
+import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
@@ -598,8 +598,30 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       card.querySelectorAll('[data-rc-leg].off').forEach(b => hidden.add(Number(b.getAttribute('data-rc-idx'))));
       if (mode === 'table') bodyElChart.innerHTML = renderDataTable(spec);
       else if (mode === 'json') bodyElChart.innerHTML = `<figure class="code"><pre><code>${esc(JSON.stringify(spec, null, 2))}</code></pre></figure>`;
-      else bodyElChart.innerHTML = spec.type === 'line' ? renderLineSvg(spec, hidden) : spec.type === 'stat' ? renderStatCards(spec) : renderBarSvg(spec, hidden);
+      else bodyElChart.innerHTML = renderChartBody(spec, (card.getAttribute('data-rc-kind') || defaultChartKind(spec)) as any, hidden);
       trackUx('chart_mode_' + mode);
+      return;
+    }
+    const kindBtn = t.closest('[data-rc-kind-btn]') as HTMLElement | null;
+    if (kindBtn) {
+      const id = kindBtn.getAttribute('data-rc-for') || '';
+      const kind = (kindBtn.getAttribute('data-rc-kind-btn') || 'bar') as any;
+      const spec = getChartSpec(id);
+      const card = kindBtn.closest('.rc-card') as HTMLElement | null;
+      const bodyElChart = document.getElementById(id + '-body');
+      if (!spec || !card || !bodyElChart) return;
+      card.setAttribute('data-rc-kind', kind);
+      card.setAttribute('data-rc-view', 'chart');
+      card.querySelectorAll('[data-rc-kind-btn]').forEach(b => b.classList.toggle('on', b === kindBtn));
+      card.querySelectorAll('[data-rc-mode]').forEach(b => b.classList.toggle('on', b.getAttribute('data-rc-mode') === 'chart'));
+      const hidden = new Set<number>();
+      card.querySelectorAll('[data-rc-leg].off').forEach(b => hidden.add(Number(b.getAttribute('data-rc-idx'))));
+      bodyElChart.innerHTML = renderChartBody(spec, kind, hidden);
+      const ftip = document.getElementById(id + '-ftip');
+      if (ftip) ftip.classList.remove('show');
+      const tipEl = document.getElementById(id + '-tip');
+      if (tipEl) tipEl.textContent = 'Hover bars or points for exact values';
+      trackUx('chart_kind_' + kind);
       return;
     }
     const legBtn = t.closest('[data-rc-leg]') as HTMLElement | null;
@@ -614,7 +636,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (card.getAttribute('data-rc-view') === 'chart') {
         const hidden = new Set<number>();
         card.querySelectorAll('[data-rc-leg].off').forEach(b => hidden.add(Number(b.getAttribute('data-rc-idx'))));
-        bodyElChart.innerHTML = spec.type === 'line' ? renderLineSvg(spec, hidden) : renderBarSvg(spec, hidden);
+        bodyElChart.innerHTML = renderChartBody(spec, (card.getAttribute('data-rc-kind') || defaultChartKind(spec)) as any, hidden);
       }
     }
   });
