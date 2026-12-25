@@ -94,6 +94,7 @@ struct Config {
     max_dispatch_depth: u32,
     max_dispatch_per_turn: usize,
     agent_tier: String,
+    role: String,
     max_gate_retries: u32,
     l1_review_agent: String,
     escalation_agent: String,
@@ -144,7 +145,7 @@ impl Default for Config {
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] item-example (contract_id=contract-example environment=local scope=item-example) — summary` / `- [x] item-example — evidence`; these example values are placeholders, replace them with the real item and contract ids and never copy them), where a covering ```relay-dispatch body carries `contract_id=contract-example environment=local scope=item-example covers=item-example reference_valid=true`; omit `reference=` on an item or dispatch body unless the real sibling/task id is already known (when present it must equal that task's own id, never another task's id and never your own message id); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
-            agent_tier: "standard".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
+            agent_tier: "standard".into(), role: "executor".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
@@ -243,6 +244,10 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "agent_tier" | "agent-tier" | "tier" => {
             let t = v.trim().to_ascii_lowercase();
             if matches!(t.as_str(), "standard" | "sota" | "specialist") { cfg.agent_tier = t; }
+        }
+        "role" => {
+            let r = v.trim().to_ascii_lowercase();
+            if matches!(r.as_str(), "executor" | "reviewer" | "self_iterator" | "self-iterator") { cfg.role = r; }
         }
         "max_gate_retries" | "max-gate-retries" => cfg.max_gate_retries = v.parse().unwrap_or(cfg.max_gate_retries).min(3),
         "l1_review_agent" | "l1-review-agent" => cfg.l1_review_agent = v.trim().trim_start_matches('@').to_string(),
@@ -3829,6 +3834,9 @@ fn check_dispatch(
     cfg: &Config,
 ) -> Result<(), String> {
     let to = d.to.trim();
+    if role_cannot_dispatch(cfg) {
+        return Err(format!("role {} cannot dispatch", cfg.role.trim()));
+    }
     if !dispatch_target_ok(to) {
         return Err(format!("invalid target {:?} (use @name)", to));
     }
@@ -3859,6 +3867,14 @@ fn check_dispatch(
 
 fn chain_csv(chain: &[String]) -> String {
     chain.join(",")
+}
+
+/// Role lock: the dedicated reviewer (`@opencode`) and the self-iteration agent
+/// (`@opendesign`) never hand work to another agent. Executors keep the existing
+/// delegation budget; a reviewer only produces a verdict, and self-iteration
+/// happens inside the agent's own turns.
+fn role_cannot_dispatch(cfg: &Config) -> bool {
+    matches!(cfg.role.trim(), "reviewer" | "self_iterator" | "self-iterator")
 }
 
 /// Build a compact team roster from sibling `*.harness` files so every agent
@@ -8436,7 +8452,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     } else {
         format!("\nHarness tools for your role (prefer these over hand-rolled commands): {}.", cfg.tools_hint.trim())
     };
-    let orchestrate = if cfg.allow_dispatch && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
+    let orchestrate = if cfg.allow_dispatch && !role_cannot_dispatch(cfg) && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
         let infra_rule = if cfg.name != "flowkit" {
             " If a harness tool (*-lint / *_ops) is missing, broken, or awkward, you may work around it to finish this task, but emit a ```relay-dispatch block to @flowkit with the repro and expected contract so the foundation improves."
         } else {
@@ -8455,7 +8471,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         String::new()
     };
     let roster = preflight_team_roster(cfg);
-    let capacity_board = if cfg.allow_dispatch {
+    let capacity_board = if cfg.allow_dispatch && !role_cannot_dispatch(cfg) {
         scheduler::format_capacity_board(&fetch_squad_snapshot(cfg), &cfg.name)
     } else {
         String::new()
@@ -8465,10 +8481,17 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     } else {
         "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`). For benchmarks/comparisons, emit a fenced ```relay-chart JSON block (`{\"type\":\"bar\"|\"line\"|\"stat\",\"title\":\"...\",\"unit\":\"ms\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}`) for interactive visualization."
     };
+    let role_hint = if cfg.role.trim() == "reviewer" {
+        "\nReviewer role: you are the dedicated reviewer. Read-only verdict only: do not edit code and do not dispatch other agents; report findings with concrete `path:line` evidence and state PASS or FAIL in your final summary."
+    } else if role_cannot_dispatch(cfg) {
+        "\nSelf-iteration role: propose changes, run the repository gates, self-repair bounded failures, then report concrete evidence. Do not dispatch other agents; review of your diff goes through the dedicated reviewer."
+    } else {
+        ""
+    };
     let nmem_ctx = preflight_nmem(&t.body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, code_notes_hint, nmem_ctx, pulse
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, role_hint, code_notes_hint, nmem_ctx, pulse
     )
 }
 
@@ -10442,6 +10465,34 @@ mod tests {
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 3, &chain, 0, &cfg).unwrap_err().contains("depth"));
         // per-turn cap
         assert!(check_dispatch(&d("@pi-go"), "pi-od", 0, &chain, 2, &cfg).unwrap_err().contains("cap"));
+    }
+
+    #[test]
+    fn reviewer_and_self_iterator_roles_cannot_dispatch() {
+        let mut cfg = dispatch_cfg();
+        let chain = vec!["lead".to_string(), "opencode".to_string()];
+        let d = Dispatch { to: "@pi-go".into(), kind: "task".into(), body: "x".into() };
+        cfg.role = "reviewer".into();
+        assert!(check_dispatch(&d, "opencode", 0, &chain, 0, &cfg).unwrap_err().contains("cannot dispatch"));
+        cfg.role = "self_iterator".into();
+        assert!(check_dispatch(&d, "opendesign", 0, &chain, 0, &cfg).unwrap_err().contains("cannot dispatch"));
+        cfg.role = "self-iterator".into();
+        assert!(role_cannot_dispatch(&cfg));
+        cfg.role = "executor".into();
+        assert!(!role_cannot_dispatch(&cfg));
+        assert!(check_dispatch(&d, "pi-od", 0, &chain, 0, &cfg).is_ok());
+    }
+
+    #[test]
+    fn role_config_is_parsed_and_default_is_executor() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.role, "executor");
+        apply_kv(&mut cfg, "role", "Reviewer");
+        assert_eq!(cfg.role, "reviewer");
+        apply_kv(&mut cfg, "role", "self_iterator");
+        assert_eq!(cfg.role, "self_iterator");
+        apply_kv(&mut cfg, "role", "bogus");
+        assert_eq!(cfg.role, "self_iterator");
     }
 
     #[test]
