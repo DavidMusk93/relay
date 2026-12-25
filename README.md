@@ -358,7 +358,7 @@ make docs-check    # md-lint table/layout check on all Markdown
 | `deploy/`        | Cluster deploy script, cloudflared path helper, systemd unit, node layout, wrapper script.                                                                                                                                                                                       |
 | `examples/`      | Harness manifests, team rules, run script, and the committed 3-agent chatroom example.                                                                                                                                                                                           |
 | `scripts/`       | Toolchain fetch (`toolchain.sh`) and CI runner (`ci.sh`).                                                                                                                                                                                                                        |
-| `docs/`          | Review checklist for reviewers.                                                                                                                                                                                                                                                  |
+| `docs/`          | Design philosophy, agent runtime, quantifiable design taste, and the review checklist.                                                                                                                                                                                           |
 
 ## Known boundaries and roadmap
 

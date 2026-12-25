@@ -170,6 +170,9 @@ spec-check:
 	$(TLA) web/spec/notify_planner.ts
 	$(TLA) web/spec/notify_value_gate.ts
 	$(TLA) web/spec/relay_loop_resilience.ts
+	$(TLA) web/spec/review_rounds.ts
+	$(TLA) web/spec/attention.ts
+	$(TLA) web/spec/dispatch_depth.ts
 
 # Mutation harness: re-introduce each defect the notify planner fix removed and
 # require the spec to report the matching invariant violation (proves the spec is

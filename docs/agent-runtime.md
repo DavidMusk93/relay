@@ -350,6 +350,22 @@ refuses a target already involved in the handoff (A -> B -> A stops at B). Each
 handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
 and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
 
+### Roles
+
+`role` is a relay-loop config key with three values; the default `executor`
+keeps the existing delegation budget (`max_dispatch_depth`, default 5 on the
+deployed harnesses).
+
+| Role            | Example      | Dispatch behavior                                     | Notes                                      |
+| --------------- | ------------ | ----------------------------------------------------- | ------------------------------------------ |
+| `executor`      | `fd`, `se`   | delegate within `max_dispatch_depth`; hand off review | default                                    |
+| `reviewer`      | `opencode`   | never; `check_dispatch` refuses every handoff         | read-only verdict, 10 min SLA, 3-round cap |
+| `self_iterator` | `opendesign` | never; self-iteration stays in its own turn loop      | proposes change, runs gates, asks reviewer |
+
+The role lock is modelled in `web/spec/dispatch_depth.ts`; review SLA and the
+3-round escalation cap are modelled in `web/spec/review_rounds.ts`. Taste claims
+(`TC-xx`) and their gates live in `docs/taste.md`.
+
 ### Auto-update drain
 
 A loop that sees a new binary on its own executable path is an outdated image: it
