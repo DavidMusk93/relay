@@ -1281,21 +1281,113 @@ enum SuccessorDeclaration {
     Incomplete(String),
 }
 
-/// Parse the last `successor_id:` declaration in assistant text.
+/// Return the trace tag of a `+<secs>s <tag> ...` line, if the line has that
+/// producer shape. The body is deliberately not parsed here so callers can
+/// filter on the tag before reading any text (#23683 / #23679 / #36484).
+fn successor_trace_tag(line: &str) -> Option<&str> {
+    let (prefix, rest) = line.split_once(' ')?;
+    if !prefix.starts_with('+') || !prefix.ends_with('s') {
+        return None;
+    }
+    let secs = &prefix[1..prefix.len() - 1];
+    if secs.is_empty() || !secs.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.split_whitespace().next()
+}
+
+fn strip_successor_numbered_marker(s: &str) -> Option<&str> {
+    let mut digits = 0usize;
+    for (idx, c) in s.char_indices() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            continue;
+        }
+        if digits > 0 && (c == '.' || c == ')') {
+            let rest = &s[idx + c.len_utf8()..];
+            if rest.chars().next().map(|ch| ch.is_whitespace()).unwrap_or(true) {
+                return Some(rest);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Match an explicit `successor_id:` field only at line start or after a list
+/// marker / decoration. Mid-line prose mentions and quoted tool output are
+/// not declarations (#36484).
+fn explicit_successor_field_value(line: &str) -> Option<&str> {
+    let mut rest = line.trim();
+    if let Some(body) = rest.strip_prefix('{') {
+        rest = body.trim_start();
+    }
+    loop {
+        let before = rest;
+        if let Some(body) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+            .or_else(|| rest.strip_prefix("• "))
+        {
+            rest = body.trim_start();
+        } else if let Some(body) = strip_successor_numbered_marker(rest) {
+            rest = body.trim_start();
+        }
+        rest = rest.trim_start_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '[' | ']' | ' ' | '\t'
+            )
+        });
+        if rest == before {
+            break;
+        }
+    }
+    let lower = rest.to_ascii_lowercase();
+    if !lower.starts_with("successor_id") {
+        return None;
+    }
+    let after = rest["successor_id".len()..].trim_start();
+    after.strip_prefix(':')
+}
+
+/// Parse the last explicit `successor_id:` declaration in assistant text.
 fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
     let mut found = SuccessorDeclaration::Undeclared;
+    let mut in_fence = false;
     for raw in text.lines() {
-        let line = raw
-            .trim()
+        let trimmed = raw.trim();
+        let body = if let Some(tag) = successor_trace_tag(trimmed) {
+            if tag != ">>" {
+                continue;
+            }
+            trimmed
+                .split_once(">>")
+                .map(|(_, body)| body.trim())
+                .unwrap_or("")
+        } else {
+            trimmed
+        };
+        if body.starts_with("```") || body.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || body.starts_with('>') {
+            continue;
+        }
+        let line = body
             .replace(['`', '"', '“', '”'], "")
             .replace("**", "")
             .replace('：', ":");
-        let low = line.to_ascii_lowercase();
-        let Some(pos) = low.find("successor_id:") else { continue };
-        let val = line[pos + "successor_id:".len()..]
+        let Some(value) = explicit_successor_field_value(&line) else { continue };
+        let val = value
             .trim()
-            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '}' | '。' | '，' | '；' | '：' | '）' | '、' | '*' | ']' | '】' | '」' | '』'))
-            .trim_start_matches(|c: char| matches!(c, '(' | '（' | '[' | '【' | '「' | '『' | '—' | '–' | '*' | '…' | '-'))
+            .trim_end_matches(|c: char| matches!(c,
+                ',' | ';' | '.' | ')' | '}' | '!' | '?' | '。' | '，' | '；' | '：' | '）' | '、' | '！' | '？' |
+                '*' | ']' | '】' | '」' | '』' | '"' | '\'' | '“' | '”' | '‘' | '’'))
+            .trim_start_matches(|c: char| matches!(c,
+                '(' | '（' | '[' | '【' | '「' | '『' | '—' | '–' | '*' | '…' | '-' | '"' | '\'' | '“' | '”' | '‘' | '’'))
             .trim();
         if val.is_empty() {
             // The key is present but carries no value after decoration strip
@@ -1306,7 +1398,13 @@ fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
         }
         let vlow = val.to_ascii_lowercase();
         let head = vlow
-            .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '—' | '–' | ':' | '：' | ',' | '，'))
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c,
+                        '(' | '（' | ')' | '）' | '[' | '【' | ']' | '】' | '{' | '}' |
+                        '—' | '–' | ':' | '：' | ',' | '，' | ';' | '；' | '.' | '。' |
+                        '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '!' | '！' | '?' | '？' | '、' | '|')
+            })
             .next()
             .unwrap_or("");
         let cjk_none = ["无", "暂无", "无需", "没有"].iter().any(|prefix| val.starts_with(prefix));
@@ -9664,6 +9762,45 @@ mod tests {
         assert_eq!(resolve_incomplete_successor("report complete", "+100s >> successor_id: none\n+200s | successor_id: #13416"), None);
         // An incomplete successor in the final output always routes.
         assert_eq!(resolve_incomplete_successor("report incomplete\nsuccessor_id: #13416", ""), Some("#13416".into()));
+    }
+
+    #[test]
+    fn report_36484_trace_rule_and_close_paren_none_are_terminal() {
+        use SuccessorDeclaration::{ExplicitNone, Incomplete, Undeclared};
+        // Real report #36484 trace lines: the ownership rule contains
+        // `successor_id: none)` inside tool output. Neither direct trace
+        // extraction nor final resolution may produce a successor or escalate.
+        let trace = "+290s <- bash ok · 143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance i…\n+290s | 143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce enviro…";
+        assert_eq!(extract_successor_id(trace), None);
+        assert_eq!(resolve_incomplete_successor("report #36484 complete: 6/6 acceptance items verified.", trace), None);
+        let rule = "143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce enviro…";
+        assert_eq!(extract_successor_id(rule), None);
+        // An assistant >> echo of the rule is prose, not an explicit field.
+        assert_eq!(resolve_incomplete_successor("report complete", &format!("+500s >> {rule}")), None);
+        // ASCII/fullwidth close parentheses and quotes terminate explicit none.
+        assert_eq!(parse_successor_declaration("successor_id: none) while any requested acceptance item lacks concrete verification evidence;"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: none）等待操作员授权"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: \"none\""), ExplicitNone);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none) while any requested acceptance item lacks concrete verification evidence;", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none）等待操作员授权", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: \"none\"", "+500s >> successor_id: #13416"), None);
+        // Assistant trace declarations with close parentheses/quotes are terminal.
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: none)"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: none）"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: \"none\""), None);
+        // A real assistant non-none successor still routes and escalates.
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: #13416)"), Some("#13416".into()));
+        assert_eq!(parse_successor_declaration("successor_id: #13416)"), Incomplete("#13416".into()));
+        // Mid-line mentions, fenced code, and blockquotes are not declarations.
+        assert_eq!(parse_successor_declaration("the rule says successor_id: #13416 in prose"), Undeclared);
+        assert_eq!(parse_successor_declaration("report\n```text\nsuccessor_id: #13416\n```"), Undeclared);
+        assert_eq!(parse_successor_declaration("report\n> successor_id: #13416"), Undeclared);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> > successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s >> ```text\n+101s >> successor_id: #13416\n+102s >> ```"), None);
+        // Tool tags are ignored even when passed directly to extract_successor_id.
+        for tag in ["|", "<-", "->"] {
+            assert_eq!(extract_successor_id(&format!("+100s {} successor_id: #13416", tag)), None, "tag {tag}");
+        }
     }
 
     #[test]

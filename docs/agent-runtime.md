@@ -719,18 +719,23 @@ items are listed in a separate
 
 The assistant output declares `successor_id` in three states: missing (no
 field), explicit `none` (`none`, `null`, `n/a`, `na`, `nil`, `no`, `nothing`,
-`-`, including bracketed, starred, dash-prefixed, or CJK spellings such as
-`(none)`, `（无）`, and `无后续`), or an incomplete successor value. An explicit
-`none` is terminal and never falls back to the trace tail. Only when the output
-omits the field may assistant-authored trace lines (`+<secs>s >> ...`) declare a
-successor; tool stdout (`|`), tool-result (`<-`), tool-start (`->`), diff,
-usage (`::`), warning (`!!`), and untagged lifecycle trace lines are ignored
-because they may echo historical mailbox messages. A real assistant `>>`
-incomplete successor still triggers incomplete routing and escalation. Plain-line
-runners that route tool stdout through the assistant channel cannot be
-distinguished by this filter; structured JSON flavours tag tool output with `|`
-and `<-`. Runners that accumulate text across turns apply last-declaration-wins
-over the accumulated output; trace fallback is not turn-scoped.
+`-`, including bracketed, starred, dash-prefixed, quoted, close-parenthesis,
+or CJK spellings such as `(none)`, `none)`, `none）`, `"none"`, `（无）`, and
+`无后续`), or an incomplete successor value. An explicit `none` is terminal and
+never falls back to the trace tail. Only an explicit `successor_id:` field at
+line start or after a list marker may declare a successor; mid-line prose,
+fenced code blocks, and blockquotes are ignored, and ASCII/fullwidth close
+parentheses, quotes, and sentence punctuation terminate the value. Only when
+the output omits the field may assistant-authored trace lines
+(`+<secs>s >> ...`) declare a successor; tool stdout (`|`), tool-result (`<-`),
+tool-start (`->`), diff, usage (`::`), warning (`!!`), and untagged lifecycle
+trace lines are ignored because they may echo historical mailbox messages. A
+real assistant `>>` incomplete successor still triggers incomplete routing and
+escalation. Plain-line runners that route tool stdout through the assistant
+channel cannot be distinguished by this filter; structured JSON flavours tag
+tool output with `|` and `<-`. Runners that accumulate text across turns apply
+last-declaration-wins over the accumulated output; trace fallback is not
+turn-scoped.
 
 Partial coverage, missing coverage, invalid or untyped references, contract or
 scope mismatches, environment mismatches, and review/msg-only or terminal
