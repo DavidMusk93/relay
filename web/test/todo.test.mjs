@@ -247,3 +247,25 @@ test('lookup-unavailable deferral keeps a settled follow-up open only when the r
   const done = mergeTrackedTodos(todosWithout, {}, withoutDeferral, [], new Set());
   assert.equal(done.find(t => t.id === '23941:context_drift').lifecycle, 'done', 'without the deferral note the settled follow-up closes');
 });
+
+test('extractAutoTodos surfaces an unresolved review_escalation as a P0 review_sla todo', () => {
+  const msgs = [
+    { id: 50001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: 1000, body: 'fix bug' },
+    { id: 50002, kind: 'report', from: 'fd', to: ['#byte-devops'], reply_to: 50001, ts: 2000, body: JSON.stringify({ v: 1, status: 'ok', narrative: 'done', notes: [] }) },
+    { id: 50003, kind: 'review', from: 'fd', to: ['@opencode'], reply_to: 50002, ts: 3000, body: 'review diff', recipients: ['opencode'] },
+    { id: 50004, kind: 'review_escalation', from: 'system', to: [], reply_to: 50003, ts: 700000, state: 'done', body: 'review #50003 exceeded the 10m SLA (697s waiting, state=queued, owner=unclaimed); human decision required.' },
+  ];
+  const todos = extractAutoTodos(msgs, [], new Set());
+  const t = todos.find(x => x.category === 'review_sla');
+  assert.ok(t, 'review_escalation must surface as a todo');
+  assert.equal(t.priority, 'P0');
+  assert.equal(t.rootId, 50001);
+  assert.ok(t.suggestedPrompt.startsWith(`@${t.agent} `));
+  // A later report on the thread resolves the escalation todo.
+  const resolved = [...msgs, { id: 50005, kind: 'report', from: 'opencode', to: ['#byte-devops'], reply_to: 50003, ts: 710000, body: JSON.stringify({ v: 1, status: 'ok', narrative: 'PASS', notes: [] }) }];
+  const after = extractAutoTodos(resolved, [], new Set());
+  assert.ok(!after.some(x => x.category === 'review_sla'));
+  // Dismissal suppresses it.
+  const dismissed = extractAutoTodos(msgs, [], new Set(['50001:review_sla']));
+  assert.ok(!dismissed.some(x => x.category === 'review_sla'));
+});

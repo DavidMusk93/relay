@@ -42,6 +42,8 @@
 #define ONLINE_WINDOW_MS 45000
 #define MAX_AGENT_SLOTS 16
 #define MAX_DEPTH 8
+#define REVIEW_SLA_MS (10LL * 60 * 1000)
+#define REVIEW_SLA_SCAN_MS 5000
 #define METRIC_SAMPLES 256
 
 enum metric_id {
@@ -147,9 +149,10 @@ struct mailbox {
     int login_fails;
 
     int web_fd, api_fd;
-    pthread_t web_tid, api_tid;
+    pthread_t web_tid, api_tid, sla_tid;
     tls_ctx *api_srv_ctx;
     int stop, started;
+    int sla_started;
     int active_conns;
 };
 
@@ -274,6 +277,32 @@ static void agent_queue_remove(agent_t *a, long long id) {
 static message_t *find_msg(mailbox *m, long long id) {
     for (int i = m->n_msgs - 1; i >= 0; i--) if (m->msgs[i]->id == id) return m->msgs[i];
     return NULL;
+}
+/* Poll priority: control/shutdown first, then the dedicated reviewer's
+ * `review` work, then normal tasks, chat messages and low-priority probes.
+ * Stable within a priority by ascending message id (queue/FIFO order). */
+static int message_priority(const char *kind) {
+    if (!kind) return 5;
+    if (!strcmp(kind, "control") || !strcmp(kind, "shutdown")) return 0;
+    if (!strcmp(kind, "review")) return 1;
+    if (!strcmp(kind, "task")) return 2;
+    if (!strcmp(kind, "msg")) return 3;
+    if (!strcmp(kind, "probe")) return 4;
+    return 5;
+}
+typedef struct { int idx; int pr; long long id; } poll_pick_t;
+static int poll_pick_cmp(const void *a, const void *b) {
+    const poll_pick_t *pa = a, *pb = b;
+    if (pa->pr != pb->pr) return pa->pr < pb->pr ? -1 : 1;
+    if (pa->id != pb->id) return pa->id < pb->id ? -1 : 1;
+    return pa->idx < pb->idx ? -1 : (pa->idx > pb->idx);
+}
+static int review_escalated_locked(mailbox *m, long long review_id) {
+    for (int i = m->n_msgs - 1; i >= 0; i--) {
+        message_t *msg = m->msgs[i];
+        if (!strcmp(msg->kind, "review_escalation") && msg->reply_to == review_id) return 1;
+    }
+    return 0;
 }
 static void add_recipient(strlist *rec, const char *name) {
     if (!name || !*name) return;
@@ -505,7 +534,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
          * painted in the feed and never carry work, so queueing them to every
          * group member only makes each agent spend requests claiming and
          * finishing them — which is also what delays a control message. */
-        int is_record = !strcmp(kind, "progress") || !strcmp(kind, "report") || !strcmp(kind, "status");
+        int is_record = !strcmp(kind, "progress") || !strcmp(kind, "report") || !strcmp(kind, "status") || !strcmp(kind, "review_escalation");
         int is_shutdown = !strcmp(kind, "shutdown");
         (void)is_record;
         int broadcast = 0;
@@ -701,6 +730,39 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             }
             m->msgs[m->n_msgs++] = msg;
             agent_queue_push(a, msg->id);
+        }
+    } else if (!strcmp(op, "review_escalate")) {
+        /* Leader-driven SLA escalation: if a review message is still queued or
+         * running after REVIEW_SLA_MS, record a human-visible escalation in the
+         * same thread. Deduplicated by reply_to so leader retries/replays never
+         * spam the thread; the state transition itself is part of the Raft log. */
+        long long rid = j_int(j_get(cmd, "id"), 0);
+        long long ts = j_int(j_get(cmd, "ts"), 0);
+        message_t *rev = find_msg(m, rid);
+        if (rev && !strcmp(rev->kind, "review") && rev->state
+            && (!strcmp(rev->state, "queued") || !strcmp(rev->state, "running"))
+            && !review_escalated_locked(m, rid)) {
+            message_t *msg = xcalloc(1, sizeof(*msg));
+            msg->id = index;
+            msg->from = xstrdup("system");
+            msg->kind = xstrdup("review_escalation");
+            char body[512];
+            long long waited_s = rev->ts > 0 ? (ts - rev->ts) / 1000 : 0;
+            const char *owner = rev->owner && *rev->owner ? rev->owner : "unclaimed";
+            snprintf(body, sizeof(body),
+                     "review #%lld exceeded the 10m SLA (%llds waiting, state=%s, owner=%s); human decision required.",
+                     rid, waited_s, rev->state ? rev->state : "queued", owner);
+            msg->body = xstrdup(body);
+            msg->ts = ts;
+            msg->reply_to = rid;
+            msg->depth = 0;
+            msg->state = xstrdup("done");
+            msg->owner = xstrdup("");
+            if (m->n_msgs == m->cap_msgs) {
+                m->cap_msgs = m->cap_msgs ? m->cap_msgs * 2 : 64;
+                m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
+            }
+            m->msgs[m->n_msgs++] = msg;
         }
     } else if (!strcmp(op, "feedback")) {
         feedback_t *fb = xcalloc(1, sizeof(*fb));
@@ -1020,7 +1082,7 @@ static void sessions_load(mailbox *m) {
         if (sscanf(line, "%127s %lld", tok, &exp) == 2 && strlen(tok) == 64) {
             if (exp <= wall_ms()) continue;
             session_t *s = xcalloc(1, sizeof(*s));
-            snprintf(s->token, sizeof(s->token), "%s", tok);
+            memcpy(s->token, tok, 65); /* strlen(tok) == 64, plus NUL; token[65] */
             s->expires_ms = exp;
             s->next = m->sessions;
             m->sessions = s;
@@ -1649,7 +1711,10 @@ static void handle_poll(hctx *x, const char *name) {
     int cnt = 0;
     long long now = wall_ms();
     if (a) {
-        for (int i = 0; i < a->qn && cnt < max; i++) {
+        int qn = a->qn;
+        poll_pick_t *pick = qn > 0 ? xcalloc((size_t)qn, sizeof(*pick)) : NULL;
+        int npick = 0;
+        for (int i = 0; i < qn; i++) {
             message_t *msg = find_msg(m, a->q[i]);
             if (!msg) continue;
             /* Delivery is a view of the lifecycle: a queued task, or a running
@@ -1659,10 +1724,20 @@ static void handle_poll(hctx *x, const char *name) {
             int deliverable = !msg->state || !strcmp(msg->state, "queued")
                 || (!strcmp(msg->state, "running") && msg->lease_until_ms < now);
             if (!deliverable) continue;
+            pick[npick].idx = i;
+            pick[npick].pr = message_priority(msg->kind);
+            pick[npick].id = msg->id;
+            npick++;
+        }
+        if (npick > 1) qsort(pick, (size_t)npick, sizeof(*pick), poll_pick_cmp);
+        for (int k = 0; k < npick && cnt < max; k++) {
+            message_t *msg = find_msg(m, a->q[pick[k].idx]);
+            if (!msg) continue;
             if (cnt) sb_putc(&out, ',');
             sb_message(&out, msg);
             cnt++;
         }
+        free(pick);
     }
     sb_puts(&out, "]}");
     pthread_mutex_unlock(&m->mu);
@@ -2593,6 +2668,45 @@ void mailbox_free(mailbox *m) {
 }
 void mailbox_set_raft(mailbox *m, raft_runtime *rt) { m->rt = rt; }
 
+/* Background review SLA policy: the leader scans queued/running `review`
+ * messages and proposes a `review_escalate` record once a request has been
+ * waiting longer than REVIEW_SLA_MS. All state changes still flow through
+ * Raft; this thread only observes and proposes, so followers never escalate
+ * on their own. */
+static void *review_sla_thread(void *arg) {
+    mailbox *m = arg;
+    for (;;) {
+        for (int i = 0; i < REVIEW_SLA_SCAN_MS / 200; i++) {
+            struct timespec req = { .tv_sec = 0, .tv_nsec = 200L * 1000L * 1000L };
+            nanosleep(&req, NULL);
+            pthread_mutex_lock(&m->mu);
+            int stop = m->stop;
+            pthread_mutex_unlock(&m->mu);
+            if (stop) return NULL;
+        }
+        if (!m->rt || !raft_rt_is_leader(m->rt)) continue;
+        long long now_wall = wall_ms();
+        long long candidates[64];
+        int nc = 0;
+        pthread_mutex_lock(&m->mu);
+        for (int i = 0; i < m->n_msgs && nc < 64; i++) {
+            message_t *msg = m->msgs[i];
+            if (strcmp(msg->kind, "review")) continue;
+            if (!msg->state || (strcmp(msg->state, "queued") && strcmp(msg->state, "running"))) continue;
+            if (msg->ts <= 0 || now_wall - msg->ts < REVIEW_SLA_MS) continue;
+            if (review_escalated_locked(m, msg->id)) continue;
+            candidates[nc++] = msg->id;
+        }
+        pthread_mutex_unlock(&m->mu);
+        for (int i = 0; i < nc; i++) {
+            char cmd[160];
+            snprintf(cmd, sizeof(cmd), "{\"op\":\"review_escalate\",\"id\":%lld,\"ts\":%lld}",
+                     candidates[i], wall_ms());
+            (void)raft_rt_propose(m->rt, cmd, strlen(cmd), 3000);
+        }
+    }
+}
+
 int mailbox_start(mailbox *m) {
     if (!m) return -1;
     m->api_srv_ctx = tls_ctx_server(m->cfg.tls_ca, m->cfg.api_cert, m->cfg.api_key);
@@ -2606,6 +2720,8 @@ int mailbox_start(mailbox *m) {
     listener_arg *aa = xmalloc(sizeof(*aa)); aa->m = m; aa->is_api = 1;
     if (pthread_create(&m->web_tid, NULL, accept_thread, wa) != 0) { logmsg("web thread failed"); return -1; }
     if (pthread_create(&m->api_tid, NULL, accept_thread, aa) != 0) { logmsg("api thread failed"); return -1; }
+    if (pthread_create(&m->sla_tid, NULL, review_sla_thread, m) != 0) { logmsg("review sla thread failed"); return -1; }
+    m->sla_started = 1;
     m->started = 1;
     return 0;
 }
@@ -2619,6 +2735,7 @@ void mailbox_stop(mailbox *m) {
     if (m->api_fd >= 0) shutdown(m->api_fd, SHUT_RDWR);
     pthread_join(m->web_tid, NULL);
     pthread_join(m->api_tid, NULL);
+    if (m->sla_started) { pthread_join(m->sla_tid, NULL); m->sla_started = 0; }
     pthread_mutex_lock(&m->mu);
     long long deadline = now_ms() + 1500;
     while (m->active_conns > 0 && now_ms() < deadline) {

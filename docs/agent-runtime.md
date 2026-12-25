@@ -850,6 +850,27 @@ suppresses unconditionally fails as loudly as one that never suppresses. Adding
 a case is a data edit; the inventory lives in
 `rs/relay-loop/fixtures/coverage-replay.md`.
 
+## Review SLA and escalation
+
+Two mechanisms bound how long a review can wait and how loudly it asks for
+attention:
+
+- **Priority poll lane**: `handle_poll` orders deliverable messages by
+  `control/shutdown` > `review` > `task` > `msg` > `probe`, preserving message
+  id order inside a class, so a review does not sit behind normal work.
+- **10-minute SLA**: the Raft leader scans for queued or running `review`
+  messages older than `REVIEW_SLA_MS` (10 minutes) and proposes a
+  `review_escalate` command. Apply records one `review_escalation` message per
+  review (dedupe by `reply_to`) in the same thread with `from=system`, naming the
+  wait time, state and owner. Followers never escalate on their own.
+- **Human surface**: the workspace turns an unresolved `review_escalation` into
+  a P0 `review_sla` Todo (`Review SLA`); a later report on the thread or an
+  explicit dismissal clears it.
+
+The formal contract is `web/spec/review_rounds.ts` (3-round cap, 10-minute
+window, fail never becomes passed); the review priority lane is covered by the
+mailbox model and integration tests.
+
 ## Structured feedback ledger
 
 The `/v1/feedback` HTTP route was retired in `b96e348`; there is no HTTP

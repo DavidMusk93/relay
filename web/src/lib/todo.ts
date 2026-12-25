@@ -10,7 +10,8 @@ export type TodoCategory =
   | 'seed_rollout'
   | 'knowledge'
   | 'context_drift'
-  | 'contract';
+  | 'contract'
+  | 'review_sla';
 
 export type TodoLifecycle = 'open' | 'queued' | 'running' | 'done' | 'failed';
 
@@ -51,6 +52,7 @@ const CAT_META: Record<TodoCategory, { label: string; priority: 'P0' | 'P1' | 'P
   seed_rollout: { label: '种子/全量', priority: 'P1' },
   context_drift: { label: '上下文回归', priority: 'P1' },
   contract: { label: '契约未闭环', priority: 'P0' },
+  review_sla: { label: 'Review SLA', priority: 'P0' },
   knowledge: { label: '沉淀/Harness', priority: 'P2' },
 };
 
@@ -260,6 +262,30 @@ export function extractAutoTodos(
     if (liveRootTasks.has(rootId)) return;
     const reports = replies.filter(m => m.kind === 'report');
     if (!reports.length) return;
+    const escalations = replies.filter(m => m.kind === 'review_escalation');
+    if (escalations.length) {
+      const esc = escalations[escalations.length - 1];
+      const escTs = Number(esc.ts || 0);
+      const closed = reports.some(r => Number(r.ts || 0) > escTs);
+      if (!closed && !dismissed.has(`${rootId}:review_sla`)) {
+        const rv = byId.get(Number(esc.reply_to));
+        const recips = rv && Array.isArray(rv.recipients) ? rv.recipients : [];
+        const escAgent = String(recips[0] || 'opencode');
+        todos.push({
+          id: `${rootId}:review_sla`,
+          rootId,
+          refMsgId: Number(esc.id),
+          category: 'review_sla',
+          label: CAT_META.review_sla.label,
+          priority: CAT_META.review_sla.priority,
+          agent: escAgent,
+          title: `#${rootId} review 超时（10m SLA），需人工决策`,
+          evidence: firstLine(String(esc.body || ''), 220),
+          suggestedPrompt: `@${escAgent} 处理 #${rootId} 的超时 review：重新核对 diff 与证据，给出通过/打回结论并说明原因。`,
+          ts: escTs || Number(root.ts || 0),
+        });
+      }
+    }
 
     const latestRep = reports[reports.length - 1];
     const parsed = parseReportPayload(latestRep.body);
@@ -506,6 +532,8 @@ export function mergeTrackedTodos(
         return !reportHasUnclosedWork(rep);
       case 'contract':
         return !reportHasUnclosedWork(rep);
+      case 'review_sla':
+        return !reportHasUnclosedWork(rep);
       default:
         return true;
     }
@@ -641,6 +669,7 @@ export function mergeTrackedTodos(
     seed_rollout: /种子节点部署|consume id|种子.*观测/i,
     context_drift: /原始需求.*回归对比|逐条回归对比|relay-contract|SOTA Review & 并行派发/i,
     contract: /未闭环契约项|relay-contract/i,
+    review_sla: /review\s*(?:SLA|超时)|review_escalation/i,
     knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
   };
 
@@ -655,7 +684,7 @@ export function mergeTrackedTodos(
     const refMatch = /(?:检查|针对|跟进|对照|复盘)\s*#(\d+)/.exec(body);
     const rootId = refMatch ? Number(refMatch[1]) : rootOf(m);
     if (!rootId || rootId === Number(m.id)) return null;
-    const order: TodoCategory[] = ['permission', 'ci_mr', 'e2e', 'seed_rollout', 'context_drift', 'knowledge'];
+    const order: TodoCategory[] = ['permission', 'ci_mr', 'review_sla', 'e2e', 'seed_rollout', 'context_drift', 'knowledge'];
     for (const cat of order) {
       if (catRe[cat].test(body)) return { rootId, category: cat };
     }

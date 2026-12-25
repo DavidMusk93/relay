@@ -22,6 +22,7 @@ int main(void) {
     mailbox *a = mailbox_new(&cfg);
     mailbox *b = mailbox_new(&cfg);
     mailbox *c = mailbox_new(&cfg);
+    char ext1[256], ext2[256], ext3[256];
     const char *cmds[] = {
         "{\"op\":\"agent\",\"name\":\"alice\",\"harness\":\"agy\",\"caps\":[\"backend\"],\"groups\":[\"chatroom\"],\"topics\":[\"ops\"],\"slots\":3}",
         "{\"op\":\"agent\",\"name\":\"bob\",\"harness\":\"pi\",\"caps\":[\"frontend\"],\"groups\":[\"chatroom\"],\"topics\":[]}",
@@ -55,8 +56,14 @@ int main(void) {
         /* human identities are not runnable agents: no queue and no agent stub */
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@lead\"],\"kind\":\"task\",\"body\":\"@lead notify\",\"ts\":30}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@alice @lead check\",\"ts\":31}",
+        ext1, ext2, ext3,
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
+    int nbase = n - 3;
+    long long rev_id = nbase + 1;
+    snprintf(ext1, sizeof(ext1), "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"@alice\"],\"kind\":\"review\",\"body\":\"review diff\",\"ts\":100000,\"reply_to\":9}");
+    snprintf(ext2, sizeof(ext2), "{\"op\":\"review_escalate\",\"id\":%lld,\"ts\":700000}", rev_id);
+    snprintf(ext3, sizeof(ext3), "{\"op\":\"review_escalate\",\"id\":%lld,\"ts\":701000}", rev_id);
     for (int i = 0; i < n; i++) apply(a, i + 1, cmds[i]);
     /* replay into a second mailbox */
     for (int i = 0; i < n; i++) apply(c, i + 1, cmds[i]);
@@ -101,6 +108,10 @@ int main(void) {
     CHECK(strstr(sa, "\"body\":\"@alice @lead check\",\"chain\":[]") != NULL
           && strstr(sa, "\"recipients\":[\"alice\"]") != NULL,
           "@lead must not narrow or receive a broadcast; only @alice is addressed");
+    int esc_count = 0;
+    for (const char *q = sa; (q = strstr(q, "\"kind\":\"review_escalation\"")) != NULL; q++) esc_count++;
+    CHECK(esc_count == 1, "review escalation must be recorded exactly once (dedupe by reply_to), got %d", esc_count);
+    CHECK(strstr(sa, "exceeded the 10m SLA") != NULL, "review escalation body missing");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
