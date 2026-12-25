@@ -2915,6 +2915,19 @@ fn callback_depth(current_depth: i32) -> i32 {
     current_depth.saturating_sub(1).max(1)
 }
 
+/// Pick the executor that a failed review should bounce back to: the last
+/// agent in the review task's chain (the one that requested the review), or
+/// the sender when the chain is empty. Never bounces to the reviewer itself,
+/// the human lead, or system identities.
+fn review_bounce_target(t: &Task, self_name: &str) -> Option<String> {
+    let raw = t.chain.last().cloned().unwrap_or_else(|| t.from.clone());
+    let name = raw.trim().trim_start_matches('@').to_string();
+    if name.is_empty() || name == self_name || matches!(name.as_str(), "lead" | "system" | "agy-dev") {
+        return None;
+    }
+    Some(name)
+}
+
 /// Compute downstream depth for a `relay-dispatch`. SOTA arbitrators (`agent_tier == "sota"`)
 /// reset the local delegation depth to `1` when opening a new remediation milestone, while
 /// `chain.len() < 16` and the per-agent visit guard still enforce strict finite termination.
@@ -9392,6 +9405,20 @@ fn process_task(
                         if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
                             log.log(&format!("review escalation #{} for review #{} (verdict {})", eid, t.id, verdict.as_str()));
                         }
+                    } else if !human_due {
+                        if let Some(target) = review_bounce_target(t, &cfg.name) {
+                            let findings = truncate_reply(result.output.trim(), 4000);
+                            let body = format!(
+                                "@{} Review FAILED (review #{}, report #{}, round {}/{}). Fix the findings below and report again with concrete verification evidence.\n\n{}",
+                                target, t.id, rid, rounds, MAX_THREAD_AUTO_REVIEWS, findings
+                            );
+                            if let Some(bid) = retry_send_ex(
+                                c, &cfg.name, &format!("@{}", target), &body, "task", t.id,
+                                t.depth.max(1), &chain_csv(&t.chain), log,
+                            ) {
+                                log.log(&format!("review bounce #{} -> @{} for review #{} (round {}/{})", bid, target, t.id, rounds, MAX_THREAD_AUTO_REVIEWS));
+                            }
+                        }
                     }
                 }
             }
@@ -10258,6 +10285,19 @@ mod tests {
         assert_eq!(parse_review_verdict("", "+1s >> VERDICT: PASS"), (ReviewVerdict::Pass, "line"));
         // Generic prose containing the word fail must not be misread as a verdict.
         assert_eq!(parse_review_verdict("I could not fail to notice the bug", ""), (ReviewVerdict::Unknown, "missing"));
+    }
+
+    #[test]
+    fn review_bounce_target_picks_caller_and_refuses_self_or_system() {
+        let mk = |from: &str, chain: Vec<String>| Task {
+            id: 7, from: from.into(), kind: "review".into(), body: String::new(), reply_to: 0,
+            depth: 1, chain, cancel: Arc::new(CancelHandle::new()),
+        };
+        assert_eq!(review_bounce_target(&mk("fd", vec!["fd".into()]), "opencode"), Some("fd".into()));
+        assert_eq!(review_bounce_target(&mk("fd", vec!["lead".into(), "se".into()]), "opencode"), Some("se".into()));
+        assert_eq!(review_bounce_target(&mk("fd", vec!["lead".into()]), "opencode"), None);
+        assert_eq!(review_bounce_target(&mk("system", vec![]), "opencode"), None);
+        assert_eq!(review_bounce_target(&mk("opencode", vec!["opencode".into()]), "opencode"), None);
     }
 
     #[test]

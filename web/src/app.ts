@@ -3,11 +3,11 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
-import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims } from './lib/notify.js';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 
@@ -2344,8 +2344,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     for (const th of threads) {
       const last = latestReplyId(th);
       if (!last || last <= (readMark[th.root.id] || 0)) continue;
-      const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead' && !isRoutingLine(x));
-      const newest = newestReport || th.replies.filter(r => !isRoutingLine(r)).reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
+      const isMeaningful = (x) => !isRoutingLine(x) && !(x.kind === 'report' && reportSignal(x.body) === 'status');
+      const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead' && isMeaningful(x));
+      const newest = newestReport || th.replies.filter(isMeaningful).reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
       if (newest && newest.from && newest.from !== 'lead') {
         const newestTs = Number(newest.ts || 0);
         // Never count expired historical threads hydrated from browser cache as "new".
@@ -2595,6 +2596,16 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (!s) return '';
     return `<span class="id id-copy" role="button" tabindex="0" data-copy-id="${esc(s)}" title="${esc(title || `Click to copy #${s}`)}">#${esc(s)}</span>`;
   }
+  function renderAttentionBar(todos: AutoTodoItem[]) {
+    const el = $('attentionBar');
+    if (!el) return;
+    const top = selectAttentionItems(todos, 3);
+    if (!top.length) { el.hidden = true; el.innerHTML = ''; return; }
+    el.innerHTML = top.map(t => `<button type="button" class="attn-item prio-${esc(t.priority)}" data-attn-open="${esc(t.rootId)}" title="${esc(t.title)}"><span class="attn-label">${esc(t.priority)} · ${esc(t.label)}</span><span class="attn-title">${esc(t.evidence || t.title)}</span></button>`).join('');
+    el.hidden = false;
+    el.querySelectorAll('[data-attn-open]').forEach(b => b.onclick = () => openTask(Number(b.getAttribute('data-attn-open'))));
+  }
+
   function renderQueueRail(unreadNow) {
     const listEl = $('qrList');
     if (!listEl) return;
@@ -2621,6 +2632,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, state.messages || [], state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
+    renderAttentionBar(autoTodos);
     const tBadge = $('qrTodoBadge');
     if (tBadge) {
       tBadge.textContent = String(openTodoCount);

@@ -887,7 +887,19 @@ The verdict is written into the reviewer's report JSON as
 (thread review count >= 3), and a thread whose executor hits the auto-review
 budget, records one `review_escalation` in the thread so it surfaces as a P0
 `review_sla` Todo for the operator. A missing verdict is never treated as a
-pass.
+pass. Before round 3, a `fail` bounces silently back to the executor that
+requested the review (the last agent in the review task's chain) as a `task`
+with the findings and round counter; a failed verdict never wakes the human.
+
+## Attention bar and meaningful unread
+
+The header shows the first screen as an **Attention bar** above the feed: it
+renders at most three unresolved P0/P1/P2 Todos (`selectAttentionItems`),
+conclusion first, each a one-click jump to its thread (TC-01). The unread pill
+counts only meaningful agent news: routing lines and status-only reports
+(`reportSignal(...) === 'status'`) neither mark a thread new nor increment the
+counter (TC-02). Desktop notifications keep their own dedupe/cooldown value
+gate.
 
 ## Structured feedback ledger
 

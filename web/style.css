@@ -1829,3 +1829,48 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
   body.doc-open .doc-main-col{overflow:visible;padding:0}
   body.doc-open .doc-article{max-width:none}
 }
+
+  /* Attention bar (L2): at most 3 human-relevant items, conclusion first. */
+  .attention-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .attention-bar[hidden] { display: none; }
+  .attn-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(100%, 560px);
+    min-width: 0;
+    padding: 5px 10px;
+    border: 1px solid var(--line-2);
+    border-left: 3px solid var(--danger);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .attn-item.prio-P1 { border-left-color: var(--warn); }
+  .attn-item.prio-P2 { border-left-color: var(--accent); }
+  .attn-item:hover { background: var(--surface-2); }
+  .attn-label {
+    flex: none;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    color: var(--danger);
+  }
+  .attn-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--ink-2);
+  }

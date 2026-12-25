@@ -19,6 +19,7 @@ import {
   isRoutingLine,
   newsReplies,
   latestNewsId,
+  selectAttentionItems,
 } from '../dist/lib/view.js';
 import { UxTelemetry } from '../dist/lib/telemetry.js';
 
@@ -314,4 +315,18 @@ test('latestNewsId: a routing line cannot open a read thread as new', () => {
   assert.equal(latestNewsId([replies[1]]), 0);
   assert.deepEqual(newsReplies(replies).map(r => r.id), [38288]);
   assert.equal(latestNewsId(null), 0);
+});
+
+test('selectAttentionItems keeps at most 3 unresolved items, P0 first then newest', () => {
+  const todos = [
+    { id: 'a', priority: 'P2', ts: 50, lifecycle: 'open' },
+    { id: 'b', priority: 'P0', ts: 10, lifecycle: 'open' },
+    { id: 'c', priority: 'P1', ts: 30, lifecycle: 'running' },
+    { id: 'd', priority: 'P0', ts: 40, lifecycle: 'open' },
+    { id: 'e', priority: 'P0', ts: 90, lifecycle: 'done' },
+  ];
+  const top = selectAttentionItems(todos, 3);
+  assert.deepEqual(top.map(t => t.id), ['d', 'b', 'c']);
+  assert.equal(selectAttentionItems(todos, 0).length, 0);
+  assert.deepEqual(selectAttentionItems([], 3), []);
 });

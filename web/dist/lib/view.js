@@ -610,3 +610,12 @@ export function latestNewsId(replies) {
     }
     return max;
 }
+/** Top-N attention items for the L2 bar: unresolved, highest priority first,
+ *  newest first inside a priority, hard-capped at `max` (TC-01: <= 3). */
+export function selectAttentionItems(todos, max = 3) {
+    const rank = (p) => (p === 'P0' ? 0 : p === 'P1' ? 1 : 2);
+    const open = (Array.isArray(todos) ? todos : []).filter(t => t && (t.lifecycle || 'open') !== 'done');
+    return [...open]
+        .sort((a, b) => (rank(a.priority) - rank(b.priority)) || (Number(b.ts || 0) - Number(a.ts || 0)))
+        .slice(0, Math.max(0, max));
+}
