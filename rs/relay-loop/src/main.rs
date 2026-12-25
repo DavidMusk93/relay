@@ -873,6 +873,27 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
     report_json_with_diff(name, result, notes, None, &[])
 }
 
+/// Report narrative for a provider billing failure (HTTP 402 /
+/// `insufficient_balance`). The provider rejected the turn before any model
+/// output existed, so the report explains the non-retryable billing error,
+/// records what was skipped, and binds an operator blocker instead of leaving
+/// an empty report that would wake a new L1 review loop.
+fn provider_billing_narrative(name: &str, detail: &str) -> String {
+    let why = one_line(detail.trim(), 240);
+    format!(
+        "Provider billing error blocked agent {name}; no model turn completed.\n\n\
+         - error: {why}\n\
+         - retry: non-retryable provider error; automatic rate-limit retry and execution-gate repair were skipped.\n\
+         - next action: operator must resolve the workspace billing/recharge state, then re-run the task.\n\n\
+         ```relay-blocker\n\
+         kind: human-authorization\n\
+         target: successor\n\
+         owner: operator\n\
+         reason: provider billing error ({why}) requires operator workspace recharge before retry\n\
+         ```\n"
+    )
+}
+
 fn report_json_with_diff(
     name: &str,
     result: &RunResult,
@@ -882,6 +903,7 @@ fn report_json_with_diff(
 ) -> String {
     let unwrapped = unwrap_nested_report_json(&result.output);
     let output = unwrapped.trim();
+    let billing_detail = provider_billing_detail(result);
     let (status, chip, narrative): (&str, String, String) = if result.cancelled {
         if output.is_empty() {
             ("stopped", "stopped by operator".into(), String::new())
@@ -896,6 +918,14 @@ fn report_json_with_diff(
         } else {
             ("timeout", format!("agent {} timed out before producing output", name), String::new())
         }
+    } else if let Some(detail) = billing_detail.as_deref() {
+        let why = one_line(detail, 140);
+        let narrative = if output.is_empty() {
+            provider_billing_narrative(name, detail)
+        } else {
+            output.to_string()
+        };
+        ("error", format!("agent {} blocked: provider billing error ({})", name, why), narrative)
     } else if !result.succeeded && !output.is_empty() {
         let why = if !result.error_detail.trim().is_empty() {
             one_line(result.error_detail.trim(), 140)
@@ -914,7 +944,7 @@ fn report_json_with_diff(
     } else {
         ("error", format!("agent {} produced no output", name), String::new())
     };
-    let trace: Vec<String> = result.trace_tail.lines()
+    let mut trace: Vec<String> = result.trace_tail.lines()
         .map(|l| l.trim_end())
         .filter(|l| !l.is_empty())
         .map(|l| {
@@ -922,6 +952,12 @@ fn report_json_with_diff(
             if l.chars().count() > cap { l.chars().take(cap).collect::<String>() } else { l.to_string() }
         })
         .collect();
+    if let Some(detail) = billing_detail.as_deref() {
+        let low_trace = trace.join("\n").to_ascii_lowercase();
+        if !low_trace.contains("402") && !low_trace.contains("insufficient_balance") {
+            trace.push(format!("+0s !! provider billing error: {}", one_line(detail, 300)));
+        }
+    }
     let mut out = String::from("{\"v\":1,\"status\":");
     out.push_str(&json_string(status));
     if !chip.is_empty() { out.push_str(",\"chip\":"); out.push_str(&json_string(&chip)); }
@@ -1083,9 +1119,45 @@ fn is_noise_stderr(line: &str) -> bool {
         || l.contains("codex_memories_write::")
 }
 
+/// True for a provider billing/credit rejection (HTTP 402,
+/// `insufficient_balance`, `first_recharge_required`). This is a non-retryable
+/// provider error: rate-limit backoff and execution-gate repair retries cannot
+/// fix it, and it needs an operator blocker rather than a new review loop.
+fn is_provider_billing_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("insufficient_balance")
+        || low.contains("insufficient balance")
+        || low.contains("first_recharge_required")
+        || low.contains("http 402")
+        || low.starts_with("402:")
+        || low.contains("status 402")
+        || low.contains("(402")
+}
+
+/// Billing failure detail carried by a failed run, preferring `error_detail`
+/// and falling back to `stderr_tail` for runners that reported it there.
+fn provider_billing_detail(res: &RunResult) -> Option<String> {
+    if is_provider_billing_error(&res.error_detail) {
+        Some(res.error_detail.trim().to_string())
+    } else if is_provider_billing_error(&res.stderr_tail) {
+        Some(res.stderr_tail.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// A terminal failure event in the runner stream (for example a pi-json
+/// assistant `message_end` with `stopReason=error`, or a codex `turn.failed`)
+/// is a real failure even when the CLI exits 0; otherwise the empty output is
+/// misread as a repairable execution-gate failure.
+fn effective_succeeded(exit_ok: bool, last_error: &str) -> bool {
+    exit_ok && last_error.trim().is_empty()
+}
+
 fn is_transient_or_auth_error(detail: &str) -> bool {
     let low = detail.to_ascii_lowercase();
     is_rate_limit_error(detail)
+        || is_provider_billing_error(detail)
         || low.contains("access token")
         || low.contains("sign in again")
         || low.contains("unauthorized")
@@ -1467,6 +1539,9 @@ fn resolve_incomplete_successor(output: &str, trace_tail: &str) -> Option<String
 
 fn should_retry_rate_limit(res: &RunResult) -> bool {
     if res.succeeded || res.cancelled || res.spawn_error.is_some() {
+        return false;
+    }
+    if provider_billing_detail(res).is_some() {
         return false;
     }
     is_rate_limit_error(&res.error_detail) || is_rate_limit_error(&res.stderr_tail)
@@ -2160,11 +2235,12 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     cancel.clear_pgid();
     out_thread.join().ok();
     let err = err_thread.join().unwrap_or_default();
-    let (output, session_seen) = state.lock()
-        .map(|g| (g.text.trim().to_string(), g.session_id.clone()))
+    let (output, session_seen, last_error, warning) = state.lock()
+        .map(|g| (g.text.trim().to_string(), g.session_id.clone(), g.last_error.clone(), g.warning.clone()))
         .unwrap_or_default();
     let fenced = cancel.is_fenced();
-    let succeeded = !timed_out && !fenced && status.map(|s| s.success()).unwrap_or(false);
+    let exit_ok = !timed_out && !fenced && status.map(|s| s.success()).unwrap_or(false);
+    let succeeded = effective_succeeded(exit_ok, &last_error);
     let cancelled = !fenced && (cancelled || (interrupt_sent.is_some() && !succeeded && !timed_out) || (cancel.is_requested() && !succeeded && !timed_out));
     // Persist the final trace so short runs (and reloads) still show what happened.
     // On operator stop, skip this extra HTTP round-trip: the report posted right
@@ -2184,9 +2260,6 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
-    let (last_error, warning) = state.lock()
-        .map(|g| (g.last_error.clone(), g.warning.clone()))
-        .unwrap_or_default();
     let error_detail = resolve_error_detail(
         &last_error,
         &warning,
@@ -2860,6 +2933,17 @@ fn evaluate_execution_gate(
     GateVerdict { passed: failures.is_empty(), failures, notes }
 }
 
+/// Deterministic gate repair is allowed only for a completed, non-billing turn
+/// with retries remaining. A provider billing error is non-retryable: re-running
+/// the model cannot fix it and would burn another 402 call.
+fn gate_repair_retry_allowed(res: &RunResult, gate_retries: u32, max_gate_retries: u32) -> bool {
+    res.succeeded
+        && !res.cancelled
+        && !res.timed_out
+        && gate_retries < max_gate_retries
+        && provider_billing_detail(res).is_none()
+}
+
 fn gate_repair_prompt(failures: &[String], attempt: u32, max_retries: u32) -> String {
     format!(
         "Deterministic execution-path gate failed (repair attempt {}/{}):\n- {}\n\nFix these exact gate failures in your workspace/report and provide a concise final result.",
@@ -3409,6 +3493,12 @@ fn escalation_target_tiered(
     if res.cancelled
         || ((res.succeeded || timeout_complete_report(res)) && !incomplete_without_dispatch)
     {
+        return None;
+    }
+    // A provider billing rejection is not a reviewable execution defect: it is
+    // routed to an operator blocker by the task loop and must not open a new
+    // L1/SOTA review loop.
+    if provider_billing_detail(res).is_some() {
         return None;
     }
     if cfg.agent_tier == "sota" || t.kind == "review" {
@@ -8499,7 +8589,7 @@ fn process_task(
             let verdict = evaluate_execution_gate(&task_cfg, task_wt.as_ref(), &res);
             gate_notes = verdict.notes;
             if !verdict.passed {
-                if gate_retries < task_cfg.max_gate_retries {
+                if gate_repair_retry_allowed(&res, gate_retries, task_cfg.max_gate_retries) {
                     gate_retries += 1;
                     log.log(&format!(
                         "task #{} failed execution gate (retry {}/{}): {}",
@@ -8517,7 +8607,9 @@ fn process_task(
                     degraded.output = merge_gate_repair_output(&primary_output, &degraded.output);
                 }
                 degraded.succeeded = false;
-                degraded.error_detail = format!("execution gate failed: {}", verdict.failures.join("; "));
+                if provider_billing_detail(&degraded).is_none() {
+                    degraded.error_detail = format!("execution gate failed: {}", verdict.failures.join("; "));
+                }
                 break degraded;
             }
             if gate_retries > 0 {
@@ -8539,10 +8631,33 @@ fn process_task(
         return false;
     }
     result.output = unwrap_nested_report_json(&result.output);
+    if result.output.trim().is_empty() {
+        if let Some(detail) = provider_billing_detail(&result) {
+            result.output = provider_billing_narrative(&cfg.name, &detail);
+            let low_trace = result.trace_tail.to_ascii_lowercase();
+            if !low_trace.contains("402") && !low_trace.contains("insufficient_balance") {
+                if !result.trace_tail.is_empty() { result.trace_tail.push('\n'); }
+                result.trace_tail.push_str(&format!(
+                    "+0s !! provider billing error: {}",
+                    one_line(&detail, 300)
+                ));
+            }
+        }
+    }
     log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={} rl_retries={}",
         t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key, rl_attempts));
 
     let mut notes: Vec<String> = Vec::new();
+    if let Some(detail) = provider_billing_detail(&result) {
+        notes.push(format!(
+            "operator blocker: provider billing error ({}) — automatic retries and review skipped",
+            one_line(&detail, 160)
+        ));
+        log.log(&format!(
+            "task #{}: provider billing error ({}); routing to operator blocker without gate repair or review",
+            t.id, one_line(&detail, 180)
+        ));
+    }
     if rl_attempts > 0 {
         if result.succeeded {
             notes.push(format!("rate limit: recovered after {} automatic retry(s)", rl_attempts));
@@ -8709,7 +8824,7 @@ fn process_task(
         }
     }
     let mut pending_review: Option<(String, &'static str, String)> = None;
-    if cfg.allow_dispatch && !has_async_wait {
+    if cfg.allow_dispatch && !has_async_wait && provider_billing_detail(&result).is_none() {
         let human_auth_only = is_human_auth_blocked_only(
             incomplete_successor.as_deref(),
             &contract_items,
@@ -15626,10 +15741,10 @@ reason: query list export is not authorized\n\
         runner::Flavor::CodexJson.parse_line(
             r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config"}}"#, &mut st);
         runner::Flavor::CodexJson.parse_line(
-            r#"{"type":"turn.failed","error":{"message":"provider returned 402 insufficient_balance"}}"#, &mut st);
-        assert_eq!(st.last_error, "provider returned 402 insufficient_balance");
+            r#"{"type":"turn.failed","error":{"message":"provider returned 500 internal error"}}"#, &mut st);
+        assert_eq!(st.last_error, "provider returned 500 internal error");
         let error_detail = resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0));
-        assert_eq!(error_detail, "provider returned 402 insufficient_balance");
+        assert_eq!(error_detail, "provider returned 500 internal error");
         let res = RunResult {
             output: report_46657_output(2),
             succeeded: true,
@@ -15659,6 +15774,113 @@ reason: query list export is not authorized\n\
             resolve_error_detail("", "warn", true, false, false, false, None),
             "lease renewal lost (self-fenced)"
         );
+    }
+
+    /// Pi-json 402 regression: a provider `message_end` with stopReason=error
+    /// must become `error_detail` (HTTP 402 + workspace id), not an empty report
+    /// that triggers gate-repair retries or an L1 review loop. It routes to an
+    /// operator blocker with a provider-billing narrative and trace.
+    #[test]
+    fn pi_json_provider_402_sets_error_detail_skips_repair_and_routes_operator_blocker() {
+        let (cfg, t) = escalation_fixture();
+        let mut st = runner::StreamState::new();
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"session","version":3,"id":"relay-pi-402"}"#, &mut st);
+        runner::Flavor::PiJson.parse_line(r#"{"type":"turn_start"}"#, &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"billingReason\":\"first_recharge_required\",\"workspace_id\":\"ws-sanitized-402\"},\"message\":\"workspace needs recharge (HTTP 402)\",\"type\":\"insufficient_balance\"}"}}"#,
+            &mut st);
+        let expected = "HTTP 402 insufficient_balance (workspace ws-sanitized-402)";
+        assert_eq!(st.last_error, expected);
+        assert!(st.text.trim().is_empty(), "provider rejection produced no text");
+
+        // A pi exit 0 with a terminal provider error is still a failure.
+        let succeeded = effective_succeeded(true, &st.last_error);
+        assert!(!succeeded, "pi exit 0 with terminal 402 must be succeeded=false");
+        let error_detail = resolve_error_detail(
+            &st.last_error, &st.warning, false, succeeded, false, false, Some(0));
+        assert_eq!(error_detail, expected);
+        assert!(error_detail.contains("HTTP 402"), "{}", error_detail);
+        assert!(error_detail.contains("ws-sanitized-402"), "{}", error_detail);
+        assert!(!error_detail.contains("empty report output"), "{}", error_detail);
+
+        let res = RunResult {
+            output: String::new(),
+            succeeded,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: error_detail.clone(),
+            stderr_tail: String::new(),
+            trace_tail: st.trace.join("\n"),
+        };
+        assert!(is_provider_billing_error(&error_detail));
+        assert!(!is_rate_limit_error(&error_detail));
+        assert!(is_transient_or_auth_error(&error_detail), "billing failure keeps the bound session");
+        assert!(!should_retry_rate_limit(&res), "402 must never enter rate-limit backoff retry");
+
+        // The execution gate sees a failed turn, not "empty report output", and
+        // never triggers a repair retry.
+        let verdict = evaluate_execution_gate(&cfg, None, &res);
+        assert!(!verdict.passed);
+        assert!(verdict.failures.is_empty(), "402 must not be reported as a gate failure: {:?}", verdict.failures);
+        assert!(!gate_repair_retry_allowed(&res, 0, 2));
+
+        // Even if the succeeded flag regressed to true, the gate-repair guard
+        // still blocks a second provider call on 402.
+        let regressed = RunResult { succeeded: true, ..res.clone() };
+        let regressed_verdict = evaluate_execution_gate(&cfg, None, &regressed);
+        assert!(regressed_verdict.failures.iter().any(|f| f == "empty report output"));
+        assert!(!gate_repair_retry_allowed(&regressed, 0, 2), "zero gate-repair retry on provider 402");
+        // A normal empty report on a clean turn is still repairable.
+        let normal_empty = RunResult {
+            output: String::new(), succeeded: true, timed_out: false, cancelled: false,
+            spawn_error: None, error_detail: String::new(), stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        assert!(gate_repair_retry_allowed(&normal_empty, 0, 2));
+
+        // No L1/SOTA review loop on a provider billing error.
+        assert!(escalation_target_tiered(&cfg, &t, &[], &res, true, 0, false).is_none());
+        assert!(escalation_target(&cfg, &t, &[], &res, true).is_none());
+
+        // The report carries a provider-billing narrative + trace and a
+        // structured operator blocker instead of empty output.
+        let report = report_json("flowkit", &res, &[]);
+        let narrative = runner::json_str_field(&report, "narrative").unwrap_or_default();
+        assert!(narrative.contains("Provider billing error"), "{}", narrative);
+        assert!(narrative.contains("HTTP 402"), "{}", narrative);
+        assert!(narrative.contains("ws-sanitized-402"), "{}", narrative);
+        assert!(narrative.contains("```relay-blocker"), "{}", narrative);
+        assert!(narrative.contains("owner: operator"), "{}", narrative);
+        assert!(
+            report.contains("provider error: HTTP 402") || report.contains("provider billing error"),
+            "{}", report
+        );
+        assert!(!report.contains("empty report output"), "{}", report);
+        assert!(!report.contains("produced no output"), "{}", report);
+    }
+
+    /// Non-fatal pi-json warnings (auto-retry notice, recovered error) never
+    /// populate error_detail; a clean turn still reports success.
+    #[test]
+    fn pi_json_nonfatal_warning_keeps_error_detail_empty() {
+        let mut st = runner::StreamState::new();
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"529 overloaded"}"#,
+            &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"auto_retry_end","success":true,"attempt":2}"#, &mut st);
+        runner::Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#,
+            &mut st);
+        assert!(st.last_error.is_empty(), "warning poisoned last_error: {}", st.last_error);
+        assert!(st.warning.contains("529 overloaded"), "{}", st.warning);
+        let succeeded = effective_succeeded(true, &st.last_error);
+        assert!(succeeded);
+        let error_detail = resolve_error_detail(
+            &st.last_error, &st.warning, false, succeeded, false, false, Some(0));
+        assert!(error_detail.is_empty(), "warning became error_detail: {}", error_detail);
     }
 
     /// An unavailable thread readback defers a clean incomplete report instead of
