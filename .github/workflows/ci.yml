@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  c-test:
+    name: C build, tests, Fil-C and release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libssl-dev curl ca-certificates python3 openssl
+      - name: Toolchain proxy contract
+        run: make toolchain-proxy-test
+      - name: C build and tests
+        run: make test
+      - name: Fetch pinned toolchains
+        run: make toolchain
+      - name: Fil-C validation gate
+        run: make verify-filc
+      - name: Zig release build
+        run: make release
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-release
+          path: |
+            build/zig/relayd
+            build/zig/relay-ctl
+            build/zig/MANIFEST.txt
+
+  agent-test:
+    name: Relay-loop Rust tests and trace E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libssl-dev curl ca-certificates python3 openssl
+      - name: Build C binaries used by the trace E2E
+        run: make all
+      - name: Relay-loop unit tests
+        run: cd rs/relay-loop && cargo test --offline
+      - name: Relay-loop trace, silence and dispatch E2E
+        run: ./tests/run_loop_trace_test.sh
+
+  web-test:
+    name: Web unit tests and build drift
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        run: cd web && npm ci --no-audit --no-fund
+      - name: Web unit tests
+        run: make web-test
+      - name: Web build drift gate
+        run: make web-build-check
