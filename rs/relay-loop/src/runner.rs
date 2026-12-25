@@ -93,6 +93,27 @@ fn read_hex4(s: &[u8], i: usize) -> Option<u32> {
     Some(v)
 }
 
+/// Decode one UTF-8 scalar from the start of `bytes` without validating the
+/// whole remaining suffix. Validating the suffix per character made long
+/// message bodies O(n^2); only the next scalar's 1-4 bytes are examined.
+fn next_utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
+    let first = *bytes.first()?;
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
+    let width = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    if bytes.len() < width {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes[..width]).ok()?;
+    Some((text.chars().next()?, width))
+}
+
 /// Read one JSON string at `*i` (must point at the opening quote).
 pub(crate) fn read_json_string(s: &[u8], i: &mut usize) -> Option<String> {
     if s.get(*i) != Some(&b'"') { return None; }
@@ -122,12 +143,9 @@ pub(crate) fn read_json_string(s: &[u8], i: &mut usize) -> Option<String> {
                 *i += 1;
             }
             _ => {
-                let rest = &s[*i..];
-                let ch = std::str::from_utf8(rest).ok()
-                    .and_then(|t| t.chars().next())
-                    .unwrap_or('\u{fffd}');
+                let (ch, width) = next_utf8_char(&s[*i..]).unwrap_or(('\u{fffd}', 1));
                 out.push(ch);
-                *i += ch.len_utf8();
+                *i += width;
             }
         }
     }
@@ -1361,6 +1379,27 @@ mod tests {
             let (_, rest) = l.split_once(' ').unwrap_or(("", ""));
             rest.chars().take(2).collect::<String>().trim().to_string()
         }).collect()
+    }
+
+    #[test]
+    fn read_json_string_long_body_scales_linearly() {
+        let body = "a".repeat(200_000);
+        let input = format!("\"{}\"", body);
+        let started = std::time::Instant::now();
+        let mut i = 0usize;
+        let parsed = read_json_string(input.as_bytes(), &mut i).expect("long JSON string must parse");
+        assert_eq!(parsed, body);
+        assert_eq!(i, input.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "long JSON string parse took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn read_json_string_decodes_utf8_and_escapes() {
+        let input = "\"caf\\u00e9 中文 \\\"x\\\" \\\\n\"";
+        let mut i = 0usize;
+        let parsed = read_json_string(input.as_bytes(), &mut i).expect("unicode string must parse");
+        assert_eq!(parsed, "café 中文 \"x\" \\n");
+        assert_eq!(i, input.len());
     }
 
     #[test]
