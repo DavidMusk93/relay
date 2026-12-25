@@ -21,7 +21,7 @@
 #include <arpa/inet.h>
 
 #define RT_MAX_NODES 64
-#define RT_MAX_FRAME (64u * 1024u * 1024u)
+#define RT_MAX_FRAME (256u * 1024u * 1024u)
 
 typedef struct out_frame { int to_id; size_t len; unsigned char *data; struct out_frame *next; } out_frame;
 typedef struct rt_conn_arg { raft_runtime *rt; int fd; } rt_conn_arg;
@@ -170,7 +170,7 @@ static void *rt_conn_thread(void *arg) {
         return NULL;
     }
     active_add(rt, conn);
-    tls_set_timeout(conn, 30000);
+    tls_set_timeout(conn, 120000);
     for (;;) {
         size_t len = 0;
         unsigned char *frame = tls_read_frame(conn, &len);
@@ -235,7 +235,9 @@ static void *rt_io_thread(void *arg) {
             if (!c) { c = peer_connect(rt, pi); rt->peer_conns[pi] = c; }
             int ok = 0;
             if (c) {
-                tls_set_timeout(c, 800);
+                /* Snapshot frames carry the whole mailbox state (tens of MB);
+                 * give large frames a longer write/read budget than heartbeats. */
+                tls_set_timeout(c, f->len > (1u << 20) ? 120000 : 800);
                 if (tls_write_frame(c, f->data, f->len) == 0) {
                     size_t rlen = 0;
                     unsigned char *resp = tls_read_frame(c, &rlen);
