@@ -9350,38 +9350,61 @@ fn process_task(
         && budget_human_escalation.is_none();
     if clean_terminal_candidate {
         let draft_reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
-        match evaluate_todo_gate(&cfg.name, t, &draft_reply) {
-            Ok(items) if !items.is_empty() => {
-                todo_gate_items = items;
-                todo_gate_attempt = todo_continuation_attempt(&t.body) + 1;
-                let summary = todo_gate_items
-                    .iter()
-                    .map(|i| format!("{}:{} ({})", i.category, i.id, i.lifecycle))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
-                    notes.push(format!(
-                        "todo_gate: open {} — scheduling continuation {}/{}",
-                        summary, todo_gate_attempt, MAX_TODO_CONTINUATIONS
-                    ));
-                } else {
-                    notes.push(format!(
-                        "todo_gate: open {} — continuation budget exhausted ({}/{}), escalating to human",
-                        summary, MAX_TODO_CONTINUATIONS, MAX_TODO_CONTINUATIONS
-                    ));
-                }
-                log.log(&format!(
-                    "task #{}: todo gate open ({}) attempt {}/{}",
-                    t.id, one_line(&summary, 160), todo_gate_attempt, MAX_TODO_CONTINUATIONS
-                ));
-            }
-            Ok(_) => {}
+        let mut eval_err: Option<String> = None;
+        let mut gate_items = match evaluate_todo_gate(&cfg.name, t, &draft_reply) {
+            Ok(items) => items,
             Err(e) => {
                 log.log(&format!(
-                    "task #{}: todo gate skipped (evaluator unavailable: {})",
+                    "task #{}: todo gate evaluator unavailable (falling back to native continuation detector): {}",
                     t.id, one_line(&e, 160)
                 ));
+                eval_err = Some(e);
+                Vec::new()
             }
+        };
+        // Native safety net: the canonical Todo module returns continuation items,
+        // and this detector still fires if node/script is unavailable on the host
+        // or an older module build did not classify a pending-next-step report.
+        if gate_items.is_empty() {
+            if let Some(ev) = report_pending_continuation(&result.output) {
+                gate_items.push(TodoGateItem {
+                    id: format!("{}:continuation", t.id),
+                    category: "continuation".to_string(),
+                    priority: "P1".to_string(),
+                    agent: cfg.name.clone(),
+                    title: format!("task #{} report ends with pending next step", t.id),
+                    evidence: ev,
+                    suggested_prompt: "Continue the pending next step now; if waiting on an external condition, register a legal relay-wait block (check/after/interval/timeout/resume); track multi-step acceptance in a relay-contract block with evidence.".to_string(),
+                    lifecycle: "open".to_string(),
+                });
+                if eval_err.is_some() {
+                    log.log(&format!("task #{}: native continuation fallback caught pending next step", t.id));
+                }
+            }
+        }
+        if !gate_items.is_empty() {
+            todo_gate_items = gate_items;
+            todo_gate_attempt = todo_continuation_attempt(&t.body) + 1;
+            let summary = todo_gate_items
+                .iter()
+                .map(|i| format!("{}:{} ({})", i.category, i.id, i.lifecycle))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
+                notes.push(format!(
+                    "todo_gate: open {} — scheduling continuation {}/{}",
+                    summary, todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                ));
+            } else {
+                notes.push(format!(
+                    "todo_gate: open {} — continuation budget exhausted ({}/{}), escalating to human",
+                    summary, MAX_TODO_CONTINUATIONS, MAX_TODO_CONTINUATIONS
+                ));
+            }
+            log.log(&format!(
+                "task #{}: todo gate open ({}) attempt {}/{}",
+                t.id, one_line(&summary, 160), todo_gate_attempt, MAX_TODO_CONTINUATIONS
+            ));
         }
     }
     let mut reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
@@ -9651,6 +9674,109 @@ fn find_repo_asset(rel: &str) -> Option<std::path::PathBuf> {
         let candidate = root.join(rel);
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Native fallback detector for a clean report that narrates pending future
+/// work without structured obligations. Mirrors detectPendingContinuation in
+/// web/src/lib/todo.ts at sentence granularity so evaluator failures never
+/// strand a lineage.
+fn report_pending_continuation(narrative: &str) -> Option<String> {
+    let contains_any = |hay: &str, needles: &[&str]| needles.iter().any(|n| hay.contains(n));
+    let normalized = narrative.replace("\r\n", "\n");
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in normalized.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            prose_lines.push(line);
+        }
+    }
+    let prose = prose_lines.join("\n");
+    let mut units: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in prose.chars() {
+        if ch == '\n' || matches!(ch, '。' | '！' | '？' | '!' | '?') {
+            if !cur.trim().is_empty() {
+                units.push(cur.trim().to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        units.push(cur.trim().to_string());
+    }
+    let negative = [
+        "post-merge", "after merge", "[pipeline][after merge]", "按策略不轮询", "按团队规则记录一次",
+        "不再等待", "不再轮询", "不再触发", "不再跟进", "不再派发", "不再重跑", "不再执行", "不再继续",
+        "不再需要", "不再处理", "不等待", "未等待", "未 emit relay-wait", "未触发", "未执行", "不重试",
+        "不重复派发", "不轮询", "不重跑", "不阻塞", "不阻断", "未重挂", "无需", "不需要", "无下一步",
+        "没有下一步", "无后续", "无待", "没有待", "无部署", "无 open mr", "无评审阻塞", "并非", "尚未",
+        "仍未", "也未", "尚无", "未达到", "由触发方", "本报告发布后", "本会话", "旧进程", "旧二进制",
+        "旧 inode", "自然切换", "自然重启", "自动切到新二进制", "任务结束后自动", "platform-owned",
+        "再只读读回", "人工请求时", "merged directly", "per team policy", "watcher", "nothing pending",
+        "nothing remaining", "no further", "no next steps", "no remaining", "without waiting", "will not",
+        "won't",
+    ];
+    for unit in units {
+        if unit.chars().count() < 4 {
+            continue;
+        }
+        let low = unit.to_lowercase();
+        if contains_any(&low, &negative) {
+            continue;
+        }
+        let trimmed = low.trim_start();
+        let heading_hit = trimmed.starts_with('#')
+            && contains_any(&low, &["下一步", "后续", "next step", "remaining", "follow-up", "follow up", "todo", "待办"]);
+        let strong_hit = contains_any(&low, &[
+            "下一动作", "下一步动作", "下一步计划", "下一步行动", "后续动作", "后续计划",
+            "next action", "next step", "follow-up action",
+        ]);
+        let cont_hit = contains_any(&low, &[
+            "继续等待", "等待下一步", "稍后继续", "届时继续", "继续完成", "继续跟进", "继续观测",
+            "继续监控", "继续部署", "继续验证", "自动继续", "自动合并", "自动部署", "完成后再", "结束后再",
+        ]);
+        let zh_wait_kw = contains_any(&low, &["等待", "待", "等"]);
+        let zh_wait_target = contains_any(&low, &[
+            "完成", "结束", "通过", "合入", "就绪", "返回", "结果", "构建", "ci", "mr", "merge",
+            "审批", "授权", "通知", "窗口", "终态",
+        ]);
+        let zh_after = contains_any(&low, &[
+            "完成后", "结束后", "通过后", "构建完成后", "部署后", "就绪后", "届时", "随后", "稍后",
+            "后续再", "下一步再",
+        ]);
+        let zh_action = contains_any(&low, &[
+            "再", "就", "会", "将", "立即", "自动", "继续", "执行", "部署", "验证", "合并", "观测",
+            "重启", "触发", "拉取", "更新", "推送", "检查", "运行", "收集", "读取", "回报", "确认",
+            "修复", "升级", "安装", "采样", "抓取", "同步", "清理", "重跑", "收口", "标记", "发布",
+        ]);
+        let en_wait = contains_any(&low, &[
+            "waiting for", "waiting on", "waiting until", "awaiting", "pending build", "pending ci",
+            "pending merge", "pending deploy", "pending completion", "pending verification", "pending result",
+            "pending response", "pending approval", "wait until",
+        ]);
+        let en_future = (low.contains("once ")
+            && contains_any(&low, &["green", "complete", "passes", "finishes", "merges", "lands"]))
+            || (contains_any(&low, &[
+                "will merge", "will deploy", "will verify", "will continue", "will check", "will report",
+                "will rerun", "will retry",
+            ]) && contains_any(&low, &[" once ", " after ", " when "]));
+        let hit = heading_hit
+            || strong_hit
+            || cont_hit
+            || (((zh_wait_kw && zh_wait_target) || zh_after) && zh_action)
+            || en_wait
+            || en_future;
+        if hit {
+            return Some(one_line(&unit, 220));
         }
     }
     None
@@ -17739,6 +17865,28 @@ reason: query list export is not authorized\n\
     }
 
     #[test]
+    fn report_pending_continuation_catches_waiting_next_step_and_rejects_policy_notes() {
+        let r64047 = "基线已完成；新版本安装脚本就绪。\n\n继续等待构建完成，完成后自动继续合并、部署与验证。";
+        let ev = report_pending_continuation(r64047).expect("64047 pending wording must trigger continuation");
+        assert!(ev.contains("完成后自动继续"), "evidence: {}", ev);
+        let r65689 = "- MR 已合并。\n- 待 8482 完成：以 16GiB 部署种子，观测 01:00 整点边界并复核 lag/CPU/RSS，确认不再停滞。";
+        assert!(report_pending_continuation(r65689).is_some(), "65689 pending next step must trigger continuation");
+        let r64065 = "- Pre-merge CI is running. I will merge once pre-merge checks are green and report the merged SHA.";
+        assert!(report_pending_continuation(r64065).is_some(), "English future wait must trigger continuation");
+        assert!(report_pending_continuation("- 已合并后删除远端临时分支；无待修复 CI、无部署；按策略不轮询 post-merge 检查。").is_none());
+        assert!(report_pending_continuation("全部完成，无下一步。").is_none());
+        assert!(report_pending_continuation("```text\n等待构建完成，完成后部署\n```\n代码块里的示例不触发。").is_none());
+    }
+
+    #[test]
+    fn report_pending_continuation_ignores_clean_completion() {
+        let clean = "PASS — 只读复核完成，无待处理动作。";
+        assert!(report_pending_continuation(clean).is_none());
+        let structured = "等待外部 CI，已注册 relay-wait 并注明 timeout=7200s。";
+        assert!(report_pending_continuation(structured).is_none(), "a bare wait note with no future action need not duplicate structured relay-wait");
+    }
+
+    #[test]
     fn todo_gate_catches_64047_pending_ci_through_todo_module() {
         if Command::new("node").arg("--version").output().is_err() {
             return;
@@ -17764,7 +17912,9 @@ reason: query list export is not authorized\n\
             "expected open ci_mr Todo from canonical module, got {:?}", items
         );
         let prompt = todo_gate_prompt("fd", task.id, 64047, 1, &items);
-        assert!(prompt.starts_with("[relay-todo 61666:ci_mr attempt=1]"));
+        assert!(prompt.starts_with("[relay-todo "));
+        assert!(prompt.contains("61666:ci_mr"), "prompt must carry the canonical ci_mr todo id: {}", prompt);
+        assert!(prompt.contains("attempt=1"));
         assert!(prompt.contains("pre-merge CI"));
     }
 }

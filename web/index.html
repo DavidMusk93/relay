@@ -107,6 +107,21 @@
         <div class="composer">
           <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
           <div class="reply-bar" id="replyBar"><span id="replyTxt"></span><button type="button" class="quiet" id="clearReply">Cancel</button></div>
+          <div class="composer-tools" id="composerTools" role="toolbar" aria-label="Markdown formatting and preview">
+            <div class="md-toolbar" role="group" aria-label="Format selection">
+              <button type="button" class="md-tool-btn" data-md-action="bold" title="Bold (⌘B)" aria-label="Bold"><b>B</b></button>
+              <button type="button" class="md-tool-btn" data-md-action="italic" title="Italic (⌘I)" aria-label="Italic"><i>I</i></button>
+              <button type="button" class="md-tool-btn" data-md-action="code" title="Inline code (⌘K)" aria-label="Inline code">&lt;/&gt;</button>
+              <button type="button" class="md-tool-btn" data-md-action="codeblock" title="Code block" aria-label="Code block">```</button>
+              <button type="button" class="md-tool-btn" data-md-action="heading" title="Heading" aria-label="Heading">H</button>
+              <button type="button" class="md-tool-btn" data-md-action="list" title="Bulleted list" aria-label="Bulleted list">•</button>
+              <button type="button" class="md-tool-btn" data-md-action="checklist" title="Checklist" aria-label="Checklist">☑</button>
+              <button type="button" class="md-tool-btn" data-md-action="quote" title="Quote" aria-label="Quote">❝</button>
+            </div>
+            <span class="composer-count" id="composerCount" title="UTF-8 size">0 B</span>
+            <button type="button" class="composer-preview-btn" id="composerPreviewToggle" aria-pressed="false" title="Toggle rendered Markdown preview (WYSIWYG)">Preview</button>
+          </div>
+          <div class="composer-preview md-body" id="composerPreview" hidden aria-live="polite"></div>
           <div class="err-line" id="err" role="alert"></div>
           <div class="input-shell">
             <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>

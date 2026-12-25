@@ -1,12 +1,13 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=98c571d4';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=40ff2402';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=61574a75';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js?v=34a136fe';
 import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
-import { extractAutoTodos, mergeTrackedTodos } from './lib/todo.js?v=77426371';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from './lib/todo.js?v=c89de7ef';
+import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal } from './lib/notify.js?v=57c02143';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
@@ -21,6 +22,28 @@ const toast = msg => {
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
 };
+function copyText(text, done) {
+    const after = () => { if (typeof done === 'function')
+        done(); };
+    const fallback = () => {
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+            after();
+        }
+        catch { /* clipboard unavailable */ }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText)
+        navigator.clipboard.writeText(text).then(after).catch(fallback);
+    else
+        fallback();
+}
 function reportChip(text) {
     return text ? `<div class="report-status">${esc(text)}</div>` : '';
 }
@@ -64,6 +87,18 @@ function reportNotes(notes, id = 0, hasDiff = false) {
         if (fm) {
             const cleanFm = fm[1].replace(/\*\*/g, '').trim();
             primary.push(`<span class="meta-pill followup-pill" title="Agent exited with an unfinished successor_id — continue this thread">${esc(cleanFm)}</span>`);
+            continue;
+        }
+        const tg = s.match(/^todo_gate:\s*open\s+(.+?)\s+—\s+(scheduling continuation\s+(\d+)\/(\d+)|continuation budget exhausted.*)$/i);
+        if (tg) {
+            const sched = !!tg[3];
+            const lbl = sched ? `↻ continuation ${tg[3]}/${tg[4]}` : '⚠ continuation budget exhausted';
+            primary.push(`<span class="meta-pill continuation-pill${sched ? '' : ' warn'}" title="${esc(s)}">${esc(lbl)} · ${esc(tg[1])}</span>`);
+            continue;
+        }
+        const aw = s.match(/^async wait scheduled\s*(?:\((.+)\))?/i);
+        if (aw) {
+            primary.push(`<span class="meta-pill wait-pill" title="${esc(s)}">⏳ async wait${aw[1] ? ` · ${esc(aw[1])}` : ''}</span>`);
             continue;
         }
         const dispNote = parseDirectiveNote(s);
@@ -521,6 +556,59 @@ document.addEventListener('click', (ev) => {
         }
         return;
     }
+    const taskRef = t.closest('.mention.task-ref');
+    if (taskRef) {
+        ev.preventDefault();
+        const m = taskRef.getAttribute('data-m') || '';
+        if (/^#\d+$/.test(m))
+            openTask(Number(m.slice(1)));
+        return;
+    }
+    const thEl = t.closest('.md-table thead th');
+    if (thEl) {
+        const table = thEl.closest('table');
+        const rowParent = thEl.parentElement;
+        const tbody = table ? table.querySelector('tbody') : null;
+        if (table && rowParent && tbody) {
+            const col = Array.from(rowParent.children).indexOf(thEl);
+            const dir = thEl.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+            const rows = Array.from(tbody.querySelectorAll('tr'));
+            rows.sort((a, b) => compareSortText(a.children[col]?.textContent || '', b.children[col]?.textContent || '', dir));
+            rows.forEach(r => tbody.appendChild(r));
+            rowParent.querySelectorAll('th').forEach(h => h.removeAttribute('aria-sort'));
+            thEl.setAttribute('aria-sort', dir);
+            thEl.title = `Sorted ${dir} — click to reverse`;
+            toast(`Sorted ${dir} by column ${col + 1}`);
+            trackUx('table_sort');
+        }
+        return;
+    }
+    const copyTblBtn = t.closest('[data-copy-table]');
+    if (copyTblBtn) {
+        const table = copyTblBtn.closest('.md-table')?.querySelector('table');
+        if (table) {
+            const rows = Array.from(table.querySelectorAll('tr')).map(tr => Array.from(tr.children).map(cell => (cell.textContent || '').trim()));
+            copyText(markdownTableText(rows), () => {
+                const orig = copyTblBtn.textContent;
+                copyTblBtn.textContent = 'Copied';
+                window.setTimeout(() => { copyTblBtn.textContent = orig; }, 1200);
+                toast('Table copied as Markdown');
+                trackUx('table_copy');
+            });
+        }
+        return;
+    }
+    const codeWrapBtn = t.closest('[data-code-wrap]');
+    if (codeWrapBtn) {
+        const host = codeWrapBtn.closest('figure.code, .codebox');
+        if (host) {
+            const on = host.classList.toggle('wrapped');
+            codeWrapBtn.setAttribute('aria-pressed', String(on));
+            codeWrapBtn.textContent = on ? 'No wrap' : 'Wrap';
+            trackUx('code_wrap');
+        }
+        return;
+    }
     const revBtn = t.closest('[data-request-review]');
     if (revBtn) {
         void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
@@ -602,6 +690,30 @@ document.addEventListener('click', (ev) => {
         const hidden = wrap.classList.toggle('hide-done');
         checkToggle.setAttribute('aria-pressed', String(hidden));
         checkToggle.textContent = hidden ? 'Show done' : 'Hide done';
+        trackUx('checklist_toggle');
+        return;
+    }
+    const chkItem = t.closest('.aui-checklist-wrap .task-item');
+    if (chkItem && !t.closest('button')) {
+        const wrap = chkItem.closest('.aui-checklist-wrap');
+        chkItem.classList.toggle('done');
+        chkItem.classList.toggle('todo');
+        const box = chkItem.querySelector('.task-box');
+        if (box)
+            box.textContent = chkItem.classList.contains('done') ? '✓' : '';
+        if (wrap) {
+            const items = Array.from(wrap.querySelectorAll('.task-item'));
+            const doneN = items.filter(x => x.classList.contains('done')).length;
+            const chip = wrap.querySelector('.aui-checklist-hd .md-lint');
+            if (chip) {
+                chip.textContent = `${doneN}/${items.length} done`;
+                chip.classList.toggle('lint-ok', doneN === items.length);
+                chip.classList.toggle('lint-warn', doneN !== items.length);
+            }
+            const bar = wrap.querySelector('.aui-check-bar > span');
+            if (bar)
+                bar.style.width = `${Math.round((doneN / Math.max(1, items.length)) * 100)}%`;
+        }
         trackUx('checklist_toggle');
         return;
     }
@@ -1133,6 +1245,25 @@ function docsStrip(docs, id, narrative = '') {
     }).join('');
     return `<div class="docs-strip" aria-label="Referenced Markdown documents"><span class="docs-strip-lbl">${paths.length} ${paths.length === 1 ? 'doc' : 'docs'}</span>${chips}</div>`;
 }
+function continuationBadge(body) {
+    const m = /^\s*\[relay-todo\s+([^\]]+?)\s+attempt=(\d+)\]/i.exec(String(body || ''));
+    if (!m)
+        return '';
+    return `<span class="meta-pill continuation-pill" title="Auto-continuation by Todo gate (${esc(m[1])})">↻ auto-continue ${esc(m[2])}/${MAX_TODO_CONTINUATIONS_LABEL}</span>`;
+}
+const MAX_TODO_CONTINUATIONS_LABEL = 3;
+function reportPendingHint(f, raw, id) {
+    const nar = f && f.narrative ? String(f.narrative) : '';
+    if (!nar)
+        return '';
+    const structured = /```relay-(?:wait|contract|dispatch|approve|blocker)\b/i.test(String(raw || '')) || /successor_id:\s*(?!none\b|null\b|n\/a\b|-\b)/i.test(nar);
+    if (structured)
+        return '';
+    const pending = detectPendingContinuation(nar);
+    if (!pending.pending)
+        return '';
+    return `<div class="pending-hint" title="${esc(pending.evidence)}"><span class="meta-pill pending-pill">↻ pending next step</span><span class="pending-ev">${esc(pending.evidence)}</span><button type="button" class="act" data-reply="${esc(id)}" title="Reply to continue this thread">Continue thread</button></div>`;
+}
 function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
@@ -1142,6 +1273,7 @@ function fmtReport(raw, id) {
     if (f.narrative)
         html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id);
+    html += reportPendingHint(f, raw, id);
     html += reportNotes(f.notes, id, !!f.diff);
     return html;
 }
@@ -1209,6 +1341,7 @@ function replyHtml(c) {
         if (f.narrative)
             html += `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
         html += reportTrace(f.trace, c.id);
+        html += reportPendingHint(f, raw, c.id);
         html += reportNotes(f.notes, c.id, !!f.diff);
     }
     if (replyHtmlCache.size > 400)
@@ -1616,6 +1749,24 @@ function renderRooms() {
 }
 /* ---------- composer ---------- */
 const bodyEl = $('c-body');
+let composerPreviewOn = false;
+function paintComposerMeta() {
+    const countEl = $('composerCount');
+    if (countEl) {
+        const bytes = utf8Bytes(bodyEl.value);
+        countEl.textContent = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+        countEl.classList.toggle('warn', bytes > 15000);
+        countEl.classList.toggle('over', bytes > 16000);
+        countEl.title = `UTF-8 ${bytes} B / 16 KiB mailbox message limit`;
+    }
+    if (composerPreviewOn) {
+        const prev = $('composerPreview');
+        if (prev)
+            prev.innerHTML = bodyEl.value.trim()
+                ? fmtBody(bodyEl.value)
+                : '<span class="composer-preview-empty">Preview appears here — rendered exactly as it will appear in the feed.</span>';
+    }
+}
 function syncInput() {
     bodyEl.style.height = 'auto';
     const cap = Math.min(420, Math.max(180, Math.round(window.innerHeight * 0.45)));
@@ -1623,9 +1774,50 @@ function syncInput() {
     $('c-send').disabled = !bodyEl.value.trim() || !authenticated;
     updateHint();
     updateMention();
+    paintComposerMeta();
 }
+function applyComposerAction(action) {
+    const r = applyMarkdownAction(bodyEl.value, bodyEl.selectionStart, bodyEl.selectionEnd, action);
+    bodyEl.value = r.value;
+    bodyEl.focus();
+    if (typeof bodyEl.setSelectionRange === 'function')
+        bodyEl.setSelectionRange(r.start, r.end);
+    syncInput();
+    trackUx('composer_fmt_' + action);
+}
+const composerTools = $('composerTools');
+if (composerTools)
+    composerTools.querySelectorAll('[data-md-action]').forEach((btn) => {
+        btn.onclick = () => applyComposerAction(btn.getAttribute('data-md-action'));
+    });
+const previewToggle = $('composerPreviewToggle');
+if (previewToggle)
+    previewToggle.onclick = () => {
+        composerPreviewOn = !composerPreviewOn;
+        previewToggle.setAttribute('aria-pressed', String(composerPreviewOn));
+        previewToggle.textContent = composerPreviewOn ? 'Edit' : 'Preview';
+        const prev = $('composerPreview');
+        if (prev)
+            prev.hidden = !composerPreviewOn;
+        const comp = bodyEl.closest('.composer');
+        if (comp)
+            comp.classList.toggle('previewing', composerPreviewOn);
+        paintComposerMeta();
+        if (!composerPreviewOn)
+            bodyEl.focus();
+        trackUx('composer_preview_' + (composerPreviewOn ? 'on' : 'off'));
+    };
 bodyEl.addEventListener('input', syncInput);
 bodyEl.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const k = String(e.key || '').toLowerCase();
+        const act = k === 'b' ? 'bold' : k === 'i' ? 'italic' : k === 'k' ? 'code' : '';
+        if (act) {
+            e.preventDefault();
+            applyComposerAction(act);
+            return;
+        }
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
         send();
@@ -2134,7 +2326,8 @@ function statusOf(th) {
 }
 function statusChip(status) {
     const s = status === 'running' ? 'running' : status;
-    return `<span class="status-chip ${s}">${esc(s)}</span>`;
+    const icons = { running: '●', queued: '○', open: '○', done: '✓', failed: '✗', review: '◐' };
+    return `<span class="status-chip ${esc(s)}" title="Task status: ${esc(s)}">${icons[s] || '•'} ${esc(s)}</span>`;
 }
 async function postStatus(taskId, status, agent) {
     try {
@@ -2954,7 +3147,7 @@ function renderBoard(unreadNow, force) {
         return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
         <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
         <div class="bc-title">${esc(plainTitle(r.body, 260))}</div>
-        <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${statusChip(status)}</div>
+        <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${continuationBadge(r.body)}${statusChip(status)}</div>
       </button>`;
     };
     $('timeline').innerHTML = `<div class="board">${BOARD_COLUMNS.map(([k, label]) => `
@@ -3587,6 +3780,7 @@ function renderTimeline(force) {
           <div class="entry-head">
             ${headIdentity(c)}
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            ${c.kind === 'task' ? continuationBadge(c.body) : ''}
             ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · </span>${idBadge(c.id)}
           </div>
@@ -3672,6 +3866,7 @@ function renderTimeline(force) {
           <div class="entry-head">
             ${headIdentity(r)}
             <span class="kind ${esc(r.kind)}">${esc(r.kind)}</span>
+            ${continuationBadge(r.body)}
             ${statusChip(status)}
             ${isUnread ? `<span class="kind new">new</span>` : ''}
             ${chainBadge(r)}
@@ -4756,13 +4951,13 @@ function runPalette() {
 }
 document.addEventListener('click', async (e) => {
     const target = e.target;
-    const chip = target && target.closest ? target.closest('code.path') : null;
+    const chip = target && target.closest ? target.closest('code.path, code.md-directive-chip, [data-copy-text]') : null;
     if (!chip)
         return;
-    const text = chip.getAttribute('data-copy-path') || chip.textContent;
+    const text = chip.getAttribute('data-copy-path') || chip.getAttribute('data-copy-text') || chip.textContent;
     try {
         await navigator.clipboard.writeText(text);
-        toast('Path copied: ' + text);
+        toast((chip.classList.contains('md-directive-chip') ? 'Copied directive: ' : 'Path copied: ') + text);
     }
     catch (err) {
         toast('Copy failed');

@@ -189,16 +189,21 @@ before classification:
 
 ## Rich primitives and interactions
 
-| Primitive         | Rendering and interaction                                                         |
-| ----------------- | --------------------------------------------------------------------------------- |
-| ordered steps     | `.md-steps` numbered circles for multi-item task lists                            |
-| directive chips   | inline `relay-*` tokens render as `.md-directive-chip` tokens with data attribute |
-| checklist         | progress bar, done/total chip, and a Hide done / Show done toggle                 |
-| table             | alignment-aware table with auto Chart toggle                                      |
-| chart             | expression switcher: Bar / Line / Area / H-Bar / Stacked / Donut + Table + JSON   |
-| code / diff / log | copy button, language badge, tinted diff lines, severity pills                    |
-| diagram / kv      | lossless monospace diagram or key-value card                                      |
-| trace-noise       | collapsed `<details>` with raw text preserved                                     |
+| Primitive          | Rendering and interaction                                                         |
+| ------------------ | --------------------------------------------------------------------------------- |
+| ordered steps      | `.md-steps` numbered circles for multi-item task lists                            |
+| directive chips    | inline `relay-*` tokens render as `.md-directive-chip` tokens with data attribute |
+| checklist          | progress bar, done/total chip, and a Hide done / Show done toggle                 |
+| table              | alignment-aware table with auto Chart toggle                                      |
+| chart              | expression switcher: Bar / Line / Area / H-Bar / Stacked / Donut + Table + JSON   |
+| code / diff / log  | copy button, language badge, tinted diff lines, severity pills                    |
+| diagram / kv       | lossless monospace diagram or key-value card                                      |
+| trace-noise        | collapsed `<details>` with raw text preserved                                     |
+| interactive chrome | sortable Markdown tables (`aria-sort` indicators), Copy table as Markdown,        |
+|                    | code Wrap toggle, clickable `#task` refs, directive-chip copy, and checklist      |
+|                    | done toggles                                                                      |
+| composer           | Markdown toolbar (B/I/code/block/heading/list/checklist/quote) with ⌘B/I/K keys,  |
+|                    | byte counter, and live WYSIWYG preview rendered through the same pipeline         |
 
 ## Intelligent UI charts
 

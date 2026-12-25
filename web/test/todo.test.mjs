@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAutoTodos, mergeTrackedTodos } from '../dist/lib/todo.js';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from '../dist/lib/todo.js';
 
 test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/harness todos', () => {
   const msgs = [
@@ -268,4 +268,42 @@ test('extractAutoTodos surfaces an unresolved review_escalation as a P0 review_s
   // Dismissal suppresses it.
   const dismissed = extractAutoTodos(msgs, [], new Set(['50001:review_sla']));
   assert.ok(!dismissed.some(x => x.category === 'review_sla'));
+});
+
+
+test('detectPendingContinuation catches waiting-next-step reports but ignores policy/negative prose', () => {
+  const hit1 = detectPendingContinuation('当前状态：MR 已合并。\n\n继续等待构建完成，完成后自动继续合并、部署与验证。');
+  assert.equal(hit1.pending, true);
+  assert.match(hit1.evidence, /完成后自动继续/);
+  const hit2 = detectPendingContinuation('- MR !3167 已合并。\n- 待 8482 完成：以 16GiB 部署种子，观测 01:00 整点边界并复核 lag/CPU/RSS，确认不再停滞。');
+  assert.equal(hit2.pending, true);
+  const hit3 = detectPendingContinuation('Pre-merge CI is running. I will merge once pre-merge checks are green and report the merged SHA.');
+  assert.equal(hit3.pending, true);
+  assert.equal(detectPendingContinuation('全部完成，无下一步。').pending, false);
+  assert.equal(detectPendingContinuation('- 已合并后删除临时分支；无待修复 CI、无部署；按策略不轮询 post-merge 检查。').pending, false);
+  assert.equal(detectPendingContinuation('```text\n等待构建完成，完成后部署\n```\n代码块中的示例不触发。').pending, false);
+});
+
+test('clean pending-next-step report yields a continuation todo, structured obligations do not duplicate', () => {
+  const task = { id: 64576, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: 1000, body: '@fd 跟进种子节点部署与持续消费观测' };
+  const pendingReport = {
+    id: 65689, kind: 'report', from: 'fd', to: ['#byte-devops'], reply_to: 64576, ts: 2000,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '## 5. 下一步\n- 待 8482 完成：部署种子并观测 01:00 整点边界。', notes: [] }),
+  };
+  const todos = extractAutoTodos([task, pendingReport], [], new Set());
+  const cont = todos.find(t => t.category === 'continuation');
+  assert.ok(cont, 'pending next-step report must surface continuation todo');
+  assert.equal(cont.id, '64576:continuation');
+  assert.equal(cont.priority, 'P1');
+  assert.match(cont.suggestedPrompt, /relay-wait/);
+  const merged = mergeTrackedTodos(todos, {}, [task, pendingReport], [], new Set());
+  assert.ok(merged.some(t => t.id === '64576:continuation' && t.lifecycle === 'open'));
+
+  const structuredReport = {
+    ...pendingReport,
+    id: 65690,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '## 5. 下一步\n- 待 8482 完成：部署种子。\n\n```relay-wait\ncheck: echo run-done\ninterval: 60\ntimeout: 1800\nresume: deploy seed\n```', notes: [] }),
+  };
+  const structuredTodos = extractAutoTodos([task, structuredReport], [], new Set());
+  assert.ok(!structuredTodos.some(t => t.category === 'continuation'), 'structured relay-wait must not create duplicate continuation todo');
 });

@@ -11,6 +11,7 @@ const CAT_META = {
     contract: { label: '契约未闭环', priority: 'P0' },
     review_sla: { label: 'Review SLA', priority: 'P0' },
     knowledge: { label: '沉淀/Harness', priority: 'P2' },
+    continuation: { label: '接力待续', priority: 'P1' },
 };
 /**
  * Contract-first monotonic ledger across ALL reports in a thread:
@@ -90,6 +91,54 @@ function primaryAgentForThread(root, replies) {
             return clean.slice(1);
     }
     return 'flowkit';
+}
+/**
+ * Detect a clean report that ends by narrating future/pending action without
+ * any structured obligation (relay-wait / relay-contract / dispatch /
+ * successor_id). Such reports used to finish the task and strand the work
+ * ("waiting for the build, then merge and deploy").
+ *
+ * Sentence-level so negated or policy-only lines ("不再轮询", post-merge check
+ * notes, "无待修复 CI") never trigger a false continuation.
+ */
+export function detectPendingContinuation(narrative) {
+    const text = String(narrative || '').replace(/\r\n/g, '\n');
+    if (!text.trim())
+        return { pending: false, evidence: '' };
+    const prose = text.replace(/```[\s\S]*?```/g, ' ');
+    const negative = /(post-merge|after\s+merge|\[Pipeline\]\[after merge\]|按策略不轮询|按团队规则记录一次|不再(?:等待|轮询|触发|跟进|派发|重跑|执行|继续|需要|为|处理)|不等待|未等待|未\s*emit\s*relay-wait|未触发|未执行|不重试|不重复派发|不轮询|不重跑|不阻塞|不阻断|未重挂|无需|不需要|无下一步|没有下一步|无后续|无待|没有待|无部署|无\s*open\s*MR|无评审阻塞|并非|尚未|仍未|也未|尚无|未达到|由触发方|本报告发布后|本会话|旧进程|旧二进制|旧\s*inode|自然切换|自然重启|自动切到新二进制|任务结束后自动|platform-owned|再只读读回|人工请求时|merged directly|per team policy|watcher|nothing\s+(?:pending|remaining)|no\s+(?:further|remaining|next)\s+(?:steps?|actions?|work)|without\s+waiting|will\s+not|won't)/i;
+    const headingRe = /^\s*#{1,6}\s*(?:下一步|后续(?:动作|计划|步骤)?|next\s+steps?|remaining|follow[- ]?ups?|todo|待办)\b/i;
+    const strongRe = /(?:下一动作|下一步动作|下一步计划|下一步行动|后续动作|后续计划|next\s+actions?|next\s+steps?|follow[- ]?up\s+actions?)\s*[:：]?/i;
+    const zhWaitRe = /(?:等待|待|等)\s*[^。；;\n]{0,50}?(?:完成|结束|通过|合入|就绪|返回|结果|构建|CI|ci|MR|merge|审批|授权|通知|窗口|终态)/;
+    const zhAfterRe = /(?:完成后|结束后|通过后|构建完成后|部署后|就绪后|届时|随后|稍后|后续再|下一步再|待.{0,30}(?:完成|结束|通过|合入|就绪|返回|通知))/;
+    const zhActionRe = /(?:再|就|会|将|立即|自动|继续|执行|部署|验证|合并|观测|重启|触发|拉取|更新|推送|检查|运行|收集|读取|回报|确认|修复|升级|安装|采样|抓取|同步|清理|重跑|收口|标记|发布)/;
+    const zhContinueRe = /(?:继续等待|等待下一步|稍后继续|届时继续|继续完成|继续跟进|继续观测|继续监控|继续部署|继续验证|自动继续|自动合并|自动部署|完成后再|结束后再)/;
+    const enWaitRe = /\b(?:waiting\s+(?:for|on|until)|awaiting|pending\s+(?:build|ci|merge|deploy|completion|verification|result|response|approval)|wait\s+until)\b/i;
+    const enFutureRe = /\b(?:once\s+[^.\n]{0,80}(?:green|complete|passes?|finishes?|merges?|lands?)|will\s+(?:merge|deploy|verify|continue|check|report|rerun|retry)\b[^.\n]{0,100}\b(?:once|after|when))\b/i;
+    const units = prose.split(/\n|(?<=[。！？!?])/);
+    for (const raw of units) {
+        const s = raw.trim();
+        if (!s || s.length < 4)
+            continue;
+        if (negative.test(s))
+            continue;
+        let hit = '';
+        if (headingRe.test(s))
+            hit = s;
+        else if (strongRe.test(s))
+            hit = s;
+        else if (zhContinueRe.test(s))
+            hit = s;
+        else if ((zhWaitRe.test(s) || zhAfterRe.test(s)) && zhActionRe.test(s))
+            hit = s;
+        else if (enWaitRe.test(s))
+            hit = s;
+        else if (enFutureRe.test(s))
+            hit = s;
+        if (hit)
+            return { pending: true, evidence: hit.replace(/\s+/g, ' ').trim().slice(0, 220) };
+    }
+    return { pending: false, evidence: '' };
 }
 export function extractAutoTodos(messages, liveProgress = [], dismissed = new Set()) {
     const list = Array.isArray(messages) ? messages : [];
@@ -340,6 +389,17 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
                 : `完成 ${reports.length} 轮 loop 但 nmem=0，经验尚未沉淀`;
             push(rootId, refId, 'knowledge', 'flowkit', `#${rootId} 经验沉淀 / Harness 改进 · ${rootTitle}`, reason, `@flowkit 复盘 #${rootId}（${reason}）：将关键根因、设计与避坑规则沉淀到 nmem（带 ASCII 图），并评估是否补充对应 lint / preflight 脚本到 flowkit harness。`, ts);
         }
+        // 7. Generic continuation handoff: a clean report that narrates pending /
+        //    future work ("等待 build，完成后合并部署") without any structured
+        //    relay-wait / relay-contract / dispatch / successor must not end the task.
+        const latestRawBody = String(latestRep.body || '');
+        const hasStructuredObligation = /```relay-(?:wait|contract|dispatch|approve|blocker)\b/i.test(latestRawBody) || !!hasUnfinishedSuccessor;
+        if (!hasStructuredObligation) {
+            const pending = detectPendingContinuation(latestNar);
+            if (pending.pending) {
+                push(rootId, refId, 'continuation', agent, `#${rootId} 接力待续 · ${rootTitle}`, pending.evidence, `@${agent} 继续 #${rootId} 下一步：${pending.evidence}。若确实等待外部条件，请注册合法 relay-wait 块（check/after/interval/timeout/resume）；多步验收用 relay-contract 显式跟踪，不要以 prose 等待结束。`, ts);
+            }
+        }
     });
     const prioRank = { P0: 0, P1: 1, P2: 2 };
     return todos.sort((a, b) => (prioRank[a.priority] - prioRank[b.priority]) || (b.ts - a.ts));
@@ -424,6 +484,8 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
                 return !reportHasUnclosedWork(rep);
             case 'review_sla':
                 return !reportHasUnclosedWork(rep);
+            case 'continuation':
+                return !detectPendingContinuation(parseReportPayload(rep.body || '').narrative).pending;
             default:
                 return true;
         }
@@ -555,6 +617,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         contract: /未闭环契约项|relay-contract/i,
         review_sla: /review\s*(?:SLA|超时)|review_escalation/i,
         knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
+        continuation: /\[relay-todo\b|接力待续|继续\s*#\d+/i,
     };
     const classifyFollowupTask = (m) => {
         if (!m || m.kind !== 'task' || !Number(m.reply_to) || m.state === 'abandoned')

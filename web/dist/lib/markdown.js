@@ -79,6 +79,9 @@ export const mdInline = (seg) => {
         // lead/system are human/system identities, not runnable agents: keep them plain text.
         if (token.startsWith('@') && (name === 'lead' || name === 'system'))
             return pre + token;
+        if (token.startsWith('#') && /^\d+$/.test(name)) {
+            return `${pre}<span class="mention task-ref" data-m="${token}" role="button" tabindex="0" title="Open task #${name}">${token}</span>`;
+        }
         return `${pre}<span class="mention" data-m="${token}">${token}</span>`;
     });
     // 4b. Semantic lint/status color badges on plain text outside tags/links/code.
@@ -89,7 +92,7 @@ export const mdInline = (seg) => {
         const c = codes[Number(i)];
         const ct = c.trim();
         if (/^relay-[a-z][a-z0-9-]*$/.test(ct)) {
-            return `<code class="md-directive-chip" data-directive="${ct}">${c}</code>`;
+            return `<code class="md-directive-chip" data-directive="${ct}" title="Click to copy directive">${c}</code>`;
         }
         const isMdDoc = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.md$/.test(c) && !c.includes('..');
         if (isMdDoc) {
@@ -150,7 +153,7 @@ export function mdTableHtml(header, rows, aligns = []) {
     const chartBtn = autoChartButtonForTable(header, rows);
     const meta = `<span class="md-table-meta">${rows.length} ${rows.length === 1 ? 'row' : 'rows'}</span>`;
     const bar = chartBtn ? `<div class="rc-auto-bar">${meta}${chartBtn}</div>` : '';
-    return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div></div>`;
+    return `<div class="md-table">${bar}<div class="md-table-scroll"><table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div><button type="button" class="tbl-copy" data-copy-table title="Copy table as Markdown">Copy table</button></div>`;
 }
 /**
  * Render one line of prose, turning a structured `dispatched`/`escalating`
@@ -285,7 +288,7 @@ export function mdBlock(raw, headings) {
                 const lang = String(tok.lang || '').trim();
                 const body = String(tok.text || '');
                 codeStore.set(id, body);
-                out.push(`<div class="codebox"><div class="codebar"><span class="code-lang">${esc(lang || 'code')}</span><button type="button" class="copy-btn" data-copy-id="${id}">Copy</button></div><pre><code>${highlightCode(body, lang)}</code></pre></div>`);
+                out.push(`<div class="codebox"><div class="codebar"><span class="code-lang">${esc(lang || 'code')}</span><button type="button" class="copy-btn" data-copy-id="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></div><pre><code>${highlightCode(body, lang)}</code></pre></div>`);
             }
             else if (tok.type === 'html') {
                 const rawHtml = String(tok.raw || '');
@@ -432,19 +435,19 @@ function autoCodeFigure(code, lang, id, labelOverride) {
     const label = labelOverride || lang || 'code';
     const langKind = normLang(lang) || 'plain';
     const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-    return `<figure class="code" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><pre><code>${highlightCode(code, lang)}</code></pre></figure>`;
+    return `<figure class="code" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><pre><code>${highlightCode(code, lang)}</code></pre></figure>`;
 }
 function autoDiagramFigure(code, id) {
     const cid = autoStoreCode(code, id);
     const lines = code.split('\n');
     const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-    return `<figure class="code diagram" data-lang="diagram"><figcaption><span>diagram</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><pre><code>${esc(code)}</code></pre></figure>`;
+    return `<figure class="code diagram" data-lang="diagram"><figcaption><span>diagram</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><pre><code>${esc(code)}</code></pre></figure>`;
 }
 function autoDiffFigure(code, id, label = 'diff') {
     const cid = autoStoreCode(code, id);
     const { html: diffHtml, adds, dels } = renderDiff(code);
     const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-    return `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+    return `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
 }
 function autoLogFigure(code, id, label) {
     const cid = autoStoreCode(code, id);
@@ -457,7 +460,7 @@ function autoLogFigure(code, id, label) {
     if (oks)
         pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
     const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
-    return `<figure class="code log" data-lang="log"><figcaption><span>${esc(label || 'log')}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+    return `<figure class="code log" data-lang="log"><figcaption><span>${esc(label || 'log')}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
 }
 function autoNoiseFigure(code) {
     const n = nonBlankLines(code).length;
@@ -1548,7 +1551,7 @@ export function fmtBody(raw) {
         if (/^(diff|patch)$/i.test(lang)) {
             const { html: diffHtml, adds, dels } = renderDiff(code);
             const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-            html += `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+            html += `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
         }
         else if (!isAsciiDiagram(lang, code) && isLintOrLogBlock(lang, code)) {
             const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
@@ -1561,7 +1564,7 @@ export function fmtBody(raw) {
                 pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
             const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
             const label = lang || 'lint';
-            html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+            html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
         }
         else {
             const diagram = isAsciiDiagram(lang, code);
@@ -1571,7 +1574,7 @@ export function fmtBody(raw) {
             const langKind = diagram ? 'diagram' : (normLang(effectiveLang) || 'plain');
             const body = diagram ? esc(code) : highlightCode(code, effectiveLang);
             const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-            html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+            html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><pre><code>${body}</code></pre></figure>`;
         }
     }
     if (headings.length >= 3) {

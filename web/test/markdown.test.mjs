@@ -244,3 +244,13 @@ test('lead/system mentions stay plain text and are not actionable mention chips'
   assert.doesNotMatch(html, /data-m="@system"/);
   assert.match(html, /data-m="@velox"/);
 });
+
+test('interactive markdown chrome: clickable task refs, table copy button, code wrap button', () => {
+  const html = fmtBody('#61666 check\n\n| name | value |\n| --- | --- |\n| a | 1 |\n\n```js\nconst x = 1;\n```');
+  assert.match(html, /class="mention task-ref" data-m="#61666"/);
+  assert.match(html, /data-copy-table/);
+  assert.match(html, /class="tbl-copy"/);
+  assert.match(html, /data-code-wrap/);
+  // channel mention keeps the existing non-task class contract
+  assert.match(mdBlock('ping #byte-devops'), /<span class="mention" data-m="#byte-devops">#byte-devops<\/span>/);
+});

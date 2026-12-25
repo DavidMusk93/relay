@@ -902,8 +902,22 @@ with the findings and round counter; a failed verdict never wakes the human.
 - When a non-done Todo remains, the report notes `todo_gate: open ...` and the
   loop emits a continuation `task` to the same agent in the same thread,
   marked `[relay-todo <id> attempt=N]`.
+- The canonical Todo module also exposes `detectPendingContinuation()`: a clean
+  report that ends by narrating pending future work ("继续等待构建完成，完成后
+  自动继续合并部署", `## 下一步 / 待 X 完成`, "I will merge once checks are
+  green") without a structured `relay-wait` / `relay-contract` /
+  `relay-dispatch` / `successor_id` produces a P1 `continuation` Todo
+  (`接力待续`). Negated or policy-only sentences ("不再轮询", post-merge check
+  notes, "无待修复 CI") are ignored per sentence. This closes the generic gap
+  left by per-domain Todo categories.
+- The relay-loop also carries a native Rust fallback for the same pending
+  next-step detector, so if `node` or `scripts/todo-eval.mjs` is unavailable on a
+  host the gate still continues instead of silently dropping the task.
 - After `MAX_TODO_CONTINUATIONS` (3) automatic continuations, the loop records
   one `review_escalation` for human decision instead of looping forever.
+- The FE surfaces continuations as a `↻ continuation N/M` or pending-next-step
+  pill with one-click Reply/Continue; tasks created by the gate display
+  `↻ auto-continue N/3`.
 
 ## Attention bar and meaningful unread
 

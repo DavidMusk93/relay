@@ -284,7 +284,7 @@ test('malformed inline fences are repaired and #64512 task input renders as clea
   assert.ok(!/<pre><code>\s*\n?1\. 查询/.test(html), 'numbered steps must not be swallowed into a code block');
   assert.match(html, /data-directive="relay-wait"/);
   assert.match(html, /data-directive="relay-contract"/);
-  assert.match(html, /<span class="mention" data-m="#61666">#61666<\/span>/);
+  assert.match(html, /<span class="mention task-ref" data-m="#61666"[^>]*>#61666<\/span>/);
   assert.ok(html.includes('successor_id'));
   assert.ok(html.includes('check/interval/timeout/after/resume'));
 
