@@ -874,14 +874,22 @@ fn report_json(name: &str, result: &RunResult, notes: &[String]) -> String {
 }
 
 /// Report narrative for a provider billing failure (HTTP 402 /
-/// `insufficient_balance`). The provider rejected the turn before any model
-/// output existed, so the report explains the non-retryable billing error,
-/// records what was skipped, and binds an operator blocker instead of leaving
-/// an empty report that would wake a new L1 review loop.
-fn provider_billing_narrative(name: &str, detail: &str) -> String {
+/// `insufficient_balance`). The provider rejected the turn before it completed,
+/// so the report explains the non-retryable billing error, records what was
+/// skipped, and binds an operator blocker instead of leaving an empty report
+/// that would wake a new L1 review loop. `partial` keeps any preamble/text that
+/// arrived before the rejection and marks it as partial output.
+fn provider_billing_narrative(name: &str, detail: &str, partial: bool) -> String {
     let why = one_line(detail.trim(), 240);
+    let lead = if partial {
+        format!(
+            "Provider billing error stopped agent {name} before the turn completed; the text above is partial output.\n\n"
+        )
+    } else {
+        format!("Provider billing error blocked agent {name}; no model turn completed.\n\n")
+    };
     format!(
-        "Provider billing error blocked agent {name}; no model turn completed.\n\n\
+        "{lead}\
          - error: {why}\n\
          - retry: non-retryable provider error; automatic rate-limit retry and execution-gate repair were skipped.\n\
          - next action: operator must resolve the workspace billing/recharge state, then re-run the task.\n\n\
@@ -919,11 +927,14 @@ fn report_json_with_diff(
             ("timeout", format!("agent {} timed out before producing output", name), String::new())
         }
     } else if let Some(detail) = billing_detail.as_deref() {
-        let why = one_line(detail, 140);
+        let why = one_line(detail, 180);
         let narrative = if output.is_empty() {
-            provider_billing_narrative(name, detail)
+            provider_billing_narrative(name, detail, false)
         } else {
-            output.to_string()
+            // A preamble-only or partial turn still hit the provider billing
+            // wall; keep the text and append the blocker so the operator sees
+            // the real 402 reason and a gate instead of a plain ok report.
+            format!("{}\n\n{}", output, provider_billing_narrative(name, detail, true))
         };
         ("error", format!("agent {} blocked: provider billing error ({})", name, why), narrative)
     } else if !result.succeeded && !output.is_empty() {
@@ -8633,7 +8644,7 @@ fn process_task(
     result.output = unwrap_nested_report_json(&result.output);
     if result.output.trim().is_empty() {
         if let Some(detail) = provider_billing_detail(&result) {
-            result.output = provider_billing_narrative(&cfg.name, &detail);
+            result.output = provider_billing_narrative(&cfg.name, &detail, false);
             let low_trace = result.trace_tail.to_ascii_lowercase();
             if !low_trace.contains("402") && !low_trace.contains("insufficient_balance") {
                 if !result.trace_tail.is_empty() { result.trace_tail.push('\n'); }
@@ -15788,9 +15799,9 @@ reason: query list export is not authorized\n\
             r#"{"type":"session","version":3,"id":"relay-pi-402"}"#, &mut st);
         runner::Flavor::PiJson.parse_line(r#"{"type":"turn_start"}"#, &mut st);
         runner::Flavor::PiJson.parse_line(
-            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"billingReason\":\"first_recharge_required\",\"workspace_id\":\"ws-sanitized-402\"},\"message\":\"workspace needs recharge (HTTP 402)\",\"type\":\"insufficient_balance\"}"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"billingReason\":\"first_recharge_required\",\"workspace_id\":\"ws-sanitized-402\"},\"message\":\"workspace needs recharge (HTTP 402, request id req-sanitized-402)\",\"type\":\"insufficient_balance\"}"}}"#,
             &mut st);
-        let expected = "HTTP 402 insufficient_balance (workspace ws-sanitized-402)";
+        let expected = "HTTP 402 insufficient_balance (workspace ws-sanitized-402; request id req-sanitized-402)";
         assert_eq!(st.last_error, expected);
         assert!(st.text.trim().is_empty(), "provider rejection produced no text");
 
@@ -15802,6 +15813,7 @@ reason: query list export is not authorized\n\
         assert_eq!(error_detail, expected);
         assert!(error_detail.contains("HTTP 402"), "{}", error_detail);
         assert!(error_detail.contains("ws-sanitized-402"), "{}", error_detail);
+        assert!(error_detail.contains("req-sanitized-402"), "{}", error_detail);
         assert!(!error_detail.contains("empty report output"), "{}", error_detail);
 
         let res = RunResult {
@@ -15851,6 +15863,7 @@ reason: query list export is not authorized\n\
         assert!(narrative.contains("Provider billing error"), "{}", narrative);
         assert!(narrative.contains("HTTP 402"), "{}", narrative);
         assert!(narrative.contains("ws-sanitized-402"), "{}", narrative);
+        assert!(narrative.contains("req-sanitized-402"), "{}", narrative);
         assert!(narrative.contains("```relay-blocker"), "{}", narrative);
         assert!(narrative.contains("owner: operator"), "{}", narrative);
         assert!(
@@ -15859,6 +15872,51 @@ reason: query list export is not authorized\n\
         );
         assert!(!report.contains("empty report output"), "{}", report);
         assert!(!report.contains("produced no output"), "{}", report);
+    }
+
+    /// Preamble-only / partial output must not hide the provider billing
+    /// rejection: the narrative keeps the partial text and appends the real
+    /// 402 reason plus an operator blocker, and the chip carries the request id.
+    #[test]
+    fn pi_json_provider_402_preamble_only_output_still_adds_blocker() {
+        let detail = "HTTP 402 insufficient_balance (workspace ws-partial-402; request id req-partial-402)";
+        let res = RunResult {
+            output: "team preamble echoed before the rejection".into(),
+            succeeded: false,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: detail.into(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let report = report_json("opendesign", &res, &[]);
+        let narrative = runner::json_str_field(&report, "narrative").unwrap_or_default();
+        let chip = runner::json_str_field(&report, "chip").unwrap_or_default();
+        assert!(narrative.starts_with("team preamble echoed before the rejection"), "{}", narrative);
+        assert!(narrative.contains("Provider billing error stopped agent opendesign"), "{}", narrative);
+        assert!(narrative.contains("req-partial-402"), "{}", narrative);
+        assert!(narrative.contains("```relay-blocker"), "{}", narrative);
+        assert!(narrative.contains("owner: operator"), "{}", narrative);
+        assert!(chip.contains("req-partial-402"), "{}", chip);
+        assert!(!report.contains("empty report output"), "{}", report);
+
+        // A normal successful turn is unchanged: no billing narrative or blocker.
+        let normal = RunResult {
+            output: "normal answer".into(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let clean = report_json("opendesign", &normal, &[]);
+        let clean_narrative = runner::json_str_field(&clean, "narrative").unwrap_or_default();
+        assert_eq!(clean_narrative, "normal answer");
+        assert!(clean.contains("\"status\":\"ok\""), "{}", clean);
+        assert!(!clean.contains("relay-blocker"), "{}", clean);
     }
 
     /// Non-fatal pi-json warnings (auto-retry notice, recovered error) never
