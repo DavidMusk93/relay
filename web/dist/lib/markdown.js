@@ -87,6 +87,10 @@ export const mdInline = (seg) => {
     out = out.replace(/\u0001(\d+)\u0001/g, (_m, i) => links[Number(i)] || '');
     out = out.replace(/\u0000(\d+)\u0000/g, (_m, i) => {
         const c = codes[Number(i)];
+        const ct = c.trim();
+        if (/^relay-[a-z][a-z0-9-]*$/.test(ct)) {
+            return `<code class="md-directive-chip" data-directive="${ct}">${c}</code>`;
+        }
         const isMdDoc = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.md$/.test(c) && !c.includes('..');
         if (isMdDoc) {
             return `<button type="button" class="md-doc-chip" data-open-md-path="${c}" title="Open rendered Markdown: ${c}">${c}</button>`;
@@ -172,7 +176,7 @@ function renderListItem(text) {
     return `<li>${mdTextLine(text)}</li>`;
 }
 export function mdBlock(raw, headings) {
-    const src = sanitizeAutoUiText(raw).replace(/\r\n/g, '\n');
+    const src = repairMalformedInlineFences(sanitizeAutoUiText(raw).replace(/\r\n/g, '\n'));
     if (!src.trim())
         return '';
     // Pre-extract safe <details><summary>...</summary>...</details> blocks before AST lexing
@@ -250,6 +254,7 @@ export function mdBlock(raw, headings) {
             }
             else if (tok.type === 'list') {
                 const tag = tok.ordered ? 'ol' : 'ul';
+                const listClass = tok.ordered && Array.isArray(tok.items) && tok.items.length >= 2 ? ' class="md-steps"' : '';
                 const itemsHtml = (tok.items || []).map((item) => {
                     const innerTokens = Array.isArray(item.tokens) ? item.tokens : [];
                     let bodyHtml = '';
@@ -270,7 +275,7 @@ export function mdBlock(raw, headings) {
                     }
                     return `<li>${bodyHtml}</li>`;
                 }).join('');
-                out.push(`<${tag}>${itemsHtml}</${tag}>`);
+                out.push(`<${tag}${listClass}>${itemsHtml}</${tag}>`);
             }
             else if (tok.type === 'hr') {
                 out.push('<hr>');
@@ -490,7 +495,7 @@ function renderKvBlock(code) {
 }
 function renderChecklistBlock(code) {
     const items = [];
-    let matched = 0, raw = 0;
+    let matched = 0, doneCount = 0, raw = 0;
     for (const line of code.split('\n')) {
         const t = line.trim();
         if (!t)
@@ -508,6 +513,8 @@ function renderChecklistBlock(code) {
         }
         if (ok) {
             matched++;
+            if (done)
+                doneCount++;
             items.push(`<li class="task-item ${done ? 'done' : 'todo'}"><span class="task-box" aria-hidden="true">${done ? '✓' : ''}</span><span>${mdInline(esc(text))}</span></li>`);
         }
         else {
@@ -517,7 +524,10 @@ function renderChecklistBlock(code) {
     }
     if (matched < 2 || raw > matched)
         return null;
-    return `<ul class="aui-checklist" aria-label="Checklist">${items.join('')}</ul>`;
+    const pct = matched ? Math.round((doneCount / matched) * 100) : 0;
+    const allDone = matched > 0 && doneCount === matched;
+    const hd = `<div class="aui-checklist-hd"><span class="aui-tag">checklist</span><span class="md-lint ${allDone ? 'lint-ok' : 'lint-warn'}">${doneCount}/${matched} done</span><div class="aui-check-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div><button type="button" class="aui-check-toggle" data-aui-check-toggle aria-pressed="false">Hide done</button></div>`;
+    return `<section class="aui-checklist-wrap" aria-label="Checklist">${hd}<ul class="aui-checklist">${items.join('')}</ul></section>`;
 }
 function renderPipeTableBlock(code) {
     const lines = nonBlankLines(code).map((l) => l.trim());
@@ -1254,6 +1264,15 @@ function normalizeFlattenedMarkdown(src) {
     // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
     let out = unwrappedLines.replace(/```(relay-(?:contract|dispatch|approve|ask|decision|chart))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim, (_m, lang, body) => {
         let inner = body.trim();
+        // An inline prose mention like "```relay-contract 显式跟踪…" is not a
+        // flattened directive block; only heal when the body has its structure.
+        const lc = lang.toLowerCase();
+        if (lc === 'relay-contract' && !/-\s*\[[ xX]\]/.test(inner))
+            return _m;
+        if (lc === 'relay-dispatch' && !/(?:^|\s)to\s*:/.test(inner))
+            return _m;
+        if (lc === 'relay-approve' && !/(?:^|\s)item\s*:/.test(inner))
+            return _m;
         if (/^relay-contract$/i.test(lang)) {
             inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
         }
@@ -1263,23 +1282,28 @@ function normalizeFlattenedMarkdown(src) {
         return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
     });
     // 2. Restore flattened pipe tables outside fenced code blocks: `| H1 | H2 | | --- | --- | | V1 | V2 |`
-    const segs = out.split(/```/);
-    for (let i = 0; i < segs.length; i += 2) {
-        segs[i] = segs[i].split('\n').map((line) => {
+    // Use a line-aware fence state instead of splitting on every ``` so inline
+    // triple-backtick mentions in prose are never mistaken for fences.
+    let inFence = false, fenceChar = '`', fenceLen = 3;
+    const repairedLines = out.split('\n').map((line) => {
+        if (!inFence) {
+            const open = line.match(/^ {0,3}(`{3,}|~{3,})([^`]*)$/);
+            if (open) {
+                inFence = true;
+                fenceChar = open[1][0];
+                fenceLen = open[1].length;
+                return line;
+            }
             let l = line;
             if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(l)) {
-                // Split inline prefix before first table pipe if present, then split `| |` row boundaries.
                 const firstPipe = l.indexOf('|');
                 const pre = firstPipe > 0 ? l.slice(0, firstPipe).trim() : '';
                 const tblRaw = (firstPipe > 0 ? l.slice(firstPipe) : l).trim();
                 let rows = tblRaw.replace(/\|\s+\|/g, '|\n|').split('\n').map(r => r.trim()).filter(Boolean);
-                // If the last row was truncated mid-cell (no trailing pipe), close it cleanly.
                 if (rows.length >= 2) {
                     const last = rows[rows.length - 1];
-                    if (last.startsWith('|') && !last.endsWith('|')) {
+                    if (last.startsWith('|') && !last.endsWith('|'))
                         rows[rows.length - 1] = last + ' |';
-                    }
-                    // Balance dangling odd backtick on truncated row.
                     rows = rows.map(r => ((r.match(/`/g) || []).length % 2 === 1 ? r.replace(/(\s*\|)$/, '`$1') : r));
                     l = (pre ? pre + '\n\n' : '\n') + rows.join('\n') + '\n';
                 }
@@ -1288,101 +1312,268 @@ function normalizeFlattenedMarkdown(src) {
                 l = l.replace(/(…|\.\.\.)\s*$/, '`$1');
             }
             return l;
-        }).join('\n');
+        }
+        const closer = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (closer && closer[1][0] === fenceChar && closer[1].length >= fenceLen)
+            inFence = false;
+        return line;
+    });
+    return repairedLines.join('\n');
+}
+/** Repair malformed inline triple-backtick mentions inside one prose line. */
+function repairInlineFenceMarks(line) {
+    if (!line.includes('```'))
+        return line;
+    let out = '';
+    let i = 0;
+    while (i < line.length) {
+        const idx = line.indexOf('```', i);
+        if (idx < 0) {
+            out += line.slice(i);
+            break;
+        }
+        out += line.slice(i, idx);
+        let j = idx;
+        while (j < line.length && line[j] === '`')
+            j++;
+        const runLen = j - idx;
+        if (runLen > 3) {
+            out += line.slice(idx, j);
+            i = j;
+            continue;
+        }
+        const rest = line.slice(j);
+        const word = rest.match(/^([A-Za-z][\w.-]*)/);
+        const closeIdx = line.indexOf('```', j);
+        let treatedAsMarker = false;
+        if (word) {
+            if (closeIdx < 0) {
+                treatedAsMarker = true;
+            }
+            else {
+                const afterClose = line[closeIdx + 3];
+                // Two adjacent ```token markers (e.g. ```relay-wait、```relay-contract)
+                // are separate mentions, not one code span.
+                if (afterClose !== undefined && /[A-Za-z]/.test(afterClose))
+                    treatedAsMarker = true;
+            }
+        }
+        if (treatedAsMarker && word) {
+            out += '`' + word[1] + '`';
+            i = j + word[1].length;
+            continue;
+        }
+        if (closeIdx >= 0) {
+            const content = line.slice(j, closeIdx).trim();
+            if (content) {
+                out += '`' + content + '`';
+                i = closeIdx + 3;
+                continue;
+            }
+        }
+        out += '```';
+        i = j;
     }
-    return segs.join('```');
+    return out;
+}
+/** Line-aware inline fence repair that never edits inside real fenced blocks. */
+function repairMalformedInlineFences(src) {
+    if (!src.includes('```'))
+        return src;
+    let inFence = false, fenceChar = '`', fenceLen = 3;
+    return src.split('\n').map((line) => {
+        if (!inFence) {
+            const open = line.match(/^ {0,3}(`{3,}|~{3,})([^`]*)$/);
+            if (open) {
+                inFence = true;
+                fenceChar = open[1][0];
+                fenceLen = open[1].length;
+                return line;
+            }
+            return repairInlineFenceMarks(line);
+        }
+        const closer = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (closer && closer[1][0] === fenceChar && closer[1].length >= fenceLen)
+            inFence = false;
+        return line;
+    }).join('\n');
+}
+/**
+ * Fence-aware Markdown block splitter. Real fences must start on their own
+ * line (optional info string, no backticks in a backtick fence's info);
+ * inline ``` mentions stay in prose and are repaired later.
+ */
+function parseMarkdownSegments(src) {
+    const lines = String(src ?? '').split('\n');
+    const out = [];
+    let buf = [];
+    let inFence = false, fenceChar = '`', fenceLen = 3, lang = '', fenceLines = [];
+    const flush = () => {
+        if (buf.length) {
+            const t = buf.join('\n');
+            if (t.trim())
+                out.push({ type: 'prose', text: t });
+            buf = [];
+        }
+    };
+    const openMatch = (line) => {
+        const bm = line.match(/^ {0,3}(`{3,})([^`]*)$/);
+        if (bm)
+            return { ch: '`', len: bm[1].length, info: bm[2].trim() };
+        const tm = line.match(/^ {0,3}(~{3,})(.*)$/);
+        if (tm)
+            return { ch: '~', len: tm[1].length, info: tm[2].trim() };
+        return null;
+    };
+    const isCloser = (line, ch, len) => {
+        const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        return !!m && m[1][0] === ch && m[1].length >= len;
+    };
+    for (const line of lines) {
+        if (!inFence) {
+            const open = openMatch(line);
+            if (open) {
+                flush();
+                inFence = true;
+                fenceChar = open.ch;
+                fenceLen = open.len;
+                lang = open.info;
+                fenceLines = [];
+            }
+            else {
+                buf.push(repairInlineFenceMarks(line));
+            }
+        }
+        else if (isCloser(line, fenceChar, fenceLen)) {
+            out.push({ type: 'fence', lang, code: fenceLines.join('\n') });
+            inFence = false;
+            fenceLines = [];
+        }
+        else {
+            fenceLines.push(line);
+        }
+    }
+    if (inFence) {
+        const content = fenceLines.join('\n');
+        const lc = lang.toLowerCase();
+        const explicitRelay = /^relay-/.test(lc);
+        const knownLang = /^(?:rust|rs|ts|tsx|js|jsx|mjs|cjs|py|python|c|h|cc|cpp|cxx|hpp|go|golang|sh|bash|zsh|shell|sql|json|jsonc|yaml|yml|toml|ini|conf|diff|patch|log|lint|ci|output|diag|diagnostics|tla|tla\+|html|xml|css|java|text|txt|plain|ascii|diagram)$/.test(lc);
+        let structural = false;
+        try {
+            const pred = classifyAutoUiBlock(content);
+            structural = pred.confidence >= 0.55 && ['code', 'diff', 'log', 'diagram', 'kv', 'json', 'table', 'checklist', 'chart-data'].includes(pred.label);
+        }
+        catch { }
+        const textFence = /^(?:text|txt|plain|output)$/.test(lc);
+        let contentLooksProse = false;
+        if (textFence || !knownLang) {
+            try {
+                contentLooksProse = classifyAutoUiBlock(content).label === 'prose';
+            }
+            catch { }
+        }
+        if (explicitRelay || (knownLang && !textFence) || structural || (textFence && !contentLooksProse)) {
+            out.push({ type: 'fence', lang, code: content });
+        }
+        else {
+            // Accidental/unclosed prose fence: drop the malformed marker and render
+            // the content as Markdown so nothing is swallowed into a code box.
+            out.push({ type: 'prose', text: content.split('\n').map((l) => repairInlineFenceMarks(l)).join('\n') });
+        }
+    }
+    flush();
+    return out;
 }
 export function fmtBody(raw) {
     const cleanRaw = sanitizeAutoUiText(raw);
     const unwrapped = normalizeFlattenedMarkdown(unwrapNestedReportJson(cleanRaw));
     const { fmHtml, rest: afterFm } = splitFrontmatter(unwrapped);
     const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
-    const parts = rest.split(/```/);
+    const segments = parseMarkdownSegments(rest);
     const headings = [];
     let html = fmHtml + preludeHtml;
-    parts.forEach((seg, i) => {
-        if (i % 2 === 1) {
-            const nl = seg.indexOf('\n');
-            const lang = nl >= 0 ? seg.slice(0, nl).trim() : '';
-            const code = (nl >= 0 ? seg.slice(nl + 1) : seg).replace(/\n$/, '');
-            if (/^relay-dispatch$/i.test(lang)) {
-                html += renderDispatchCard(code);
-                return;
-            }
-            if (/^relay-(ask|decision)$/i.test(lang)) {
-                html += renderAskCard(code);
-                return;
-            }
-            if (/^relay-approve$/i.test(lang)) {
-                html += renderApproveCard(code);
-                return;
-            }
-            if (/^relay-chart$/i.test(lang)) {
-                const chartHtml = renderChartCard(code);
-                if (chartHtml) {
-                    html += chartHtml;
-                    return;
-                }
-            }
-            const id = 'c' + (++codeSeq);
-            codeStore.set(id, code);
-            if (/^relay-contract$/i.test(lang)) {
-                const contractHtml = renderContractCard(code);
-                if (contractHtml) {
-                    html += contractHtml;
-                    return;
-                }
-            }
-            const plainFence = !lang || /^(text|txt|plain|output)$/i.test(lang);
-            if (plainFence) {
-                const receiptHtml = renderReceiptCard(code, id);
-                if (receiptHtml) {
-                    html += receiptHtml;
-                    return;
-                }
-                const pred = classifyAutoUiBlock(code);
-                if (pred.confidence >= (AUTO_UI_FENCE_MIN[pred.label] ?? 0.6)) {
-                    const autoHtml = renderAutoUiStructured(code, pred.label, id);
-                    if (autoHtml) {
-                        html += autoHtml;
-                        return;
-                    }
-                }
-            }
-            const lines = code.split('\n');
-            if (/^(diff|patch)$/i.test(lang)) {
-                const { html: diffHtml, adds, dels } = renderDiff(code);
-                const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
-                html += `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
-            }
-            else if (!isAsciiDiagram(lang, code) && isLintOrLogBlock(lang, code)) {
-                const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
-                const pills = [];
-                if (errs)
-                    pills.push(`<span class="md-lint lint-err">${errs} err</span>`);
-                if (warns)
-                    pills.push(`<span class="md-lint lint-warn">${warns} warn</span>`);
-                if (oks)
-                    pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
-                const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
-                const label = lang || 'lint';
-                html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
-            }
-            else {
-                const diagram = isAsciiDiagram(lang, code);
-                const cls = `code${diagram ? ' diagram' : ''}`;
-                const label = diagram ? 'diagram' : (lang || 'code');
-                const effectiveLang = !lang ? guessCodeLang(code) : lang;
-                const langKind = diagram ? 'diagram' : (normLang(effectiveLang) || 'plain');
-                const body = diagram ? esc(code) : highlightCode(code, effectiveLang);
-                const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
-                html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+    for (const seg of segments) {
+        if (seg.type === 'prose') {
+            if (seg.text && seg.text.trim())
+                html += renderProseSegment(seg.text, headings);
+            continue;
+        }
+        const lang = String(seg.lang || '').trim();
+        const code = String(seg.code || '').replace(/\n$/, '');
+        if (/^relay-dispatch$/i.test(lang)) {
+            html += renderDispatchCard(code);
+            continue;
+        }
+        if (/^relay-(ask|decision)$/i.test(lang)) {
+            html += renderAskCard(code);
+            continue;
+        }
+        if (/^relay-approve$/i.test(lang)) {
+            html += renderApproveCard(code);
+            continue;
+        }
+        if (/^relay-chart$/i.test(lang)) {
+            const chartHtml = renderChartCard(code);
+            if (chartHtml) {
+                html += chartHtml;
+                continue;
             }
         }
-        else if (seg.trim()) {
-            html += renderProseSegment(seg, headings);
+        const id = 'c' + (++codeSeq);
+        codeStore.set(id, code);
+        if (/^relay-contract$/i.test(lang)) {
+            const contractHtml = renderContractCard(code);
+            if (contractHtml) {
+                html += contractHtml;
+                continue;
+            }
         }
-    });
+        const plainFence = !lang || /^(text|txt|plain|output)$/i.test(lang);
+        if (plainFence) {
+            const receiptHtml = renderReceiptCard(code, id);
+            if (receiptHtml) {
+                html += receiptHtml;
+                continue;
+            }
+            const pred = classifyAutoUiBlock(code);
+            if (pred.confidence >= (AUTO_UI_FENCE_MIN[pred.label] ?? 0.6)) {
+                const autoHtml = renderAutoUiStructured(code, pred.label, id);
+                if (autoHtml) {
+                    html += autoHtml;
+                    continue;
+                }
+            }
+        }
+        const lines = code.split('\n');
+        if (/^(diff|patch)$/i.test(lang)) {
+            const { html: diffHtml, adds, dels } = renderDiff(code);
+            const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
+            html += `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(lang)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+        }
+        else if (!isAsciiDiagram(lang, code) && isLintOrLogBlock(lang, code)) {
+            const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
+            const pills = [];
+            if (errs)
+                pills.push(`<span class="md-lint lint-err">${errs} err</span>`);
+            if (warns)
+                pills.push(`<span class="md-lint lint-warn">${warns} warn</span>`);
+            if (oks)
+                pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
+            const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
+            const label = lang || 'lint';
+            html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+        }
+        else {
+            const diagram = isAsciiDiagram(lang, code);
+            const cls = `code${diagram ? ' diagram' : ''}`;
+            const label = diagram ? 'diagram' : (lang || 'code');
+            const effectiveLang = !lang ? guessCodeLang(code) : lang;
+            const langKind = diagram ? 'diagram' : (normLang(effectiveLang) || 'plain');
+            const body = diagram ? esc(code) : highlightCode(code, effectiveLang);
+            const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
+            html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
+        }
+    }
     if (headings.length >= 3) {
         const toc = `<nav class="md-toc" aria-label="Document sections"><span class="toc-label">Sections</span>${headings.map(h => `<button type="button" class="toc-item" data-jump-sec="${esc(h.id)}">${esc(h.text)}</button>`).join('')}</nav>`;
         return toc + html;

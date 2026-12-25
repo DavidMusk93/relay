@@ -168,6 +168,37 @@ non-content bytes disappear. Trace-noise blocks and mixed progress lines are
 folded into a closed `<details>` element with the full raw text inside, so
 operators can expand them when needed.
 
+## Abnormal Markdown repair
+
+Malformed fences used to split the document on every ```` ``` ```` run, so an
+inline mention such as ```` ```relay-wait、```relay-contract ```` in prose
+opened fake code blocks and swallowed the rest of a task prompt (#64512).
+
+The renderer now parses fences line-by-line and repairs abnormal patterns
+before classification:
+
+- real fences must open and close on standalone lines (```` ``` ```` or `~~~`,
+  matched fence length);
+- inline triple-backtick mentions become inline code chips, with consecutive
+  mentions (```` ```relay-wait、```relay-contract ````) split into two chips;
+- unclosed standalone code fences stay structured code blocks, while unclosed
+  `text` / unknown fences whose content classifies as prose are downgraded to
+  Markdown instead of swallowing the message;
+- flattened legacy `relay-contract` blocks are healed only when checklist
+  syntax is present, so prose mentions never render as fake contract cards.
+
+## Rich primitives and interactions
+
+| Primitive         | Rendering and interaction                                                         |
+| ----------------- | --------------------------------------------------------------------------------- |
+| ordered steps     | `.md-steps` numbered circles for multi-item task lists                            |
+| directive chips   | inline `relay-*` tokens render as `.md-directive-chip` tokens with data attribute |
+| checklist         | progress bar, done/total chip, and a Hide done / Show done toggle                 |
+| table             | alignment-aware table with auto Chart toggle                                      |
+| code / diff / log | copy button, language badge, tinted diff lines, severity pills                    |
+| diagram / kv      | lossless monospace diagram or key-value card                                      |
+| trace-noise       | collapsed `<details>` with raw text preserved                                     |
+
 ## Integration
 
 `web/src/lib/markdown.ts` calls the block classifier in two places:

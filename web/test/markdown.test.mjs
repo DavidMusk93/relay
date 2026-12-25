@@ -7,7 +7,7 @@ test('paragraphs, headings, lists and quotes', () => {
   assert.match(html, /<h2>Title<\/h2>/);
   assert.match(html, /<p>para one<br>line two<\/p>/);
   assert.match(html, /<ul><li>a<\/li><li>b<\/li><\/ul>/);
-  assert.match(html, /<ol><li>one<\/li><li>two<\/li><\/ol>/);
+  assert.match(html, /<ol class="md-steps"><li>one<\/li><li>two<\/li><\/ol>/);
   assert.match(html, /<blockquote>quote<\/blockquote>/);
   assert.match(html, /<hr>/);
 });

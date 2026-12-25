@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=60f52fd4';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=98c571d4';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderBarSvg, renderLineSvg, renderStatCards, renderDataTable, renderStoredChart } from './lib/charts.js?v=9c14bc90';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
@@ -592,6 +592,17 @@ document.addEventListener('click', (ev) => {
             // code-lint: allow(taste.swallowed-failure) - clipboard fallback execCommand copy failed; nothing else to copy from
             catch { }
         }
+        return;
+    }
+    const checkToggle = t.closest('[data-aui-check-toggle]');
+    if (checkToggle) {
+        const wrap = checkToggle.closest('.aui-checklist-wrap');
+        if (!wrap)
+            return;
+        const hidden = wrap.classList.toggle('hide-done');
+        checkToggle.setAttribute('aria-pressed', String(hidden));
+        checkToggle.textContent = hidden ? 'Show done' : 'Hide done';
+        trackUx('checklist_toggle');
         return;
     }
     const expandChart = t.closest('[data-rc-expand]');

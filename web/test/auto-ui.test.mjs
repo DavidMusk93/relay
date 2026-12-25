@@ -267,3 +267,46 @@ test('auto-ui training artifact is deterministic and reproducible (train.mjs --c
   });
   assert.match(out, /auto-ui --check: models reproducible and quality gates pass/);
 });
+
+test('malformed inline fences are repaired and #64512 task input renders as clean steps', () => {
+  const body = '#61666 继续执行（上一份报告 #64047）：\n\n' +
+    '你在 #64047 里写“继续等待构建完成，完成后自动继续合并、部署与验证”，但没有注册 ```relay-wait、```relay-contract 或 successor_id，Relay 因此把你的报告视为 status=ok 且无未决义务，任务已结束、无人继续。现在请实际继续完成剩余工作：\n\n' +
+    '1. 查询 SE pin MR !3166 的 Jenkins Coverage Gate（build 4952）以及 SCM online 构建 1.1.0.8478 的最新状态；\n' +
+    '2. 若 pre-merge 全绿，合并 MR !3166，并校验 merge commit tree 与预构建提交 205454deead0d09961b4782f610142ebce731e1b 是否一致；不一致则按合并提交重建；\n' +
+    '3. 完成种子节点发布、64 row-group sweep 与新版本安装/重启/探针验证；\n' +
+    '4. 报告真实命令与结果；所有开放验收项用 ```relay-contract 显式跟踪并证明关闭；\n' +
+    '5. 如果仍需等待外部构建/CI，必须发出合法 ```relay-wait 块（check/interval/timeout/after/resume）或保留 ```relay-contract 未闭环项，禁止只写 prose 就结束回合。';
+  const html = fmtBody(body);
+  assert.deepEqual(lintRenderedMarkdown(html), []);
+  assert.match(html, /<ol class="md-steps">/);
+  assert.equal((html.match(/<li>/g) || []).length, 5, 'all five numbered steps stay list items');
+  assert.ok(!/data-lang="sh"/.test(html), 'inline triple backticks must not open a fake shell fence');
+  assert.ok(!/<pre><code>\s*\n?1\. 查询/.test(html), 'numbered steps must not be swallowed into a code block');
+  assert.match(html, /data-directive="relay-wait"/);
+  assert.match(html, /data-directive="relay-contract"/);
+  assert.match(html, /<span class="mention" data-m="#61666">#61666<\/span>/);
+  assert.ok(html.includes('successor_id'));
+  assert.ok(html.includes('check/interval/timeout/after/resume'));
+
+  const unclosedCode = fmtBody('```rust\nfn main() {\n    let x = 1;\n}');
+  assert.match(unclosedCode, /data-lang="rust"/);
+  assert.match(unclosedCode, /fn<\/span> main/);
+  const unclosedProse = fmtBody('```text\nThis is ordinary prose that should not become a code box.\nSecond line remains visible.');
+  assert.match(unclosedProse, /^<p>/);
+  assert.ok(!/<figure/.test(unclosedProse));
+  const tilde = fmtBody('~~~js\nconst x = 1;\n~~~');
+  assert.match(tilde, /data-lang="js"/);
+  const inlinePair = fmtBody('Use ```foo``` or ```bar baz``` here.');
+  assert.match(inlinePair, /<code>foo<\/code>/);
+  assert.match(inlinePair, /<code>bar baz<\/code>/);
+  assert.ok(!/```/.test(inlinePair));
+});
+
+test('checklist cards expose progress and a working done-filter control hook', () => {
+  const html = fmtBody('- [x] one\n- [x] two\n- [ ] three');
+  assert.match(html, /class="aui-checklist-wrap"/);
+  assert.match(html, /2\/3 done/);
+  assert.match(html, /role="progressbar"[^>]*aria-valuenow="67"/);
+  assert.match(html, /data-aui-check-toggle/);
+  assert.match(html, /class="aui-checklist"/);
+});

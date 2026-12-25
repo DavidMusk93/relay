@@ -555,6 +555,16 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       }
       return;
     }
+    const checkToggle = t.closest('[data-aui-check-toggle]') as HTMLElement | null;
+    if (checkToggle) {
+      const wrap = checkToggle.closest('.aui-checklist-wrap') as HTMLElement | null;
+      if (!wrap) return;
+      const hidden = wrap.classList.toggle('hide-done');
+      checkToggle.setAttribute('aria-pressed', String(hidden));
+      checkToggle.textContent = hidden ? 'Show done' : 'Hide done';
+      trackUx('checklist_toggle');
+      return;
+    }
     const expandChart = t.closest('[data-rc-expand]') as HTMLElement | null;
     if (expandChart) {
       const id = expandChart.getAttribute('data-rc-expand') || '';

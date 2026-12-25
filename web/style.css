@@ -1942,3 +1942,101 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
     background: var(--surface);
     white-space: pre;
   }
+
+  /* ---------- auto-ui: step lists, directive chips, checklist controls ---------- */
+  .md-steps {
+    counter-reset: mdstep;
+    list-style: none;
+    margin: 8px 0 10px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .md-steps > li {
+    counter-increment: mdstep;
+    position: relative;
+    padding-left: 32px;
+    line-height: 1.55;
+  }
+  .md-steps > li::before {
+    content: counter(mdstep);
+    position: absolute;
+    left: 0;
+    top: 2px;
+    width: 21px;
+    height: 21px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .md-directive-chip {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .aui-checklist-wrap {
+    margin: 10px 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .aui-checklist-hd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+  }
+  .aui-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--muted);
+  }
+  .aui-check-bar {
+    flex: 1 1 auto;
+    height: 4px;
+    min-width: 60px;
+    border-radius: 999px;
+    background: var(--line);
+    overflow: hidden;
+  }
+  .aui-check-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--ok);
+    transition: width .2s var(--ease);
+  }
+  .aui-check-toggle {
+    flex: none;
+    font: inherit;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .aui-check-toggle:hover { border-color: var(--accent); color: var(--accent); }
+  .aui-checklist-wrap .aui-checklist { margin: 0; padding: 8px 12px; }
+  .aui-checklist-wrap.hide-done .task-item.done { display: none; }
