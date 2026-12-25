@@ -3145,10 +3145,15 @@ fn successor_resolves_to_readback_carrier(
     }
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
     let receipt_ids = readback.queued_receipt_task_ids();
     let active_ids: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
-    let is_external =
-        |id: i64| approval_ids.contains(&id) || watcher_ids.contains(&id) || receipt_ids.contains(&id);
+    let is_external = |id: i64| {
+        approval_ids.contains(&id)
+            || watcher_ids.contains(&id)
+            || terminal_report_ids.contains(&id)
+            || receipt_ids.contains(&id)
+    };
     if ids.iter().any(|id| !active_ids.contains(id) && !is_external(*id)) {
         return false;
     }
@@ -4090,6 +4095,20 @@ fn report_body_has_relay_wait(body: &str) -> bool {
     parse_wait_spec(&report_body_text(body)).is_some()
 }
 
+/// True when a done report's own open contract items carry only terminal
+/// deferral evidence: every open item is external-owner prose, bound by a
+/// structured `relay-blocker` (`human_approved`), or bound by a complete
+/// `relay-approve` card (`approval_card`). Reports with no open items are
+/// ordinary completions and never seed terminal deferral; an unbound approve
+/// card whose `item:` does not name a parsed open item also fails closed.
+fn report_is_terminal_deferral(report: &ThreadReportRef) -> bool {
+    let open: Vec<&ContractItem> = report.items.iter().filter(|item| !item.done).collect();
+    !open.is_empty()
+        && open.iter().all(|item| {
+            item.human_approved || item.approval_card || item_external_owner(item)
+        })
+}
+
 /// Index of the first value byte for `"key" :` within `text[..end]`, tolerating
 /// whitespace around the colon.
 fn json_value_start_before(text: &str, key: &str, end: usize) -> Option<usize> {
@@ -4478,6 +4497,35 @@ impl ThreadReadback {
                 if !ids.contains(task_id) {
                     ids.push(*task_id);
                 }
+            }
+        }
+        ids
+    }
+
+    /// Done report ids that carry terminal deferral evidence: the latest report
+    /// for a parent task/message registered an async `relay-wait`, or every
+    /// open contract item it declared is external-owner, bound by a structured
+    /// human blocker, or covered by a complete operator approval card. An open
+    /// item citing one of these report ids (`waiting on DCDN owner
+    /// (#28285/#33412)`) is deferred instead of escalated. A newer report for
+    /// the same parent without deferral evidence settles the older one.
+    fn terminal_deferral_report_ids(&self) -> Vec<i64> {
+        let mut latest: Vec<(i64, i64, bool)> = Vec::new();
+        for report in &self.reports {
+            let deferral = report.has_wait || report_is_terminal_deferral(report);
+            match latest.iter_mut().find(|(reply_to, _, _)| *reply_to == report.reply_to) {
+                Some(entry) => {
+                    if report.id > entry.1 {
+                        *entry = (report.reply_to, report.id, deferral);
+                    }
+                }
+                None => latest.push((report.reply_to, report.id, deferral)),
+            }
+        }
+        let mut ids = Vec::new();
+        for (_, report_id, deferral) in latest {
+            if deferral && !ids.contains(&report_id) {
+                ids.push(report_id);
             }
         }
         ids
@@ -5628,9 +5676,10 @@ fn task_owner_matches(task: &ActiveThreadTask, owner: &str) -> bool {
 /// Explicit delegation written in the dash-prose tail of an item head, e.g.
 /// `— 由 @fd #20409/#21722/#27212 承接（running/queued）` or
 /// `— owned by @se #33285 (queued); blocked on ...`. The owner list and task
-/// id list bind the item to those active carriers; malformed ids/owners fail
-/// closed, and an unrecognized prose clause is ignored (`None`) so existing
-/// topic/typed matching keeps working.
+/// id list bind the item to those active carriers; owners may be omitted when
+/// the item cites only ids (`owned by #17105/#17894/#20576/#18532`). Malformed
+/// ids/owners fail closed, and an unrecognized prose clause is ignored (`None`)
+/// so existing topic/typed matching keeps working.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HeadDelegation {
     None,
@@ -5745,7 +5794,7 @@ fn coverage_head_delegation(head: &str) -> HeadDelegation {
             }
         }
     }
-    if owners.is_empty() || task_ids.is_empty() {
+    if task_ids.is_empty() {
         return HeadDelegation::None;
     }
     HeadDelegation::Valid { owners, task_ids }
@@ -5765,6 +5814,18 @@ fn task_covers_contract_item_with_known(
     item: &ContractItem,
     task: &ActiveThreadTask,
     known_task_ids: &[i64],
+) -> bool {
+    task_covers_contract_item_ctx(
+        item,
+        task,
+        DeferralContext { known_task_ids, ..DeferralContext::empty() },
+    )
+}
+
+fn task_covers_contract_item_ctx(
+    item: &ContractItem,
+    task: &ActiveThreadTask,
+    ctx: DeferralContext<'_>,
 ) -> bool {
     // Typed metadata in the item head is only read from the parenthesised
     // metadata group, never from free-form summary prose. Prose environment
@@ -5858,7 +5919,7 @@ fn task_covers_contract_item_with_known(
                 // and this active carrier body references it. Owner binding is
                 // enforced when the carrier exposes parsed recipients; legacy
                 // carriers without recipient metadata keep the indirect path.
-                if !known_task_ids.contains(&task_id)
+                if !ctx.known_task_ids.contains(&task_id)
                     || !extract_hash_ids(&task.body).contains(&task_id)
                 {
                     return false;
@@ -5902,15 +5963,34 @@ fn task_covers_contract_item_with_known(
     match coverage_head_delegation(&item.head) {
         HeadDelegation::Invalid => return false,
         HeadDelegation::Valid { owners, task_ids } => {
-            // Every cited id must be a known task; an unknown reference fails
+            // Every cited id must resolve to a known task, pending `@lead`
+            // approval message, terminal watcher task, terminal deferral
+            // report, or settled receipt task; an unknown reference fails
             // closed instead of letting a partial match cover the item.
-            if task_ids.iter().any(|id| !known_task_ids.contains(id)) {
+            let known = |id: i64| {
+                ctx.known_task_ids.contains(&id)
+                    || ctx.approval_msg_ids.contains(&id)
+                    || ctx.watcher_task_ids.contains(&id)
+                    || ctx.terminal_report_ids.contains(&id)
+                    || ctx.queued_receipt_task_ids.contains(&id)
+            };
+            if task_ids.iter().any(|id| !known(*id)) {
                 return false;
             }
-            if !task_ids.contains(&task.id) {
-                return false;
+            let direct = task_ids.contains(&task.id);
+            if !direct {
+                // Cross-task owner reference (#37397): the item delegates to
+                // one or more known owners and this active queued/running
+                // carrier explicitly references at least one of them. The
+                // cited id set was validated above, so an invalid id such as
+                // `#99999` still fails closed.
+                let body_ids = extract_hash_ids(&task.body);
+                if !task_ids.iter().any(|id| body_ids.contains(id)) {
+                    return false;
+                }
             }
-            if !task.owners.is_empty()
+            if !owners.is_empty()
+                && !task.owners.is_empty()
                 && !owners.iter().any(|owner| task_owner_matches(task, owner))
             {
                 return false;
@@ -5973,7 +6053,7 @@ fn task_covers_contract_item_with_known(
     let item_mr_iids = extract_mr_iids(&item_mr_text);
     if !item_mr_iids.is_empty() {
         let cited = extract_hash_ids(&item_mr_text);
-        if cited.iter().all(|id| known_task_ids.contains(id)) {
+        if cited.iter().all(|id| ctx.known_task_ids.contains(id)) {
             let task_mr_iids = extract_mr_iids(&task.body);
             if item_mr_iids.iter().any(|iid| task_mr_iids.contains(iid)) {
                 return true;
@@ -6002,7 +6082,7 @@ fn task_covers_contract_item_with_known(
             // (`#99999`) fail closed; environment conflicts were rejected above.
             let cited = extract_hash_ids(&coverage_head_metadata(&item.head));
             !cited.is_empty()
-                && cited.iter().all(|id| known_task_ids.contains(id))
+                && cited.iter().all(|id| ctx.known_task_ids.contains(id))
                 && {
                     let task_refs = extract_hash_ids(&task.body);
                     cited.iter().any(|id| task_refs.contains(id))
@@ -6033,13 +6113,15 @@ fn contract_item_dispatch_hint(item: &ContractItem) -> String {
     }
 }
 
-/// Pending-approval, watcher, inherited-approval, known-task, and downstream
-/// context derived from the paginated thread readback. Empty context preserves
-/// the pre-#28819 behavior for callers that only have active tasks.
+/// Pending-approval, watcher, inherited-approval, known-task, terminal-report,
+/// and downstream context derived from the paginated thread readback. Empty
+/// context preserves the pre-#28819 behavior for callers that only have active
+/// tasks.
 #[derive(Debug, Clone, Copy, Default)]
 struct DeferralContext<'a> {
     approval_msg_ids: &'a [i64],
     watcher_task_ids: &'a [i64],
+    terminal_report_ids: &'a [i64],
     queued_receipt_task_ids: &'a [i64],
     inherited_approval: Option<&'a InheritedApproval>,
     known_task_ids: &'a [i64],
@@ -6051,6 +6133,7 @@ impl<'a> DeferralContext<'a> {
         Self {
             approval_msg_ids: &[],
             watcher_task_ids: &[],
+            terminal_report_ids: &[],
             queued_receipt_task_ids: &[],
             inherited_approval: None,
             known_task_ids: &[],
@@ -6075,7 +6158,7 @@ fn open_contract_item_satisfied_ctx(
     }
     let matching: Vec<&ActiveThreadTask> = active_tasks
         .iter()
-        .filter(|task| task_covers_contract_item_with_known(item, task, ctx.known_task_ids))
+        .filter(|task| task_covers_contract_item_ctx(item, task, ctx))
         .collect();
     match item_deferral_kind_ctx(item, ctx) {
         Some(DeferralKind::ApprovalPending) => {
@@ -6135,12 +6218,14 @@ fn unowned_open_contract_items_in_readback_with<'a>(
 ) -> Vec<&'a ContractItem> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
     let inherited = readback.inherited_approval();
     let known_task_ids = readback.known_task_ids(cross);
     let queued_receipt_task_ids = readback.queued_receipt_task_ids();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
         queued_receipt_task_ids: &queued_receipt_task_ids,
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
@@ -6398,8 +6483,9 @@ fn text_downstream_blocked(text: &str) -> bool {
 
 /// Narrow prose that marks an item as owned by an external party rather than
 /// an executable Relay carrier (`external owner`, `external-owner`,
-/// `外部所有者`). Generic `unknown` or `owner #N` never matches, so an
-/// unexplained or merely cited item stays actionable and escalates (#32739).
+/// `外部所有者`) or as awaiting an external owner's response (`owner response
+/// missing`). Generic `unknown` or `owner #N` never matches, so an unexplained
+/// or merely cited item stays actionable and escalates (#32739 / #37397).
 fn text_external_owner(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -6409,6 +6495,17 @@ fn text_external_owner(text: &str) -> bool {
         || t.contains("外部 owner")
         || contains_standalone_phrase(t, "external-owner")
         || contains_standalone_phrase(t, "external owner")
+        || contains_standalone_phrase(t, "owner response missing")
+        || contains_standalone_phrase(t, "owner reply missing")
+        || contains_standalone_phrase(t, "owner did not respond")
+        || contains_standalone_phrase(t, "owner did not reply")
+        || contains_standalone_phrase(t, "owner unresponsive")
+        || t.contains("所有者未回复")
+        || t.contains("所有者无回复")
+        || t.contains("所有者未回应")
+        || t.contains("owner 未回复")
+        || t.contains("owner 无回复")
+        || t.contains("owner 未回应")
 }
 
 /// Narrow prose that marks an item as unrecoverable rather than actionable
@@ -6620,9 +6717,23 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
     let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
     let refs = extract_hash_ids(&ref_text);
     if refs.iter().any(|id| ctx.approval_msg_ids.contains(id)) {
-        return Some(DeferralKind::ApprovalMessage);
+        // An explicit task delegation that names at least one known task owner
+        // keeps task coverage (#37397): the pending approval id is one owner
+        // among several, not the sole gate. An item that cites approval ids
+        // alone (or has no delegation clause) still defers as ApprovalMessage.
+        let delegated_to_known_task = match coverage_head_delegation(&item.head) {
+            HeadDelegation::Valid { task_ids, .. } => task_ids
+                .iter()
+                .any(|id| ctx.known_task_ids.contains(id) && !ctx.approval_msg_ids.contains(id)),
+            _ => false,
+        };
+        if !delegated_to_known_task {
+            return Some(DeferralKind::ApprovalMessage);
+        }
     }
-    if refs.iter().any(|id| ctx.watcher_task_ids.contains(id)) {
+    if refs.iter().any(|id| {
+        ctx.watcher_task_ids.contains(id) || ctx.terminal_report_ids.contains(id)
+    }) {
         return Some(DeferralKind::WatcherTask);
     }
     if item_out_of_scope(item) {
@@ -6661,12 +6772,14 @@ fn pending_resource_owner_ids(
 ) -> Vec<i64> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
     let inherited = readback.inherited_approval();
     let known_task_ids = readback.known_task_ids(None);
     let queued_receipt_task_ids = readback.queued_receipt_task_ids();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
         queued_receipt_task_ids: &queued_receipt_task_ids,
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
@@ -6739,7 +6852,7 @@ fn classify_open_contract_item_ctx(
     }
     let matching: Vec<&ActiveThreadTask> = active_tasks
         .iter()
-        .filter(|task| task_covers_contract_item_with_known(item, task, ctx.known_task_ids))
+        .filter(|task| task_covers_contract_item_ctx(item, task, ctx))
         .collect();
     let matching_ids: Vec<i64> = matching.iter().map(|task| task.id).collect();
     let item_refs = || extract_hash_ids(&format!("{} {} {}", item.head, item.owner, item.evidence));
@@ -6790,7 +6903,10 @@ fn classify_open_contract_item_ctx(
             }
             let external_ids: Vec<i64> = item_refs()
                 .into_iter()
-                .filter(|id| ctx.watcher_task_ids.contains(id))
+                .filter(|id| {
+                    ctx.watcher_task_ids.contains(id)
+                        || ctx.terminal_report_ids.contains(id)
+                })
                 .collect();
             OpenItemDisposition {
                 class: "downstream",
@@ -6965,12 +7081,14 @@ fn classify_open_contract_items(
 ) -> Vec<(String, OpenItemDisposition)> {
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
     let inherited = readback.inherited_approval();
     let known_task_ids = readback.known_task_ids(None);
     let queued_receipt_task_ids = readback.queued_receipt_task_ids();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
         queued_receipt_task_ids: &queued_receipt_task_ids,
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
@@ -7015,7 +7133,12 @@ fn evaluate_open_contract_items(
     contract_items: &[ContractItem],
     active_tasks: &[ActiveThreadTask],
 ) -> Option<OpenItemCoverage> {
-    evaluate_open_contract_items_ctx(contract_items, active_tasks, DeferralContext::empty())
+    let known_task_ids: Vec<i64> = active_tasks.iter().map(|task| task.id).collect();
+    evaluate_open_contract_items_ctx(
+        contract_items,
+        active_tasks,
+        DeferralContext { known_task_ids: &known_task_ids, ..DeferralContext::empty() },
+    )
 }
 
 /// Per-open-item classification used by replay evidence and SOTA closure:
@@ -7081,12 +7204,14 @@ fn classify_contract_items_in_readback(
     }
     let approval_ids = readback.pending_approval_msg_ids();
     let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
     let inherited = readback.inherited_approval();
     let known_task_ids = readback.known_task_ids(None);
     let queued_receipt_task_ids = readback.queued_receipt_task_ids();
     let ctx = DeferralContext {
         approval_msg_ids: &approval_ids,
         watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
         queued_receipt_task_ids: &queued_receipt_task_ids,
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
@@ -7440,6 +7565,7 @@ fn acceptance_coverage_decision_ctx(
     active_tasks: &[ActiveThreadTask],
     approval_msg_ids: &[i64],
     watcher_task_ids: &[i64],
+    terminal_report_ids: &[i64],
     queued_receipt_task_ids: &[i64],
     inherited_approval: Option<&InheritedApproval>,
     known_task_ids: &[i64],
@@ -7455,6 +7581,7 @@ fn acceptance_coverage_decision_ctx(
     let is_external = |id: i64| {
         approval_msg_ids.contains(&id)
             || watcher_task_ids.contains(&id)
+            || terminal_report_ids.contains(&id)
             || queued_receipt_task_ids.contains(&id)
     };
     if open_contract_items == 0 {
@@ -7484,6 +7611,7 @@ fn acceptance_coverage_decision_ctx(
     let ctx = DeferralContext {
         approval_msg_ids,
         watcher_task_ids,
+        terminal_report_ids,
         queued_receipt_task_ids,
         inherited_approval,
         known_task_ids,
@@ -7544,6 +7672,7 @@ fn acceptance_coverage_decision(
     acceptance_coverage_decision_ctx(
         contract_items,
         active_tasks,
+        &[],
         &[],
         &[],
         &[],
@@ -7612,6 +7741,7 @@ fn evaluate_acceptance_coverage_core(
             let active_tasks = merged_active_tasks(readback, cross);
             let approval_ids = readback.pending_approval_msg_ids();
             let watcher_ids = readback.watcher_task_ids();
+            let terminal_report_ids = readback.terminal_deferral_report_ids();
             let queued_receipt_task_ids = readback.queued_receipt_task_ids();
             let inherited = readback.inherited_approval();
             let known_task_ids = readback.known_task_ids(cross);
@@ -7620,6 +7750,7 @@ fn evaluate_acceptance_coverage_core(
                 &active_tasks,
                 &approval_ids,
                 &watcher_ids,
+                &terminal_report_ids,
                 &queued_receipt_task_ids,
                 Some(&inherited),
                 &known_task_ids,
@@ -11433,6 +11564,386 @@ mod tests {
         assert_eq!(
             escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
             Some("gpt".to_string())
+        );
+    }
+
+    /// report #37397 / L1 review #37398: two open items on thread #10777.
+    /// `differential-performance-tlb` delegates to `#17105/#17894/#20576/#18532`
+    /// (three done tasks plus the queued `@lead` allocation approval); queued
+    /// `#33285` continues that work and cites `#17105`, so the cross-task owner
+    /// reference covers it. `differential-performance-dcdn` is external-owner
+    /// prose (`owner response missing`) and defers without escalation. The
+    /// default page is 6,288,354 B and `curl -m 3` exits rc=28 at 81,920 B; a
+    /// timeout/truncated/non-2xx/non-JSON read must stay explicit unknown and
+    /// never zero `review_count`. Removing the carrier, mutating the item
+    /// environment, or citing an invalid id must still escalate.
+    #[test]
+    fn report_37397_cross_task_owner_reference_and_timeout_unknown() {
+        let items = parse_contract_items(REPORT_37397.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["differential-performance-tlb", "differential-performance-dcdn"]);
+        let tlb =
+            items.iter().find(|i| i.id == "differential-performance-tlb").expect("tlb item");
+        assert_eq!(
+            coverage_head_delegation(&tlb.head),
+            HeadDelegation::Valid { owners: vec![], task_ids: vec![17105, 17894, 20576, 18532] }
+        );
+        let dcdn =
+            items.iter().find(|i| i.id == "differential-performance-dcdn").expect("dcdn item");
+        assert!(item_external_owner(dcdn));
+        assert_eq!(
+            REPORT_37397.tasks.iter().map(|(id, state, _)| (*id, *state)).collect::<Vec<_>>(),
+            vec![(33285, "queued")]
+        );
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let carrier = REPORT_37397.tasks[0].2;
+        let approval = REPORT_37397.queued_lead[0].2;
+        // Page 1 is the default 201-message window; the older done owners live
+        // on page 2, exactly as the paginated readback must recover them.
+        let page1 = format!(
+            r#"{{"root":10777,"has_more":true,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":36001,"kind":"review","state":"done","body":"prior review"}},{{"id":33285,"kind":"task","state":"queued","to":["@se"],"recipients":["se"],"body":"{}"}},{{"id":18532,"kind":"msg","state":"queued","from":"flowkit","to":["@lead"],"body":"{}"}}]}}"#,
+            carrier, approval
+        );
+        let page2 = r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":17105,"kind":"task","state":"done","body":"done"},{"id":17894,"kind":"task","state":"done","body":"done"},{"id":20576,"kind":"task","state":"done","body":"done"}]}"#.to_string();
+        let future = Instant::now() + Duration::from_secs(30);
+        let full = read_thread_pages_until(&urls, 10777, 23885, future, |url| {
+            if url.contains("before=18532") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.reported_review_count(), 1);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532]);
+        assert_eq!(full.done_task_ids, vec![17105, 17894, 20576]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let classes = classify_open_contract_items(&items, &full);
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "differential-performance-tlb")
+                .expect("tlb class")
+                .1,
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![33285],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "differential-performance-dcdn")
+                .expect("dcdn class")
+                .1,
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![],
+                deferred: true,
+            }
+        );
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 23885,
+            from: "flowkit".into(),
+            kind: "task".into(),
+            body: "report #37397".into(),
+            reply_to: 0,
+            depth: 2,
+            chain: vec!["flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_37397.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        assert!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, open.len(), false)
+                .is_none()
+        );
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("gpt".to_string())
+        );
+
+        // Default page exceeds the 3s read budget (`curl -m 3` rc=28 at 81,920
+        // B): explicit unknown, never empty coverage or review_count=0, and no
+        // auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 23885, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(timed_out.review_count, 0);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // A later-page transport failure keeps page-1 evidence but reports the
+        // review count as unknown instead of clearing it to zero.
+        let partial = read_thread_pages_until(&urls, 10777, 23885, future, |url| {
+            if url.contains("before=18532") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.review_count, 1);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        // Non-2xx, non-JSON, and truncated bodies stay explicit unknown.
+        for status in [500u16, 503u16] {
+            let rb = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+                Ok((status, "down".to_string()))
+            });
+            assert_eq!(rb.lookup_state, LookupState::Unavailable);
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &rb, None, None),
+                CoverageVerdict::LookupUnavailable
+            );
+        }
+        let non_json = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, "<html>gateway error</html>".to_string()))
+        });
+        assert_eq!(non_json.lookup_state, LookupState::Unavailable);
+        assert_eq!(non_json.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &non_json, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        assert!(response_structurally_truncated(&truncated_body));
+        let truncated = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, truncated_body.clone()))
+        });
+        assert_eq!(truncated.lookup_state, LookupState::Incomplete);
+        assert_eq!(truncated.detail.as_deref(), Some("truncated response"));
+        assert_eq!(truncated.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &truncated, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+
+        // Negative control: without queued #33285 the TLB item is actionable
+        // even though the approval #18532 and done owners are present.
+        let no_carrier_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":18532,"kind":"msg","state":"queued","from":"flowkit","to":["@lead"],"body":"{}"}},{{"id":17105,"kind":"task","state":"done","body":"done"}},{{"id":17894,"kind":"task","state":"done","body":"done"}},{{"id":20576,"kind":"task","state":"done","body":"done"}}]}}"#,
+            approval
+        );
+        let no_carrier = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, no_carrier_page.clone()))
+        });
+        assert!(no_carrier.is_complete());
+        assert_eq!(no_carrier.reported_review_count(), 0);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &no_carrier, None, None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(unowned_open_contract_items_in_readback(&items, &no_carrier)
+            .iter()
+            .any(|i| i.id == "differential-performance-tlb"));
+
+        // Wrong environment and invalid reference still fail closed.
+        let wrong_env = REPORT_37397.body.replace("env: frozen 106-block replay", "env: local");
+        assert_ne!(wrong_env, REPORT_37397.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_env), &full, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_ref = REPORT_37397
+            .body
+            .replace("owned by #17105/#17894/#20576/#18532", "owned by #17105/#17894/#20576/#99999");
+        assert_ne!(invalid_ref, REPORT_37397.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref), &full, None, None),
+            CoverageVerdict::Uncovered
+        );
+    }
+
+    /// report #36362: two open items. `differential-performance-tlb` is carried
+    /// by queued #33285; `differential-performance-dcdn` cites terminal reports
+    /// #28285 (24h `relay-wait`) and #33412 (external-owner items plus
+    /// structured `relay-blocker` blocks). Both defer without escalation; a
+    /// newer non-deferral report settles #33412, and an uncovered item, wrong
+    /// environment, invalid reference, or failed read still escalates.
+    #[test]
+    fn report_36362_terminal_deferral_reports_structured_blocker_and_settling() {
+        let items = parse_contract_items(REPORT_36362.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["differential-performance-tlb", "differential-performance-dcdn"]);
+
+        let terminal_report_body = "```relay-contract\n\
+- [ ] original-snapshot (env: external-owner) — owner has not replied\n\
+- [ ] original-queries (env: external-owner) — owner has not replied\n\
+```\n\
+```relay-blocker\n\
+kind: human-authorization\n\
+target: item:original-snapshot\n\
+owner: resource-owner\n\
+reason: original snapshot export is not authorized\n\
+```\n\
+```relay-blocker\n\
+kind: human-authorization\n\
+target: item:original-queries\n\
+owner: resource-owner\n\
+reason: query list export is not authorized\n\
+```\n";
+        let terminal_items = parse_contract_items(terminal_report_body);
+        assert_eq!(
+            terminal_items
+                .iter()
+                .filter(|i| !i.done)
+                .map(|i| (i.id.as_str(), i.human_approved, item_external_owner(i)))
+                .collect::<Vec<_>>(),
+            vec![("original-snapshot", true, true), ("original-queries", true, true)]
+        );
+        let terminal_ref = ThreadReportRef {
+            id: 33412,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: terminal_items,
+        };
+        assert!(report_is_terminal_deferral(&terminal_ref));
+        // An executable open item or an empty report never seeds deferral.
+        let executable_ref = ThreadReportRef {
+            id: 33413,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: parse_contract_items(
+                "```relay-contract\n- [ ] original-snapshot (env: external-owner) — owner has not replied\n- [ ] executable-followup (env: local) — needs work\n```\n",
+            ),
+        };
+        assert!(!report_is_terminal_deferral(&executable_ref));
+        assert!(!report_is_terminal_deferral(&ThreadReportRef {
+            id: 33414,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: Vec::new(),
+        }));
+
+        let make_readback = |reports: Vec<ThreadReportRef>| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks.push(ActiveThreadTask {
+                id: 33285,
+                state: "queued".into(),
+                body: TASK_37397_33285.into(),
+                owners: Vec::new(),
+            });
+            rb.done_task_ids = REPORT_36362.done_tasks.to_vec();
+            rb.reports = reports;
+            rb.pages_fetched = 1;
+            rb
+        };
+        let wait_ref = ThreadReportRef {
+            id: 28285,
+            reply_to: 22693,
+            has_wait: true,
+            approval_cards: Vec::new(),
+            items: Vec::new(),
+        };
+        let readback = make_readback(vec![wait_ref.clone(), terminal_ref.clone()]);
+        assert_eq!(readback.terminal_deferral_report_ids(), vec![28285, 33412]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let classes = classify_open_contract_items(&items, &readback);
+        let dcdn = classes
+            .iter()
+            .find(|(id, _)| id == "differential-performance-dcdn")
+            .expect("dcdn class")
+            .1
+            .clone();
+        assert_eq!(dcdn.class, "downstream");
+        assert_eq!(dcdn.external_ids, vec![28285, 33412]);
+        assert!(dcdn.deferred);
+
+        // A newer non-deferral report for the same parent settles #33412.
+        let settled = make_readback(vec![
+            wait_ref,
+            terminal_ref,
+            ThreadReportRef {
+                id: 33420,
+                reply_to: 21676,
+                has_wait: false,
+                approval_cards: Vec::new(),
+                items: Vec::new(),
+            },
+        ]);
+        assert_eq!(settled.terminal_deferral_report_ids(), vec![28285]);
+        let only_33412_body = REPORT_36362.body.replace("(#28285/#33412)", "(#33412)");
+        assert_ne!(only_33412_body, REPORT_36362.body);
+        let only_33412_items = parse_contract_items(&only_33412_body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&only_33412_items, &readback, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&only_33412_items, &settled, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Wrong environment, invalid reference, and a truly uncovered item
+        // still escalate.
+        let wrong_env_body = REPORT_36362.body.replace("env: frozen TLB replay", "env: local");
+        assert_ne!(wrong_env_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_env_body), &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_ref_body = REPORT_36362.body.replace("owned by #17105/#33285", "owned by #99999");
+        assert_ne!(invalid_ref_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref_body), &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let uncovered_body = REPORT_36362.body.replace(
+            "owned by #17105/#33285 (allocation receipt #33870, gate #33967), not re-dispatched.",
+            "unowned and executable.",
+        );
+        assert_ne!(uncovered_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&uncovered_body), &readback, None, None),
+            CoverageVerdict::Uncovered
         );
     }
 

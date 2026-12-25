@@ -572,6 +572,17 @@ Matching rules:
   handles), and name an active state such as `queued`, `running`, or `active`;
   plain `#N` mentions, prose annotations, and `existing`/`pending` alone never
   cover.
+- An open item whose dash prose declares an explicit owner delegation
+  (`owned by #<id>/#<id>...`, `由 #<id>/#<id>... 承接`, optionally with
+  `@agent` owners) is covered by an active queued/running carrier when the
+  cited ids include at least one known task owner and the carrier explicitly
+  references any cited owner in its body (#37397). Every cited id must resolve
+  to a known task, pending `@lead` approval, watcher task, terminal deferral
+  report, or settled receipt task; an unknown id such as `#99999` fails closed.
+  When the owner list mixes a known task owner with a pending approval message
+  (`owned by #17105/#18532`), the known task owner keeps task coverage; only an
+  item whose delegation or metadata cites approval ids alone falls back to the
+  approval-message deferral and its non-read-only contradiction rule.
 
 An open item bound by a valid structured `relay-blocker`
 (`kind: human-authorization` or `operator-authorization`, with non-empty
@@ -628,6 +639,18 @@ never close the item, and never count as a carrier:
   a wait settles the watcher, so the item escalates again. An open item
   referencing the done task id is deferred under the same read-only-carrier and
   non-read-only-contradiction rules.
+- A done report whose latest direct report for the same parent either
+  registered a fenced `relay-wait` or declared only terminal-deferred open
+  items (external-owner prose, a structured `relay-blocker`, or a complete
+  `relay-approve` card) is a terminal deferral report. An open item citing that
+  report id (`waiting on DCDN owner (#28285/#33412)`) is deferred. A newer
+  report for the same parent without deferral evidence settles the older
+  report, so the item escalates again; an empty report or an executable open
+  item never seeds terminal deferral (#36362).
+- Explicit external-owner prose (`external owner`, `external-owner`,
+  `外部所有者`, `owner response missing`, `owner did not reply`) defers an
+  otherwise unowned item without escalation; an active carrier that explicitly
+  names the item still owns it (#37397).
 - A complete bound `relay-approve` card defers its item as an operator request
   under the same rules; it is still never treated as approval.
 - Operator-gate prose on an open item defers it only when the gate is explicit:
@@ -715,9 +738,10 @@ siblings all retain escalation. A `#<id>` written in the item head summary is
 ignored as a carrier reference for task matching; put tracker ids in
 `evidence:`. External deferral resolution is the exception: it scans the item
 head, `owner:`, and `evidence:` so a head summary citing a pending approval
-request or async watcher still defers. Zero open contract items never fabricate
-coverage: coverage never closes an open acceptance item, and escalation for an
-un-dispatched successor or environment-scope gap still runs.
+request, async watcher, or terminal deferral report still defers, and explicit
+external-owner prose defers an unowned item. Zero open contract items never
+fabricate coverage: coverage never closes an open acceptance item, and
+escalation for an un-dispatched successor or environment-scope gap still runs.
 
 ### Coverage replay fixtures
 

@@ -550,6 +550,71 @@ pub const REPORT_32739: CoverageReplay = CoverageReplay {
     covered_by: &[17894, 24911, 20989],
 };
 
+/// report #37397 (task #23885, @flowkit, 2026-12-24T13:56Z): two open items.
+/// `differential-performance-tlb` is owned by #17105/#17894/#20576/#18532
+/// (three done tasks plus the queued `@lead` allocation approval); queued
+/// `#33285` continues that work and references #17105/#18532 in its body, so
+/// the cross-task owner reference must cover it. `differential-performance-dcdn`
+/// is `owner response missing` (external owner) and must defer without
+/// escalation. The default page was 6,288,354 B and `curl -m 3` exited rc=28 at
+/// 81,920 B; a timeout or failed read must stay explicit unknown.
+pub const REPORT_37397: CoverageReplay = CoverageReplay {
+    report: 37397,
+    min_body_len: 300,
+    body: "```relay-contract
+- [x] projection-portability (env: Flowkit off-host without #14200 receipt) — 4ebf37e1: 16 projection tests + 52 gate tests OK; absent-source CLI exit 0 with committed asset passed and reconstruction unavailable; tampered asset exit 2; d2 positive control exit 0 reconstruction passed with 17 omitted fields.
+- [ ] differential-performance-tlb (env: frozen 106-block replay) — unchanged, owned by #17105/#17894/#20576/#18532; not part of #22690.
+- [ ] differential-performance-dcdn (env: original DCDN replay) — unchanged, owner response missing; not part of #22690.
+```
+",
+    tasks: &[(33285, "queued", TASK_37397_33285)],
+    queued_lead: &[(18532, Some(16691), TASK_32739_APPROVAL_REQUEST)],
+    queued_receipts: &[],
+    done_tasks: &[17105, 17894, 20576],
+    reports: &[],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[33285],
+};
+
+const TASK_37397_33285: &str = "接 operator 已批准的 #32984 / #32965（source-host-allocation-receipt #18532，候选 worker `4909b09d…`），\
+在批准范围内执行 `candidate-process-read-106` 与同租约 `paired-performance-and-ablations`。\
+先以 #24911/#32962（@fd）交付的最终自包含 on/off 清单、per-arm worker SHA、MR !1435 合并后精确 SHA 为准；\
+若最终绑定变化，以新摘要更新 #18532/#32984，禁止复用旧摘要。\
+在源主机 node-source 的隔离目录 /srv/relay-fixture/tlb-18532-32984 与批准端口范围内执行，\
+遵守隔离绝对目录、私有绑定地址与端口范围（含 127.0.0.1:29186/29187）、106 块冻结清单与两份冻结 plan 只读范围、\
+带时区的独占起止窗口；不动生产服务、不搬语料。\
+交付：(1) candidate-process-read-106 回执：实际 PID/监听身份、UTC 起止、106/106 块与两份 plan 读取结果、首个失败路径、停止回执；\
+(2) 同一租约内 off/on + 三项单变量控制（gen reference / bitmapRuns off / proofBudget 1 group）配对计时与消融，\
+记录逐套件计数、输入与制品摘要，保留 DCDN `unknown`。结果回填 #17105/#32639/#32984；缺项时只报具体缺失字段，不启动。\
+若 #32984 owner 已派发同范围执行，以既有任务为准合并去重，不重复启动。";
+
+/// report #36362 (task #22697, @flowkit): two open items. `differential-
+/// performance-tlb` is owned by #17105/#33285 (queued #33285 carries it);
+/// `differential-performance-dcdn` cites terminal reports #28285 (24h
+/// `relay-wait`, no owner reply) and #33412 (external-owner items plus
+/// structured `relay-blocker` blocks). Both must defer without escalation; a
+/// truly uncovered item, wrong environment, or failed read still escalates.
+pub const REPORT_36362: CoverageReplay = CoverageReplay {
+    report: 36362,
+    min_body_len: 300,
+    body: "```relay-contract
+- [x] projection-provenance-metadata (env: flowkit) — commit `3c143c86` on `origin/main`; declared metadata and omitted-count cross-checks fail closed, tests and gate pass.
+- [x] timing-key-presence-semantics (env: flowkit) — `derived_field_semantics` and receipt/report wording state boolean key-presence only; `timing_present` paired with top-level timing keys.
+- [ ] differential-performance-tlb (env: frozen TLB replay) — unchanged `unknown`; owned by #17105/#33285 (allocation receipt #33870, gate #33967), not re-dispatched.
+- [ ] differential-performance-dcdn (env: DCDN replay) — unchanged `unknown`; waiting on DCDN owner (#28285/#33412), not re-dispatched.
+```
+",
+    tasks: &[(33285, "queued", TASK_37397_33285)],
+    queued_lead: &[],
+    queued_receipts: &[],
+    done_tasks: &[17105, 17894, 20576, 22693],
+    reports: &[(28285, 22693, true), (33412, 21676, false)],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[33285],
+};
+
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
 pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
@@ -564,4 +629,6 @@ pub const COVERAGE_REPLAYS: &[&CoverageReplay] = &[
     &REPORT_34485,
     &REPORT_32739,
     &REPORT_34941,
+    &REPORT_37397,
+    &REPORT_36362,
 ];
