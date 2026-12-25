@@ -574,6 +574,7 @@ document.addEventListener('click', (ev) => {
                     document.execCommand('copy');
                     ta.remove();
                     done();
+                    // code-lint: allow(taste.swallowed-failure) - clipboard fallback execCommand copy failed; nothing else to copy from
                 }
                 catch { }
             });
@@ -587,6 +588,7 @@ document.addEventListener('click', (ev) => {
                 document.execCommand('copy');
                 ta.remove();
                 done();
+                // code-lint: allow(taste.swallowed-failure) - clipboard fallback execCommand copy failed; nothing else to copy from
             }
             catch { }
         }
@@ -789,6 +791,7 @@ async function fetchRemoteDoc(path, agent, rootId) {
     const resp = await fetch(`${base}/api/doc?${qs.toString()}`, { credentials: 'same-origin' });
     if (!resp.ok) {
         let errMsg = `HTTP ${resp.status}`;
+        // code-lint: allow(taste.swallowed-failure) - non-JSON error body keeps the HTTP status fallback
         try {
             const j = await resp.json();
             if (j && j.error)
@@ -987,6 +990,7 @@ function openDocReader(msgId, initialPath) {
                     b.textContent = 'Copied ✓';
                     setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
                     toast('Code copied');
+                    // code-lint: allow(taste.swallowed-failure) - code copy fallback failed; button state stays unchanged
                 }
                 catch { }
             };
@@ -1059,6 +1063,7 @@ function openDocReader(msgId, initialPath) {
             btn.textContent = 'Copied ✓';
             setTimeout(() => { btn.textContent = 'Copy MD'; }, 1400);
             toast('Markdown copied');
+            // code-lint: allow(taste.swallowed-failure) - markdown copy fallback failed; button state stays unchanged
         }
         catch { }
     };
@@ -1227,6 +1232,7 @@ if ('PerformanceObserver' in window) {
         new PerformanceObserver(list => {
             list.getEntries().forEach(e => perf.push(perf.longTasks, Math.round(e.duration), 20));
         }).observe({ type: 'longtask', buffered: true });
+        // code-lint: allow(taste.swallowed-failure) - longtask PerformanceObserver is optional telemetry
     }
     catch (e) { }
 }
@@ -1253,6 +1259,7 @@ const store = {
     catch (e) {
         return d;
     } },
+    // code-lint: allow(taste.swallowed-failure) - localStorage quota or private-mode failure keeps in-memory state
     set(k, v) { try {
         localStorage.setItem('relay.' + k, JSON.stringify(v));
     }
@@ -1290,6 +1297,7 @@ async function api(path, opts = {}) {
         throw new Error('unauthorized');
     }
     if (!r.ok) {
+        // code-lint: allow(taste.swallowed-failure) - non-JSON error body falls back to HTTP status
         let d = '';
         try {
             const j = await r.json();
@@ -1410,6 +1418,7 @@ async function submitLogin() {
     }
 }
 $('loginBtn').onclick = submitLogin;
+// code-lint: allow(taste.swallowed-failure) - logout request is best-effort; local UI resets regardless
 $('logout').onclick = async () => { try {
     await fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
 }
@@ -2131,6 +2140,7 @@ const bumpThreadHeat = (id) => {
         for (const [k, v] of threadHeat.entries())
             obj[String(k)] = v;
         localStorage.setItem(HEAT_KEY, JSON.stringify(obj));
+        // code-lint: allow(taste.swallowed-failure) - thread heat persistence is best-effort UI telemetry
     }
     catch { }
 };
@@ -2753,6 +2763,7 @@ function claimNotificationOnce(reportId, jobKey, contentKey, now) {
     persisted['c:' + contentKey] = now;
     store.set('notifiedIds', prunePersistedClaims(persisted, now, { jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS }));
     if (notifyChannel) {
+        // code-lint: allow(taste.swallowed-failure) - BroadcastChannel sync is optional cross-tab notification
         try {
             notifyChannel.postMessage({ tab: tabInstanceId, reportId, jobKey, contentKey, ts: now });
         }
@@ -2808,6 +2819,7 @@ function runNotifyCriticalSection(msgs) {
             const body = oneLine(summary, 140) || `Report #${item.id} ready`;
             try {
                 const prev = liveNotifications.get(item.tag);
+                // code-lint: allow(taste.swallowed-failure) - closing the previous browser Notification is best-effort
                 if (prev) {
                     try {
                         prev.close();
@@ -2823,6 +2835,7 @@ function runNotifyCriticalSection(msgs) {
                     openTask(item.targetId);
                     n.close();
                 };
+                // code-lint: allow(taste.swallowed-failure) - Notification denial leaves the in-page toast path
             }
             catch (e) { }
         };
@@ -3768,6 +3781,7 @@ function bindTimeline() {
         showMention();
         toast(`Forwarding #${m.id} — pick target @agent`);
     });
+    // code-lint: allow(taste.swallowed-failure) - clipboard write failed; no alternate copy path here
     tl.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { const m = byId.get(Number(b.getAttribute('data-copy'))); if (m) {
         try {
             await navigator.clipboard.writeText(m.body || '');
@@ -3793,6 +3807,7 @@ function bindTimeline() {
             b.textContent = 'Copied ✓';
             setTimeout(() => { b.textContent = prev || 'Copy'; }, 1400);
             toast('Code copied');
+            // code-lint: allow(taste.swallowed-failure) - code copy fallback failed; button state stays unchanged
         }
         catch (e) { }
     });
@@ -3855,6 +3870,7 @@ function bindTimeline() {
                 e.preventDefault();
                 e.stopPropagation();
                 const tr = traces.get(key);
+                // code-lint: allow(taste.swallowed-failure) - trace clipboard write failed; no alternate copy path here
                 try {
                     await navigator.clipboard.writeText((tr ? tr.lines : []).join('\n'));
                     toast('Trace copied');
@@ -4982,6 +4998,7 @@ async function checkUiUpdate() {
             }
             toast('New Relay UI available — tap Update · Reload');
         }
+        // code-lint: allow(taste.swallowed-failure) - service worker update check is best-effort
     }
     catch (e) { }
 }
