@@ -632,6 +632,17 @@ Matching rules:
   (`owned by #17105/#18532`), the known task owner keeps task coverage; only an
   item whose delegation or metadata cites approval ids alone falls back to the
   approval-message deferral and its non-read-only contradiction rule.
+- An open item whose labelled head `env:` hint binds an explicit task id is
+  bound to that carrier: `(env: #22361 @fd)` keeps the strict leading-id form,
+  while legacy hints with a trailing id such as `(env: source-host, #33285)` or
+  `(env: source-host, owner #38157 @se)` bind to the cited known task. The
+  `env:` value is read only from the parenthesised group carrying the label, so
+  unrelated later groups cannot leak ids. Prose tokens such as the environment
+  name, `owner`, or a path are tolerated; any `#<id>` must resolve to a known
+  thread task (approval/watcher/terminal/receipt ids keep their legacy prose
+  semantics, unknown ids fail closed). Multiple ids or owners, malformed ids,
+  and a declared `@owner` that does not match the carrier recipients fail
+  closed (#37397 / #37729).
 
 An open item bound by a valid structured `relay-blocker`
 (`kind: human-authorization` or `operator-authorization`, with non-empty
@@ -696,6 +707,14 @@ never close the item, and never count as a carrier:
   report for the same parent without deferral evidence settles the older
   report, so the item escalates again; an empty report or an executable open
   item never seeds terminal deferral (#36362).
+- A future time-window item — narrow window-end prose such as
+  `窗口 15:30Z 结束后清理` or `window ends at 15:30Z` — is deferred only when
+  the complete readback contains a done report whose fenced `relay-wait` uses
+  `after:` (a time-deferred wait), or the item binds an explicit owner task as
+  above (#37729). The window prose alone never defers an item, so an unowned
+  time-window item with no registered wait or owner binding still escalates,
+  and a wrong environment, unknown owner, or truly uncovered item keeps
+  escalating even when a wait is registered.
 - Explicit external-owner prose (`external owner`, `external-owner`,
   `外部所有者`, `owner response missing`, `owner did not reply`) defers an
   otherwise unowned item without escalation; an active carrier that explicitly
@@ -714,9 +733,13 @@ never close the item, and never count as a carrier:
 Thread readback is paginated from the mailbox-authoritative thread root. The
 loop adopts the response `root` for readback and diagnostics even when the
 local session anchor names a different message, follows `has_more` with the
-oldest reply as the `before` cursor at up to 400 messages per page and at most
-8 pages per server, and distinguishes three lookup states. A readback with zero
-fetched pages is never treated as a complete empty thread.
+oldest reply as the `before` cursor at up to 100 messages per page and at most
+64 pages per server within a 30 s total read deadline, and distinguishes three
+lookup states. A readback with zero fetched pages is never treated as a
+complete empty thread. `kind=review` messages accumulate across every page; an
+unavailable or incomplete readback reports the review count as unknown (`-1`),
+never `0`, and the per-thread auto-review budget (3 reviews) is evaluated only
+on a complete readback (#37729).
 
 | State         | Trigger                                                                                                                                                         | Reviewer behavior                                                                                                                                                                                                                | Operator signal                                                                                                                                                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

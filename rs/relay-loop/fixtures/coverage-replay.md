@@ -9,7 +9,7 @@ implementation.
 
 | Case             | Report                                                     | Open items                                                                                                                                                                                     | Carriers                                                                                                                                                                                                                                        | Expected `covered_by`   |
 | ---------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
-| L1 review #39731 | #39729 (task #33285, `@se`, 2026-12-24T14:48Z)             | `paired-performance-and-ablations`, `isolated-dir-withdraw-at-window-end`, `original-DCDN`                                                                                                     | #38157 queued, #38089 running                                                                                                                                                                                                                   | `[38157, 38089]`        |
+| L1 review #39731 | #39729 (task #33285, `@se`, 2026-12-24T14:48Z)             | `paired-performance-and-ablations`, `isolated-dir-withdraw-at-window-end`, `original-DCDN`                                                                                                     | #38157 queued, #38089 running (explicit env-owner bindings; `original-DCDN` unrecoverable naming #38089)                                                                                                                                        | `[38089, 38157]`        |
 | (L1 review)      | #39856 (task #36996, `@se`, 2026-12-24T14:57Z)             | `paired-performance-and-ablations`                                                                                                                                                             | #38157 queued                                                                                                                                                                                                                                   | `[38157]`               |
 | L1 review #23600 | #23598 (task #22023, `@opencode`, 2026-12-24)              | `release-artifact-abi-gate` (approval-pending), `online-effect` (out-of-scope)                                                                                                                 | #22923 queued read-only                                                                                                                                                                                                                         | `[22923]`               |
 | (L1 review)      | #28819 (task #17922, `@velox`, 2026-12-24T10:47Z)          | `source-host-allocation-receipt`, `paired-performance-and-ablations`, `dcdn-corpus`                                                                                                            | #18532 queued `@lead` approval, #22693 watcher (#28285 `relay-wait`), #17105 running topic carrier (also #26782 queued); successor #17105                                                                                                       | `[17105]`               |
@@ -26,6 +26,19 @@ implementation.
 still queued in the parent inbox: an open item explicitly delegated to that
 subtask is covered so the parent does not duplicate dispatch before processing
 the receipt.
+
+Report #37729 / L1 review #37731 is intentionally not a `COVERAGE_REPLAYS` case:
+its `isolated-dir-withdraw-at-window-end` item only states a future 15:30Z
+cleanup window and names no owner, so a complete readback confirms it as
+uncovered rather than fully covered. `REPORT_37729` stays available for the
+dedicated `report_37729_paginated_review_budget_time_deferred_and_rc28_unknown`
+regression, which replays the 6.2 MB / 201-message / 28-review thread:
+paginated readback recovers all 28 reviews and the queued `#33285` owner, the
+28-review budget halts auto-escalation, `curl -m 3` rc=28 and non-2xx/non-JSON
+reads report `review_count=-1` and `LookupUnavailable`, truncation reports
+`ReadbackIncomplete`, a time-deferred `relay-wait after:` or explicit owner
+task binding defers the window item, and unowned/wrong-env/truly uncovered
+items still escalate.
 
 Each case also replays twice as a negative control: with the carriers and
 external deferral context removed the same report must produce `Uncovered`, and

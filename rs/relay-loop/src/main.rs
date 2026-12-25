@@ -4083,6 +4083,10 @@ struct ThreadPage {
     done_task_ids: Vec<i64>,
     reports: Vec<ThreadReportRef>,
     reply_parents: Vec<(i64, i64)>,
+    /// True when a done report registered a structured `relay-wait` with an
+    /// explicit `after:` delay, i.e. a time-deferred wait rather than a
+    /// condition-polling watcher.
+    time_deferred_wait: bool,
 }
 
 /// Parse a JSON string array field (e.g. `"to":["@lead"]`), tolerating
@@ -4230,10 +4234,6 @@ fn report_body_text(body: &str) -> String {
     body.to_string()
 }
 
-fn report_body_has_relay_wait(body: &str) -> bool {
-    parse_wait_spec(&report_body_text(body)).is_some()
-}
-
 /// True when a done report's own open contract items carry only terminal
 /// deferral evidence: every open item is external-owner prose, bound by a
 /// structured `relay-blocker` (`human_approved`), or bound by a complete
@@ -4365,8 +4365,9 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut done_task_ids: Vec<i64> = Vec::new();
     let mut reports: Vec<ThreadReportRef> = Vec::new();
     let mut reply_parents: Vec<(i64, i64)> = Vec::new();
+    let mut time_deferred_wait = false;
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
@@ -4375,7 +4376,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     if message_objects.is_empty() {
         // An empty `messages` array is a schema/availability failure, never an
         // authoritative empty thread (#25520 / #23941).
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait };
     }
     for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
@@ -4440,10 +4441,14 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         if kind == "report" && state == "done" && id != current_msg_id {
             if let Some(reply_to) = runner::json_number_field(chunk, "reply_to") {
                 let narrative = report_body_text(&body);
+                let wait = parse_wait_spec(&narrative);
+                if wait.as_ref().map(|w| w.after_secs > 0).unwrap_or(false) {
+                    time_deferred_wait = true;
+                }
                 reports.push(ThreadReportRef {
                     id,
                     reply_to,
-                    has_wait: report_body_has_relay_wait(&body),
+                    has_wait: wait.is_some(),
                     approval_cards: parse_relay_approve_cards(&narrative),
                     items: parse_contract_items(&narrative),
                 });
@@ -4454,7 +4459,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -4514,6 +4519,7 @@ struct ThreadReadback {
     reports: Vec<ThreadReportRef>,
     reply_parents: Vec<(i64, i64)>,
     current_msg_id: i64,
+    time_deferred_wait: bool,
 }
 
 impl ThreadReadback {
@@ -4532,6 +4538,7 @@ impl ThreadReadback {
             reports: Vec::new(),
             reply_parents: Vec::new(),
             current_msg_id: 0,
+            time_deferred_wait: false,
         }
     }
 
@@ -4830,6 +4837,9 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
         }
     }
     readback.review_count += page.review_count;
+    if page.time_deferred_wait {
+        readback.time_deferred_wait = true;
+    }
     true
 }
 
@@ -5808,6 +5818,122 @@ fn coverage_head_env_owner_binding(head: &str) -> EnvOwnerBinding {
     EnvOwnerBinding::Valid { task_id: task_ids[0], owner: owners.into_iter().next() }
 }
 
+/// Env hint taken only from the parenthesised group that carries the explicit
+/// `env:`/`环境：` label, so unrelated later groups such as `(#33870, gate
+/// #33967)` cannot leak task ids into an owner binding.
+fn coverage_head_env_hint_scoped(head: &str) -> String {
+    let mut groups: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for c in head.chars() {
+        match c {
+            '(' | '（' => {
+                if depth > 0 {
+                    cur.push(c);
+                }
+                depth += 1;
+            }
+            ')' | '）' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth > 0 {
+                        cur.push(c);
+                    } else {
+                        groups.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+            _ => {
+                if depth > 0 {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    for group in groups {
+        let low = group.to_ascii_lowercase();
+        for label in ["env:", "env：", "环境:", "环境："] {
+            if let Some(pos) = low.find(label) {
+                let rest = &group[pos + label.len()..];
+                let value = rest
+                    .split(|c: char| matches!(c, ';' | '；' | '|' | '(' | ')' | '（' | '）' | '—' | '–'))
+                    .next()
+                    .unwrap_or("");
+                let value = value.trim();
+                if !value.is_empty() {
+                    return value.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Context-aware env-owner binding for legacy env hints that carry an explicit
+/// `#<task-id>` after prose, e.g. `(env: source-host, #33285)` or
+/// `(env: source-host, owner #38157 @se)`. A strict `#...`-leading binding keeps
+/// precedence. Otherwise prose tokens (environment names, `owner`, paths) are
+/// tolerated, but an explicit `#<id>` must resolve to a known thread task: a
+/// known id is authoritative, an approval/watcher/report/receipt id keeps its
+/// legacy prose semantics, and an unknown id fails closed. Multiple ids or
+/// owners, zero/malformed ids, and no id at all yield `None` (legacy path).
+fn coverage_head_env_owner_binding_ctx(head: &str, ctx: DeferralContext<'_>) -> EnvOwnerBinding {
+    match coverage_head_env_owner_binding(head) {
+        EnvOwnerBinding::None => {}
+        other => return other,
+    }
+    let hint = coverage_head_env_hint_scoped(head);
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return EnvOwnerBinding::None;
+    }
+    let mut task_ids: Vec<i64> = Vec::new();
+    let mut owners: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | '/' | ';' | '；' | '+')
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('#') {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return EnvOwnerBinding::Invalid;
+            }
+            let Ok(id) = rest.parse::<i64>() else {
+                return EnvOwnerBinding::Invalid;
+            };
+            if id <= 0 {
+                return EnvOwnerBinding::Invalid;
+            }
+            task_ids.push(id);
+        } else if let Some(owner) = token.strip_prefix('@') {
+            if owner.is_empty() || owner.starts_with('@') || owner.starts_with('#') {
+                return EnvOwnerBinding::Invalid;
+            }
+            owners.push(owner.to_ascii_lowercase());
+        }
+    }
+    if task_ids.is_empty() {
+        return EnvOwnerBinding::None;
+    }
+    if task_ids.len() != 1 || owners.len() > 1 {
+        return EnvOwnerBinding::Invalid;
+    }
+    let task_id = task_ids[0];
+    if ctx.known_task_ids.contains(&task_id) {
+        return EnvOwnerBinding::Valid { task_id, owner: owners.into_iter().next() };
+    }
+    if ctx.approval_msg_ids.contains(&task_id)
+        || ctx.watcher_task_ids.contains(&task_id)
+        || ctx.terminal_report_ids.contains(&task_id)
+        || ctx.queued_receipt_task_ids.contains(&task_id)
+    {
+        return EnvOwnerBinding::None;
+    }
+    EnvOwnerBinding::Invalid
+}
+
 fn task_owner_matches(task: &ActiveThreadTask, owner: &str) -> bool {
     task.owners.iter().any(|candidate| candidate.eq_ignore_ascii_case(owner))
 }
@@ -6049,7 +6175,7 @@ fn task_covers_contract_item_ctx(
         || item_env_typed.is_some()
         || item_scope.is_some()
         || item_reference.is_some();
-    match coverage_head_env_owner_binding(&item.head) {
+    match coverage_head_env_owner_binding_ctx(&item.head, ctx) {
         EnvOwnerBinding::Invalid => return false,
         EnvOwnerBinding::Valid { task_id, owner } => {
             let direct = task.id == task_id;
@@ -6069,7 +6195,10 @@ fn task_covers_contract_item_ctx(
                     }
                 }
             } else if let Some(owner) = owner.as_deref() {
-                if !task_owner_matches(task, owner) {
+                // Direct binding enforces recipient ownership only when the
+                // carrier exposes parsed recipients; a legacy carrier without
+                // recipient metadata is still bound by its task id.
+                if !task.owners.is_empty() && !task_owner_matches(task, owner) {
                     return false;
                 }
             }
@@ -6265,6 +6394,9 @@ struct DeferralContext<'a> {
     inherited_approval: Option<&'a InheritedApproval>,
     known_task_ids: &'a [i64],
     downstream_ready: bool,
+    /// A done report in the thread registered a time-deferred `relay-wait`
+    /// (`after:`). A time-window open item can then defer instead of escalating.
+    time_deferred_wait: bool,
 }
 
 impl<'a> DeferralContext<'a> {
@@ -6277,6 +6409,7 @@ impl<'a> DeferralContext<'a> {
             inherited_approval: None,
             known_task_ids: &[],
             downstream_ready: false,
+            time_deferred_wait: false,
         }
     }
 }
@@ -6309,7 +6442,8 @@ fn open_contract_item_satisfied_ctx(
         | Some(DeferralKind::OperatorDeferred) => matching.iter().all(|task| task_is_read_only(task)),
         Some(DeferralKind::DownstreamBlocked)
         | Some(DeferralKind::ExternalOwner)
-        | Some(DeferralKind::Unrecoverable) => true,
+        | Some(DeferralKind::Unrecoverable)
+        | Some(DeferralKind::TimeDeferred) => true,
         Some(DeferralKind::OutOfScope)
         | Some(DeferralKind::Unauthorized) => matching.is_empty(),
         None => !matching.is_empty(),
@@ -6369,6 +6503,7 @@ fn unowned_open_contract_items_in_readback_with<'a>(
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
         downstream_ready: false,
+        time_deferred_wait: readback.time_deferred_wait,
     };
     let active_tasks = merged_active_tasks(readback, cross);
     unowned_open_contract_items_ctx(contract_items, &active_tasks, ctx)
@@ -6431,6 +6566,7 @@ enum DeferralKind {
     ExternalOwner,
     DownstreamBlocked,
     Unrecoverable,
+    TimeDeferred,
 }
 
 /// True when `phrase` occurs as a standalone token: not glued to a metadata
@@ -6620,6 +6756,32 @@ fn text_downstream_blocked(text: &str) -> bool {
     .any(|needle| t.contains(needle) || low.contains(needle))
 }
 
+/// Narrow prose that marks an item as deferred to a future time window, e.g.
+/// `窗口 2026-12-24T23:30:00+08:00（15:30Z）结束后清理` or `window ends at
+/// 15:30Z`. The wording alone never defers an item: the caller requires a
+/// time-deferred `relay-wait` or an explicit owner task binding.
+fn text_time_window_deferred(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    let zh_window = t.contains("窗口")
+        && (t.contains("结束后")
+            || t.contains("结束时")
+            || t.contains("窗口结束")
+            || t.contains("窗口期结束")
+            || t.contains("到期后")
+            || t.contains("窗口后"));
+    let en_window = low.contains("window")
+        && (low.contains("window ends")
+            || low.contains("window end")
+            || low.contains("at window end")
+            || low.contains("after the window")
+            || low.contains("window closes"));
+    zh_window || en_window
+}
+
 /// Narrow prose that marks an item as owned by an external party rather than
 /// an executable Relay carrier (`external owner`, `external-owner`,
 /// `外部所有者`) or as awaiting an external owner's response (`owner response
@@ -6713,6 +6875,14 @@ fn item_unrecoverable(item: &ContractItem) -> bool {
     let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
     let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
     text_unrecoverable(&item_text)
+}
+
+/// True when an open item declares a future time-window deferral via narrow
+/// window-end prose. The item id is stripped before matching.
+fn item_time_window_deferred(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_time_window_deferred(&item_text)
 }
 
 /// True when an open item is operator-deferred by an explicit `owner:` field
@@ -6885,6 +7055,9 @@ fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Opti
         if item_unrecoverable(item) {
             return Some(DeferralKind::Unrecoverable);
         }
+        if ctx.time_deferred_wait && item_time_window_deferred(item) {
+            return Some(DeferralKind::TimeDeferred);
+        }
         if ctx.downstream_ready && item_downstream_blocked(item) {
             return Some(DeferralKind::DownstreamBlocked);
         }
@@ -6923,6 +7096,7 @@ fn pending_resource_owner_ids(
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
         downstream_ready: false,
+        time_deferred_wait: readback.time_deferred_wait,
     };
     let mut ids: Vec<i64> = Vec::new();
     for item in contract_items.iter().filter(|item| !item.done) {
@@ -7120,6 +7294,24 @@ fn classify_open_contract_item_ctx(
                 },
             }
         }
+        Some(DeferralKind::TimeDeferred) => {
+            // A future time window with a registered time-deferred relay-wait
+            // defers only an unowned item; an active carrier still owns it.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "deferred",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
         Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => {
             // out-of-scope / unauthorized: the item stays open without a
             // carrier, but an active carrier claiming it is a contradiction.
@@ -7232,6 +7424,7 @@ fn classify_open_contract_items(
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
         downstream_ready: false,
+        time_deferred_wait: readback.time_deferred_wait,
     };
     contract_items
         .iter()
@@ -7355,6 +7548,7 @@ fn classify_contract_items_in_readback(
         inherited_approval: Some(&inherited),
         known_task_ids: &known_task_ids,
         downstream_ready: false,
+        time_deferred_wait: readback.time_deferred_wait,
     };
     classify_open_contract_items_ctx(contract_items, &readback.active_tasks, ctx)
 }
@@ -7708,6 +7902,7 @@ fn acceptance_coverage_decision_ctx(
     queued_receipt_task_ids: &[i64],
     inherited_approval: Option<&InheritedApproval>,
     known_task_ids: &[i64],
+    time_deferred_wait: bool,
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> Option<Vec<i64>> {
@@ -7755,6 +7950,7 @@ fn acceptance_coverage_decision_ctx(
         inherited_approval,
         known_task_ids,
         downstream_ready: false,
+        time_deferred_wait,
     };
     let coverage = evaluate_open_contract_items_ctx(contract_items, active_tasks, ctx)?;
     // All-human-approved items satisfy the item obligation (usually handled
@@ -7817,6 +8013,7 @@ fn acceptance_coverage_decision(
         &[],
         None,
         &[],
+        false,
         incomplete_successor,
         env_scope_gap,
     )
@@ -7893,6 +8090,7 @@ fn evaluate_acceptance_coverage_core(
                 &queued_receipt_task_ids,
                 Some(&inherited),
                 &known_task_ids,
+                readback.time_deferred_wait,
                 incomplete_successor,
                 env_scope_gap,
             ) {
@@ -12253,6 +12451,314 @@ reason: query list export is not authorized\n\
         assert_eq!(
             evaluate_acceptance_coverage(&parse_contract_items(&uncovered_body), &readback, None, None),
             CoverageVerdict::Uncovered
+        );
+    }
+
+    /// report #37729 / L1 review #37731 (task #33870, @se): two open items.
+    /// `paired-performance-and-ablations` names the queued owner `#33285` in
+    /// its env hint; `isolated-dir-withdraw-at-window-end` only states a
+    /// future 15:30Z cleanup window. The full thread had 201 messages, 28
+    /// reviews and 35 active tasks (6,218,937 B); `curl -m 3` rc=28 read only
+    /// 180,224 B and the old unpaged readback returned `(active=[],
+    /// review_count=0)`, bypassing the review budget and collapsing coverage.
+    /// Paginated readback must recover all 28 reviews, fail closed to explicit
+    /// unknown on rc=28/non-2xx/non-JSON/truncation, defer the time-window item
+    /// only with a time-deferred `relay-wait` or explicit owner task binding,
+    /// and keep escalating truly uncovered items.
+    #[test]
+    fn report_37729_paginated_review_budget_time_deferred_and_rc28_unknown() {
+        let items = parse_contract_items(REPORT_37729.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["isolated-dir-withdraw-at-window-end", "paired-performance-and-ablations"]);
+        let isolated =
+            items.iter().find(|i| i.id == "isolated-dir-withdraw-at-window-end").expect("isolated");
+        let paired =
+            items.iter().find(|i| i.id == "paired-performance-and-ablations").expect("paired");
+        assert!(item_time_window_deferred(isolated));
+        assert!(!item_time_window_deferred(paired));
+        assert_eq!(coverage_head_env_owner_binding(&paired.head), EnvOwnerBinding::None);
+
+        let json_quote = |text: &str| -> String {
+            let mut out = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let future = Instant::now() + Duration::from_secs(30);
+        let read_page = |page: &str| {
+            read_thread_pages_until(&urls, 10777, 33870, future, |_| Ok((200, page.to_string())))
+        };
+
+        let mut page1_msgs: Vec<String> =
+            vec![r##"{"id":10777,"from":"se","to":["#byte-devops"],"kind":"msg","state":"done","body":"root"}"##.into()];
+        for i in 0..28 {
+            page1_msgs.push(format!(
+                r#"{{"id":{},"kind":"review","state":"done","body":"prior review"}}"#,
+                36000 + i
+            ));
+        }
+        page1_msgs.push(format!(
+            r#"{{"id":33285,"from":"flowkit","to":["@se"],"recipients":["se"],"kind":"task","state":"queued","body":{}}}"#,
+            json_quote(TASK_37729_33285)
+        ));
+        let page1 = format!(r#"{{"root":10777,"has_more":true,"messages":[{}]}}"#, page1_msgs.join(","));
+        let page2 = r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":17105,"kind":"task","state":"done","body":"done"}]}"#.to_string();
+        let full = read_thread_pages_until(&urls, 10777, 33870, future, |url| {
+            if url.contains("before=33285") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.review_count, 28);
+        assert_eq!(full.reported_review_count(), 28);
+        assert!(full.review_count >= MAX_THREAD_AUTO_REVIEWS);
+        assert!(!full.time_deferred_wait);
+        assert_eq!(full.active_tasks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![33285]);
+        assert_eq!(full.done_task_ids, vec![17105]);
+        // 28 reviews exhaust the per-thread auto-review budget: no new review
+        // even when the time-window item has no wait/owner binding.
+        assert!(!auto_review_permitted(false, full.review_count >= MAX_THREAD_AUTO_REVIEWS));
+        assert!(auto_review_permitted(false, false));
+        assert_eq!(evaluate_acceptance_coverage(&items, &full, None, None), CoverageVerdict::Uncovered);
+        let classes = classify_open_contract_items(&items, &full);
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "paired-performance-and-ablations")
+                .expect("paired class")
+                .1,
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![33285],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "isolated-dir-withdraw-at-window-end")
+                .expect("isolated class")
+                .1,
+            OpenItemDisposition::uncovered()
+        );
+        assert!(unowned_open_contract_items_in_readback(&items, &full)
+            .iter()
+            .any(|i| i.id == "isolated-dir-withdraw-at-window-end"));
+
+        // Time-deferred variant: a done report registered `relay-wait after:`
+        // so the future time-window item defers while queued #33285 covers the
+        // paired item; the 28-review budget still blocks auto-escalation.
+        let wait_text = "Window ends at 15:30Z; withdraw isolated dir after window end.\n\n```relay-wait\nafter: 3600\nresume: withdraw isolated dir and rerun paired performance ablations\n```\n";
+        let wait_body =
+            json_quote(&format!(r#"{{"v":1,"status":"ok","narrative":{}}}"#, json_quote(wait_text)));
+        let mut wait_msgs = page1_msgs.clone();
+        wait_msgs.push(r#"{"id":38157,"from":"se","kind":"task","state":"done","body":"isolated-dir-withdraw-at-window-end cleanup"}"#.into());
+        wait_msgs.push(format!(
+            r#"{{"id":38158,"from":"se","kind":"report","state":"done","reply_to":38157,"body":{}}}"#,
+            wait_body
+        ));
+        let wait_page = format!(r#"{{"root":10777,"has_more":false,"messages":[{}]}}"#, wait_msgs.join(","));
+        let wait_rb = read_page(&wait_page);
+        assert!(wait_rb.is_complete());
+        assert_eq!(wait_rb.reported_review_count(), 28);
+        assert!(wait_rb.time_deferred_wait);
+        assert_eq!(wait_rb.watcher_task_ids(), vec![38157]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &wait_rb, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        assert_eq!(
+            classify_open_contract_items(&items, &wait_rb)
+                .iter()
+                .find(|(id, _)| id == "isolated-dir-withdraw-at-window-end")
+                .expect("isolated class")
+                .1,
+            OpenItemDisposition {
+                class: "deferred",
+                covered_ids: vec![],
+                external_ids: vec![],
+                deferred: true,
+            }
+        );
+        assert!(unowned_open_contract_items_in_readback(&items, &wait_rb).is_empty());
+        assert!(!auto_review_permitted(false, wait_rb.review_count >= MAX_THREAD_AUTO_REVIEWS));
+
+        // Explicit owner-task binding: `(env: source-host, owner #38157 @se)`
+        // binds the isolated item to the active carrier without any relay-wait.
+        let owner_body = REPORT_37729.body.replace(
+            "(env: source-host /srv/relay-fixture/scale-run)",
+            "(env: source-host, owner #38157 @se)",
+        );
+        assert_ne!(owner_body, REPORT_37729.body);
+        let owner_items = parse_contract_items(&owner_body);
+        let mut owner_msgs = page1_msgs.clone();
+        owner_msgs.push(r#"{"id":38157,"from":"se","to":["@se"],"recipients":["se"],"kind":"task","state":"queued","body":"isolated-dir-withdraw-at-window-end cleanup at 15:30Z"}"#.into());
+        let owner_page = format!(r#"{{"root":10777,"has_more":false,"messages":[{}]}}"#, owner_msgs.join(","));
+        let owner_rb = read_page(&owner_page);
+        assert!(owner_rb.is_complete());
+        assert!(!owner_rb.time_deferred_wait);
+        assert_eq!(
+            evaluate_acceptance_coverage(&owner_items, &owner_rb, None, None),
+            CoverageVerdict::Covered(vec![38157, 33285])
+        );
+        // A legacy carrier without recipient metadata is still bound by id.
+        let legacy_owner_page =
+            owner_page.replace(r#""to":["@se"],"recipients":["se"],"#, "");
+        assert_ne!(legacy_owner_page, owner_page);
+        assert_eq!(
+            evaluate_acceptance_coverage(&owner_items, &read_page(&legacy_owner_page), None, None),
+            CoverageVerdict::Covered(vec![38157, 33285])
+        );
+        // Wrong recipient owner still fails closed.
+        let wrong_owner_body = REPORT_37729.body.replace(
+            "(env: source-host /srv/relay-fixture/scale-run)",
+            "(env: source-host, owner #38157 @fd)",
+        );
+        assert_ne!(wrong_owner_body, REPORT_37729.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_owner_body), &owner_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Unknown owner id and multiple binding ids fail closed.
+        let unknown_owner_body = REPORT_37729.body.replace(
+            "(env: source-host /srv/relay-fixture/scale-run)",
+            "(env: source-host, owner #99999 @se)",
+        );
+        assert_ne!(unknown_owner_body, REPORT_37729.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&unknown_owner_body), &owner_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let multi_binding_body = REPORT_37729.body.replace(
+            "(env: source-host, #33285)",
+            "(env: source-host, #33285, #38157)",
+        );
+        assert_ne!(multi_binding_body, REPORT_37729.body);
+        // Use a time-deferred wait attached to an unrelated done task so the
+        // multi-id binding is the only reason the paired item fails closed.
+        let mut multi_wait_msgs = page1_msgs.clone();
+        multi_wait_msgs.push(r#"{"id":38157,"from":"se","to":["@se"],"recipients":["se"],"kind":"task","state":"queued","body":"isolated-dir-withdraw-at-window-end cleanup at 15:30Z"}"#.into());
+        multi_wait_msgs.push(r#"{"id":17105,"kind":"task","state":"done","body":"done"}"#.into());
+        multi_wait_msgs.push(format!(
+            r#"{{"id":17106,"from":"se","kind":"report","state":"done","reply_to":17105,"body":{}}}"#,
+            wait_body
+        ));
+        let multi_wait_page =
+            format!(r#"{{"root":10777,"has_more":false,"messages":[{}]}}"#, multi_wait_msgs.join(","));
+        let multi_wait_rb = read_page(&multi_wait_page);
+        assert!(multi_wait_rb.time_deferred_wait);
+        assert_eq!(multi_wait_rb.watcher_task_ids(), vec![17105]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&multi_binding_body), &multi_wait_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Truly uncovered item and wrong environment still escalate even when
+        // a time-deferred wait is registered.
+        let no_window_body = REPORT_37729.body.replace(
+            "- [ ] isolated-dir-withdraw-at-window-end (env: source-host /srv/relay-fixture/scale-run) — 窗口 2026-12-24T23:30:00+08:00（15:30Z）结束后清理；当前无进程/无监听",
+            "- [ ] isolated-dir-verify-now (env: source-host /srv/relay-fixture/scale-run) — 立即验证，无时间窗",
+        );
+        assert_ne!(no_window_body, REPORT_37729.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&no_window_body), &wait_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let wrong_env_body =
+            REPORT_37729.body.replace("(env: source-host, #33285)", "(env: local, #33285)");
+        assert_ne!(wrong_env_body, REPORT_37729.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_env_body), &wait_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // rc=28 (`curl -m 3` on the 6.2 MB thread) is an expired read deadline:
+        // explicit unknown, never review_count=0 or empty coverage, and no
+        // auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 33870, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(timed_out.review_count, 0);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // A later-page transport failure keeps page-1 evidence but reports the
+        // review count as unknown instead of clearing 28 to zero.
+        let partial = read_thread_pages_until(&urls, 10777, 33870, future, |url| {
+            if url.contains("before=33285") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.review_count, 28);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        // Non-2xx, non-JSON, and truncated bodies stay explicit unknown.
+        for status in [500u16, 503u16] {
+            let rb = read_thread_pages_until(&urls, 10777, 33870, future, |_| {
+                Ok((status, "down".to_string()))
+            });
+            assert_eq!(rb.lookup_state, LookupState::Unavailable);
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &rb, None, None),
+                CoverageVerdict::LookupUnavailable
+            );
+        }
+        let non_json = read_thread_pages_until(&urls, 10777, 33870, future, |_| {
+            Ok((200, "<html>gateway error</html>".to_string()))
+        });
+        assert_eq!(non_json.lookup_state, LookupState::Unavailable);
+        assert_eq!(non_json.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &non_json, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        assert!(response_structurally_truncated(&truncated_body));
+        let truncated = read_thread_pages_until(&urls, 10777, 33870, future, |_| {
+            Ok((200, truncated_body.clone()))
+        });
+        assert_eq!(truncated.lookup_state, LookupState::Incomplete);
+        assert_eq!(truncated.detail.as_deref(), Some("truncated response"));
+        assert_eq!(truncated.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &truncated, None, None),
+            CoverageVerdict::ReadbackIncomplete
         );
     }
 

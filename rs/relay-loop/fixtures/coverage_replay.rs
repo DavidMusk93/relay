@@ -151,9 +151,12 @@ pub const REPORT_23598: CoverageReplay = CoverageReplay {
     covered_by: &[22923],
 };
 
-/// report #39729 (task #33285, @se, 2026-12-24): three open items, two carried
-/// by queued #38157 and one by running #38089. It was escalated to L1 review
-/// #39731 only because the loop that read it predated the coverage gate.
+/// report #39729 (task #33285, @se, 2026-12-24): three open items, one carried
+/// by running #38089 (`paired-performance-and-ablations`) and one by queued
+/// #38157 (`isolated-dir-withdraw-at-window-end`) through their explicit
+/// env-owner bindings; `original-DCDN` is unrecoverable and still names
+/// #38089. It was escalated to L1 review #39731 only because the loop that
+/// read it predated the coverage gate.
 pub const REPORT_39729: CoverageReplay = CoverageReplay {
     report: 39729,
     min_body_len: 400,
@@ -176,7 +179,7 @@ passed，derived-pair-r1-on 观测 hits=8/4、proof_rows>0；最终逐套件计�
     reports: &[],
     successor: None,
     cross_tasks: &[],
-    covered_by: &[38157, 38089],
+    covered_by: &[38089, 38157],
 };
 
 /// report #39856 (task #36996, @se, 2026-12-24): one open item, carried by the
@@ -614,6 +617,47 @@ pub const REPORT_36362: CoverageReplay = CoverageReplay {
     cross_tasks: &[],
     covered_by: &[33285],
 };
+
+/// report #37729 (task #33870, @se, 2026-12-24T14:02Z): three closed receipt
+/// items and two open items. `paired-performance-and-ablations` names the queued
+/// owner `#33285` in its env hint; `isolated-dir-withdraw-at-window-end` only
+/// states a future 15:30Z cleanup window and names no task, so it stays
+/// actionable unless the thread registers a time-deferred `relay-wait` or an
+/// owner task binding. The full thread was 6,218,937 B with 201 messages, 28
+/// reviews, and 35 active tasks; `curl -m 3` rc=28 read only 180,224 B and the
+/// old unpaged readback returned `(active=[], review_count=0)`, bypassing the
+/// review budget and coverage. This fixture is intentionally not in
+/// `COVERAGE_REPLAYS`: its isolated item has no owner, so a complete readback
+/// only suppresses escalation through the review budget, not full coverage.
+pub const REPORT_37729: CoverageReplay = CoverageReplay {
+    report: 37729,
+    min_body_len: 400,
+    body: "```relay-contract
+- [x] allocation-receipt-registered — #18532 有效回执 #36591（manifest 9dc1dcad），#33870 历史；gate live rc=0 于 13:56:32Z
+- [x] final-bundle-verified — d2 live 与源主机 staged bundle 各 766/766 匹配，worker 4909b09d，aggregate 09aa450c
+- [x] receipt-evidence-preserved — d2 与源主机 final 回执 + probe 回执 + SHA256SUMS
+- [ ] isolated-dir-withdraw-at-window-end (env: source-host /srv/relay-fixture/scale-run) — 窗口 2026-12-24T23:30:00+08:00（15:30Z）结束后清理；当前无进程/无监听
+- [ ] paired-performance-and-ablations (env: source-host, #33285) — 未执行，保持 unknown
+```
+",
+    tasks: &[(33285, "queued", TASK_37729_33285)],
+    queued_lead: &[],
+    queued_receipts: &[],
+    done_tasks: &[],
+    reports: &[],
+    successor: None,
+    cross_tasks: &[],
+    covered_by: &[],
+};
+
+const TASK_37729_33285: &str = "接 operator 已批准的 #32984 / #32965（source-host-allocation-receipt #18532，\
+候选 worker `4909b09d…`），在批准范围内执行 `candidate-process-read-106` 与同租约 `paired-performance-and-ablations`。\
+先以 #24911/#32962（@fd）交付的最终自包含 on/off 清单、per-arm worker SHA、MR !1435 合并后精确 SHA 为准；\
+若最终绑定变化，以新摘要更新 #18532/#32984，禁止复用旧摘要。目标源主机 node-source；\
+遵守隔离绝对目录、私有绑定地址与端口范围、106 块清单与两份冻结 plan 只读范围、带时区的独占起止窗口；\
+不动生产服务、不搬语料。交付：(1) candidate-process-read-106 回执；(2) 同租约内 off/on + 三项单变量控制配对计时与消融，\
+记录逐套件计数、输入与制品摘要，保留 DCDN `unknown`。结果回填 #17105/#32639/#32984；缺项时只报具体缺失字段，不启动。\
+若 #32984 owner 已派发同范围执行，以既有任务为准合并去重，不重复启动。";
 
 /// Every replayed report. Add a case here after a real L1 review turns out to be
 /// a false escalation of a covered report.
