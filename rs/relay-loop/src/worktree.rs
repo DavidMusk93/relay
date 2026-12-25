@@ -17,6 +17,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+/// Memory-bounded Git config applied to every git invocation. `git worktree
+/// add` spawns a child `git reset --hard` that inherits these `-c` settings,
+/// bounding the packfile mmap and delta-base cache of a full checkout.
+const GIT_MEMORY_CONFIG: [(&str, &str); 4] = [
+    ("core.packedGitLimit", "64m"),
+    ("core.packedGitWindowSize", "16m"),
+    ("core.deltaBaseCacheLimit", "16m"),
+    ("core.bigFileThreshold", "1m"),
+];
+
+fn git_command(dir: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir);
+    for (key, value) in GIT_MEMORY_CONFIG {
+        cmd.arg("-c").arg(format!("{}={}", key, value));
+    }
+    cmd.args(args);
+    cmd
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskWorktree {
     pub repo: String,
@@ -60,10 +80,7 @@ impl WorktreeDisposition {
 }
 
 fn git_output(dir: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    let out = git_command(dir, args)
         .output()
         .map_err(|e| format!("git {:?} spawn failed: {}", args, e))?;
     if !out.status.success() {
@@ -123,11 +140,21 @@ pub fn sync_repo_ff(repo: &str) -> Result<String, String> {
         return Err("repo path is empty".to_string());
     }
     try_fetch_origin(repo);
-    if !is_clean(repo) {
-        return Ok(format!("sync {}: fetched (dirty tree, skipped ff-merge)", repo));
-    }
     if git_output(repo, &["rev-parse", "--verify", "@{u}"]).is_err() {
         return Ok(format!("sync {}: fetched (no upstream branch)", repo));
+    }
+    let head = git_output(repo, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+    let upstream = git_output(repo, &["rev-parse", "--verify", "@{u}"])?.trim().to_string();
+    // Fast path: when the local branch already contains the upstream tip there
+    // is nothing to merge, so skip the full `git status --porcelain` scan that
+    // an always-dirty shared repo (e.g. flowkit) would otherwise pay per task.
+    if head == upstream
+        || git_output(repo, &["merge-base", "--is-ancestor", &upstream, "HEAD"]).is_ok()
+    {
+        return Ok(format!("sync {}: fetched (up to date)", repo));
+    }
+    if !is_clean(repo) {
+        return Ok(format!("sync {}: fetched (dirty tree, skipped ff-merge)", repo));
     }
     git_output(repo, &["merge", "--ff-only", "@{u}"])?;
     let head = git_output(repo, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
@@ -267,6 +294,76 @@ pub fn scrub_ignored_artifacts(wt_path: &str) {
     }
 }
 
+fn is_slot_pool_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("slot-"))
+        .unwrap_or(false)
+}
+
+/// Pick a unique sibling path for a warm-pool worktree that still holds work.
+fn unique_retained_path(src: &Path) -> PathBuf {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("worktree");
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut candidate = parent.join(format!("retained-{}-{}", name, stamp));
+    let mut seq = 1u32;
+    while candidate.exists() || fs::symlink_metadata(&candidate).is_ok() {
+        candidate = parent.join(format!("retained-{}-{}-{}", name, stamp, seq));
+        seq += 1;
+    }
+    candidate
+}
+
+/// Move a dirty or committed `slot-N` worktree aside in place so its work is
+/// preserved at a unique retained path and `slot-N` returns to a clean pool.
+fn quarantine_slot(repo: &str, slot_path: &Path) -> Result<String, String> {
+    let dst_path = unique_retained_path(slot_path);
+    let src = slot_path.to_string_lossy().to_string();
+    let dst = dst_path.to_string_lossy().to_string();
+    git_output(repo, &["worktree", "move", &src, &dst])?;
+    Ok(dst)
+}
+
+/// Create an isolated `task-<thread_root>` worktree for callers that cannot
+/// use the warm slot pool.
+fn create_task_worktree(repo: &str, task_path: &Path, base_oid: &str, target_ref: String) -> Result<TaskWorktree, String> {
+    let _ = git_output(repo, &["worktree", "prune"]);
+    let task_str = task_path.to_string_lossy().to_string();
+    git_output(repo, &["worktree", "add", "--detach", &task_str, base_oid])?;
+    link_shared_infra(repo, &task_str);
+    Ok(TaskWorktree {
+        repo: repo.to_string(),
+        path: task_str,
+        base_oid: base_oid.to_string(),
+        turn_start_oid: base_oid.to_string(),
+        target_ref,
+        reused: false,
+    })
+}
+
+/// Compare two repository paths after trimming trailing slashes and resolving
+/// symlinks, so `sync_repos` and `worktree_repo` agree on the same checkout.
+pub fn repos_match(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left.trim_end_matches('/') == right.trim_end_matches('/') {
+        return true;
+    }
+    let normalize = |raw: &str| -> PathBuf {
+        let trimmed = raw.trim_end_matches('/');
+        fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed))
+    };
+    normalize(left) == normalize(right)
+}
+
 /// Reclaim stale `task-<tid>` worktrees older than `max_age_secs` that are not
 /// in `active_threads`, then run `git worktree prune`.
 pub fn gc_stale_worktrees(
@@ -404,14 +501,28 @@ pub fn prepare(repo: &str, base_ref: &str, root: &str, thread_root: i64) -> Resu
 
 /// Fast path for concurrent slots: reuse a warm `slot-<slot>` worktree via
 /// `git checkout --detach <base_oid> && git clean -fd` instead of checking out
-/// 15k+ files from scratch on every task. Falls back to `task-<thread_root>`
-/// if the thread already has a worktree or the slot dir holds unpushed work.
+/// 15k+ files from scratch on every task. A dirty or committed slot is moved
+/// to a unique retained path (preserving its work) and replaced with a fresh
+/// clean slot; callers that already fetched origin use
+/// `prepare_for_slot_after_fetch` to avoid a duplicate fetch per task.
 pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64, slot: u32) -> Result<TaskWorktree, String> {
+    prepare_for_slot_inner(repo, base_ref, root, thread_root, slot, true)
+}
+
+/// Same as `prepare_for_slot` when the caller's `sync_repo_ff` already fetched
+/// origin for this repository in the current task.
+pub fn prepare_for_slot_after_fetch(repo: &str, base_ref: &str, root: &str, thread_root: i64, slot: u32) -> Result<TaskWorktree, String> {
+    prepare_for_slot_inner(repo, base_ref, root, thread_root, slot, false)
+}
+
+fn prepare_for_slot_inner(repo: &str, base_ref: &str, root: &str, thread_root: i64, slot: u32, fetch_origin: bool) -> Result<TaskWorktree, String> {
     let repo = repo.trim();
     if repo.is_empty() {
         return Err("worktree_repo is empty".to_string());
     }
-    try_fetch_origin(repo);
+    if fetch_origin {
+        try_fetch_origin(repo);
+    }
     let (target_ref, base_res) = resolve_target_ref(repo, base_ref);
     let base_oid = base_res?;
     if base_oid.is_empty() {
@@ -448,10 +559,9 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
     let slot_str = slot_path.to_string_lossy().to_string();
     if slot_path.is_dir() && git_output(&slot_str, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
         if is_clean(&slot_str) {
-            let head_ok = git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok();
-            let _ = git_output(&slot_str, &["clean", "-fd"]);
-            scrub_ignored_artifacts(&slot_str);
-            if head_ok {
+            if git_output(&slot_str, &["checkout", "--detach", "--force", &base_oid]).is_ok() {
+                let _ = git_output(&slot_str, &["clean", "-fd"]);
+                scrub_ignored_artifacts(&slot_str);
                 link_shared_infra(repo, &slot_str);
                 return Ok(TaskWorktree {
                     repo: repo.to_string(),
@@ -462,20 +572,14 @@ pub fn prepare_for_slot(repo: &str, base_ref: &str, root: &str, thread_root: i64
                     reused: true,
                 });
             }
+            return create_task_worktree(repo, &task_path, &base_oid, target_ref);
         }
-        // Slot dir is dirty/busy with retained work; fall back to isolated task dir.
-        let _ = git_output(repo, &["worktree", "prune"]);
-        let task_str = task_path.to_string_lossy().to_string();
-        git_output(repo, &["worktree", "add", "--detach", &task_str, &base_oid])?;
-        link_shared_infra(repo, &task_str);
-        return Ok(TaskWorktree {
-            repo: repo.to_string(),
-            path: task_str,
-            turn_start_oid: base_oid.clone(),
-            base_oid,
-            target_ref,
-            reused: false,
-        });
+        // Dirty/committed warm slot: preserve its work at a unique retained
+        // path and fall through to create a clean `slot-N` instead of leaving
+        // the pool poisoned and forcing full `worktree add` checkouts.
+        if quarantine_slot(repo, &slot_path).is_err() {
+            return create_task_worktree(repo, &task_path, &base_oid, target_ref);
+        }
     }
 
     let _ = git_output(repo, &["worktree", "prune"]);
@@ -507,13 +611,9 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let is_slot_pool = is_slot_pool_path(&wt.path);
 
     if !has_commits && !is_dirty {
-        let is_slot_pool = Path::new(&wt.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("slot-"))
-            .unwrap_or(false);
         if is_slot_pool {
             // Keep warm slot worktree on disk so the next task reuses it in <1s,
             // while scrubbing heavy ignored build/scratch dirs so slots never bloat.
@@ -527,8 +627,17 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
         return Ok(WorktreeDisposition::Removed);
     }
 
+    // A dirty or committed warm-pool slot is quarantined to a unique retained
+    // path so its work is never lost and `slot-N` can be reused cleanly.
+    let mut retained_path = wt.path.clone();
+    if is_slot_pool {
+        if let Ok(dst) = quarantine_slot(&wt.repo, Path::new(&wt.path)) {
+            retained_path = dst;
+        }
+    }
+
     let mut aligned: Option<String> = None;
-    if has_commits && !is_dirty {
+    if retained_path == wt.path && has_commits && !is_dirty {
         try_fetch_origin(&wt.repo);
         let (_, latest_res) = resolve_target_ref(&wt.repo, &wt.target_ref);
         if let Ok(latest_oid) = latest_res {
@@ -545,7 +654,7 @@ pub fn finalize(wt: &TaskWorktree) -> Result<WorktreeDisposition, String> {
     }
 
     Ok(WorktreeDisposition::Retained {
-        path: wt.path.clone(),
+        path: retained_path,
         has_commits,
         is_dirty,
         branch,
@@ -1063,11 +1172,27 @@ mod tests {
         assert!(msg.contains("ff-merged"), "{}", msg);
         assert!(clone_b.join("b.txt").is_file());
 
-        // Dirty clone_b skips ff-merge and preserves uncommitted file.
+        // Up-to-date clone_b skips the status scan and reports up to date.
+        let msg_same = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
+        assert!(msg_same.contains("up to date"), "{}", msg_same);
+
+        // Advance origin again, then a dirty clone_b skips ff-merge and preserves work.
+        fs::write(clone_a.join("c.txt"), "3\n").unwrap();
+        git_output(clone_a.to_str().unwrap(), &["add", "c.txt"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["commit", "-m", "c3"]).unwrap();
+        git_output(clone_a.to_str().unwrap(), &["push"]).unwrap();
+
         fs::write(clone_b.join("local.txt"), "wip\n").unwrap();
         let msg2 = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
         assert!(msg2.contains("dirty"), "{}", msg2);
         assert_eq!(fs::read_to_string(clone_b.join("local.txt")).unwrap(), "wip\n");
+        assert!(!clone_b.join("c.txt").exists(), "dirty tree must not be merged");
+
+        // Once cleaned, the same clone fast-forwards to the new upstream tip.
+        fs::remove_file(clone_b.join("local.txt")).unwrap();
+        let msg3 = sync_repo_ff(clone_b.to_str().unwrap()).unwrap();
+        assert!(msg3.contains("ff-merged"), "{}", msg3);
+        assert!(clone_b.join("c.txt").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1290,6 +1415,178 @@ mod tests {
         assert!(!root.join("task-100").exists(), "inactive stale task-100 must be reclaimed");
         assert!(root.join("task-200").exists(), "active task-200 must be preserved");
         assert!(root.join("slot-0").exists(), "slot-0 pool dir must be preserved");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_commands_carry_bounded_memory_config_and_children_inherit_it() {
+        let base = temp_dir("git-memory-bounds");
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let dir = repo.to_str().unwrap();
+
+        let args: Vec<String> = git_command(dir, &["status", "--porcelain"])
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        for (key, value) in GIT_MEMORY_CONFIG {
+            let expected = format!("{}={}", key, value);
+            assert!(
+                args.windows(2).any(|w| w[0] == "-c" && w[1] == expected),
+                "missing {} in {:?}",
+                expected,
+                args
+            );
+        }
+        assert_eq!(git_output(dir, &["config", "--get", "core.packedGitLimit"]).unwrap().trim(), "64m");
+        assert_eq!(git_output(dir, &["config", "--get", "core.bigFileThreshold"]).unwrap().trim(), "1m");
+
+        // `git worktree add` spawns a child `git reset --hard`; confirm a child
+        // git process inherits the command-line bounds via the environment.
+        git_output(dir, &["config", "alias.readbound", "!git config --get core.packedGitLimit"]).unwrap();
+        assert_eq!(git_output(dir, &["readbound"]).unwrap().trim(), "64m");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dirty_slot_finalize_quarantines_work_and_restores_warm_pool() {
+        let base = temp_dir("slot-dirty");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 201, 0).unwrap();
+        assert!(!wt.reused);
+        assert_eq!(Path::new(&wt.path).file_name().unwrap(), "slot-0");
+        fs::write(Path::new(&wt.path).join("untracked.txt"), "keep me\n").unwrap();
+        fs::write(Path::new(&wt.path).join("README.md"), "modified\n").unwrap();
+
+        let disp = finalize(&wt).unwrap();
+        let retained = match &disp {
+            WorktreeDisposition::Retained { path, has_commits, is_dirty, .. } => {
+                assert!(!*has_commits);
+                assert!(*is_dirty);
+                path.clone()
+            }
+            other => panic!("expected quarantined retained worktree, got {:?}", other),
+        };
+        assert_ne!(retained, wt.path);
+        assert!(Path::new(&retained).file_name().unwrap().to_str().unwrap().starts_with("retained-slot-0-"));
+        assert_eq!(fs::read_to_string(Path::new(&retained).join("untracked.txt")).unwrap(), "keep me\n");
+        assert_eq!(fs::read_to_string(Path::new(&retained).join("README.md")).unwrap(), "modified\n");
+        assert!(!Path::new(&wt.path).exists(), "slot path must be free after quarantine");
+
+        // Next task with the same slot gets a fresh clean slot-0 and keeps the retained work.
+        let wt2 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 202, 0).unwrap();
+        assert!(!wt2.reused);
+        assert_eq!(wt2.path, wt.path);
+        assert!(is_clean(&wt2.path));
+        assert!(Path::new(&retained).join("untracked.txt").is_file());
+
+        // Clean finalize keeps the warm slot; the following task reuses it.
+        assert_eq!(finalize(&wt2).unwrap(), WorktreeDisposition::Removed);
+        let wt3 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 203, 0).unwrap();
+        assert!(wt3.reused);
+        assert_eq!(wt3.path, wt2.path);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn committed_slot_finalize_quarantines_commits_and_restores_warm_pool() {
+        let base = temp_dir("slot-committed");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 301, 1).unwrap();
+        assert!(!wt.reused);
+        fs::write(Path::new(&wt.path).join("fix.txt"), "done\n").unwrap();
+        git_output(&wt.path, &["add", "fix.txt"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "slot work"]).unwrap();
+
+        let disp = finalize(&wt).unwrap();
+        let retained = match &disp {
+            WorktreeDisposition::Retained { path, has_commits, is_dirty, aligned, .. } => {
+                assert!(*has_commits);
+                assert!(!*is_dirty);
+                assert!(aligned.is_none());
+                path.clone()
+            }
+            other => panic!("expected quarantined retained worktree, got {:?}", other),
+        };
+        assert_ne!(retained, wt.path);
+        assert!(Path::new(&retained).file_name().unwrap().to_str().unwrap().starts_with("retained-slot-1-"));
+        assert_eq!(fs::read_to_string(Path::new(&retained).join("fix.txt")).unwrap(), "done\n");
+        assert!(git_output(&retained, &["log", "--oneline", "-1"]).unwrap().contains("slot work"));
+        assert!(!Path::new(&wt.path).exists(), "slot path must be free after quarantine");
+
+        let wt2 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 302, 1).unwrap();
+        assert!(!wt2.reused);
+        assert_eq!(wt2.path, wt.path);
+        assert!(is_clean(&wt2.path));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn untracked_slot_prepare_quarantines_legacy_work_and_creates_clean_slot() {
+        let base = temp_dir("slot-untracked");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 401, 2).unwrap();
+        let slot_path = wt.path.clone();
+        fs::create_dir_all(Path::new(&slot_path).join("e2e")).unwrap();
+        fs::write(Path::new(&slot_path).join("e2e/probe_filesink.pid"), "12345\n").unwrap();
+        assert!(!is_clean(&slot_path));
+
+        let wt2 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 402, 2).unwrap();
+        assert!(!wt2.reused);
+        assert_eq!(wt2.path, slot_path);
+        assert!(is_clean(&wt2.path));
+
+        let retained: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("retained-slot-2-"))
+            .collect();
+        assert_eq!(retained.len(), 1, "expected one quarantined slot dir, got {:?}", retained);
+        let retained_path = root.join(&retained[0]);
+        assert_eq!(fs::read_to_string(retained_path.join("e2e/probe_filesink.pid")).unwrap(), "12345\n");
+
+        // A clean finalize keeps the warm slot, and the next task reuses it.
+        assert_eq!(finalize(&wt2).unwrap(), WorktreeDisposition::Removed);
+        let wt3 = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 403, 2).unwrap();
+        assert!(wt3.reused);
+        assert_eq!(wt3.path, slot_path);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_for_slot_after_fetch_reuses_warm_slot_and_repos_match_normalizes_paths() {
+        let base = temp_dir("slot-after-fetch");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let repo_str = repo.to_str().unwrap();
+
+        let wt = prepare_for_slot_after_fetch(repo_str, "HEAD", root.to_str().unwrap(), 501, 0).unwrap();
+        assert!(!wt.reused);
+        assert_eq!(finalize(&wt).unwrap(), WorktreeDisposition::Removed);
+        let wt2 = prepare_for_slot_after_fetch(repo_str, "HEAD", root.to_str().unwrap(), 502, 0).unwrap();
+        assert!(wt2.reused);
+        assert_eq!(wt2.path, wt.path);
+
+        assert!(repos_match(repo_str, &format!("{}/", repo_str)));
+        assert!(repos_match(" /a/b/ ", "/a/b"));
+        assert!(!repos_match(repo_str, base.to_str().unwrap()));
+        assert!(!repos_match("", repo_str));
         let _ = fs::remove_dir_all(&base);
     }
 }
