@@ -318,9 +318,13 @@ state, and a lost round-trip can no longer run the same task twice.
 | `release` returns work without running it              | a runner that cannot start hands the task back instead of failing it |
 | a closed agent is offered only `shutdown`              | pending work cannot resurrect an agent that left                     |
 
-The lease length is the turn's hard cap plus two minutes, bounded by one day, so
-a healthy worker never loses its own task and a dead one gives it back within a
-bounded time.
+The lease is three minutes (`LEASE_MS`) and the task's `LeaseKeeper` thread
+re-claims it every 55 s for as long as the task runs — across workspace prep,
+CLI execution, finalize and report posting. A healthy worker therefore never
+loses its own task, and a dead one gives it back within three minutes. Four
+failed renewals in a row — or two explicit `lease lost` answers — self-fence the
+task instead of letting two processes execute it, and every failed renewal is
+logged with its transport error so a lapsed lease is diagnosable.
 
 ## Slots and handoff
 
@@ -345,6 +349,49 @@ Guardrails: `allow_dispatch`, `max_dispatch_depth` (default 3, hard ceiling 8),
 refuses a target already involved in the handoff (A -> B -> A stops at B). Each
 handoff carries `depth` and `chain`, the mailbox rejects a forged depth above 8,
 and the report records `dispatched @pi-go (depth 1)` or the blocked reason.
+
+### Auto-update drain
+
+A loop that sees a new binary on its own executable path is an outdated image: it
+stops claiming for the rest of its life, lets its running slots and async
+watchers finish, and exits so the supervisor starts the replacement. If the
+drain is still occupied at the 180s deadline, the outdated process also spawns
+the on-disk executable as a bounded rolling successor while it keeps finishing
+its own turns and leases, so sustained occupancy cannot keep the new image
+waiting forever.
+
+```text
+  detection   +--------------------------------------------+
+              | executable fingerprint changes on disk     |
+              +--------------------------------------------+
+                                  |
+                                  | claim gate closes, drain marker written
+                                  v
+  drain       +--------------------------------------------+
+              | in-flight slots and watchers finish        |
+              | 180s deadline: escalate, never claim       |
+              +--------------------------------------------+
+                    |                              |
+                    | 180s deadline: spawn on-disk | own slots idle: SIGUSR1
+                    | successor (max 3 attempts)   | successor, wait for exit
+                    v                              v
+  rolling     +------------------------------+   +----------------------------------+
+              | bounded rolling successor    |   | old process drains successor and |
+              | serves new work, own leases  |   | exits for supervisor restart     |
+              +------------------------------+   +----------------------------------+
+```
+
+| Rule                                                            | Consequence                                                                                                                                                                |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the claim gate closes on the first detection and never opens    | the outdated image cannot take work the replacement would have handled                                                                                                     |
+| the 180s deadline escalates and spawns a bounded successor      | a stuck drain stays visible and new work is served by the on-disk image; at most 3 spawn attempts with a 15s retry cooldown                                                |
+| the rolling successor uses the on-disk executable and same args | it runs the replacement image without waiting for the old process to reach zero active slots, turns or watchers                                                            |
+| in-flight slots and watchers finish normally                    | one owner, one report per task across the handoff; spawning the successor never kills an in-flight turn or drops its lease                                                 |
+| the old process keeps renewing leases until its slot completes  | the successor cannot claim the same task while the old owner is still working it                                                                                           |
+| the old process exits only when idle                            | once its own slots, async watchers and leases are idle it sends SIGUSR1 to the rolling successor and waits for it to drain and exit, then exits for the supervisor restart |
+| SIGUSR1 operator drain never spawns a rolling successor         | an operator-requested drain only stops claiming and exits after in-flight work; it is not an auto-update renewal                                                           |
+| the drain marker stays until exit                               | the rolling successor inherits `RELAY_ROLLING_SUCCESSOR` and does not clear the outdated parent's marker; the roster keeps showing the outdated image as draining          |
+| systemd `KillMode=control-group` may reap the child on old exit | the old process drains the successor first, so the cgroup kill after exit never interrupts a successor turn or drops its lease                                             |
 
 ## Operator control
 
@@ -511,9 +558,12 @@ multiple item ids. References accept `#<id>` or a bare numeric id.
 Documentation placeholders such as `<item-id>`, `<id>`, `<scope>`, `...`, or
 the reserved `item-example`/`contract-example` tokens, and present-but-empty
 values such as `reference=`, are rejected as malformed (item id, covers
-entries, and typed keys alike), never matched literally. Conflicting duplicate
-scalar declarations of `contract_id`, `environment`, `scope`, or `reference`
-across the item head, `owner:`, and `evidence:` are malformed and never cover.
+entries, and typed keys alike), never matched literally. The typed keys are
+`contract_id`, `environment`, `scope`, `covers`, `reference`, `reference_valid`,
+`deferral`, `runnable_in_scope`, and task-side `read_only`. Conflicting
+duplicate scalar declarations of `contract_id`, `environment`, `scope`,
+`reference`, `deferral`, `runnable_in_scope`, or `read_only` across the item
+head, `owner:`, and `evidence:` (or a task body) are malformed and never cover.
 On the item side, `covers=` is checked for malformedness only and otherwise
 ignored; item identity uses `contract_id`, `environment`, `scope`, and
 `reference`.
@@ -558,6 +608,30 @@ Matching rules:
   item makes it typed and pulls in the full task-side gate. For legacy items a
   task-side `scope=`/`covers=` must still name the item, and an item
   `evidence:` `#<id>` remains authoritative and must name the active task.
+- Legacy untyped topic slugs such as `paired-performance-and-ablations` may
+  also be covered by an active task whose body names every content token of the
+  slug through the fixed synonym groups (`paired`/`配对`/`交错`,
+  `performance`/`性能`/`耗时`, `ablation`/`消融`). Every content token must map to
+  a known group and appear in the task body; unknown tokens fail closed, so
+  prose keywords never establish coverage.
+- A legacy untyped item whose head names an active carrier as a
+  status-annotated task reference (`#28975（queued）`,
+  `#28975 (running @flowkit)`) is covered by that active task (#29695). The
+  annotation must be closed, status-only (status tokens plus optional `@agent`
+  handles), and name an active state such as `queued`, `running`, or `active`;
+  plain `#N` mentions, prose annotations, and `existing`/`pending` alone never
+  cover.
+- An open item whose dash prose declares an explicit owner delegation
+  (`owned by #<id>/#<id>...`, `由 #<id>/#<id>... 承接`, optionally with
+  `@agent` owners) is covered by an active queued/running carrier when the
+  cited ids include at least one known task owner and the carrier explicitly
+  references any cited owner in its body (#37397). Every cited id must resolve
+  to a known task, pending `@lead` approval, watcher task, terminal deferral
+  report, or settled receipt task; an unknown id such as `#99999` fails closed.
+  When the owner list mixes a known task owner with a pending approval message
+  (`owned by #17105/#18532`), the known task owner keeps task coverage; only an
+  item whose delegation or metadata cites approval ids alone falls back to the
+  approval-message deferral and its non-read-only contradiction rule.
 
 An open item bound by a valid structured `relay-blocker`
 (`kind: human-authorization` or `operator-authorization`, with non-empty
@@ -565,6 +639,77 @@ An open item bound by a valid structured `relay-blocker`
 it counts as satisfied for escalation dedup without an active carrier task, but
 the item itself stays open. Removing the blocker restores the normal carrier
 requirement and escalation route.
+
+An open item may declare a typed deferral so it stays open without becoming
+executable work (#22023 / #23598 / #23600):
+
+```text
+- [ ] <item-id> (contract_id=<id> environment=<bucket> scope=<scope> deferral=approval-pending runnable_in_scope=false) — <summary>
+```
+
+- `deferral=approval-pending` marks a build or gate item waiting for explicit
+  operator approval. It is satisfied only when an active same-contract,
+  same-environment sibling `task` that covers the item also declares
+  `read_only=true`; that read-only carrier owns the preflight. A missing
+  carrier, a matching non-read-only carrier, an invalid reference, or an
+  environment or contract mismatch retains escalation.
+- `deferral=out-of-scope` and `deferral=unauthorized` mark items that remain
+  open outside the current execution scope. They are satisfied only when no
+  active carrier claims them; an active carrier covering a deferred item is a
+  contradiction and retains escalation.
+- `runnable_in_scope=false` is required. `runnable_in_scope=true`, an omitted
+  or malformed flag, or a prose-only deferral (no typed `deferral=` field) keeps
+  the item actionable, so an unowned executable item escalates. Deferral values
+  are exact hyphenated tokens (`out_of_scope` or `out-of-scope!` is
+  unrecognised and leaves the item actionable); `read_only` is task-side only.
+- A typed deferral is the reporting worker's structured claim, not independent
+  verification: it suppresses duplicate review/dispatch only for the declared
+  scope and never authorizes the deferred build, deployment, or production
+  action. The operator approval and authorization chain remain authoritative.
+- Deferred items stay open: deferral never closes acceptance, never triggers a
+  duplicate review or dispatch, and never resolves a successor that is not an
+  active task, pending approval request, or registered async watcher.
+
+An open item may also be deferred by a live external obligation observed in the
+complete paginated readback (#28819). These deferrals never grant approval,
+never close the item, and never count as a carrier:
+
+- A queued `kind=msg` addressed to `@lead` from a non-lead author whose body
+  requests approval (`审批`, `待批`, `approval`, `approve`, `authorization`, or
+  `authorize`) is a pending approval request. Follow-ups replying into that
+  message chain inherit the pending state. A message that is no longer queued,
+  is lead-authored, or states approval was already granted is never pending.
+  An open item referencing the request id in its head, `owner:`, or `evidence:`
+  is deferred; a matching read-only active carrier may own preflight, while a
+  matching non-read-only carrier contradicts the pending state and retains
+  escalation.
+- A done task whose latest direct report registered a fenced `relay-wait` is an
+  active async watcher. A newer direct report replying to the same task without
+  a wait settles the watcher, so the item escalates again. An open item
+  referencing the done task id is deferred under the same read-only-carrier and
+  non-read-only-contradiction rules.
+- A done report whose latest direct report for the same parent either
+  registered a fenced `relay-wait` or declared only terminal-deferred open
+  items (external-owner prose, a structured `relay-blocker`, or a complete
+  `relay-approve` card) is a terminal deferral report. An open item citing that
+  report id (`waiting on DCDN owner (#28285/#33412)`) is deferred. A newer
+  report for the same parent without deferral evidence settles the older
+  report, so the item escalates again; an empty report or an executable open
+  item never seeds terminal deferral (#36362).
+- Explicit external-owner prose (`external owner`, `external-owner`,
+  `外部所有者`, `owner response missing`, `owner did not reply`) defers an
+  otherwise unowned item without escalation; an active carrier that explicitly
+  names the item still owns it (#37397).
+- A complete bound `relay-approve` card defers its item as an operator request
+  under the same rules; it is still never treated as approval.
+- Operator-gate prose on an open item defers it only when the gate is explicit:
+  a paired owner/window designation (`所有者/窗口`, `所有者与窗口`,
+  `owner/window`), deployment authorization, human-authorization wording
+  (`人工授权`, `人工审批`, `human authorization`), an unresolved stop order
+  (`停令未解除`, `stop order not lifted`, `halt still in effect`), or an explicit
+  `操作员停令`/`operator halt`/`operator stop order`. A bare `owner` plus
+  `window` in unrelated prose does not defer, and generic `等待操作员授权` stays
+  actionable and escalates.
 
 Thread readback is paginated from the mailbox-authoritative thread root. The
 loop adopts the response `root` for readback and diagnostics even when the
@@ -584,47 +729,87 @@ existing queue is left unchanged, and there is no requeue or backoff loop. The
 unavailable readback is never treated as "no active tasks". Partial pages read
 before a later-page failure are retained for diagnostics, and when every server
 is unavailable the attempt that read the most pages is reported. A non-empty
-`successor_id` is resolved against every active task visible in the complete
-paginated readback. The value must be a pure `#<id>` list (prose, placeholders,
-or partial tokens fail closed), and every referenced id must name a `queued` or
-`running` task. Long successor lists are retained up to 512 characters without
-cutting a token; a missing carrier, an unparseable successor value, or an
+`successor_id` is resolved against every active task, queued `@lead` approval
+request, and done-task async watcher visible in the complete paginated readback.
+A pure `#<id>` list is accepted when every referenced id resolves to one of
+those; an annotated list such as
+`#17105（配对采样，等 #18532）；#22693（DCDN 原语料）` is accepted when every id
+resolves and at least one id is an approval request or watcher, which
+corroborates the external obligation. Ids inside annotations are collected too.
+A status-only annotation with optional whitespace before the parenthesis, such
+as `#28975 (queued @flowkit, existing)`, is carrier status rather than prose
+and does not require an external approval/watcher id; it is accepted when every
+referenced id resolves to an active task. A single unclosed final annotation is
+tolerated because declaration parsing strips the trailing closing paren;
+trailing prose, placeholders, unbalanced groups, missing carriers, or
+unresolved ids fail closed. Long successor lists are retained up to 512
+characters without cutting a token; an unparseable successor value or an
 unknown task state retains the original escalation route.
+
+When a clean incomplete report still escalates but its successor resolves
+entirely to active carriers, pending approval requests, or watchers in a
+complete readback, the review reason never cites that already-covered
+`successor=` (#29695). It names the uncovered contract item hints first, then
+the open-item count, then execution detail, so a covered successor cannot mask
+a genuinely uncovered or operator-gated obligation. An unresolved successor
+keeps the `successor=` reason.
+
+A runner timeout normally retains the reviewer route. When the timeout still
+produced a structurally complete report — every fenced block closed, a closed
+`relay-contract` block with at least one item, and no execution error detail —
+the timeout outcome stays `timeout` and every open item stays open, but the
+report becomes eligible for the same acceptance-coverage evaluation as a clean
+incomplete report. Covered items skip escalation; uncovered items, an incomplete
+or truncated report, or a timeout carrying execution error detail still
+escalate. Pending `@lead` resource-owner approval requests referenced by open
+items are listed in a separate
+`resource-owner pending (not execution coverage): #<id>` note and never enter
+`covered_by`.
 
 The assistant output declares `successor_id` in three states: missing (no
 field), explicit `none` (`none`, `null`, `n/a`, `na`, `nil`, `no`, `nothing`,
-`-`, including bracketed, starred, dash-prefixed, or CJK spellings such as
-`(none)`, `（无）`, and `无后续`), or an incomplete successor value. An explicit
-`none` is terminal and never falls back to the trace tail. Only when the output
-omits the field may assistant-authored trace lines (`+<secs>s >> ...`) declare a
-successor; tool stdout (`|`), tool-result (`<-`), tool-start (`->`), diff,
-usage (`::`), warning (`!!`), and untagged lifecycle trace lines are ignored
-because they may echo historical mailbox messages. A real assistant `>>`
-incomplete successor still triggers incomplete routing and escalation. Plain-line
-runners that route tool stdout through the assistant channel cannot be
-distinguished by this filter; structured JSON flavours tag tool output with `|`
-and `<-`. Runners that accumulate text across turns apply last-declaration-wins
-over the accumulated output; trace fallback is not turn-scoped.
+`-`, including bracketed, starred, dash-prefixed, quoted, close-parenthesis,
+or CJK spellings such as `(none)`, `none)`, `none）`, `"none"`, `（无）`, and
+`无后续`), or an incomplete successor value. An explicit `none` is terminal and
+never falls back to the trace tail. Only an explicit `successor_id:` field at
+line start or after a list marker may declare a successor; mid-line prose,
+fenced code blocks, and blockquotes are ignored, and ASCII/fullwidth close
+parentheses, quotes, and sentence punctuation terminate the value. Only when
+the output omits the field may assistant-authored trace lines
+(`+<secs>s >> ...`) declare a successor; tool stdout (`|`), tool-result (`<-`),
+tool-start (`->`), diff, usage (`::`), warning (`!!`), and untagged lifecycle
+trace lines are ignored because they may echo historical mailbox messages. A
+real assistant `>>` incomplete successor still triggers incomplete routing and
+escalation. Plain-line runners that route tool stdout through the assistant
+channel cannot be distinguished by this filter; structured JSON flavours tag
+tool output with `|` and `<-`. Runners that accumulate text across turns apply
+last-declaration-wins over the accumulated output; trace fallback is not
+turn-scoped.
 
 Partial coverage, missing coverage, invalid or untyped references, contract or
 scope mismatches, environment mismatches, and review/msg-only or terminal
 siblings all retain escalation. A `#<id>` written in the item head summary is
-ignored as a reference; put tracker ids in `evidence:`. Zero open contract
-items never fabricate coverage: coverage never closes an open acceptance item,
-and escalation for an un-dispatched successor or environment-scope gap still
-runs.
+ignored as a carrier reference for task matching; put tracker ids in
+`evidence:`. External deferral resolution is the exception: it scans the item
+head, `owner:`, and `evidence:` so a head summary citing a pending approval
+request, async watcher, or terminal deferral report still defers, and explicit
+external-owner prose defers an unowned item. Zero open contract items never
+fabricate coverage: coverage never closes an open acceptance item, and
+escalation for an un-dispatched successor or environment-scope gap still runs.
 
 ### Coverage replay fixtures
 
 An escalation that turns out to be a false one is replayed as a fixture, so the
 gate is measured against mailbox history instead of a report written next to the
 implementation. `rs/relay-loop/fixtures/coverage_replay.rs` holds the sanitised
-`relay-contract` block of each such report plus the sibling tasks the paginated
-readback returned; `coverage_replay_fixtures_cover_every_open_item` replays every
-case three ways — carriers present (`Covered`), carriers removed (`Uncovered`)
-and lookup unavailable (`LookupUnavailable`) — so a gate that suppresses
-unconditionally fails as loudly as one that never suppresses. Adding a case is a
-data edit; the inventory lives in `rs/relay-loop/fixtures/coverage-replay.md`.
+`relay-contract` block of each such report plus the sibling tasks, queued
+`@lead` messages, done tasks, direct reports, and successor declaration the
+paginated readback returned; `coverage_replay_fixtures_cover_every_open_item`
+replays every case three ways — carriers present (`Covered`), carriers removed
+(`Uncovered`) and lookup unavailable (`LookupUnavailable`) — so a gate that
+suppresses unconditionally fails as loudly as one that never suppresses. Adding
+a case is a data edit; the inventory lives in
+`rs/relay-loop/fixtures/coverage-replay.md`.
 
 ## Structured feedback ledger
 

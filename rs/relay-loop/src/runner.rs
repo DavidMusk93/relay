@@ -357,7 +357,15 @@ pub struct StreamState {
     pub usage_cached_in: u64,
     pub usage_out: u64,
     pub cost_usd: f64,
+    /// Real failure detail only (`turn.failed`, a self-fence, a non-zero exit).
+    /// It becomes `RunResult.error_detail`, which disables the
+    /// human-authorization and clean-incomplete escalation gates, so nothing
+    /// non-fatal may land here.
     pub last_error: String,
+    /// Most recent non-fatal warning (harness hooks notice, provider hiccup the
+    /// CLI recovered from, `item type=error`). Displayed in the trace and kept
+    /// for the operator log; never a failure signal (#46658).
+    pub warning: String,
     usage_reported: bool,
 }
 
@@ -369,7 +377,8 @@ impl StreamState {
         StreamState {
             started: now, silence: now, turns: 0, text: String::new(), pending_text: String::new(), status: String::new(),
             trace: Vec::new(), tool_started: None, last_tool: String::new(), tool_calls: 0,
-            session_id: None, usage_in: 0, usage_cached_in: 0, usage_out: 0, cost_usd: 0.0, last_error: String::new(), usage_reported: false,
+            session_id: None, usage_in: 0, usage_cached_in: 0, usage_out: 0, cost_usd: 0.0,
+            last_error: String::new(), warning: String::new(), usage_reported: false,
         }
     }
     pub fn touch(&mut self) { self.silence = Instant::now(); }
@@ -840,9 +849,14 @@ fn codex_line(line: &str, st: &mut StreamState) {
                     st.status = format!("{} · reasoning…", st.turn_label());
                 }
                 "error" => {
+                    // A codex/traex `item type=error` is a non-fatal warning: the CLI
+                    // reports harness notices (for example an unparsable hooks config)
+                    // and recovered provider errors here and keeps the turn running.
+                    // It is shown in the trace and kept in `warning`, but it must never
+                    // become `error_detail` (#46658).
                     let msg = json_str_field(line, "message").unwrap_or_default();
                     let clean = one_line(&msg, 180);
-                    if !clean.is_empty() { st.last_error = clean.clone(); }
+                    if !clean.is_empty() { st.warning = clean.clone(); }
                     push_raw_trace(st, "!!", &clean);
                     st.status = format!("{} · warning", st.turn_label());
                 }
@@ -857,6 +871,9 @@ fn codex_line(line: &str, st: &mut StreamState) {
                 let out = json_number_field(sub, "output_tokens").unwrap_or(0).max(0) as u64;
                 if inp > 0 || out > 0 { st.usage_in = inp; st.usage_cached_in = cached; st.usage_out = out; }
             }
+            // A completed turn discharges an earlier failure: the runner retried and
+            // succeeded, so the run is not a failure. Warnings stay in `warning`.
+            st.last_error.clear();
             report_usage(st);
         }
         "turn.failed" => {
@@ -874,9 +891,11 @@ fn codex_line(line: &str, st: &mut StreamState) {
             st.status = format!("{} · failed", st.turn_label());
         }
         "error" => {
+            // Session-level `error` events are warnings too (the CLI keeps going and
+            // signals a real failure with `turn.failed` or a non-zero exit).
             let msg = json_str_field(line, "message").unwrap_or_default();
             let clean = one_line(&msg, 180);
-            if !clean.is_empty() { st.last_error = clean.clone(); }
+            if !clean.is_empty() { st.warning = clean.clone(); }
             push_raw_trace(st, "!!", &clean);
         }
         _ => {}
@@ -1448,6 +1467,48 @@ mod tests {
         assert_eq!(detect_blind_sleep("sleep 30"), Some(30));
         assert_eq!(detect_blind_sleep("echo waiting; sleep 120s && check"), Some(120));
         assert_eq!(detect_blind_sleep("echo 'no sleep here'"), None);
+    }
+
+    /// #46658: codex/traex reports harness notices (an unparsable hooks config,
+    /// a recovered provider error) as `item type=error` or a session `error`
+    /// event. Those are warnings: the turn keeps running, so they belong in
+    /// `warning`/trace and must leave `last_error` empty. A genuine `turn.failed`
+    /// still lands in `last_error`, and a later successful turn retires it.
+    #[test]
+    fn codex_warning_events_never_populate_last_error() {
+        let mut st = StreamState::new();
+        Flavor::CodexJson.parse_line(r#"{"type":"turn.started"}"#, &mut st);
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config /work/.trae/cli/hooks.json: unknown field SessionStart, expected one of description, version, hooks"}}"#,
+            &mut st,
+        );
+        assert!(st.last_error.is_empty(), "non-fatal warning became a failure: {}", st.last_error);
+        assert!(st.warning.contains("failed to parse hooks config"), "{}", st.warning);
+        assert!(st.trace.iter().any(|l| l.contains("!! failed to parse hooks config")), "warning stays visible in the trace");
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Report."}}"#,
+            &mut st,
+        );
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#,
+            &mut st,
+        );
+        assert!(st.last_error.is_empty(), "a completed turn stays clean: {}", st.last_error);
+        // Session-level `error` events are warnings as well.
+        Flavor::CodexJson.parse_line(r#"{"type":"error","message":"stream disconnected, retrying"}"#, &mut st);
+        assert!(st.last_error.is_empty(), "session warning became a failure: {}", st.last_error);
+        assert!(st.warning.contains("stream disconnected"), "{}", st.warning);
+        // A real turn failure is a failure, and a later successful turn retires it.
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.failed","error":{"message":"exit status 2: make test failed"}}"#,
+            &mut st,
+        );
+        assert_eq!(st.last_error, "exit status 2: make test failed");
+        Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":3}}"#,
+            &mut st,
+        );
+        assert!(st.last_error.is_empty(), "the retried turn completed, so the run is clean: {}", st.last_error);
     }
 
     #[test]

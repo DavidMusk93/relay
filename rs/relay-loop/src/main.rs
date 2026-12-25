@@ -482,20 +482,99 @@ fn consume(c: *mut MbpClient, cfg: &Config, id: i64, log: &mut Logger) {
     }
 }
 
-/// Whether the supervisor loop should stop on its own. A zero budget means
-/// "no limit": a long-lived agent must only exit on shutdown/410, not because
-/// it sat idle for a while.
+/// Supervision deadline for an auto-update drain. A binary update puts this
+/// process into a one-way drain: claiming stops on the first detection and the
+/// image on disk is already the replacement. The 180s deadline exists to report
+/// a stuck drain, not to hand new work back to the outdated image (see the
+/// RelayPromotionHandoff model); the process keeps waiting and exits when every
+/// running slot and async watcher is idle, which is what lets the supervisor
+/// start the replacement.
 const MAX_AUTO_DRAIN_SECS: u64 = 180;
 
-fn should_release_auto_drain(
+/// What the supervisor loop may do with new work on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainAction {
+    /// Not draining: poll and claim normally.
+    Claim,
+    /// Draining: leave new work queued for the replacement image.
+    HoldPaused,
+    /// Binary-update drain past its 180s deadline while still busy: same pause,
+    /// plus one escalation line so a stuck drain is visible.
+    PausedOverdue,
+}
+
+fn drain_action(
     drain_claim_paused: bool,
     drain_is_sigusr1: bool,
-    drain_started_at: Option<Instant>,
+    drain_elapsed: Option<Duration>,
     max_auto_drain: Duration,
-) -> bool {
-    drain_claim_paused
-        && !drain_is_sigusr1
-        && drain_started_at.map(|t| t.elapsed() >= max_auto_drain).unwrap_or(false)
+    overdue_logged: bool,
+) -> DrainAction {
+    if !drain_claim_paused {
+        return DrainAction::Claim;
+    }
+    let deadline_passed = drain_elapsed
+        .map(|elapsed| elapsed >= max_auto_drain)
+        .unwrap_or(false);
+    // A binary update is one-way: the image on disk is already the replacement,
+    // so this process never claims again. The 180s deadline only escalates a
+    // stuck drain; it must not reopen claiming on the outdated image.
+    if !drain_is_sigusr1 && deadline_passed && !overdue_logged {
+        return DrainAction::PausedOverdue;
+    }
+    DrainAction::HoldPaused
+}
+
+/// Bounded rolling successor: after the 180s auto-update drain deadline the
+/// outdated process spawns the on-disk executable at most
+/// `MAX_ROLLING_SPAWN_ATTEMPTS` times while it keeps draining its own in-flight
+/// turns and leases.
+const MAX_ROLLING_SPAWN_ATTEMPTS: u32 = 3;
+const ROLLING_SPAWN_RETRY_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollingAction {
+    None,
+    Spawn,
+}
+
+fn rolling_successor_action(
+    drain_is_sigusr1: bool,
+    overdue: bool,
+    spawn_attempts: u32,
+    last_attempt: Option<Duration>,
+) -> RollingAction {
+    if drain_is_sigusr1 || !overdue {
+        return RollingAction::None;
+    }
+    if spawn_attempts >= MAX_ROLLING_SPAWN_ATTEMPTS {
+        return RollingAction::None;
+    }
+    if let Some(elapsed) = last_attempt {
+        if elapsed < Duration::from_secs(ROLLING_SPAWN_RETRY_SECS) {
+            return RollingAction::None;
+        }
+    }
+    RollingAction::Spawn
+}
+
+fn drain_marker_removable(drain_step: DrainAction, is_rolling_successor: bool) -> bool {
+    drain_step == DrainAction::Claim && !is_rolling_successor
+}
+
+fn spawn_rolling_successor(
+    exe_path: &Path,
+    args: &[std::ffi::OsString],
+) -> std::io::Result<std::process::Child> {
+    Command::new(exe_path)
+        .args(args)
+        // The child must not clear the outdated parent's drain marker; the
+        // marker stays until the old image exits.
+        .env("RELAY_ROLLING_SUCCESSOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
 }
 
 fn self_exit_due(
@@ -624,6 +703,45 @@ struct RunResult {
     error_detail: String,
     stderr_tail: String,
     trace_tail: String,
+}
+
+/// Final failure detail for one runner invocation (`RunResult.error_detail`).
+///
+/// A non-fatal warning is never a failure. `error_detail` being non-empty
+/// disables both the `human-authorization` gate (`is_human_auth_blocked_only`)
+/// and the clean-incomplete deferral (`clean_incomplete`), so recording a
+/// harness notice here escalates a report whose open items are already bound by
+/// valid `relay-blocker` blocks (#46658). Only a real `turn.failed`, a self
+/// fence, or a non-zero runner exit may populate it; warnings stay in the trace
+/// and in `StreamState.warning`.
+fn resolve_error_detail(
+    last_error: &str,
+    warning: &str,
+    fenced: bool,
+    succeeded: bool,
+    cancelled: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+) -> String {
+    let mut detail = last_error.trim().to_string();
+    if fenced && detail.is_empty() {
+        detail = "lease renewal lost (self-fenced)".to_string();
+    }
+    // A non-zero runner exit is a real failure even when the CLI printed no
+    // `turn.failed` event. The trailing warning is context: it often carries the
+    // provider/limit cause the retry classification looks for.
+    if detail.is_empty() && !succeeded && !cancelled && !timed_out {
+        detail = match exit_code {
+            Some(0) => String::new(),
+            Some(code) => format!("runner exited with status {}", code),
+            None => "runner exited without a status".to_string(),
+        };
+        let context = warning.trim();
+        if !detail.is_empty() && !context.is_empty() {
+            detail = format!("{}: {}", detail, one_line(context, 180));
+        }
+    }
+    detail
 }
 
 fn runner_binary(cfg: &Config) -> &str {
@@ -1164,21 +1282,113 @@ enum SuccessorDeclaration {
     Incomplete(String),
 }
 
-/// Parse the last `successor_id:` declaration in assistant text.
+/// Return the trace tag of a `+<secs>s <tag> ...` line, if the line has that
+/// producer shape. The body is deliberately not parsed here so callers can
+/// filter on the tag before reading any text (#23683 / #23679 / #36484).
+fn successor_trace_tag(line: &str) -> Option<&str> {
+    let (prefix, rest) = line.split_once(' ')?;
+    if !prefix.starts_with('+') || !prefix.ends_with('s') {
+        return None;
+    }
+    let secs = &prefix[1..prefix.len() - 1];
+    if secs.is_empty() || !secs.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.split_whitespace().next()
+}
+
+fn strip_successor_numbered_marker(s: &str) -> Option<&str> {
+    let mut digits = 0usize;
+    for (idx, c) in s.char_indices() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            continue;
+        }
+        if digits > 0 && (c == '.' || c == ')') {
+            let rest = &s[idx + c.len_utf8()..];
+            if rest.chars().next().map(|ch| ch.is_whitespace()).unwrap_or(true) {
+                return Some(rest);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Match an explicit `successor_id:` field only at line start or after a list
+/// marker / decoration. Mid-line prose mentions and quoted tool output are
+/// not declarations (#36484).
+fn explicit_successor_field_value(line: &str) -> Option<&str> {
+    let mut rest = line.trim();
+    if let Some(body) = rest.strip_prefix('{') {
+        rest = body.trim_start();
+    }
+    loop {
+        let before = rest;
+        if let Some(body) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+            .or_else(|| rest.strip_prefix("• "))
+        {
+            rest = body.trim_start();
+        } else if let Some(body) = strip_successor_numbered_marker(rest) {
+            rest = body.trim_start();
+        }
+        rest = rest.trim_start_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '[' | ']' | ' ' | '\t'
+            )
+        });
+        if rest == before {
+            break;
+        }
+    }
+    let lower = rest.to_ascii_lowercase();
+    if !lower.starts_with("successor_id") {
+        return None;
+    }
+    let after = rest["successor_id".len()..].trim_start();
+    after.strip_prefix(':')
+}
+
+/// Parse the last explicit `successor_id:` declaration in assistant text.
 fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
     let mut found = SuccessorDeclaration::Undeclared;
+    let mut in_fence = false;
     for raw in text.lines() {
-        let line = raw
-            .trim()
+        let trimmed = raw.trim();
+        let body = if let Some(tag) = successor_trace_tag(trimmed) {
+            if tag != ">>" {
+                continue;
+            }
+            trimmed
+                .split_once(">>")
+                .map(|(_, body)| body.trim())
+                .unwrap_or("")
+        } else {
+            trimmed
+        };
+        if body.starts_with("```") || body.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || body.starts_with('>') {
+            continue;
+        }
+        let line = body
             .replace(['`', '"', '“', '”'], "")
             .replace("**", "")
             .replace('：', ":");
-        let low = line.to_ascii_lowercase();
-        let Some(pos) = low.find("successor_id:") else { continue };
-        let val = line[pos + "successor_id:".len()..]
+        let Some(value) = explicit_successor_field_value(&line) else { continue };
+        let val = value
             .trim()
-            .trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')' | '}' | '。' | '，' | '；' | '：' | '）' | '、' | '*' | ']' | '】' | '」' | '』'))
-            .trim_start_matches(|c: char| matches!(c, '(' | '（' | '[' | '【' | '「' | '『' | '—' | '–' | '*' | '…' | '-'))
+            .trim_end_matches(|c: char| matches!(c,
+                ',' | ';' | '.' | ')' | '}' | '!' | '?' | '。' | '，' | '；' | '：' | '）' | '、' | '！' | '？' |
+                '*' | ']' | '】' | '」' | '』' | '"' | '\'' | '“' | '”' | '‘' | '’'))
+            .trim_start_matches(|c: char| matches!(c,
+                '(' | '（' | '[' | '【' | '「' | '『' | '—' | '–' | '*' | '…' | '-' | '"' | '\'' | '“' | '”' | '‘' | '’'))
             .trim();
         if val.is_empty() {
             // The key is present but carries no value after decoration strip
@@ -1189,7 +1399,13 @@ fn parse_successor_declaration(text: &str) -> SuccessorDeclaration {
         }
         let vlow = val.to_ascii_lowercase();
         let head = vlow
-            .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '—' | '–' | ':' | '：' | ',' | '，'))
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c,
+                        '(' | '（' | ')' | '）' | '[' | '【' | ']' | '】' | '{' | '}' |
+                        '—' | '–' | ':' | '：' | ',' | '，' | ';' | '；' | '.' | '。' |
+                        '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '!' | '！' | '?' | '？' | '、' | '|')
+            })
             .next()
             .unwrap_or("");
         let cjk_none = ["无", "暂无", "无需", "没有"].iter().any(|prefix| val.starts_with(prefix));
@@ -1968,9 +2184,20 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
         write_budget(cfg, session_key, if rotated || compacted { 1 } else { turns + 1 }, last_tokens);
     }
-    let mut error_detail = state.lock().map(|g| g.last_error.clone()).unwrap_or_default();
-    if fenced && error_detail.is_empty() {
-        error_detail = "lease renewal lost (self-fenced)".to_string();
+    let (last_error, warning) = state.lock()
+        .map(|g| (g.last_error.clone(), g.warning.clone()))
+        .unwrap_or_default();
+    let error_detail = resolve_error_detail(
+        &last_error,
+        &warning,
+        fenced,
+        succeeded,
+        cancelled,
+        timed_out,
+        status.and_then(|s| s.code()),
+    );
+    if !warning.trim().is_empty() {
+        log.log(&format!("runner warning (non-fatal, not a failure): {}", one_line(&warning, 180)));
     }
     let stderr_tail: String = String::from_utf8_lossy(&err)
         .lines().filter(|l| !is_noise_stderr(l)).rev().take(6)
@@ -2143,21 +2370,26 @@ impl LeaseKeeper {
             );
             let mut consec_fail = 0u32;
             let mut elapsed_s = 0u32;
+            let mut renewal_confirmed = false;
             while !done_bg.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_secs(1));
                 if done_bg.load(Ordering::SeqCst) { break; }
                 elapsed_s += 1;
-                if elapsed_s < 55 { continue; }
+                if (elapsed_s as u64) < LEASE_RENEW_INTERVAL_SECS.saturating_sub(5) {
+                    continue;
+                }
                 elapsed_s = 0;
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let mut renewed = false;
                 let mut explicit_lost = false;
+                let mut claim_error = String::new();
                 'retry_tick: for retry in 0..3 {
                     for offset in 0..urls.len() {
                         let try_idx = (idx + offset) % urls.len();
                         let raw = unsafe { mbp_new(cstr(&urls[try_idx]).as_ptr(), cca.as_ptr(), ccert.as_ptr(), ckey.as_ptr(), ccn.as_ptr()) };
                         if raw.is_null() { continue; }
                         let rc = unsafe { mbp_claim(raw, cname.as_ptr(), task_id, 300_000) };
+                        if !is_lease_renewed(rc) { claim_error = last_err(raw); }
                         unsafe { mbp_free(raw); }
                         if is_lease_renewed(rc) {
                             if try_idx != idx { active_server_idx.store(try_idx, Ordering::SeqCst); }
@@ -2173,12 +2405,26 @@ impl LeaseKeeper {
                 }
                 if renewed {
                     consec_fail = 0;
+                    if !renewal_confirmed {
+                        renewal_confirmed = true;
+                        // A lapsed lease hands a running task to another process;
+                        // the first confirmation makes that visible in the log.
+                        let mut flog = Logger::new(&cfg.log_file);
+                        flog.log(&format!(
+                            "task #{} lease renewal confirmed while running",
+                            task_id
+                        ));
+                    }
                 } else {
                     consec_fail += 1;
+                    let mut flog = Logger::new(&cfg.log_file);
+                    flog.log(&format!(
+                        "task #{} lease renewal failed ({}. failure, explicit_lost={}, error={})",
+                        task_id, consec_fail, explicit_lost, claim_error,
+                    ));
                     if (explicit_lost && consec_fail >= 2) || consec_fail >= 4 {
                         // Self-fence before lease expiry to prevent split-brain execution,
                         // using `request_fence()` (NOT operator stop) so SOTA Guard fires.
-                        let mut flog = Logger::new(&cfg.log_file);
                         flog.log(&format!("task #{} LeaseKeeper self-fencing after {} failed renewal(s) (explicit_lost={})", task_id, consec_fail, explicit_lost));
                         cancel.request_fence();
                         break;
@@ -2642,11 +2888,74 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
     }
 }
 
+/// Complete structured ```relay-approve card. It requests operator approval
+/// for one contract item and never grants it: all five fields (`item`,
+/// `target`, `scope`, `risks`, `constraints`) must be non-empty and free of
+/// documentation placeholders. A partial or unbound card is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelayApproveCard {
+    item: String,
+    target: String,
+    scope: String,
+    risks: String,
+    constraints: String,
+}
+
+fn parse_relay_approve_cards(output: &str) -> Vec<RelayApproveCard> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut block = String::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("relay-approve") {
+                in_block = true;
+                block.clear();
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_block = false;
+            let mut item = String::new();
+            let mut target = String::new();
+            let mut scope = String::new();
+            let mut risks = String::new();
+            let mut constraints = String::new();
+            for raw in block.lines() {
+                let Some((k, v)) = raw.split_once(':') else { continue };
+                let value = v.trim().to_string();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "item" => item = value,
+                    "target" => target = value,
+                    "scope" => scope = value,
+                    "risks" => risks = value,
+                    "constraints" => constraints = value,
+                    _ => {}
+                }
+            }
+            let values = [&item, &target, &scope, &risks, &constraints];
+            if values.iter().all(|value| !coverage_meta_placeholder(value)) {
+                let bound_item = item.trim().strip_prefix("item:").unwrap_or(item.trim()).trim().to_string();
+                if !bound_item.is_empty() {
+                    out.push(RelayApproveCard { item: bound_item, target, scope, risks, constraints });
+                }
+            }
+            block.clear();
+            continue;
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    out
+}
+
 /// Structured acceptance criteria item parsed from a `relay-contract` fenced block.
 /// `human_approved` is set when a valid structured ```relay-blocker with
 /// `kind: human-authorization` (or `operator-authorization`) targets
 /// `item:<id>`; such an item stays open and may be satisfied without an active
-/// carrier task (#22591 / #23693 / #23695).
+/// carrier task (#22591 / #23693 / #23695). `approval_card` records a complete
+/// ```relay-approve card bound to this item: it keeps the item open as
+/// operator-deferred and is never treated as approval granted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContractItem {
     id: String,
@@ -2655,6 +2964,7 @@ struct ContractItem {
     owner: String,
     evidence: String,
     human_approved: bool,
+    approval_card: bool,
 }
 
 fn parse_contract_items(output: &str) -> Vec<ContractItem> {
@@ -2665,6 +2975,10 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
         .into_iter()
         .filter(valid_human_blocker)
         .filter_map(|b| b.target.trim().strip_prefix("item:").map(|id| id.trim().to_string()))
+        .collect();
+    let approve_cards: Vec<String> = parse_relay_approve_cards(output)
+        .into_iter()
+        .map(|card| card.item)
         .collect();
     let mut in_block = false;
     let mut items = Vec::new();
@@ -2706,7 +3020,8 @@ fn parse_contract_items(output: &str) -> Vec<ContractItem> {
             }
         }
         let human_approved = approved_items.iter().any(|approved| approved == &id);
-        items.push(ContractItem { id, done, head: raw_head.to_string(), owner, evidence, human_approved });
+        let approval_card = approve_cards.iter().any(|card_item| card_item == &id);
+        items.push(ContractItem { id, done, head: raw_head.to_string(), owner, evidence, human_approved, approval_card });
     }
     items
 }
@@ -2834,6 +3149,159 @@ fn is_human_auth_blocked_only(
     true
 }
 
+/// Escalation gate inputs split into "a pending obligation exists" and
+/// "nothing was dispatched yet". A partial dispatch does not discharge the
+/// remaining unowned items (#24614): the coverage/readback gate still runs for
+/// `pending_obligation`, while `incomplete_without_dispatch` keeps the
+/// zero-dispatch SOTA closure gate available even when lookup is unavailable.
+#[derive(Debug, PartialEq, Eq)]
+struct EscalationGateState {
+    pending_obligation: bool,
+    incomplete_without_dispatch: bool,
+}
+
+fn escalation_gate_state(
+    human_auth_only: bool,
+    incomplete_successor: Option<&str>,
+    open_contract_items: usize,
+    env_scope_gap: Option<&str>,
+    dispatched_count: usize,
+) -> EscalationGateState {
+    let pending_obligation = !human_auth_only
+        && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some());
+    EscalationGateState {
+        pending_obligation,
+        incomplete_without_dispatch: pending_obligation && dispatched_count == 0,
+    }
+}
+
+/// Report note recorded when every open obligation is bound by a valid
+/// `human-authorization` blocker. The report is complete, so no review is opened
+/// and the operator gate stays visible in the notes instead.
+const HUMAN_AUTH_SKIP_NOTE: &str = "escalation skipped: awaiting operator authorization";
+
+fn human_auth_skip_note(human_auth_only: bool, dispatched_count: usize) -> Option<&'static str> {
+    if human_auth_only && dispatched_count == 0 { Some(HUMAN_AUTH_SKIP_NOTE) } else { None }
+}
+
+/// Auto-escalation may open a new review only while the thread review budget is
+/// not exhausted and the readback did not defer. A clean incomplete report whose
+/// thread could not be read can never prove coverage or fabricate "no active
+/// carrier", so it keeps the existing queue instead of opening a review
+/// (#23941 / #46658).
+fn auto_review_permitted(
+    defer_review_for_lookup_unavailable: bool,
+    thread_review_budget_exhausted: bool,
+) -> bool {
+    !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable
+}
+
+/// SOTA Action-Closure Gate eligibility. A zero-dispatch incomplete report
+/// still reaches the gate when lookup is unavailable (pre-#24614 behavior),
+/// while a partial dispatch with unverifiable coverage defers instead of
+/// dispatching on incomplete evidence.
+fn sota_closure_gate_enabled(
+    gate: &EscalationGateState,
+    retain_escalation: bool,
+    defer_review_for_lookup_unavailable: bool,
+    tier: &str,
+    res: &RunResult,
+) -> bool {
+    retain_escalation
+        && (gate.incomplete_without_dispatch || !defer_review_for_lookup_unavailable)
+        && tier == "sota"
+        && res.succeeded
+        && !res.cancelled
+}
+
+/// Escalation reason suffix distinguishing a zero-dispatch report from a
+/// partial dispatch that left unowned items.
+fn dispatch_escalation_phrase(dispatched_count: usize) -> &'static str {
+    if dispatched_count == 0 {
+        "with no relay-dispatch"
+    } else {
+        "after partial relay-dispatch"
+    }
+}
+
+/// Build the reviewer reason string for one incomplete or failed report. A
+/// successor that resolves to an active carrier (or pending approval/watcher)
+/// is already covered and must not mask genuinely uncovered contract items
+/// (#29695); cite uncovered item hints first, then open-item count, then
+/// execution detail.
+fn escalation_review_reason(
+    incomplete_successor: Option<&str>,
+    successor_covered: bool,
+    uncovered_contract_items: &[String],
+    open_contract_items: usize,
+    result: &RunResult,
+    dispatched_count: usize,
+) -> String {
+    let dispatch_suffix = dispatch_escalation_phrase(dispatched_count);
+    if let Some(succ) = incomplete_successor {
+        if !successor_covered {
+            return format!("incomplete (successor={}) {}", one_line(succ, 120), dispatch_suffix);
+        }
+    }
+    if !uncovered_contract_items.is_empty() {
+        let joined = uncovered_contract_items.join(", ");
+        return format!(
+            "uncovered relay-contract item(s) {} {}",
+            one_line(&joined, 160),
+            dispatch_suffix
+        );
+    }
+    if open_contract_items > 0 {
+        return format!(
+            "{} open relay-contract acceptance item(s) {}",
+            open_contract_items, dispatch_suffix
+        );
+    }
+    if !result.error_detail.is_empty() {
+        return result.error_detail.clone();
+    }
+    if result.timed_out {
+        return "turn timed out".into();
+    }
+    "execution failed".into()
+}
+
+/// True when an incomplete `successor_id` resolves entirely to active tasks,
+/// pending `@lead` approval requests, or done-task async watchers in a complete
+/// readback. Used only to keep an already-covered successor out of the
+/// escalation reason; it never grants coverage on its own.
+fn successor_resolves_to_readback_carrier(
+    incomplete_successor: Option<&str>,
+    readback: &ThreadReadback,
+) -> bool {
+    let Some(successor) = incomplete_successor else { return false; };
+    if readback.lookup_state != LookupState::Available || !readback.is_complete() {
+        return false;
+    }
+    let Some((ids, annotated)) = parse_successor_entries(successor) else { return false; };
+    if ids.is_empty() {
+        return false;
+    }
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
+    let receipt_ids = readback.queued_receipt_task_ids();
+    let active_ids: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
+    let is_external = |id: i64| {
+        approval_ids.contains(&id)
+            || watcher_ids.contains(&id)
+            || terminal_report_ids.contains(&id)
+            || receipt_ids.contains(&id)
+    };
+    if ids.iter().any(|id| !active_ids.contains(id) && !is_external(*id)) {
+        return false;
+    }
+    if annotated && !ids.iter().any(|id| is_external(*id)) {
+        return false;
+    }
+    true
+}
+
 fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     if items.is_empty() { return None; }
     let closed = items.iter().filter(|i| i.done).count();
@@ -2843,6 +3311,63 @@ fn contract_summary_note(items: &[ContractItem]) -> Option<String> {
     } else {
         Some(format!("contract: {}/{} closed (open: {})", closed, items.len(), pending.join(", ")))
     }
+}
+
+/// A report is structurally complete only when every fenced block opened in the
+/// output is closed and a `relay-contract` block carried at least one item.
+/// A runner timeout after a truncated report therefore never enters the
+/// acceptance-coverage gate.
+fn relay_contract_block_complete(output: &str) -> bool {
+    let mut open_fence: Option<String> = None;
+    let mut contract_items = 0usize;
+    let mut contract_complete = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            match open_fence.take() {
+                Some(info) => {
+                    if info.eq_ignore_ascii_case("relay-contract") {
+                        if contract_items > 0 {
+                            contract_complete = true;
+                        }
+                    }
+                    contract_items = 0;
+                }
+                None => open_fence = Some(t[3..].trim().to_string()),
+            }
+            continue;
+        }
+        if open_fence
+            .as_deref()
+            .map(|info| info.eq_ignore_ascii_case("relay-contract"))
+            .unwrap_or(false)
+            && (t.starts_with("- [ ]") || t.starts_with("- [x]") || t.starts_with("- [X]"))
+        {
+            contract_items += 1;
+        }
+    }
+    contract_complete && open_fence.is_none()
+}
+
+/// True iff a runner timeout still produced a structurally complete report with
+/// a closed `relay-contract` block and no execution error. The timeout outcome
+/// stays a timeout; this only permits acceptance-coverage evaluation.
+fn timeout_complete_report(result: &RunResult) -> bool {
+    result.timed_out
+        && !result.cancelled
+        && result.spawn_error.is_none()
+        && result.error_detail.is_empty()
+        && relay_contract_block_complete(&result.output)
+}
+
+/// A clean successful incomplete report and a complete report after timeout
+/// both represent finished work that may be evaluated for acceptance coverage.
+fn coverage_eligible_report(result: &RunResult) -> bool {
+    let clean_incomplete = result.succeeded
+        && !result.timed_out
+        && !result.cancelled
+        && result.error_detail.is_empty();
+    clean_incomplete || timeout_complete_report(result)
 }
 
 /// Decide whether a failed/degraded or incomplete-without-dispatch task should
@@ -2881,7 +3406,9 @@ fn escalation_target_tiered(
     open_contract_items: usize,
     has_env_scope_gap: bool,
 ) -> Option<String> {
-    if res.cancelled || (res.succeeded && !incomplete_without_dispatch) {
+    if res.cancelled
+        || ((res.succeeded || timeout_complete_report(res)) && !incomplete_without_dispatch)
+    {
         return None;
     }
     if cfg.agent_tier == "sota" || t.kind == "review" {
@@ -3304,11 +3831,20 @@ fn preflight_nmem(body: &str) -> String {
     format!("\nPre-flight nmem hits for '{}' (verify against current source):\n{}", q, lines.join("\n"))
 }
 
+/// Directory that holds per-agent harness specs. `RELAY_HARNESS_DIR` isolates
+/// end-to-end tests from host profiles so dispatch decisions are deterministic.
+fn harness_profiles_dir(raw: Option<&str>) -> &str {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("/etc/relay-agents/harness")
+}
+
 /// Build a real-time SquadSnapshot by merging local harness slot capacities
 /// with live running/queued counts from `GET /v1/pulse` (and `/v1/state?limit=60`).
 fn fetch_squad_snapshot(cfg: &Config) -> scheduler::SquadSnapshot {
-    let harness_dir = Path::new("/etc/relay-agents/harness");
-    let mut profiles = scheduler::load_profiles_from_harness_dir(harness_dir);
+    let raw_dir = std::env::var("RELAY_HARNESS_DIR").ok();
+    let harness_dir = harness_profiles_dir(raw_dir.as_deref());
+    let mut profiles = scheduler::load_profiles_from_harness_dir(Path::new(harness_dir));
     if profiles.is_empty() || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
         return scheduler::SquadSnapshot { agents: profiles };
     }
@@ -3472,12 +4008,63 @@ struct ActiveThreadTask {
     id: i64,
     state: String,
     body: String,
+    owners: Vec<String>,
 }
 
 const MAX_THREAD_AUTO_REVIEWS: usize = 3;
 
-const MAX_THREAD_READBACK_PAGES: usize = 8;
-const THREAD_READBACK_PAGE_LIMIT: usize = 400;
+/// Full-thread pagination bounds. The mailbox caps a page at 400 messages
+/// (`src/mailbox/mailbox.c`); 64 pages of 100 covers a 6,400-message thread
+/// with a 30 s per-request timeout, so a >4.6 MB / >400-message thread is read
+/// across every `has_more` page instead of timing out on one default page.
+const MAX_THREAD_READBACK_PAGES: usize = 64;
+const THREAD_READBACK_PAGE_LIMIT: usize = 100;
+/// Mailbox message reads must tolerate a slow page (~4 MB took 5.45 s on
+/// 2026-12-24) without turning a healthy lookup into a false unavailable. The
+/// total readback deadline bounds every page of a thread and lead-directive
+/// lookup together so a slow multi-page thread cannot run past the budget.
+const MAILBOX_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
+const MAILBOX_HTTP_TIMEOUT_SECS: u64 = 30;
+const MAILBOX_HTTP_TOTAL_TIMEOUT_SECS: u64 = 30;
+
+/// Queued `kind=msg` addressed to the human operator (`@lead`). Retained so an
+/// open item or successor that waits on that message resolves to a pending
+/// approval obligation instead of an uncovered item; it never grants approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedLeadMsg {
+    id: i64,
+    reply_to: Option<i64>,
+    body: String,
+}
+
+/// Queued delegation callback receipt addressed to the parent agent, e.g.
+/// `@flowkit Delegated subtask #20409 finished (report #45443, status=error)`.
+/// A settled subtask whose callback is still queued means the parent has not
+/// processed the result yet; an open item delegated to that subtask must not
+/// trigger a duplicate dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedReceiptMsg {
+    id: i64,
+    task_id: i64,
+    reply_to: Option<i64>,
+    body: String,
+}
+
+/// Direct `report` reference for watcher resolution and ancestor approval
+/// inheritance. Only the latest report replying to a terminal task decides
+/// whether an async `relay-wait` is still registered, so an older wait cannot
+/// suppress after a newer report settled. `approval_cards` and `items` are
+/// parsed from the report narrative so a pending `relay-approve` card on a
+/// same-task-chain or thread-ancestor report can defer matching open items
+/// without ever granting approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThreadReportRef {
+    id: i64,
+    reply_to: i64,
+    has_wait: bool,
+    approval_cards: Vec<RelayApproveCard>,
+    items: Vec<ContractItem>,
+}
 
 /// One page of `GET /v1/messages/<id>`. The API always returns the thread root
 /// as the first message and resolves any message id to its canonical root, so
@@ -3490,6 +4077,175 @@ struct ThreadPage {
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
     oldest_reply_id: Option<i64>,
+    lead_directives: Vec<(i64, String)>,
+    queued_lead_msgs: Vec<QueuedLeadMsg>,
+    queued_receipts: Vec<QueuedReceiptMsg>,
+    done_task_ids: Vec<i64>,
+    reports: Vec<ThreadReportRef>,
+    reply_parents: Vec<(i64, i64)>,
+}
+
+/// Parse a JSON string array field (e.g. `"to":["@lead"]`), tolerating
+/// whitespace around `:` and inside the array. Returns an empty vector when the
+/// field is absent or not an array; `json_str_field` handles a bare string.
+fn json_str_array_field(text: &str, key: &str) -> Vec<String> {
+    let pat = format!("\"{}\"", key);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(&pat) {
+        let key_end = offset + rel + pat.len();
+        let after = &text[key_end..];
+        let trimmed = after.trim_start();
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            offset = key_end;
+            continue;
+        };
+        let arr = after_colon.trim_start();
+        if !arr.starts_with('[') {
+            offset = key_end;
+            continue;
+        }
+        let bytes = arr.as_bytes();
+        let mut i = 1usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut cur = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escape {
+                    cur.push(b as char);
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(b as char);
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == b']' {
+                return out;
+            }
+            i += 1;
+        }
+        return out;
+    }
+    out
+}
+
+/// Normalized recipient owner names for one task message. `to` and
+/// `recipients` are merged, the leading `@` is stripped, names are lowercased,
+/// and empty or broadcast (`#...`) targets are ignored. Coverage binding uses
+/// these names to prove that the env-declared owner actually received the
+/// carrier task.
+fn message_owner_names(chunk: &str) -> Vec<String> {
+    fn push_owner(out: &mut Vec<String>, value: &str) {
+        let v = value.trim().trim_start_matches('@').to_ascii_lowercase();
+        if v.is_empty() || v.starts_with('#') {
+            return;
+        }
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for key in ["to", "recipients"] {
+        let values = json_str_array_field(chunk, key);
+        if values.is_empty() {
+            if let Some(value) = runner::json_str_field(chunk, key) {
+                push_owner(&mut out, &value);
+            }
+        } else {
+            for value in values {
+                push_owner(&mut out, &value);
+            }
+        }
+    }
+    out
+}
+
+fn thread_msg_to_lead(chunk: &str) -> bool {
+    let is_lead = |value: &str| {
+        let v = value.trim();
+        v.eq_ignore_ascii_case("@lead") || v.eq_ignore_ascii_case("lead")
+    };
+    if json_str_array_field(chunk, "to").iter().any(|v| is_lead(v)) {
+        return true;
+    }
+    if json_str_array_field(chunk, "recipients").iter().any(|v| is_lead(v)) {
+        return true;
+    }
+    if let Some(to) = runner::json_str_field(chunk, "to") {
+        if is_lead(&to) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a queued `@lead` body states approval was already granted. Such a
+/// message never seeds or extends the pending-approval set: an approval is
+/// pending only while the request is still awaiting the human.
+fn msg_grants_approval(body: &str) -> bool {
+    let low = body.to_ascii_lowercase();
+    [
+        "已批准",
+        "已审批",
+        "已通过",
+        "已授权",
+        "审批通过",
+        "批准通过",
+        "approval granted",
+        "approved",
+        "authorized",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+/// True when a queued message body requests operator approval. Used only to
+/// seed the pending-approval set; prose never grants approval.
+fn msg_requests_approval(body: &str) -> bool {
+    if msg_grants_approval(body) {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    ["审批", "待批", "approval", "approve", "authorization", "authorize"]
+        .iter()
+        .any(|kw| low.contains(kw))
+}
+
+/// Extract the narrative text of a report body (JSON-wrapped reports escape
+/// newlines) so fenced blocks can be parsed. Falls back to the raw body for
+/// plain-text reports.
+fn report_body_text(body: &str) -> String {
+    if body.trim_start().starts_with('{') {
+        if let Some(narrative) = runner::json_str_field(body, "narrative") {
+            return narrative;
+        }
+    }
+    body.to_string()
+}
+
+fn report_body_has_relay_wait(body: &str) -> bool {
+    parse_wait_spec(&report_body_text(body)).is_some()
+}
+
+/// True when a done report's own open contract items carry only terminal
+/// deferral evidence: every open item is external-owner prose, bound by a
+/// structured `relay-blocker` (`human_approved`), or bound by a complete
+/// `relay-approve` card (`approval_card`). Reports with no open items are
+/// ordinary completions and never seed terminal deferral; an unbound approve
+/// card whose `item:` does not name a parsed open item also fails closed.
+fn report_is_terminal_deferral(report: &ThreadReportRef) -> bool {
+    let open: Vec<&ContractItem> = report.items.iter().filter(|item| !item.done).collect();
+    !open.is_empty()
+        && open.iter().all(|item| {
+            item.human_approved || item.approval_card || item_external_owner(item)
+        })
 }
 
 /// Index of the first value byte for `"key" :` within `text[..end]`, tolerating
@@ -3603,14 +4359,29 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
     let mut review_count: usize = 0;
     let mut oldest_reply_id: Option<i64> = None;
+    let mut lead_directives: Vec<(i64, String)> = Vec::new();
+    let mut queued_lead_msgs: Vec<QueuedLeadMsg> = Vec::new();
+    let mut queued_receipts: Vec<QueuedReceiptMsg> = Vec::new();
+    let mut done_task_ids: Vec<i64> = Vec::new();
+    let mut reports: Vec<ThreadReportRef> = Vec::new();
+    let mut reply_parents: Vec<(i64, i64)> = Vec::new();
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
     let rest = &json_text[bracket + 1..];
-    for (message_index, chunk) in split_message_objects(rest).into_iter().enumerate() {
+    let message_objects = split_message_objects(rest);
+    if message_objects.is_empty() {
+        // An empty `messages` array is a schema/availability failure, never an
+        // authoritative empty thread (#25520 / #23941).
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents };
+    }
+    for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
+        if let Some(reply_to) = runner::json_number_field(chunk, "reply_to") {
+            reply_parents.push((id, reply_to));
+        }
         // The root is always the first message; replies bound the `before`
         // cursor for the next page.
         if message_index > 0 && Some(id) != root {
@@ -3620,17 +4391,70 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
             });
         }
         let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        let from = runner::json_str_field(chunk, "from").unwrap_or_default();
+        if from == "lead"
+            && id != current_msg_id
+            && !matches!(kind.as_str(), "control" | "progress" | "shutdown")
+        {
+            let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+            if !body.trim().is_empty() {
+                lead_directives.push((id, body.trim().to_string()));
+            }
+        }
+        let state = runner::json_str_field(chunk, "state").unwrap_or_default();
+        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         if kind == "review" {
             review_count += 1;
             continue;
         }
+        if kind == "msg" && state == "queued" && thread_msg_to_lead(chunk) {
+            let from = runner::json_str_field(chunk, "from").unwrap_or_default();
+            if from.trim().is_empty() || from.trim().eq_ignore_ascii_case("lead") {
+                continue;
+            }
+            queued_lead_msgs.push(QueuedLeadMsg {
+                id,
+                reply_to: runner::json_number_field(chunk, "reply_to"),
+                body,
+            });
+            continue;
+        }
+        if kind == "msg" && state == "queued"
+            && !from.trim().is_empty()
+            && !from.trim().eq_ignore_ascii_case("lead")
+        {
+            if let Some(task_id) = parse_callback_subtask_id(&body) {
+                queued_receipts.push(QueuedReceiptMsg {
+                    id,
+                    task_id,
+                    reply_to: runner::json_number_field(chunk, "reply_to"),
+                    body,
+                });
+                continue;
+            }
+        }
+        if kind == "task" && state == "done" && id != current_msg_id {
+            done_task_ids.push(id);
+            continue;
+        }
+        if kind == "report" && state == "done" && id != current_msg_id {
+            if let Some(reply_to) = runner::json_number_field(chunk, "reply_to") {
+                let narrative = report_body_text(&body);
+                reports.push(ThreadReportRef {
+                    id,
+                    reply_to,
+                    has_wait: report_body_has_relay_wait(&body),
+                    approval_cards: parse_relay_approve_cards(&narrative),
+                    items: parse_contract_items(&narrative),
+                });
+            }
+            continue;
+        }
         if id == current_msg_id || kind != "task" { continue; }
-        let state = runner::json_str_field(chunk, "state").unwrap_or_default();
         if !matches!(state.as_str(), "queued" | "running") { continue; }
-        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
-        active_tasks.push(ActiveThreadTask { id, state, body });
+        active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -3652,16 +4476,44 @@ enum LookupState {
     Unavailable,
 }
 
+/// One same-task-chain or thread-ancestor report carrying a complete pending
+/// ```relay-approve card. It is evidence of a pending operator request only;
+/// it never grants approval and never closes an open item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InheritedReport {
+    id: i64,
+    items: Vec<ContractItem>,
+    card_items: Vec<String>,
+}
+
+/// Pending approvals inherited from same-task-chain or thread-ancestor
+/// reports. `report_ids` lists every qualifying ancestor report id in sorted
+/// order; each report keeps its open items and card-bound item ids so a
+/// current open item must match by id/environment and valid reference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct InheritedApproval {
+    reports: Vec<InheritedReport>,
+    report_ids: Vec<i64>,
+}
+
 /// Paginated thread readback. `lookup_state` is the single source of truth for
 /// whether every `has_more` page was fetched with a stable authoritative root;
 /// `detail` carries the concrete transport/HTTP/schema cause for logs.
+#[derive(Debug)]
 struct ThreadReadback {
     root: i64,
     lookup_state: LookupState,
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
     pages_fetched: usize,
+    lead_directives: Vec<(i64, String)>,
     detail: Option<String>,
+    queued_lead_msgs: Vec<QueuedLeadMsg>,
+    queued_receipts: Vec<QueuedReceiptMsg>,
+    done_task_ids: Vec<i64>,
+    reports: Vec<ThreadReportRef>,
+    reply_parents: Vec<(i64, i64)>,
+    current_msg_id: i64,
 }
 
 impl ThreadReadback {
@@ -3672,8 +4524,250 @@ impl ThreadReadback {
             active_tasks: Vec::new(),
             review_count: 0,
             pages_fetched: 0,
+            lead_directives: Vec::new(),
             detail: None,
+            queued_lead_msgs: Vec::new(),
+            queued_receipts: Vec::new(),
+            done_task_ids: Vec::new(),
+            reports: Vec::new(),
+            reply_parents: Vec::new(),
+            current_msg_id: 0,
         }
+    }
+
+    /// True when a queued `@lead` message or authoritative lead directive
+    /// states that approval referencing `msg_id` was granted. A granted
+    /// approval request is no longer pending and must not seed deferral.
+    fn approval_msg_granted(&self, msg_id: i64) -> bool {
+        let grants = |body: &str| {
+            msg_grants_approval(body) && extract_hash_ids(body).contains(&msg_id)
+        };
+        self.queued_lead_msgs.iter().any(|msg| grants(&msg.body))
+            || self.lead_directives.iter().any(|(_, body)| grants(body))
+    }
+
+    /// Pending operator-approval message ids: queued messages to `@lead` that
+    /// request approval, plus queued `@lead` follow-ups replying into that
+    /// approval chain. A message that is no longer queued is never pending,
+    /// and an approval already granted by a lead directive or queued message
+    /// never seeds or extends the pending set.
+    fn pending_approval_msg_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .queued_lead_msgs
+            .iter()
+            .filter(|msg| {
+                msg_requests_approval(&msg.body) && !self.approval_msg_granted(msg.id)
+            })
+            .map(|msg| msg.id)
+            .collect();
+        loop {
+            let before = ids.len();
+            for msg in &self.queued_lead_msgs {
+                if msg_grants_approval(&msg.body) || self.approval_msg_granted(msg.id) {
+                    continue;
+                }
+                if let Some(parent) = msg.reply_to {
+                    if ids.contains(&parent) && !ids.contains(&msg.id) {
+                        ids.push(msg.id);
+                    }
+                }
+            }
+            if ids.len() == before {
+                break;
+            }
+        }
+        ids
+    }
+
+    /// Known task ids in the thread plus cross-thread active tasks: terminal
+    /// tasks and queued/running carriers. An open item may cite one of these
+    /// ids in its head metadata to bind indirectly to a carrier that references
+    /// the cited task; invalid ids (`#99999`) never resolve.
+    fn known_task_ids(&self, cross: Option<&CrossThreadReadback>) -> Vec<i64> {
+        let mut ids: Vec<i64> = Vec::new();
+        for task in &self.active_tasks {
+            if !ids.contains(&task.id) {
+                ids.push(task.id);
+            }
+        }
+        for id in &self.done_task_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        if let Some(cross) = cross {
+            for task in &cross.active_tasks {
+                if !ids.contains(&task.id) {
+                    ids.push(task.id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Explicit review count for logs and replay evidence. An unavailable or
+    /// incomplete readback cannot prove zero reviews, so it reports `-1`
+    /// (unknown) instead of collapsing the missing count to `0`.
+    fn reported_review_count(&self) -> i64 {
+        if self.is_complete() {
+            self.review_count as i64
+        } else {
+            -1
+        }
+    }
+
+    /// Terminal task ids whose latest direct report registered an async
+    /// `relay-wait`. A newer direct report without a wait settles the watcher.
+    fn watcher_task_ids(&self) -> Vec<i64> {
+        let mut latest: Vec<(i64, i64, bool)> = Vec::new();
+        for report in &self.reports {
+            match latest.iter_mut().find(|(reply_to, _, _)| *reply_to == report.reply_to) {
+                Some(entry) => {
+                    if report.id > entry.1 {
+                        *entry = (report.reply_to, report.id, report.has_wait);
+                    }
+                }
+                None => latest.push((report.reply_to, report.id, report.has_wait)),
+            }
+        }
+        let mut ids = Vec::new();
+        for task_id in &self.done_task_ids {
+            if let Some((_, _, true)) = latest.iter().find(|(reply_to, _, _)| reply_to == task_id) {
+                if !ids.contains(task_id) {
+                    ids.push(*task_id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Done report ids that carry terminal deferral evidence: the latest report
+    /// for a parent task/message registered an async `relay-wait`, or every
+    /// open contract item it declared is external-owner, bound by a structured
+    /// human blocker, or covered by a complete operator approval card. An open
+    /// item citing one of these report ids (`waiting on DCDN owner
+    /// (#28285/#33412)`) is deferred instead of escalated. A newer report for
+    /// the same parent without deferral evidence settles the older one.
+    fn terminal_deferral_report_ids(&self) -> Vec<i64> {
+        let mut latest: Vec<(i64, i64, bool)> = Vec::new();
+        for report in &self.reports {
+            let deferral = report.has_wait || report_is_terminal_deferral(report);
+            match latest.iter_mut().find(|(reply_to, _, _)| *reply_to == report.reply_to) {
+                Some(entry) => {
+                    if report.id > entry.1 {
+                        *entry = (report.reply_to, report.id, deferral);
+                    }
+                }
+                None => latest.push((report.reply_to, report.id, deferral)),
+            }
+        }
+        let mut ids = Vec::new();
+        for (_, report_id, deferral) in latest {
+            if deferral && !ids.contains(&report_id) {
+                ids.push(report_id);
+            }
+        }
+        ids
+    }
+
+    /// Settled subtask ids whose delegation callback receipt is still queued in
+    /// the parent's inbox. An open item explicitly delegated to one of these
+    /// tasks has already been worked; escalating would duplicate dispatch
+    /// before the parent processes the receipt.
+    fn queued_receipt_task_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for receipt in &self.queued_receipts {
+            if !ids.contains(&receipt.task_id) {
+                ids.push(receipt.task_id);
+            }
+        }
+        ids
+    }
+
+    /// Message ids on the reply chain of the task being evaluated: the task
+    /// itself, its parent review/task/report, and every ancestor up to the
+    /// thread root. A missing parent ends the walk; a cycle is bounded by the
+    /// visited set.
+    fn reply_chain_ids(&self) -> Vec<i64> {
+        let mut chain: Vec<i64> = Vec::new();
+        if self.current_msg_id <= 0 {
+            return chain;
+        }
+        let mut cur = self.current_msg_id;
+        while cur > 0 && !chain.contains(&cur) {
+            chain.push(cur);
+            let Some(parent) = self
+                .reply_parents
+                .iter()
+                .find(|(id, _)| *id == cur)
+                .map(|(_, reply_to)| *reply_to)
+            else {
+                break;
+            };
+            cur = parent;
+        }
+        chain
+    }
+
+    /// Same-task-chain or thread-ancestor report ids: a report whose own id is
+    /// on the reply chain, or whose `reply_to` points at a message on the chain.
+    /// Sorted ascending for deterministic evidence.
+    fn ancestor_report_ids(&self) -> Vec<i64> {
+        let chain = self.reply_chain_ids();
+        if chain.is_empty() {
+            return Vec::new();
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        for report in &self.reports {
+            if (chain.contains(&report.id) || chain.contains(&report.reply_to)) && !ids.contains(&report.id) {
+                ids.push(report.id);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// True when a queued `@lead` message or authoritative lead directive
+    /// states that approval referencing `report_id` was granted. Such a report
+    /// is no longer pending and must not seed inherited deferral.
+    fn report_approval_granted(&self, report_id: i64) -> bool {
+        let grants = |body: &str| {
+            msg_grants_approval(body) && extract_hash_ids(body).contains(&report_id)
+        };
+        self.queued_lead_msgs.iter().any(|msg| grants(&msg.body))
+            || self.lead_directives.iter().any(|(_, body)| grants(body))
+    }
+
+    /// Complete pending ```relay-approve cards inherited from same-task-chain
+    /// or thread-ancestor reports. Only a complete readback may inherit: an
+    /// incomplete or unavailable lookup returns empty so escalation fails
+    /// closed. A report with a malformed card never qualifies, and a report
+    /// whose approval was granted is excluded. Nothing here sets approval or
+    /// closes an item.
+    fn inherited_approval(&self) -> InheritedApproval {
+        let mut inherited = InheritedApproval::default();
+        if !self.is_complete() {
+            return inherited;
+        }
+        let ancestor_ids = self.ancestor_report_ids();
+        for report_id in ancestor_ids {
+            let Some(report) = self.reports.iter().find(|report| report.id == report_id) else { continue; };
+            if report.approval_cards.is_empty() || self.report_approval_granted(report_id) {
+                continue;
+            }
+            let card_items: Vec<String> = report
+                .approval_cards
+                .iter()
+                .map(|card| card.item.clone())
+                .collect();
+            inherited.reports.push(InheritedReport {
+                id: report_id,
+                items: report.items.clone(),
+                card_items,
+            });
+            inherited.report_ids.push(report_id);
+        }
+        inherited
     }
 
     fn is_complete(&self) -> bool {
@@ -3702,10 +4796,44 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
             readback.active_tasks.push(task.clone());
         }
     }
+    for (id, body) in &page.lead_directives {
+        if !readback.lead_directives.iter().any(|(existing, _)| *existing == *id) {
+            readback.lead_directives.push((*id, body.clone()));
+        }
+    }
+    readback.lead_directives.sort_by_key(|(id, _)| *id);
+    for msg in &page.queued_lead_msgs {
+        if !readback.queued_lead_msgs.iter().any(|existing| existing.id == msg.id) {
+            readback.queued_lead_msgs.push(msg.clone());
+        }
+    }
+    for receipt in &page.queued_receipts {
+        if !readback.queued_receipts.iter().any(|existing| existing.id == receipt.id) {
+            readback.queued_receipts.push(receipt.clone());
+        }
+    }
+    for task_id in &page.done_task_ids {
+        if !readback.done_task_ids.contains(task_id) {
+            readback.done_task_ids.push(*task_id);
+        }
+    }
+    for report in &page.reports {
+        if !readback.reports.iter().any(|existing| existing.id == report.id) {
+            readback.reports.push(report.clone());
+        }
+    }
+    for (id, reply_to) in &page.reply_parents {
+        if !readback.reply_parents.iter().any(|(existing_id, existing_parent)| {
+            existing_id == id && existing_parent == reply_to
+        }) {
+            readback.reply_parents.push((*id, *reply_to));
+        }
+    }
     readback.review_count += page.review_count;
     true
 }
 
+#[derive(Debug)]
 enum ServerReadback {
     Complete(ThreadReadback),
     Incomplete(ThreadReadback),
@@ -3716,9 +4844,35 @@ enum ServerReadback {
 /// caller maps non-200 status and non-JSON or message-less bodies to
 /// `LookupState::Unavailable`.
 fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    fetch_http_body_until(cfg, url, deadline)
+}
+
+/// Fetch one mailbox URL bounded by a shared total deadline. The curl
+/// per-request limits are the remaining time up to `deadline`, capped by the
+/// normal connect/request timeouts, so pagination cannot exceed the overall
+/// readback budget. An expired deadline fails before spawning curl.
+fn fetch_http_body_until(
+    cfg: &Config,
+    url: &str,
+    deadline: Instant,
+) -> Result<(u16, String), ()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(());
+    }
+    let remaining = deadline.saturating_duration_since(now).as_secs_f64().max(0.001);
+    let max_time = format!("{:.3}", remaining.min(MAILBOX_HTTP_TIMEOUT_SECS as f64));
+    let connect_timeout = format!(
+        "{:.3}",
+        remaining.min(MAILBOX_HTTP_CONNECT_TIMEOUT_SECS as f64)
+    );
     let o = Command::new("curl")
         .args([
-            "--noproxy", "*", "-sS", "-m", "3", "-w", "\n%{http_code}",
+            "--noproxy", "*", "-sS",
+            "--connect-timeout", &connect_timeout,
+            "-m", &max_time,
+            "-w", "\n%{http_code}",
             "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, url,
         ])
         .output()
@@ -3736,20 +4890,41 @@ fn fetch_http_body(cfg: &Config, url: &str) -> Result<(u16, String), ()> {
 /// non-JSON bodies, and JSON without a `messages` array are `Unavailable` so
 /// the caller can retry another server or defer coverage escalation. A valid
 /// response whose root/has_more or pagination is structurally incomplete is
-/// `Incomplete` and fails closed.
+/// `Incomplete` and fails closed. Every page shares one total deadline; an
+/// expired deadline is explicit `Unavailable` with a `total timeout` detail.
 fn read_server_pages<F>(
     base: &str,
     thread_id: i64,
     current_msg_id: i64,
+    fetch: F,
+) -> ServerReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_server_pages_until(base, thread_id, current_msg_id, deadline, fetch)
+}
+
+fn read_server_pages_until<F>(
+    base: &str,
+    thread_id: i64,
+    current_msg_id: i64,
+    deadline: Instant,
     mut fetch: F,
 ) -> ServerReadback
 where
     F: FnMut(&str) -> Result<(u16, String), ()>,
 {
     let mut readback = ThreadReadback::new(thread_id, LookupState::Incomplete);
+    readback.current_msg_id = current_msg_id;
     let mut before: Option<i64> = None;
     let mut first_page = true;
     for _ in 0..MAX_THREAD_READBACK_PAGES {
+        if Instant::now() >= deadline {
+            readback.lookup_state = LookupState::Unavailable;
+            readback.detail = Some("total timeout".into());
+            return ServerReadback::Unavailable(readback);
+        }
         let url = match before {
             Some(cursor) => format!(
                 "{}/v1/messages/{}?limit={}&before={}",
@@ -3769,7 +4944,11 @@ where
             Ok(pair) => pair,
             Err(()) => {
                 readback.lookup_state = LookupState::Unavailable;
-                readback.detail = Some("transport error".into());
+                readback.detail = Some(if Instant::now() >= deadline {
+                    "total timeout".into()
+                } else {
+                    "transport error".into()
+                });
                 return ServerReadback::Unavailable(readback);
             }
         };
@@ -3778,10 +4957,15 @@ where
             readback.detail = Some(format!("http status {}", status));
             return ServerReadback::Unavailable(readback);
         }
+        if response_structurally_truncated(&body) {
+            readback.lookup_state = LookupState::Incomplete;
+            readback.detail = Some("truncated response".into());
+            return ServerReadback::Incomplete(readback);
+        }
         let page = parse_thread_page(&body, current_msg_id);
         if !page.has_messages {
             readback.lookup_state = LookupState::Unavailable;
-            readback.detail = Some("response missing messages array".into());
+            readback.detail = Some("response missing or empty messages array".into());
             return ServerReadback::Unavailable(readback);
         }
         let Some(has_more) = page.has_more else {
@@ -3827,18 +5011,36 @@ fn read_thread_pages<F>(
     urls: &[String],
     thread_id: i64,
     current_msg_id: i64,
+    fetch: F,
+) -> ThreadReadback
+where
+    F: FnMut(&str) -> Result<(u16, String), ()>,
+{
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_thread_pages_until(urls, thread_id, current_msg_id, deadline, fetch)
+}
+
+fn read_thread_pages_until<F>(
+    urls: &[String],
+    thread_id: i64,
+    current_msg_id: i64,
+    deadline: Instant,
     mut fetch: F,
 ) -> ThreadReadback
 where
     F: FnMut(&str) -> Result<(u16, String), ()>,
 {
     let mut unavailable = ThreadReadback::new(thread_id, LookupState::Unavailable);
+    unavailable.current_msg_id = current_msg_id;
     for base in urls {
-        match read_server_pages(base, thread_id, current_msg_id, &mut fetch) {
+        match read_server_pages_until(base, thread_id, current_msg_id, deadline, &mut fetch) {
             ServerReadback::Complete(readback) => return readback,
             ServerReadback::Incomplete(readback) => return readback,
             ServerReadback::Unavailable(readback) => {
-                if readback.pages_fetched > unavailable.pages_fetched {
+                if readback.pages_fetched > unavailable.pages_fetched
+                    || (readback.pages_fetched == unavailable.pages_fetched
+                        && unavailable.detail.is_none())
+                {
                     unavailable = readback;
                 }
             }
@@ -3862,7 +5064,203 @@ fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> T
         return unavailable;
     }
     let urls = parse_server_urls(&cfg.server);
-    read_thread_pages(&urls, thread_id, current_msg_id, |url| fetch_http_body(cfg, url))
+    let deadline = Instant::now() + Duration::from_secs(MAILBOX_HTTP_TOTAL_TIMEOUT_SECS);
+    read_thread_pages_until(&urls, thread_id, current_msg_id, deadline, |url| {
+        fetch_http_body_until(cfg, url, deadline)
+    })
+}
+
+/// Cross-thread active work read from `GET /v1/state`. The mailbox snapshot
+/// exposes queued/running `task` messages from every thread, so a report whose
+/// continuation is already in flight in another thread can suppress duplicate
+/// dispatch without closing any acceptance item (#24373). The same three-state
+/// evidence boundary applies: only a valid JSON response with a `messages`
+/// array is `Available`; transport, HTTP, non-JSON, or schema failures are
+/// `Unavailable` and fail closed.
+#[derive(Debug, Clone)]
+struct CrossThreadReadback {
+    lookup_state: LookupState,
+    active_tasks: Vec<ActiveThreadTask>,
+    detail: Option<String>,
+}
+
+impl CrossThreadReadback {
+    fn new(lookup_state: LookupState) -> Self {
+        CrossThreadReadback { lookup_state, active_tasks: Vec::new(), detail: None }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.lookup_state == LookupState::Available
+    }
+
+    fn detail_suffix(&self) -> String {
+        match &self.detail {
+            Some(detail) if !detail.is_empty() => format!(" ({})", detail),
+            _ => String::new(),
+        }
+    }
+}
+
+/// True when the JSON array starting after `[` has a matching top-level `]`.
+/// A truncated snapshot is a schema failure rather than an empty active set.
+fn json_array_terminated(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                b']' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when a response body starts like a JSON object but was cut off before
+/// its outer `}` or before the `messages` array closed. A truncated body is a
+/// structural readback gap, never an authoritative empty page or
+/// `review_count=0` (#34941).
+fn response_structurally_truncated(json_text: &str) -> bool {
+    let trimmed = json_text.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    if !trimmed.ends_with('}') {
+        return true;
+    }
+    match find_messages_array(json_text) {
+        Some(bracket) => !json_array_terminated(&json_text[bracket + 1..]),
+        None => false,
+    }
+}
+
+/// Parse active (`queued` or `running`) cross-thread `kind=task` messages from
+/// a `GET /v1/state` response. Returns `None` for non-JSON, a missing
+/// `messages` array, a truncated array, or an element without an id so callers
+/// fail closed instead of reading a broken snapshot as "no active tasks".
+/// `kind=review`, `kind=msg` (including queued `@lead` approval requests),
+/// terminal tasks, the current message, and `body_cut=true` previews are never
+/// execution carriers.
+fn parse_state_active_tasks(json_text: &str, current_msg_id: i64) -> Option<Vec<ActiveThreadTask>> {
+    // The response must be a complete JSON object: a truncated outer object
+    // such as `{"messages":[]` is a schema failure, not an empty snapshot.
+    let trimmed = json_text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let bracket = find_messages_array(json_text)?;
+    let rest = &json_text[bracket + 1..];
+    if !json_array_terminated(rest) {
+        return None;
+    }
+    let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
+    for chunk in split_message_objects(rest) {
+        let id = runner::json_number_field(chunk, "id")?;
+        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
+        if kind != "task" || id == current_msg_id {
+            continue;
+        }
+        let state = runner::json_str_field(chunk, "state").unwrap_or_default();
+        if !matches!(state.as_str(), "queued" | "running") {
+            continue;
+        }
+        // A truncated preview may have dropped typed metadata; an uncertain
+        // carrier never proves coverage (#24373).
+        if json_bool_before(chunk, "body_cut", chunk.len()) == Some(true) {
+            continue;
+        }
+        if active_tasks.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
+        active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
+    }
+    Some(active_tasks)
+}
+
+/// Fetch the cross-thread active-task snapshot from the first configured
+/// server that returns a valid `GET /v1/state`. Unavailable servers fall
+/// through; if all fail, the lookup is `Unavailable` (fail closed).
+fn fetch_cross_thread_readback(cfg: &Config, current_msg_id: i64) -> CrossThreadReadback {
+    let mut unavailable = CrossThreadReadback::new(LookupState::Unavailable);
+    if cfg.server.trim().is_empty()
+        || cfg.ca.trim().is_empty()
+        || cfg.cert.trim().is_empty()
+        || cfg.key.trim().is_empty()
+    {
+        unavailable.detail = Some("missing server, ca, cert or key configuration".into());
+        return unavailable;
+    }
+    for base in parse_server_urls(&cfg.server) {
+        let url = format!("{}/v1/state", base.trim_end_matches('/'));
+        let (status, body) = match fetch_http_body(cfg, &url) {
+            Ok(pair) => pair,
+            Err(()) => {
+                unavailable.detail = Some("state transport error".into());
+                continue;
+            }
+        };
+        if status != 200 {
+            unavailable.detail = Some(format!("state http status {}", status));
+            continue;
+        }
+        match parse_state_active_tasks(&body, current_msg_id) {
+            Some(active_tasks) => {
+                return CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks,
+                    detail: None,
+                };
+            }
+            None => {
+                unavailable.detail = Some("state response missing or invalid messages array".into());
+            }
+        }
+    }
+    unavailable
+}
+
+/// Merge thread-local active tasks with cross-thread active tasks. Thread
+/// entries win on id collision, and an id already terminal in the thread
+/// readback is never resurrected from a stale state snapshot.
+fn merged_active_tasks(
+    readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
+) -> Vec<ActiveThreadTask> {
+    let mut tasks = readback.active_tasks.clone();
+    if let Some(cross) = cross {
+        for task in &cross.active_tasks {
+            if readback.done_task_ids.contains(&task.id) {
+                continue;
+            }
+            if tasks.iter().any(|existing| existing.id == task.id) {
+                continue;
+            }
+            tasks.push(task.clone());
+        }
+    }
+    tasks
 }
 
 fn env_bucket(text: &str) -> Option<&'static str> {
@@ -3885,6 +5283,32 @@ fn extract_hash_ids(text: &str) -> Vec<i64> {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'#' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+            if j > start {
+                if let Ok(id) = text[start..j].parse::<i64>() {
+                    if id > 0 && !ids.contains(&id) { ids.push(id); }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
+/// Merge-request (`!<iid>`) references in free text. Only positive numeric
+/// iids are accepted; malformed `!abc` or `!0` never resolve. Kept separate
+/// from `#<task-id>` parsing so an MR citation cannot be mistaken for a task
+/// reference (#32739: MR !1435 -> #17894/#32924).
+fn extract_mr_iids(text: &str) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!' {
             let start = i + 1;
             let mut j = start;
             while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
@@ -4054,6 +5478,34 @@ fn coverage_reference_validity(text: &str) -> Option<bool> {
     Some(all_valid)
 }
 
+/// Strict boolean typed metadata parser used by `deferral`/`read_only` gates.
+/// Placeholders, unknown tokens, and conflicting duplicates are malformed
+/// (`Err`) so callers fail closed instead of guessing.
+fn coverage_meta_bool(text: &str, key: &str) -> Result<Option<bool>, ()> {
+    let values = coverage_meta_values(text, key);
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed: Option<bool> = None;
+    for value in values {
+        if coverage_meta_placeholder(&value) {
+            return Err(());
+        }
+        let flag = match value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            _ => return Err(()),
+        };
+        if let Some(existing) = parsed {
+            if existing != flag {
+                return Err(());
+            }
+        }
+        parsed = Some(flag);
+    }
+    Ok(parsed)
+}
+
 /// Extract task ids from an explicit `reference=` value. Accepts `#<id>` and
 /// bare numeric ids; untyped text yields no ids.
 fn coverage_reference_ids(value: &str) -> Vec<i64> {
@@ -4115,6 +5567,134 @@ fn task_names_item_id(task_body: &str, item_id_low: &str) -> bool {
         .any(|window| window == item_tokens.as_slice())
 }
 
+/// Synonym groups for legacy topic-slug item ids (`paired-performance-and-
+/// ablations`) whose carrier task describes the work in mixed English/Chinese
+/// prose without naming the slug verbatim (#28819). Every content token of the
+/// item id must belong to a known group and appear in the task body; unknown
+/// tokens fail closed so arbitrary ids never match by keyword.
+const TOPIC_SYNONYM_GROUPS: &[&[&str]] = &[
+    &["paired", "pairing", "配对", "成对", "交错"],
+    &["performance", "perf", "性能", "耗时"],
+    &["ablation", "ablations", "消融", "单变量", "只切换", "量化各自收益", "single-variable"],
+    &["probe", "探针"],
+    &["upstreaming", "upstream", "收编", "接管", "take over", "admit"],
+];
+
+fn task_topic_matches_item(task_body: &str, item_id_low: &str) -> bool {
+    let content: Vec<&str> = item_id_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| {
+            !token.is_empty() && !matches!(*token, "and" | "or" | "the" | "of" | "for" | "with")
+        })
+        .collect();
+    if content.len() < 2 {
+        return false;
+    }
+    let body_low = task_body.to_ascii_lowercase();
+    for token in content {
+        let Some(group) = TOPIC_SYNONYM_GROUPS.iter().find(|group| group.contains(&token)) else {
+            return false;
+        };
+        if !group.iter().any(|synonym| body_low.contains(synonym)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
+const CJK_STOP_CHARS: &str = "与的及和或在为是将对从到以于之其";
+
+fn ascii_tokens_lower(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn cjk_content_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| is_cjk_char(*c) && !CJK_STOP_CHARS.contains(*c))
+        .collect()
+}
+
+/// Unique CJK bigrams formed inside contiguous CJK runs. Stop characters are
+/// dropped without breaking the run so `请求与预热` still yields `求预`, while
+/// ASCII or punctuation boundaries split runs.
+fn cjk_bigrams_lower(text: &str) -> Vec<String> {
+    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+        if run.len() >= 2 {
+            for pair in run.windows(2) {
+                let bigram: String = pair.iter().collect();
+                if !out.contains(&bigram) {
+                    out.push(bigram);
+                }
+            }
+        }
+        run.clear();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if is_cjk_char(c) {
+            if !CJK_STOP_CHARS.contains(c) {
+                run.push(c);
+            }
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Normalized wording matcher for a reworded item id. All ASCII tokens from
+/// the item id must appear in the task body; when the item id also carries
+/// CJK, at least five distinct content characters are required and both
+/// character coverage (>=70%) and bigram overlap (>=2 shared, >=55%) must
+/// hold. This lets a reworded sibling task still cover an open item without
+/// turning a short shared word into coverage.
+fn task_matches_item_normalized(task_body: &str, item_id_low: &str) -> bool {
+    let item_ascii = ascii_tokens_lower(item_id_low);
+    let body_ascii = ascii_tokens_lower(task_body);
+    if !item_ascii.iter().all(|token| body_ascii.contains(token)) {
+        return false;
+    }
+    let mut item_chars = cjk_content_chars(item_id_low);
+    item_chars.sort_unstable();
+    item_chars.dedup();
+    if item_chars.is_empty() {
+        return !item_ascii.is_empty();
+    }
+    if item_chars.len() < 5 {
+        return false;
+    }
+    let body_chars = cjk_content_chars(task_body);
+    let matched_chars = item_chars.iter().filter(|c| body_chars.contains(c)).count();
+    if matched_chars * 100 < item_chars.len() * 70 {
+        return false;
+    }
+    let item_bigrams = cjk_bigrams_lower(item_id_low);
+    if item_bigrams.is_empty() {
+        return false;
+    }
+    let body_bigrams = cjk_bigrams_lower(task_body);
+    let shared = item_bigrams.iter().filter(|b| body_bigrams.contains(b)).count();
+    shared >= 2 && shared * 100 >= item_bigrams.len() * 55
+}
+
 /// Extract parenthesised metadata groups from a contract item head. Only text
 /// inside `(...)` / `（...）` is eligible as typed metadata; the surrounding
 /// free-form summary prose is ignored so `key=value`-shaped notes cannot turn a
@@ -4174,6 +5754,191 @@ fn coverage_head_env_hint(head: &str) -> String {
     String::new()
 }
 
+/// Explicit env-owner binding carried in the item head, e.g.
+/// `(env: #22361 @fd)`. Only an env hint that starts with `#<task-id>` is a
+/// binding; legacy hints such as `(env: local, #18532)` or
+/// `(env: source-host, owner #38089 @e2e)` keep their existing prose
+/// semantics. A binding is authoritative: malformed ids, zero ids, multiple
+/// ids or owners, and stray tokens all fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvOwnerBinding {
+    None,
+    Valid { task_id: i64, owner: Option<String> },
+    Invalid,
+}
+
+fn coverage_head_env_owner_binding(head: &str) -> EnvOwnerBinding {
+    let hint = coverage_head_env_hint(head);
+    let trimmed = hint.trim();
+    if !trimmed.starts_with('#') {
+        return EnvOwnerBinding::None;
+    }
+    let mut task_ids: Vec<i64> = Vec::new();
+    let mut owners: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | '/' | ';' | '；' | '+')
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('#') {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return EnvOwnerBinding::Invalid;
+            }
+            let Ok(id) = rest.parse::<i64>() else {
+                return EnvOwnerBinding::Invalid;
+            };
+            if id <= 0 {
+                return EnvOwnerBinding::Invalid;
+            }
+            task_ids.push(id);
+        } else if let Some(owner) = token.strip_prefix('@') {
+            if owner.is_empty() || owner.starts_with('@') || owner.starts_with('#') {
+                return EnvOwnerBinding::Invalid;
+            }
+            owners.push(owner.to_ascii_lowercase());
+        } else {
+            return EnvOwnerBinding::Invalid;
+        }
+    }
+    if task_ids.len() != 1 || owners.len() > 1 {
+        return EnvOwnerBinding::Invalid;
+    }
+    EnvOwnerBinding::Valid { task_id: task_ids[0], owner: owners.into_iter().next() }
+}
+
+fn task_owner_matches(task: &ActiveThreadTask, owner: &str) -> bool {
+    task.owners.iter().any(|candidate| candidate.eq_ignore_ascii_case(owner))
+}
+
+/// Explicit delegation written in the dash-prose tail of an item head, e.g.
+/// `— 由 @fd #20409/#21722/#27212 承接（running/queued）` or
+/// `— owned by @se #33285 (queued); blocked on ...`. The owner list and task
+/// id list bind the item to those active carriers; owners may be omitted when
+/// the item cites only ids (`owned by #17105/#17894/#20576/#18532`). Malformed
+/// ids/owners fail closed, and an unrecognized prose clause is ignored (`None`)
+/// so existing topic/typed matching keeps working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadDelegation {
+    None,
+    Valid { owners: Vec<String>, task_ids: Vec<i64> },
+    Invalid,
+}
+
+/// Extract the delegation clause after the dash tail. Chinese `由 ... 承接`
+/// and English `owned by ...` (ending at a clause separator) are recognized;
+/// any other prose returns `None`.
+fn delegation_clause(text: &str) -> Option<String> {
+    let tail = text
+        .split_once('—')
+        .map(|(_, tail)| tail)
+        .or_else(|| text.split_once('–').map(|(_, tail)| tail))?;
+    if let Some(start) = tail.find('由') {
+        let rest = &tail[start + '由'.len_utf8()..];
+        if let Some(end) = rest.find("承接") {
+            return Some(rest[..end].to_string());
+        }
+    }
+    let low = tail.to_ascii_lowercase();
+    if let Some(pos) = low.find("owned by") {
+        let rest = &tail[pos + "owned by".len()..];
+        let end = rest
+            .find(|c: char| matches!(c, ';' | '；' | '，' | '（' | '('))
+            .unwrap_or(rest.len());
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
+fn strip_parenthesized_groups(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '(' | '（' => {
+                if depth == 0 {
+                    out.push(' ');
+                }
+                depth += 1;
+            }
+            ')' | '）' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn coverage_head_delegation(head: &str) -> HeadDelegation {
+    let Some(clause) = delegation_clause(head) else { return HeadDelegation::None; };
+    let cleaned = strip_parenthesized_groups(&clause);
+    let mut owners: Vec<String> = Vec::new();
+    let mut task_ids: Vec<i64> = Vec::new();
+    for raw in cleaned.split(|c: char| {
+        c.is_whitespace()
+            || matches!(c, '/' | ',' | '，' | '、' | ';' | '；' | '+' | '&' | '。')
+    }) {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('@') {
+            if rest.is_empty() || rest.starts_with('@') || rest.starts_with('#') {
+                return HeadDelegation::Invalid;
+            }
+            let owner = rest.to_ascii_lowercase();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        } else if let Some(rest) = token.strip_prefix('#') {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return HeadDelegation::Invalid;
+            }
+            let Ok(id) = rest.parse::<i64>() else { return HeadDelegation::Invalid; };
+            if id <= 0 {
+                return HeadDelegation::Invalid;
+            }
+            if !task_ids.contains(&id) {
+                task_ids.push(id);
+            }
+        } else {
+            let low = token.to_ascii_lowercase();
+            let allowed = matches!(
+                low.as_str(),
+                "and"
+                    | "与"
+                    | "和"
+                    | "queued"
+                    | "running"
+                    | "active"
+                    | "existing"
+                    | "in_progress"
+                    | "in-progress"
+                    | "已排队"
+                    | "运行中"
+                    | "活跃"
+                    | "既有"
+                    | "已存在"
+            );
+            if !allowed {
+                return HeadDelegation::None;
+            }
+        }
+    }
+    if task_ids.is_empty() {
+        return HeadDelegation::None;
+    }
+    HeadDelegation::Valid { owners, task_ids }
+}
+
 /// True iff an active sibling `task` genuinely covers one open contract item.
 /// Enforces typed metadata (#18508 / #25165): invalidated references, untyped
 /// text references, wrong contract identity, wrong environment bucket, wrong
@@ -4181,6 +5946,26 @@ fn coverage_head_env_hint(head: &str) -> String {
 /// When an item declares typed metadata, the covering task must also declare
 /// matching typed metadata instead of omitting fields to bypass the gate.
 fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bool {
+    task_covers_contract_item_with_known(item, task, &[])
+}
+
+fn task_covers_contract_item_with_known(
+    item: &ContractItem,
+    task: &ActiveThreadTask,
+    known_task_ids: &[i64],
+) -> bool {
+    task_covers_contract_item_ctx(
+        item,
+        task,
+        DeferralContext { known_task_ids, ..DeferralContext::empty() },
+    )
+}
+
+fn task_covers_contract_item_ctx(
+    item: &ContractItem,
+    task: &ActiveThreadTask,
+    ctx: DeferralContext<'_>,
+) -> bool {
     // Typed metadata in the item head is only read from the parenthesised
     // metadata group, never from free-form summary prose. Prose environment
     // hints come from explicit `owner:`/`evidence:` fields only; the head
@@ -4264,6 +6049,95 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
         || item_env_typed.is_some()
         || item_scope.is_some()
         || item_reference.is_some();
+    match coverage_head_env_owner_binding(&item.head) {
+        EnvOwnerBinding::Invalid => return false,
+        EnvOwnerBinding::Valid { task_id, owner } => {
+            let direct = task.id == task_id;
+            if !direct {
+                // Indirect reference (#32639): the item cites a known task id
+                // and this active carrier body references it. Owner binding is
+                // enforced when the carrier exposes parsed recipients; legacy
+                // carriers without recipient metadata keep the indirect path.
+                if !ctx.known_task_ids.contains(&task_id)
+                    || !extract_hash_ids(&task.body).contains(&task_id)
+                {
+                    return false;
+                }
+                if let Some(owner) = owner.as_deref() {
+                    if !task.owners.is_empty() && !task_owner_matches(task, owner) {
+                        return false;
+                    }
+                }
+            } else if let Some(owner) = owner.as_deref() {
+                if !task_owner_matches(task, owner) {
+                    return false;
+                }
+            }
+            let evidence_ids = extract_hash_ids(item_ref_text);
+            if !evidence_ids.is_empty() && !evidence_ids.contains(&task_id) {
+                return false;
+            }
+            let head_ids = head_status_annotated_task_ids(&item.head);
+            if !head_ids.is_empty() && !head_ids.contains(&task_id) {
+                return false;
+            }
+            if let Some(reference) = item_reference.as_deref() {
+                let ids = coverage_reference_ids(reference);
+                if ids.is_empty() || !ids.contains(&task_id) {
+                    return false;
+                }
+            }
+            if let Some(task_reference) = task_reference.as_deref() {
+                let ids = coverage_reference_ids(task_reference);
+                if ids.len() != 1 || ids[0] != task.id {
+                    return false;
+                }
+            }
+            if !item_typed {
+                return true;
+            }
+        }
+        EnvOwnerBinding::None => {}
+    }
+    match coverage_head_delegation(&item.head) {
+        HeadDelegation::Invalid => return false,
+        HeadDelegation::Valid { owners, task_ids } => {
+            // Every cited id must resolve to a known task, pending `@lead`
+            // approval message, terminal watcher task, terminal deferral
+            // report, or settled receipt task; an unknown reference fails
+            // closed instead of letting a partial match cover the item.
+            let known = |id: i64| {
+                ctx.known_task_ids.contains(&id)
+                    || ctx.approval_msg_ids.contains(&id)
+                    || ctx.watcher_task_ids.contains(&id)
+                    || ctx.terminal_report_ids.contains(&id)
+                    || ctx.queued_receipt_task_ids.contains(&id)
+            };
+            if task_ids.iter().any(|id| !known(*id)) {
+                return false;
+            }
+            let direct = task_ids.contains(&task.id);
+            if !direct {
+                // Cross-task owner reference (#37397): the item delegates to
+                // one or more known owners and this active queued/running
+                // carrier explicitly references at least one of them. The
+                // cited id set was validated above, so an invalid id such as
+                // `#99999` still fails closed.
+                let body_ids = extract_hash_ids(&task.body);
+                if !task_ids.iter().any(|id| body_ids.contains(id)) {
+                    return false;
+                }
+            }
+            if !owners.is_empty()
+                && !task.owners.is_empty()
+                && !owners.iter().any(|owner| task_owner_matches(task, owner))
+            {
+                return false;
+            }
+            return true;
+        }
+        HeadDelegation::None => {}
+    }
     if item_typed && coverage_reference_validity(&task.body) != Some(true) {
         // Typed items require the covering task to validate its reference
         // explicitly; an omitted flag is not an implicit pass.
@@ -4303,17 +6177,223 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
         }
         return true;
     }
+    // MR reference (#32739): an untyped item that names `!<iid>` is carried by
+    // an active task citing the same MR even when neither side repeats the
+    // item slug (`effective-off-arm-merged` / MR !1435 -> #17894/#32924).
+    // Every `#id` cited in the item metadata must resolve to a known task so
+    // an invalid reference (`#99999`) still fails closed; environment
+    // conflicts and invalidated references were rejected above.
+    let item_mr_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    let item_mr_iids = extract_mr_iids(&item_mr_text);
+    if !item_mr_iids.is_empty() {
+        let cited = extract_hash_ids(&item_mr_text);
+        if cited.iter().all(|id| ctx.known_task_ids.contains(id)) {
+            let task_mr_iids = extract_mr_iids(&task.body);
+            if item_mr_iids.iter().any(|iid| task_mr_iids.contains(iid)) {
+                return true;
+            }
+        }
+    }
     let ids = extract_hash_ids(item_ref_text);
     if !ids.is_empty() {
         return ids.contains(&task.id);
     }
+    // A head summary `#<id>` normally never establishes a legacy reference,
+    // but an explicit status-only annotation naming an active carrier
+    // (`#28975（queued）`, #29695) binds this item to that active task.
+    let head_ids = head_status_annotated_task_ids(&item.head);
+    if !head_ids.is_empty() {
+        return head_ids.contains(&task.id);
+    }
     task_names_item_id(&task.body, &item_id_low)
+        || task_topic_matches_item(&task.body, &item_id_low)
+        || task_matches_item_normalized(&task.body, &item_id_low)
+        || {
+            // Indirect reference (#32639): an untyped item head cites known
+            // task id(s) (`(env: #24911 @fd)`) and the active carrier body
+            // references one of them (`#32962` continues `#24911`). Every cited
+            // id must resolve to a known task id so invalid references
+            // (`#99999`) fail closed; environment conflicts were rejected above.
+            let cited = extract_hash_ids(&coverage_head_metadata(&item.head));
+            !cited.is_empty()
+                && cited.iter().all(|id| ctx.known_task_ids.contains(id))
+                && {
+                    let task_refs = extract_hash_ids(&task.body);
+                    cited.iter().any(|id| task_refs.contains(id))
+                }
+        }
+}
+
+/// Typed dispatch metadata hint for one unowned contract item, extracted only
+/// from the item's parenthesised metadata group and explicit owner/evidence
+/// fields (never free-form summary prose).
+fn contract_item_dispatch_hint(item: &ContractItem) -> String {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["contract_id", "environment", "scope"] {
+        if let Ok(Some(value)) = coverage_meta_scalar(&meta_text, key) {
+            parts.push(format!("{}={}", key, value));
+        }
+    }
+    if parts.is_empty() {
+        item.id.clone()
+    } else {
+        format!("{} ({})", item.id, parts.join(" "))
+    }
+}
+
+/// Pending-approval, watcher, inherited-approval, known-task, terminal-report,
+/// and downstream context derived from the paginated thread readback. Empty
+/// context preserves the pre-#28819 behavior for callers that only have active
+/// tasks.
+#[derive(Debug, Clone, Copy, Default)]
+struct DeferralContext<'a> {
+    approval_msg_ids: &'a [i64],
+    watcher_task_ids: &'a [i64],
+    terminal_report_ids: &'a [i64],
+    queued_receipt_task_ids: &'a [i64],
+    inherited_approval: Option<&'a InheritedApproval>,
+    known_task_ids: &'a [i64],
+    downstream_ready: bool,
+}
+
+impl<'a> DeferralContext<'a> {
+    fn empty() -> Self {
+        Self {
+            approval_msg_ids: &[],
+            watcher_task_ids: &[],
+            terminal_report_ids: &[],
+            queued_receipt_task_ids: &[],
+            inherited_approval: None,
+            known_task_ids: &[],
+            downstream_ready: false,
+        }
+    }
+}
+
+/// True iff an open contract item is satisfied without further dispatch:
+/// explicit human approval, a typed deferral, an external deferral (queued
+/// `@lead` approval request, done-task async watcher, complete
+/// `relay-approve` card), or a valid active carrier. This mirrors
+/// `evaluate_open_contract_items_ctx` so the SOTA closure gate names only
+/// genuinely unowned work (#24614).
+fn open_contract_item_satisfied_ctx(
+    item: &ContractItem,
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> bool {
+    if item.human_approved {
+        return true;
+    }
+    let matching: Vec<&ActiveThreadTask> = active_tasks
+        .iter()
+        .filter(|task| task_covers_contract_item_ctx(item, task, ctx))
+        .collect();
+    match item_deferral_kind_ctx(item, ctx) {
+        Some(DeferralKind::ApprovalPending) => {
+            !matching.is_empty() && matching.iter().all(|task| task_is_read_only(task))
+        }
+        Some(DeferralKind::ApprovalMessage)
+        | Some(DeferralKind::WatcherTask)
+        | Some(DeferralKind::ApprovalCard)
+        | Some(DeferralKind::OperatorDeferred) => matching.iter().all(|task| task_is_read_only(task)),
+        Some(DeferralKind::DownstreamBlocked)
+        | Some(DeferralKind::ExternalOwner)
+        | Some(DeferralKind::Unrecoverable) => true,
+        Some(DeferralKind::OutOfScope)
+        | Some(DeferralKind::Unauthorized) => matching.is_empty(),
+        None => !matching.is_empty(),
+    }
+}
+
+fn unowned_open_contract_items_ctx<'a>(
+    contract_items: &'a [ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> Vec<&'a ContractItem> {
+    let mut unowned: Vec<&ContractItem> = Vec::new();
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
+    for item in contract_items.iter().filter(|item| !item.done) {
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let satisfied = open_contract_item_satisfied_ctx(item, active_tasks, item_ctx);
+        if !satisfied {
+            unowned.push(item);
+            prior_all_satisfied = false;
+        }
+        prior_open = true;
+    }
+    unowned
+}
+
+fn unowned_open_contract_items<'a>(
+    contract_items: &'a [ContractItem],
+    active_tasks: &[ActiveThreadTask],
+) -> Vec<&'a ContractItem> {
+    unowned_open_contract_items_ctx(contract_items, active_tasks, DeferralContext::empty())
+}
+
+/// Unowned open items for an already-complete readback, using its queued
+/// approval messages and done-task watchers so deferred items are not listed
+/// as missing work. Cross-thread tasks are additional active carriers; they
+/// never contribute cross-thread deferral ids, which stay thread-local.
+fn unowned_open_contract_items_in_readback_with<'a>(
+    contract_items: &'a [ContractItem],
+    readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
+) -> Vec<&'a ContractItem> {
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
+    let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(cross);
+    let queued_receipt_task_ids = readback.queued_receipt_task_ids();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
+        queued_receipt_task_ids: &queued_receipt_task_ids,
+        inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
+    };
+    let active_tasks = merged_active_tasks(readback, cross);
+    unowned_open_contract_items_ctx(contract_items, &active_tasks, ctx)
+}
+
+fn unowned_open_contract_items_in_readback<'a>(
+    contract_items: &'a [ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<&'a ContractItem> {
+    unowned_open_contract_items_in_readback_with(contract_items, readback, None)
+}
+
+fn unowned_open_contract_items_in_readback_cross_thread<'a>(
+    contract_items: &'a [ContractItem],
+    readback: &ThreadReadback,
+    cross: &CrossThreadReadback,
+) -> Vec<&'a ContractItem> {
+    unowned_open_contract_items_in_readback_with(contract_items, readback, Some(cross))
 }
 
 /// Precise contract-item coverage check. The executable specifications live in
 /// the Flowkit harness layer at
-/// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`
-/// and `docs/samples/relay-dedup-anchor-pagination/RelayDedupAnchorPagination.tla.ts`;
+/// `docs/samples/relay-acceptance-coverage-typed/RelayAcceptanceCoverageTyped.tla.ts`,
+/// `docs/samples/relay-dedup-anchor-pagination/RelayDedupAnchorPagination.tla.ts`,
+/// and `docs/samples/relay-dedup-approval-pending/RelayDedupApprovalPending.tla.ts`;
 /// the normative in-tree grammar and matching rules live in
 /// `docs/agent-runtime.md#acceptance-coverage-and-escalation-dedup`. This
 /// predicate additionally enforces that documented grammar (#18508 / #24413 / #25165):
@@ -4323,35 +6403,969 @@ fn task_covers_contract_item(item: &ContractItem, task: &ActiveThreadTask) -> bo
 ///   and its task declares a valid reference; untyped text references never cover.
 /// - `invEnvMismatchEscalates`: a covering task's environment bucket must not contradict the item's environment bucket.
 /// - Typed `contract_id`, `scope`, and `covers` metadata must agree when present (#25165).
+/// - Typed `deferral=approval-pending|out-of-scope|unauthorized` with explicit
+///   `runnable_in_scope=false` keeps an item open without closing acceptance
+///   (#22023 / #23598 / #23600). `approval-pending` requires an active
+///   same-contract same-environment `read_only=true` carrier (the preflight
+///   owner); any matching non-read-only carrier, missing carrier, covered
+///   deferred item, untyped prose deferral, or `runnable_in_scope=true` item
+///   retains escalation.
 /// - Zero open items never fabricates coverage; an empty result means "no suppression".
+/// - A queued `@lead` approval request referenced by an open item defers that
+///   item without granting approval; a done task whose latest direct report
+///   registered a fenced `relay-wait` defers an item that references it; a
+///   complete ```relay-approve card bound to the item defers it as an operator
+///   request; narrow operator-gate prose (owner/window designation, deployment
+///   authorization, lifting an operator stop order) or `owner: operator`
+///   defers an item as an operator gate (#29038). Every deferral keeps the item
+///   open and never counts as approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferralKind {
+    ApprovalPending,
+    OutOfScope,
+    Unauthorized,
+    ApprovalMessage,
+    WatcherTask,
+    ApprovalCard,
+    OperatorDeferred,
+    ExternalOwner,
+    DownstreamBlocked,
+    Unrecoverable,
+}
+
+/// True when `phrase` occurs as a standalone token: not glued to a metadata
+/// key (`out-of-scope=`), a URL path/query (`.../out-of-scope`,
+/// `?out-of-scope`), or an alphanumeric identifier. This keeps hyphenated
+/// `key=value`-shaped notes and URLs from turning an executable item into a
+/// deferral.
+fn contains_standalone_phrase(text: &str, phrase: &str) -> bool {
+    let hay = text.to_ascii_lowercase();
+    let needle = phrase.to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let blocked = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=' | '/' | '?' | '&' | '%')
+    };
+    let mut offset = 0usize;
+    while let Some(rel) = hay[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = hay[..start].chars().next_back().map(|c| !blocked(c)).unwrap_or(true);
+        let after_ok = hay[end..].chars().next().map(|c| !blocked(c)).unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Narrow prose that declares an operator approval is still pending. Generic
+/// `等待操作员授权` stays actionable and escalates; `构建批准` is distinct from
+/// the untyped `构建申请` request that must keep escalating.
+fn text_operator_pending_approval(text: &str) -> bool {
+    text.contains("操作员未确认")
+        || text.contains("未确认候选身份")
+        || text.contains("构建批准")
+}
+
+/// Narrow prose that declares an item out of the original task scope, e.g.
+/// `按原任务范围保持 unknown`. Standalone English `out-of-scope` tokens are
+/// accepted only away from `key=value` metadata and URL query parameters.
+fn text_out_of_scope(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains("按原任务范围保持")
+        || t.contains("超出本次范围")
+        || t.contains("不在本次范围")
+        || t.contains("超出范围")
+        || t.contains("范围外")
+    {
+        return true;
+    }
+    contains_standalone_phrase(t, "out-of-scope")
+        || contains_standalone_phrase(t, "out of scope")
+}
+
+/// Recognize narrow prose that declares an operator-only gate for one item.
+/// Generic `等待操作员授权` stays actionable and escalates; owner/window
+/// designation, deployment authorization, human-authorization wording,
+/// unresolved or lifted stop orders, pending candidate/build approval (#29279),
+/// and standalone `operator-deferred` markers are operator gates
+/// (#29038 / #29695).
+fn text_operator_deferred(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if t.contains("操作员指定") || t.contains("待操作员指定") || t.contains("需操作员指定") {
+        return true;
+    }
+    // Human-authorization wording carried over from the legacy gate (#29695).
+    if t.contains("人工授权")
+        || t.contains("人工审批")
+        || t.contains("人工审核")
+        || low.contains("human authorization")
+        || low.contains("human approval")
+    {
+        return true;
+    }
+    if text_operator_pending_approval(t) {
+        return true;
+    }
+    let has_operator = t.contains("操作员") || low.contains("operator");
+    if has_operator && (t.contains("所有者") || low.contains("owner")) {
+        return true;
+    }
+    if has_operator && (t.contains("窗口") || low.contains("window")) {
+        return true;
+    }
+    // Paired owner/window designation without the literal `操作员`/`operator`
+    // word (#29695: `所有者/窗口与 #13089 停令未解除`). Only the paired
+    // designation matches so an unrelated `owner #N` plus `window` in free
+    // prose cannot defer a covered item.
+    if owner_window_designation(t, &low) {
+        return true;
+    }
+    // Explicit unresolved stop order (`停令未解除`, `stop order not lifted`).
+    let halt_word = t.contains("停令")
+        || t.contains("停止令")
+        || low.contains("stop order")
+        || low.contains("stop-order")
+        || low.contains("halt");
+    let halt_unresolved = t.contains("未解除")
+        || t.contains("未撤销")
+        || t.contains("未取消")
+        || t.contains("待解除")
+        || t.contains("仍生效")
+        || t.contains("仍有效")
+        || low.contains("not lifted")
+        || low.contains("unresolved")
+        || low.contains("still in effect")
+        || low.contains("still active");
+    if halt_word && halt_unresolved {
+        return true;
+    }
+    if t.contains("操作员停令") || low.contains("operator halt") || low.contains("operator stop order") {
+        return true;
+    }
+    if (t.contains("解除") && (t.contains("停令") || t.contains("停止") || t.contains("暂停")))
+        || (low.contains("lift") && (low.contains("stop") || low.contains("halt") || low.contains("pause")))
+        || (low.contains("release") && (low.contains("stop order") || low.contains("halt")))
+        || low.contains("stopped by operator")
+    {
+        return true;
+    }
+    if t.contains("获准部署") || t.contains("部署授权") || t.contains("批准部署") {
+        return true;
+    }
+    if contains_standalone_phrase(t, "operator-deferred")
+        || contains_standalone_phrase(t, "operator deferred")
+    {
+        return true;
+    }
+    false
+}
+
+/// Paired owner/window designation (for example `所有者/窗口`,
+/// `所有者与窗口`, `owner/window`) that names an operator-gated scheduling
+/// choice.
+fn owner_window_designation(text: &str, low: &str) -> bool {
+    const PAIRS: &[&str] = &[
+        "所有者/窗口",
+        "所有者 / 窗口",
+        "所有者与窗口",
+        "所有者和窗口",
+        "所有者及窗口",
+        "所有者、窗口",
+        "所有者窗口",
+        "owner/window",
+        "owner / window",
+        "owner-window",
+        "owner and window",
+        "owner & window",
+    ];
+    PAIRS.iter().any(|pair| text.contains(pair) || low.contains(pair))
+}
+
+/// Narrow prose that marks an item as blocked by an earlier open item in the
+/// same contract (`阻塞于上两项`, `blocked by the above`). Only recognized while
+/// every preceding open item is satisfied; otherwise the downstream item stays
+/// actionable and escalates with its prerequisite (#32639).
+fn text_downstream_blocked(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    [
+        "阻塞于上",
+        "阻塞于前",
+        "依赖上",
+        "依赖前",
+        "blocked by the above",
+        "blocked on the above",
+        "blocked by the previous",
+        "blocked on the previous",
+        "blocked by preceding",
+        "blocked on preceding",
+        "depends on the above",
+        "depends on the previous",
+    ]
+    .iter()
+    .any(|needle| t.contains(needle) || low.contains(needle))
+}
+
+/// Narrow prose that marks an item as owned by an external party rather than
+/// an executable Relay carrier (`external owner`, `external-owner`,
+/// `外部所有者`) or as awaiting an external owner's response (`owner response
+/// missing`). Generic `unknown` or `owner #N` never matches, so an unexplained
+/// or merely cited item stays actionable and escalates (#32739 / #37397).
+fn text_external_owner(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains("外部所有者")
+        || t.contains("外部 owner")
+        || contains_standalone_phrase(t, "external-owner")
+        || contains_standalone_phrase(t, "external owner")
+        || contains_standalone_phrase(t, "owner response missing")
+        || contains_standalone_phrase(t, "owner reply missing")
+        || contains_standalone_phrase(t, "owner did not respond")
+        || contains_standalone_phrase(t, "owner did not reply")
+        || contains_standalone_phrase(t, "owner unresponsive")
+        || t.contains("所有者未回复")
+        || t.contains("所有者无回复")
+        || t.contains("所有者未回应")
+        || t.contains("owner 未回复")
+        || t.contains("owner 无回复")
+        || t.contains("owner 未回应")
+}
+
+/// Narrow prose that marks an item as unrecoverable rather than actionable
+/// (`原快照与 26 条查询不可恢复`). A bare `unknown` never matches, so an
+/// unexplained unknown stays actionable and escalates (#32639).
+fn text_unrecoverable(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    [
+        "不可恢复",
+        "无法恢复",
+        "不可找回",
+        "无法找回",
+        "不可复原",
+        "unrecoverable",
+        "irrecoverable",
+    ]
+    .iter()
+    .any(|needle| t.contains(needle) || low.contains(needle))
+}
+
+/// True when an item declares typed dispatch metadata (`contract_id=`,
+/// `environment=`, `scope=`, or `reference=`). Typed items stay actionable
+/// unless they carry an explicit typed `deferral=`; free-form prose such as
+/// `阻塞于上两项` or `不可恢复` must not defer them.
+fn item_has_typed_metadata(item: &ContractItem) -> bool {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    ["contract_id", "environment", "scope", "reference"]
+        .iter()
+        .any(|key| !coverage_meta_values(&meta_text, key).is_empty())
+}
+
+/// True when an open item is downstream-blocked by earlier open items.
+fn item_downstream_blocked(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_downstream_blocked(&item_text)
+}
+
+/// True when an open item declares an external owner via an explicit `owner:`
+/// field or narrow external-owner prose. The item id is stripped before prose
+/// matching so an id such as `external-owner-sync` cannot self-classify.
+fn item_external_owner(item: &ContractItem) -> bool {
+    let owner_low = item.owner.trim().to_ascii_lowercase();
+    if matches!(
+        owner_low.as_str(),
+        "external-owner" | "external owner" | "外部所有者" | "外部 owner"
+    ) {
+        return true;
+    }
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_external_owner(&item_text)
+}
+
+/// True when an open item is explicitly unrecoverable rather than actionable.
+fn item_unrecoverable(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_unrecoverable(&item_text)
+}
+
+/// True when an open item is operator-deferred by an explicit `owner:` field
+/// or narrow operator-gate prose. The item id is stripped before prose matching
+/// so an id such as `operator-window-sync` cannot self-classify.
+fn item_operator_deferred(item: &ContractItem) -> bool {
+    let owner_low = item.owner.trim().to_ascii_lowercase();
+    if matches!(
+        owner_low.as_str(),
+        "operator" | "操作员" | "human" | "resource-owner" | "资源所有者"
+    ) {
+        return true;
+    }
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_operator_deferred(&item_text)
+}
+
+/// True when an open item declares itself out of the original task scope via
+/// narrow prose. The item id is stripped before prose matching.
+fn item_out_of_scope(item: &ContractItem) -> bool {
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let item_text = format!("{} {} {}", head_text, item.owner, item.evidence);
+    text_out_of_scope(&item_text)
+}
+
+/// Environment signature for inherited-approval matching. Typed
+/// `environment=` wins; otherwise the explicit `env:` head label is normalized
+/// through the same allowlist so `env: prod` and `environment=prod` agree and
+/// `env: prod` never matches `env: scm`. A missing signature is `None` and
+/// only matches another missing signature (fail closed on one-sided hints).
+fn item_env_signature(item: &ContractItem) -> Option<String> {
+    let meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    if let Ok(Some(typed)) = coverage_meta_scalar(&meta_text, "environment") {
+        return Some(typed_env_bucket(&typed));
+    }
+    let hint = coverage_head_env_hint(&item.head);
+    if !hint.is_empty() {
+        return Some(typed_env_bucket(&hint));
+    }
+    coverage_env_bucket(&format!("{} {}", item.owner, item.evidence))
+}
+
+/// True iff an open item inherits a pending `relay-approve` card from a
+/// same-task-chain or thread-ancestor report. Inheritance never grants
+/// approval: it only selects `DeferralKind::ApprovalCard` so the item stays
+/// open as operator-deferred. Rules (fail closed):
+/// - the item must reference the ancestor report id when it carries any `#id`
+///   reference (an invalid `#99999` reference never inherits);
+/// - the ancestor report must expose an open item with the same id and
+///   compatible environment, or a complete card bound to the item id; or a
+///   pending-approval phrase (`构建批准` / `操作员未确认候选身份`) plus an
+///   ancestor open item in the same environment when the id was renamed.
+fn item_inherits_pending_approval(item: &ContractItem, inherited: &InheritedApproval) -> bool {
+    if inherited.reports.is_empty() {
+        return false;
+    }
+    let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
+    let refs = extract_hash_ids(&ref_text);
+    let item_env = item_env_signature(item);
+    let head_text = item.head.strip_prefix(&item.id).unwrap_or(&item.head);
+    let pending_marker = text_operator_pending_approval(&format!(
+        "{} {} {}",
+        head_text, item.owner, item.evidence
+    ));
+    for report in &inherited.reports {
+        if !refs.is_empty() && !refs.contains(&report.id) {
+            continue;
+        }
+        if report.items.iter().any(|ancestor| {
+            !ancestor.done
+                && ancestor.id == item.id
+                && item_env_signature(ancestor) == item_env
+        }) {
+            return true;
+        }
+        if report.card_items.iter().any(|card_item| card_item == &item.id) {
+            return true;
+        }
+        if pending_marker
+            && report
+                .items
+                .iter()
+                .any(|ancestor| !ancestor.done && item_env_signature(ancestor) == item_env)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Typed or external deferral for one open item. Typed `deferral=` requires
+/// explicit `runnable_in_scope=false`; missing, prose-only, malformed,
+/// placeholder, or conflicting typed values keep the item actionable (fail
+/// closed). External deferrals require an explicit reference to a queued
+/// `@lead` approval message or a done-task watcher, or a complete bound
+/// `relay-approve` card; generic prose alone never defers. Narrow
+/// operator-gate prose and explicit `owner: operator` defer an item as
+/// `OperatorDeferred` (#29038).
+fn item_deferral_kind_ctx(item: &ContractItem, ctx: DeferralContext<'_>) -> Option<DeferralKind> {
+    if item.human_approved {
+        return None;
+    }
+    let item_meta_text = format!(
+        "{} {} {}",
+        coverage_head_metadata(&item.head),
+        item.owner,
+        item.evidence
+    );
+    if !coverage_meta_values(&item_meta_text, "deferral").is_empty() {
+        let Ok(Some(raw)) = coverage_meta_scalar(&item_meta_text, "deferral") else {
+            return None;
+        };
+        let kind = match raw.as_str() {
+            "approval-pending" => DeferralKind::ApprovalPending,
+            "out-of-scope" => DeferralKind::OutOfScope,
+            "unauthorized" => DeferralKind::Unauthorized,
+            _ => return None,
+        };
+        if matches!(coverage_meta_bool(&item_meta_text, "runnable_in_scope"), Ok(Some(false))) {
+            return Some(kind);
+        }
+        return None;
+    }
+    if item.approval_card {
+        return Some(DeferralKind::ApprovalCard);
+    }
+    if let Some(inherited) = ctx.inherited_approval {
+        if item_inherits_pending_approval(item, inherited) {
+            return Some(DeferralKind::ApprovalCard);
+        }
+    }
+    // Scan the full item head plus owner/evidence for external references:
+    // #28819 keeps the watcher id in the free-form head tail
+    // (`— #22693 无归档指针`), outside the parenthesised metadata group.
+    let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
+    let refs = extract_hash_ids(&ref_text);
+    if refs.iter().any(|id| ctx.approval_msg_ids.contains(id)) {
+        // An explicit task delegation that names at least one known task owner
+        // keeps task coverage (#37397): the pending approval id is one owner
+        // among several, not the sole gate. An item that cites approval ids
+        // alone (or has no delegation clause) still defers as ApprovalMessage.
+        let delegated_to_known_task = match coverage_head_delegation(&item.head) {
+            HeadDelegation::Valid { task_ids, .. } => task_ids
+                .iter()
+                .any(|id| ctx.known_task_ids.contains(id) && !ctx.approval_msg_ids.contains(id)),
+            _ => false,
+        };
+        if !delegated_to_known_task {
+            return Some(DeferralKind::ApprovalMessage);
+        }
+    }
+    if refs.iter().any(|id| {
+        ctx.watcher_task_ids.contains(id) || ctx.terminal_report_ids.contains(id)
+    }) {
+        return Some(DeferralKind::WatcherTask);
+    }
+    if item_out_of_scope(item) {
+        return Some(DeferralKind::OutOfScope);
+    }
+    if !item_has_typed_metadata(item) {
+        if item_external_owner(item) {
+            return Some(DeferralKind::ExternalOwner);
+        }
+        if item_unrecoverable(item) {
+            return Some(DeferralKind::Unrecoverable);
+        }
+        if ctx.downstream_ready && item_downstream_blocked(item) {
+            return Some(DeferralKind::DownstreamBlocked);
+        }
+    }
+    if item_operator_deferred(item) {
+        return Some(DeferralKind::OperatorDeferred);
+    }
+    None
+}
+
+/// Only an explicit `read_only=true` active carrier may own an approval-pending
+/// item's read-only preflight. Missing, false, malformed, or placeholder flags
+/// keep the carrier non-read-only.
+fn task_is_read_only(task: &ActiveThreadTask) -> bool {
+    matches!(coverage_meta_bool(&task.body, "read_only"), Ok(Some(true)))
+}
+
+/// Queued `@lead` approval-request ids referenced by open items whose deferral
+/// is a resource-owner approval message. Listed separately from execution
+/// coverage: these ids never enter `covered_by`.
+fn pending_resource_owner_ids(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<i64> {
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
+    let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
+    let queued_receipt_task_ids = readback.queued_receipt_task_ids();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
+        queued_receipt_task_ids: &queued_receipt_task_ids,
+        inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for item in contract_items.iter().filter(|item| !item.done) {
+        if !matches!(
+            item_deferral_kind_ctx(item, ctx),
+            Some(DeferralKind::ApprovalMessage)
+        ) {
+            continue;
+        }
+        let ref_text = format!("{} {} {}", item.head, item.owner, item.evidence);
+        for id in extract_hash_ids(&ref_text) {
+            if approval_ids.contains(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn resource_owner_pending_note(ids: &[i64]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = ids.iter().map(|id| format!("#{}", id)).collect();
+    Some(format!(
+        "resource-owner pending (not execution coverage): {}",
+        list.join(", ")
+    ))
+}
+
+/// Per-item acceptance classification. `covered` means an active (queued or
+/// running) task carries the item; `external-owner` means a queued `@lead`
+/// approval request or complete operator gate owns it; `downstream` means a
+/// done task registered an async `relay-wait` report; `deferred` covers typed
+/// out-of-scope/unauthorized deferrals; `human-approved` is an explicit
+/// structured operator blocker; `uncovered` is actionable and keeps escalation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemDisposition {
+    class: &'static str,
+    covered_ids: Vec<i64>,
+    external_ids: Vec<i64>,
+    deferred: bool,
+}
+
+impl OpenItemDisposition {
+    fn uncovered() -> Self {
+        Self { class: "uncovered", covered_ids: Vec::new(), external_ids: Vec::new(), deferred: false }
+    }
+}
+
+fn classify_open_contract_item_ctx(
+    item: &ContractItem,
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> OpenItemDisposition {
+    if item.human_approved {
+        // A valid structured ```relay-blocker human-authorization block bound
+        // to `item:<id>` keeps the item open without an active carrier
+        // (#22591 / #23693 / #23695). It never closes the item.
+        return OpenItemDisposition {
+            class: "human-approved",
+            covered_ids: Vec::new(),
+            external_ids: Vec::new(),
+            deferred: false,
+        };
+    }
+    let matching: Vec<&ActiveThreadTask> = active_tasks
+        .iter()
+        .filter(|task| task_covers_contract_item_ctx(item, task, ctx))
+        .collect();
+    let matching_ids: Vec<i64> = matching.iter().map(|task| task.id).collect();
+    let item_refs = || extract_hash_ids(&format!("{} {} {}", item.head, item.owner, item.evidence));
+    match item_deferral_kind_ctx(item, ctx) {
+        Some(DeferralKind::ApprovalPending) => {
+            // Preflight must be owned by an active same-contract
+            // same-environment read-only task. A matching non-read-only
+            // carrier is a contradiction, and a missing carrier leaves
+            // executable preflight unowned; both retain escalation.
+            let read_only: Vec<i64> = matching
+                .iter()
+                .copied()
+                .filter(|task| task_is_read_only(task))
+                .map(|task| task.id)
+                .collect();
+            if read_only.is_empty() || read_only.len() != matching.len() {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: read_only,
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::ApprovalMessage) => {
+            // External/human-only deferral: the item stays open with no
+            // carrier, or with read-only preflight carriers only. A matching
+            // non-read-only carrier contradicts the pending approval and fails
+            // closed.
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            let external_ids: Vec<i64> = item_refs()
+                .into_iter()
+                .filter(|id| ctx.approval_msg_ids.contains(id))
+                .collect();
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: matching_ids,
+                external_ids,
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::WatcherTask) => {
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            let external_ids: Vec<i64> = item_refs()
+                .into_iter()
+                .filter(|id| {
+                    ctx.watcher_task_ids.contains(id)
+                        || ctx.terminal_report_ids.contains(id)
+                })
+                .collect();
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: matching_ids,
+                external_ids,
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::ApprovalCard) | Some(DeferralKind::OperatorDeferred) => {
+            if matching.iter().any(|task| !task_is_read_only(task)) {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: matching_ids,
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        Some(DeferralKind::DownstreamBlocked) => {
+            // Blocked by earlier open items: valid only while every preceding
+            // open item is satisfied. An active carrier still owns the item;
+            // without a carrier the item stays open as downstream-deferred.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "downstream",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
+        Some(DeferralKind::ExternalOwner) => {
+            // External-owner prose defers only an unowned item; an active
+            // carrier that explicitly names the item still owns it.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "external-owner",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
+        Some(DeferralKind::Unrecoverable) => {
+            // Unrecoverable prose defers only an unowned item; an active
+            // carrier that explicitly names the item still owns it.
+            match matching.first() {
+                Some(task) => OpenItemDisposition {
+                    class: "covered",
+                    covered_ids: vec![task.id],
+                    external_ids: Vec::new(),
+                    deferred: false,
+                },
+                None => OpenItemDisposition {
+                    class: "deferred",
+                    covered_ids: Vec::new(),
+                    external_ids: Vec::new(),
+                    deferred: true,
+                },
+            }
+        }
+        Some(DeferralKind::OutOfScope) | Some(DeferralKind::Unauthorized) => {
+            // out-of-scope / unauthorized: the item stays open without a
+            // carrier, but an active carrier claiming it is a contradiction.
+            if !matching.is_empty() {
+                return OpenItemDisposition::uncovered();
+            }
+            OpenItemDisposition {
+                class: "deferred",
+                covered_ids: Vec::new(),
+                external_ids: Vec::new(),
+                deferred: true,
+            }
+        }
+        None => match matching.first() {
+            Some(task) => OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![task.id],
+                external_ids: Vec::new(),
+                deferred: false,
+            },
+            None => {
+                // A settled subtask whose delegation callback receipt is still
+                // queued satisfies the item it was explicitly delegated to: the
+                // work already ran and the parent has not processed the receipt
+                // yet, so escalating would duplicate dispatch.
+                let receipt_covered: Vec<i64> = match coverage_head_delegation(&item.head) {
+                    HeadDelegation::Valid { task_ids, .. } => task_ids
+                        .into_iter()
+                        .filter(|id| ctx.queued_receipt_task_ids.contains(id))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if receipt_covered.is_empty() {
+                    OpenItemDisposition::uncovered()
+                } else {
+                    OpenItemDisposition {
+                        class: "covered",
+                        covered_ids: receipt_covered,
+                        external_ids: Vec::new(),
+                        deferred: false,
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Satisfied open-item summary: `covered_by` lists active carrier ids that own
+/// actionable items or read-only approval-pending preflight; `deferred` lists
+/// typed-deferred item ids that stay open. `None` means at least one open item
+/// is unowned, contradicted, or otherwise not satisfied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemCoverage {
+    covered_by: Vec<i64>,
+    deferred: Vec<String>,
+}
+
+fn evaluate_open_contract_items_ctx(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> Option<OpenItemCoverage> {
+    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
+    if open_items.is_empty() {
+        return None;
+    }
+    let mut coverage = OpenItemCoverage { covered_by: Vec::new(), deferred: Vec::new() };
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
+    for item in open_items {
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let disposition = classify_open_contract_item_ctx(item, active_tasks, item_ctx);
+        if disposition.class == "uncovered" {
+            return None;
+        }
+        for id in disposition.covered_ids {
+            if !coverage.covered_by.contains(&id) {
+                coverage.covered_by.push(id);
+            }
+        }
+        if disposition.deferred {
+            coverage.deferred.push(item.id.clone());
+        }
+        prior_open = true;
+    }
+    Some(coverage)
+}
+
+/// Per-item classification over a complete readback. Used for escalation notes
+/// and tests so covered / external-owner / downstream obligations are visible
+/// without closing any open item.
+fn classify_open_contract_items(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<(String, OpenItemDisposition)> {
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
+    let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
+    let queued_receipt_task_ids = readback.queued_receipt_task_ids();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
+        queued_receipt_task_ids: &queued_receipt_task_ids,
+        inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
+    };
+    contract_items
+        .iter()
+        .filter(|item| !item.done)
+        .map(|item| {
+            (
+                item.id.clone(),
+                classify_open_contract_item_ctx(item, &readback.active_tasks, ctx),
+            )
+        })
+        .collect()
+}
+
+fn coverage_classification_summary(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> String {
+    classify_open_contract_items(contract_items, readback)
+        .into_iter()
+        .map(|(id, disposition)| {
+            let ids = if !disposition.external_ids.is_empty() {
+                disposition.external_ids
+            } else {
+                disposition.covered_ids
+            };
+            if ids.is_empty() {
+                format!("{}={}", id, disposition.class)
+            } else {
+                let refs: Vec<String> = ids.iter().map(|value| format!("#{}", value)).collect();
+                format!("{}={}({})", id, disposition.class, refs.join(","))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn evaluate_open_contract_items(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+) -> Option<OpenItemCoverage> {
+    let known_task_ids: Vec<i64> = active_tasks.iter().map(|task| task.id).collect();
+    evaluate_open_contract_items_ctx(
+        contract_items,
+        active_tasks,
+        DeferralContext { known_task_ids: &known_task_ids, ..DeferralContext::empty() },
+    )
+}
+
+/// Per-open-item classification used by replay evidence and SOTA closure:
+/// `covered` (active carrier owns it), `operator-deferred` (typed, external,
+/// operator-gate, out-of-scope, or inherited pending approval; never closed),
+/// or `uncovered` (missing carrier, contradiction, invalid reference, wrong
+/// environment, promoted item, or failed lookup). Mirrors
+/// `evaluate_open_contract_items_ctx` per item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemClassification {
+    id: String,
+    label: &'static str,
+    carriers: Vec<i64>,
+}
+
+fn classify_open_contract_items_ctx(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    ctx: DeferralContext<'_>,
+) -> Vec<OpenItemClassification> {
+    let mut out = Vec::new();
+    let mut prior_open = false;
+    let mut prior_all_satisfied = true;
+    for item in contract_items.iter().filter(|item| !item.done) {
+        let item_ctx = DeferralContext {
+            downstream_ready: prior_open && prior_all_satisfied,
+            ..ctx
+        };
+        let disposition = classify_open_contract_item_ctx(item, active_tasks, item_ctx);
+        if disposition.class == "uncovered" {
+            prior_all_satisfied = false;
+        }
+        let label = if disposition.class == "uncovered" {
+            "uncovered"
+        } else if disposition.deferred {
+            "operator-deferred"
+        } else if disposition.class == "covered" {
+            "covered"
+        } else {
+            "operator-deferred"
+        };
+        out.push(OpenItemClassification {
+            id: item.id.clone(),
+            label,
+            carriers: disposition.covered_ids,
+        });
+        prior_open = true;
+    }
+    out
+}
+
+/// Classification for an already-fetched readback. An incomplete or
+/// unavailable readback cannot prove any active carrier or inherited pending
+/// approval, so it classifies against an empty thread (text-declared
+/// out-of-scope/operator items still classify as `operator-deferred`) while
+/// `evaluate_acceptance_coverage` independently fails closed on lookup state.
+fn classify_contract_items_in_readback(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+) -> Vec<OpenItemClassification> {
+    if !readback.is_complete() {
+        return classify_open_contract_items_ctx(contract_items, &[], DeferralContext::empty());
+    }
+    let approval_ids = readback.pending_approval_msg_ids();
+    let watcher_ids = readback.watcher_task_ids();
+    let terminal_report_ids = readback.terminal_deferral_report_ids();
+    let inherited = readback.inherited_approval();
+    let known_task_ids = readback.known_task_ids(None);
+    let queued_receipt_task_ids = readback.queued_receipt_task_ids();
+    let ctx = DeferralContext {
+        approval_msg_ids: &approval_ids,
+        watcher_task_ids: &watcher_ids,
+        terminal_report_ids: &terminal_report_ids,
+        queued_receipt_task_ids: &queued_receipt_task_ids,
+        inherited_approval: Some(&inherited),
+        known_task_ids: &known_task_ids,
+        downstream_ready: false,
+    };
+    classify_open_contract_items_ctx(contract_items, &readback.active_tasks, ctx)
+}
+
 fn all_open_contract_items_covered(
     contract_items: &[ContractItem],
     active_tasks: &[ActiveThreadTask],
 ) -> Vec<i64> {
-    if active_tasks.is_empty() {
-        return Vec::new();
-    }
-    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
-    if open_items.is_empty() {
-        return Vec::new();
-    }
-    let mut covering_ids: Vec<i64> = Vec::new();
-    for item in open_items {
-        if item.human_approved {
-            // A valid structured ```relay-blocker human-authorization block
-            // bound to `item:<id>` keeps the item open without an active
-            // carrier (#22591 / #23693 / #23695). It never closes the item.
-            continue;
-        }
-        let matched = active_tasks.iter().find(|t| task_covers_contract_item(item, t));
-        match matched {
-            Some(t) => {
-                if !covering_ids.contains(&t.id) { covering_ids.push(t.id); }
-            }
-            None => return Vec::new(),
-        }
-    }
-    covering_ids
+    evaluate_open_contract_items(contract_items, active_tasks)
+        .map(|coverage| coverage.covered_by)
+        .unwrap_or_default()
 }
 
 /// Coverage may suppress escalation only when open contract items are the sole
@@ -4400,53 +7414,429 @@ fn successor_hash_ids(text: &str) -> Option<Vec<i64>> {
     if ids.is_empty() { None } else { Some(ids) }
 }
 
+/// True when a parenthesised annotation contains only task-status tokens
+/// (for example `queued @flowkit, existing` or `运行中`). Agent handles are
+/// ignored; any prose token makes the annotation non-status.
+fn annotation_is_status_only(annotation: &str) -> bool {
+    let mut saw_status = false;
+    for raw in annotation.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '/' | '|' | '、')
+    }) {
+        let token = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '*' | '(' | ')' | '（' | '）' | '[' | ']'));
+        if token.is_empty() || token.starts_with('@') {
+            continue;
+        }
+        let low = token.to_ascii_lowercase();
+        if !annotation_status_token(&low) {
+            return false;
+        }
+        saw_status = true;
+    }
+    saw_status
+}
+
+fn annotation_status_token(low: &str) -> bool {
+    matches!(
+        low,
+        "queued"
+            | "running"
+            | "active"
+            | "existing"
+            | "open"
+            | "pending"
+            | "in_progress"
+            | "in-progress"
+            | "已排队"
+            | "排队"
+            | "运行中"
+            | "活跃"
+            | "既有"
+            | "已存在"
+            | "进行中"
+            | "待执行"
+            | "执行中"
+    )
+}
+
+/// True when a parenthesised successor annotation explicitly records an
+/// already-existing authorized successor (`pre-existing authorized successor;
+/// no duplicate created`), not an unresolved prose obligation. It never
+/// replaces the active/external carrier check: the referenced ids still must
+/// resolve to active carriers, pending approvals, watchers, or queued receipts.
+fn annotation_is_existing_successor(annotation: &str) -> bool {
+    let low = annotation.to_ascii_lowercase();
+    if ["等待", "waiting", "blocked", "pending", "待授权", "待审批"]
+        .iter()
+        .any(|marker| low.contains(marker))
+    {
+        return false;
+    }
+    if ["pre-existing", "preexisting", "authorized successor", "no duplicate", "既有", "已存在"]
+        .iter()
+        .any(|marker| low.contains(marker))
+    {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| token == "existing")
+}
+
+/// True when an annotation names an active carrier state (`queued`, `running`,
+/// ...), as opposed to merely `existing`/`pending`.
+fn annotation_names_active_state(annotation: &str) -> bool {
+    annotation
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '/' | '|' | '、')
+        })
+        .any(|raw| {
+            let token = raw
+                .trim()
+                .trim_matches(|c: char| matches!(c, '`' | '*' | '(' | ')' | '（' | '）' | '[' | ']'));
+            if token.is_empty() || token.starts_with('@') {
+                return false;
+            }
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "queued"
+                    | "running"
+                    | "active"
+                    | "in_progress"
+                    | "in-progress"
+                    | "已排队"
+                    | "排队"
+                    | "运行中"
+                    | "活跃"
+                    | "进行中"
+                    | "待执行"
+                    | "执行中"
+            )
+        })
+}
+
+/// Active-carrier references written as `#<id>（queued）` / `#<id> (running)`
+/// in an item head. A head reference counts only when its parenthesised
+/// annotation is status-only and names an active state, so unrelated `#N`
+/// mentions or prose annotations never establish coverage.
+fn head_status_annotated_task_ids(head: &str) -> Vec<i64> {
+    let chars: Vec<char> = head.chars().collect();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start {
+            i += 1;
+            continue;
+        }
+        let digits: String = chars[start..j].iter().collect();
+        let Ok(id) = digits.parse::<i64>() else {
+            i = j;
+            continue;
+        };
+        let mut k = j;
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if id <= 0 || k >= chars.len() || !matches!(chars[k], '(' | '（') {
+            i = j;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut ann = String::new();
+        let mut closed = false;
+        while k < chars.len() {
+            let c = chars[k];
+            if matches!(c, '(' | '（') {
+                depth += 1;
+                if depth > 1 {
+                    ann.push(c);
+                }
+            } else if matches!(c, ')' | '）') {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    k += 1;
+                    break;
+                }
+                ann.push(c);
+            } else {
+                ann.push(c);
+            }
+            k += 1;
+        }
+        if closed && annotation_is_status_only(&ann) && annotation_names_active_state(&ann) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        i = if k > i { k } else { i + 1 };
+    }
+    ids
+}
+
+/// Parse an annotated successor list such as
+/// `#17105（配对采样，等 #18532）；#22693（DCDN 原语料）` (#28819). Each entry
+/// is `#<id>` optionally followed by a parenthesised annotation; ids inside
+/// annotations are collected too. An unclosed final annotation is tolerated
+/// because `parse_successor_declaration` strips the trailing closing paren
+/// from the declared value. Status-only annotations such as
+/// `#28975 (queued @flowkit, existing)` (#29695) are carrier status, not
+/// prose, and do not require an external approval/watcher id. Prose outside
+/// annotations, placeholders, or unbalanced groups fail closed. Returns
+/// `(ids, annotated)`.
+fn parse_successor_entries(text: &str) -> Option<(Vec<i64>, bool)> {
+    if let Some(ids) = successor_hash_ids(text) {
+        return Some((ids, false));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let is_sep = |c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '、');
+    let mut ids: Vec<i64> = Vec::new();
+    let mut annotated = false;
+    let push_id = |id: i64, ids: &mut Vec<i64>| {
+        if id > 0 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && is_sep(chars[i]) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] != '#' {
+            return None;
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let digits: String = chars[start..i].iter().collect();
+        let id = digits.parse::<i64>().ok()?;
+        if id <= 0 {
+            return None;
+        }
+        push_id(id, &mut ids);
+        let mut k = i;
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
+        if k < chars.len() && matches!(chars[k], '(' | '（') {
+            i = k;
+            let mut stack: Vec<char> = Vec::new();
+            let mut ann = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '(' {
+                    stack.push(')');
+                    if stack.len() > 1 {
+                        ann.push(c);
+                    }
+                } else if c == '（' {
+                    stack.push('）');
+                    if stack.len() > 1 {
+                        ann.push(c);
+                    }
+                } else if c == ')' || c == '）' {
+                    let Some(expected) = stack.pop() else { return None; };
+                    if c != expected {
+                        return None;
+                    }
+                    if stack.is_empty() {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    ann.push(c);
+                } else {
+                    ann.push(c);
+                }
+                i += 1;
+            }
+            if !closed && stack.len() != 1 {
+                return None;
+            }
+            if !annotation_is_status_only(&ann) && !annotation_is_existing_successor(&ann) {
+                annotated = true;
+            }
+            for extra in extract_hash_ids(&ann) {
+                push_id(extra, &mut ids);
+            }
+            if closed && i < chars.len() && !is_sep(chars[i]) {
+                return None;
+            }
+        } else if i < chars.len() && !is_sep(chars[i]) {
+            return None;
+        }
+    }
+    if ids.is_empty() {
+        None
+    } else {
+        Some((ids, annotated))
+    }
+}
+
 /// End-to-end suppression decision used by `process_task`: counts only open
-/// contract items (done items never count), requires full coverage, and keeps
-/// successor or environment-scope obligations from being suppressed. Returns
-/// the covering task ids only when escalation should be skipped.
+/// contract items (done items never count), requires every open item to be
+/// owned or explicitly deferred, and keeps successor or environment-scope
+/// obligations from being suppressed. `Some(ids)` suppresses escalation and
+/// keeps every item open; `ids` may be empty when all open items are typed
+/// deferrals without a carrier.
+fn acceptance_coverage_decision_ctx(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    approval_msg_ids: &[i64],
+    watcher_task_ids: &[i64],
+    terminal_report_ids: &[i64],
+    queued_receipt_task_ids: &[i64],
+    inherited_approval: Option<&InheritedApproval>,
+    known_task_ids: &[i64],
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> Option<Vec<i64>> {
+    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
+    let open_contract_items = open_items.len();
+    if env_scope_gap.is_some() {
+        return None;
+    }
+    let active_ids: Vec<i64> = active_tasks.iter().map(|t| t.id).collect();
+    let is_external = |id: i64| {
+        approval_msg_ids.contains(&id)
+            || watcher_task_ids.contains(&id)
+            || terminal_report_ids.contains(&id)
+            || queued_receipt_task_ids.contains(&id)
+    };
+    if open_contract_items == 0 {
+        // A report with no open relay-contract items may still declare an
+        // existing successor (`#22147 (pre-existing authorized successor; no
+        // duplicate created)`). Resolve it against the same active/external
+        // carriers as a normal successor; zero open items alone never grants
+        // coverage, so `coverage_suppression_eligible(0, ...)` stays false.
+        let successor = incomplete_successor?;
+        let (ids, annotated) = parse_successor_entries(successor)?;
+        if ids.is_empty() {
+            return None;
+        }
+        if ids.iter().any(|id| !active_ids.contains(id) && !is_external(*id)) {
+            return None;
+        }
+        if annotated && !ids.iter().any(|id| is_external(*id)) {
+            return None;
+        }
+        let resolved: Vec<i64> =
+            ids.iter().copied().filter(|id| active_ids.contains(id)).collect();
+        if resolved.is_empty() && !ids.iter().any(|id| is_external(*id)) {
+            return None;
+        }
+        return Some(resolved);
+    }
+    let ctx = DeferralContext {
+        approval_msg_ids,
+        watcher_task_ids,
+        terminal_report_ids,
+        queued_receipt_task_ids,
+        inherited_approval,
+        known_task_ids,
+        downstream_ready: false,
+    };
+    let coverage = evaluate_open_contract_items_ctx(contract_items, active_tasks, ctx)?;
+    // All-human-approved items satisfy the item obligation (usually handled
+    // earlier by `is_human_auth_blocked_only`), but a concrete resolved id is
+    // still required before suppressing that legacy path.
+    let all_human_approved = open_items.iter().all(|i| i.human_approved);
+    if coverage.covered_by.is_empty() && coverage.deferred.is_empty() && !all_human_approved {
+        return None;
+    }
+    // A successor is a real pending obligation unless every referenced `#<id>`
+    // resolves to an active carrier task, a queued `@lead` approval request, a
+    // done-task async watcher, or a settled subtask whose delegation callback
+    // receipt is still queued (#23693 / #28819). Fail closed on unparseable or
+    // partially visible successor lists.
+    let mut resolved_ids = coverage.covered_by;
+    if let Some(successor) = incomplete_successor {
+        let (ids, annotated) = parse_successor_entries(successor)?;
+        if ids.iter().any(|id| !active_ids.contains(id) && !is_external(*id)) {
+            return None;
+        }
+        if annotated && !ids.iter().any(|id| is_external(*id)) {
+            // An annotated successor is accepted only when at least one
+            // referenced id is a pending approval, registered async watcher,
+            // or queued receipt; a purely prose annotation fails closed (#20576).
+            return None;
+        }
+        for id in ids {
+            if active_ids.contains(&id) && !resolved_ids.contains(&id) {
+                resolved_ids.push(id);
+            }
+        }
+    }
+    if resolved_ids.is_empty() {
+        // Typed/external deferrals satisfy the obligation without a carrier
+        // while keeping every item open; human-approval-only coverage does not.
+        if coverage.deferred.is_empty() {
+            return None;
+        }
+        return Some(resolved_ids);
+    }
+    if coverage_suppression_eligible(open_contract_items, None, env_scope_gap, &resolved_ids) {
+        Some(resolved_ids)
+    } else {
+        None
+    }
+}
+
+fn acceptance_coverage_decision(
+    contract_items: &[ContractItem],
+    active_tasks: &[ActiveThreadTask],
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> Option<Vec<i64>> {
+    acceptance_coverage_decision_ctx(
+        contract_items,
+        active_tasks,
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        &[],
+        incomplete_successor,
+        env_scope_gap,
+    )
+}
+
+/// Backwards-compatible wrapper returning the resolved carrier ids, or an
+/// empty vector when escalation is retained.
 fn acceptance_coverage_suppresses_escalation(
     contract_items: &[ContractItem],
     active_tasks: &[ActiveThreadTask],
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> Vec<i64> {
-    let open_items: Vec<&ContractItem> = contract_items.iter().filter(|i| !i.done).collect();
-    let open_contract_items = open_items.len();
-    if open_contract_items == 0 || env_scope_gap.is_some() {
-        return Vec::new();
-    }
-    let covered_by = all_open_contract_items_covered(contract_items, active_tasks);
-    // `all_open_contract_items_covered` returns empty when any non-approved
-    // item is uncovered. All-human-approved items satisfy the item obligation
-    // (usually handled earlier by `is_human_auth_blocked_only`), but a
-    // non-empty resolved id set is still required before suppressing.
-    let all_human_approved = open_items.iter().all(|i| i.human_approved);
-    if covered_by.is_empty() && !all_human_approved {
-        return Vec::new();
-    }
-    // A successor is a real pending obligation unless every referenced `#<id>`
-    // resolves to an active carrier task in the paginated readback (#23693).
-    // Fail closed on unparseable or partially visible successor lists.
-    let mut resolved_ids = covered_by;
-    if let Some(successor) = incomplete_successor {
-        let Some(ids) = successor_hash_ids(successor) else {
-            return Vec::new();
-        };
-        let active_ids: Vec<i64> = active_tasks.iter().map(|t| t.id).collect();
-        if ids.iter().any(|id| !active_ids.contains(id)) {
-            return Vec::new();
-        }
-        for id in ids {
-            if !resolved_ids.contains(&id) {
-                resolved_ids.push(id);
-            }
-        }
-    }
-    if coverage_suppression_eligible(open_contract_items, None, env_scope_gap, &resolved_ids) {
-        resolved_ids
-    } else {
-        Vec::new()
-    }
+    acceptance_coverage_decision(
+        contract_items,
+        active_tasks,
+        incomplete_successor,
+        env_scope_gap,
+    )
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4460,93 +7850,142 @@ enum CoverageVerdict {
 /// Three-state coverage decision for one paginated thread lookup. A transport
 /// or parse failure is `LookupUnavailable` and must not create a new review;
 /// only a complete readback can prove coverage or confirmed non-coverage.
-fn evaluate_acceptance_coverage(
+fn evaluate_acceptance_coverage_core(
     contract_items: &[ContractItem],
     readback: &ThreadReadback,
+    cross: Option<&CrossThreadReadback>,
     incomplete_successor: Option<&str>,
     env_scope_gap: Option<&str>,
 ) -> CoverageVerdict {
     match readback.lookup_state {
-        LookupState::Unavailable => CoverageVerdict::LookupUnavailable,
-        LookupState::Incomplete => CoverageVerdict::ReadbackIncomplete,
+        LookupState::Unavailable => return CoverageVerdict::LookupUnavailable,
+        LookupState::Incomplete => return CoverageVerdict::ReadbackIncomplete,
         LookupState::Available => {
             // A readback with zero fetched pages is never evidence of an empty
             // thread; fail closed instead of confirming non-coverage.
             if !readback.is_complete() {
                 return CoverageVerdict::ReadbackIncomplete;
             }
-            let covered = acceptance_coverage_suppresses_escalation(
+            if let Some(cross) = cross {
+                match cross.lookup_state {
+                    LookupState::Unavailable => return CoverageVerdict::LookupUnavailable,
+                    LookupState::Incomplete => return CoverageVerdict::ReadbackIncomplete,
+                    LookupState::Available => {
+                        if !cross.is_complete() {
+                            return CoverageVerdict::ReadbackIncomplete;
+                        }
+                    }
+                }
+            }
+            let active_tasks = merged_active_tasks(readback, cross);
+            let approval_ids = readback.pending_approval_msg_ids();
+            let watcher_ids = readback.watcher_task_ids();
+            let terminal_report_ids = readback.terminal_deferral_report_ids();
+            let queued_receipt_task_ids = readback.queued_receipt_task_ids();
+            let inherited = readback.inherited_approval();
+            let known_task_ids = readback.known_task_ids(cross);
+            match acceptance_coverage_decision_ctx(
                 contract_items,
-                &readback.active_tasks,
+                &active_tasks,
+                &approval_ids,
+                &watcher_ids,
+                &terminal_report_ids,
+                &queued_receipt_task_ids,
+                Some(&inherited),
+                &known_task_ids,
                 incomplete_successor,
                 env_scope_gap,
-            );
-            if covered.is_empty() {
-                CoverageVerdict::Uncovered
-            } else {
-                CoverageVerdict::Covered(covered)
+            ) {
+                Some(covered) => CoverageVerdict::Covered(covered),
+                None => CoverageVerdict::Uncovered,
             }
         }
     }
 }
 
-/// Parse all authoritative human (`from == "lead"`) directives from a `GET /v1/messages/<root>`
-/// JSON response, excluding control/progress/shutdown messages and `current_msg_id`.
+fn evaluate_acceptance_coverage(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> CoverageVerdict {
+    evaluate_acceptance_coverage_core(contract_items, readback, None, incomplete_successor, env_scope_gap)
+}
+
+/// Same verdict with cross-thread active tasks from `GET /v1/state` merged in.
+/// Cross-thread carriers suppress duplicate dispatch only; they never close an
+/// open item or resolve a thread-local deferral.
+fn evaluate_acceptance_coverage_cross_thread(
+    contract_items: &[ContractItem],
+    readback: &ThreadReadback,
+    cross: &CrossThreadReadback,
+    incomplete_successor: Option<&str>,
+    env_scope_gap: Option<&str>,
+) -> CoverageVerdict {
+    evaluate_acceptance_coverage_core(contract_items, readback, Some(cross), incomplete_successor, env_scope_gap)
+}
+
+/// Parse all authoritative human (`from == "lead"`) directives from one
+/// `GET /v1/messages/<root>` page, excluding control/progress/shutdown messages
+/// and `current_msg_id`. Callers that need the whole thread merge every page
+/// through `parse_thread_page`; no root/latest truncation is applied.
 fn parse_thread_lead_directives(json_text: &str, current_msg_id: i64) -> Vec<(i64, String)> {
-    let mut out: Vec<(i64, String)> = Vec::new();
-    let Some(bracket) = find_messages_array(json_text) else { return out; };
-    let rest = &json_text[bracket + 1..];
-    for chunk in split_message_objects(rest) {
-        let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
-        if id == current_msg_id { continue; }
-        let from = runner::json_str_field(chunk, "from").unwrap_or_default();
-        if from != "lead" { continue; }
-        let kind = runner::json_str_field(chunk, "kind").unwrap_or_default();
-        if matches!(kind.as_str(), "control" | "progress" | "shutdown") { continue; }
-        let body = runner::json_str_field(chunk, "body").unwrap_or_default();
-        if body.trim().is_empty() { continue; }
-        out.push((id, body.trim().to_string()));
-    }
-    // Always preserve root directive + latest 11 follow-up human directives
-    if out.len() > 12 {
-        let first = out[0].clone();
-        let tail: Vec<_> = out[out.len() - 11..].to_vec();
-        out = std::iter::once(first).chain(tail).collect();
-    }
+    let mut out = parse_thread_page(json_text, current_msg_id).lead_directives;
+    out.sort_by_key(|(id, _)| *id);
     out
+}
+
+/// Render the prompt block for authoritative human (`lead`) directives. A
+/// complete readback with no directives is the only authoritative empty case.
+/// Any incomplete/unavailable readback surfaces an explicit UNKNOWN warning
+/// (plus partial directives recovered so far) instead of silently returning
+/// an empty block.
+fn render_lead_directive_block(thread_root: i64, readback: &ThreadReadback) -> String {
+    if readback.is_complete() {
+        if readback.lead_directives.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec![format!(
+            "\nAuthoritative Human (`lead`) Directives in Thread #{} (MUST OBEY — never contradict or re-investigate constraints already decided by lead):",
+            thread_root
+        )];
+        for (id, body) in &readback.lead_directives {
+            lines.push(format!("- [#{}] {}", id, body));
+        }
+        return lines.join("\n");
+    }
+    let state = match readback.lookup_state {
+        LookupState::Unavailable => "unavailable",
+        LookupState::Incomplete => "incomplete",
+        LookupState::Available => "incomplete (no pages fetched)",
+    };
+    let mut lines = vec![format!(
+        "\nWARNING: Authoritative Human (`lead`) Directives in Thread #{} are UNKNOWN — thread readback {} (pages read: {}){}; do not assume no earlier human constraints exist and re-check the thread before contradicting prior decisions.",
+        thread_root, state, readback.pages_fetched, readback.detail_suffix()
+    )];
+    if !readback.lead_directives.is_empty() {
+        lines.push("Partial human (`lead`) directives recovered before the lookup stopped (incomplete set):".to_string());
+        for (id, body) in &readback.lead_directives {
+            lines.push(format!("- [#{}] {}", id, body));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Fetch all human (`lead`) directives in `thread_root` so delegated agents across
 /// multi-hop handoffs NEVER lose earlier user constraints (e.g. "ignore legacy nodes",
-/// "defer DDL", "use updated consume id").
+/// "defer DDL", "use updated consume id"). Uses the same paginated, bounded-timeout
+/// readback as coverage lookup so a large thread or slow response never silently
+/// drops directives; lookup failures emit an explicit UNKNOWN warning.
 fn preflight_thread_lead_directives(cfg: &Config, thread_root: i64, current_msg_id: i64) -> String {
     if thread_root <= 0 || thread_root == current_msg_id
         || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty()
     {
         return String::new();
     }
-    let urls = parse_server_urls(&cfg.server);
-    for base in &urls {
-        let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), thread_root);
-        let Ok(o) = Command::new("curl")
-            .args(["--noproxy", "*", "-sS", "-m", "3",
-                   "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-            .output()
-        else { continue };
-        if !o.status.success() { continue; }
-        let text = String::from_utf8_lossy(&o.stdout);
-        let directives = parse_thread_lead_directives(&text, current_msg_id);
-        if directives.is_empty() { return String::new(); }
-        let mut lines = vec![format!(
-            "\nAuthoritative Human (`lead`) Directives in Thread #{} (MUST OBEY — never contradict or re-investigate constraints already decided by lead):",
-            thread_root
-        )];
-        for (id, body) in directives {
-            lines.push(format!("- [#{}] {}", id, body));
-        }
-        return lines.join("\n");
-    }
-    String::new()
+    let readback = fetch_thread_readback(cfg, thread_root, current_msg_id);
+    let root = if readback.root > 0 { readback.root } else { thread_root };
+    render_lead_directive_block(root, &readback)
 }
 
 /// Extract all `report #<id>` IDs referenced by `Delegated subtask #... finished (report #<id>, ...)`
@@ -4581,13 +8020,8 @@ fn preflight_forwarded_reports(cfg: &Config, body: &str) -> String {
     for rid in rids.into_iter().take(6) {
         for base in &urls {
             let url = format!("{}/v1/messages/{}", base.trim_end_matches('/'), rid);
-            let Ok(o) = Command::new("curl")
-                .args(["--noproxy", "*", "-sS", "-m", "3",
-                       "--cacert", &cfg.ca, "--cert", &cfg.cert, "--key", &cfg.key, &url])
-                .output()
-            else { continue };
-            if !o.status.success() { continue; }
-            let text = String::from_utf8_lossy(&o.stdout);
+            let Ok((status, text)) = fetch_http_body(cfg, &url) else { continue };
+            if status != 200 { continue; }
             // Response is {"root":...,"messages":[...]} — locate the entry with `"id":<rid>`
             let id_marker = format!("\"id\":{}", rid);
             let slice = text.find(&id_marker).map(|p| &text[p..]).unwrap_or(&text);
@@ -4907,7 +8341,7 @@ fn process_task(
     } else if f == Flavor::PiJson {
         notes.push(format!("session: {} (pi)", session_key));
     }
-    let incomplete_successor = if result.succeeded && !result.cancelled {
+    let incomplete_successor = if (result.succeeded || timeout_complete_report(&result)) && !result.cancelled {
         resolve_incomplete_successor(&result.output, &result.trace_tail)
     } else {
         None
@@ -5068,20 +8502,27 @@ fn process_task(
             env_scope_gap,
             &result,
         );
-        if human_auth_only && dispatched_ids.is_empty() {
-            notes.push("escalation skipped: awaiting operator authorization".to_string());
+        let gate = escalation_gate_state(
+            human_auth_only,
+            incomplete_successor.as_deref(),
+            open_contract_items,
+            env_scope_gap,
+            dispatched_ids.len(),
+        );
+        let mut retain_escalation = gate.pending_obligation;
+        if let Some(note) = human_auth_skip_note(human_auth_only, dispatched_ids.len()) {
+            notes.push(note.to_string());
             log.log(&format!("task #{}: all open items await operator authorization — keeping incomplete without auto-escalation", t.id));
         }
-        let mut incomplete_without_dispatch = !human_auth_only
-            && (incomplete_successor.is_some() || open_contract_items > 0 || env_scope_gap.is_some())
-            && dispatched_ids.is_empty();
         // Thread-level escalation dedup + hard review budget (#18508 / #24413 / #25007):
         // (1) Cap total auto-reviews per thread at MAX_THREAD_AUTO_REVIEWS (3) to eliminate 200-msg churn.
         // (2) Suppress escalation when every open contract item is genuinely covered by an active sibling `task`.
         let mut thread_review_budget_exhausted = false;
         let mut defer_review_for_lookup_unavailable = false;
         let mut deferred_lookup_unavailable: Option<(i64, usize, String)> = None;
-        if incomplete_without_dispatch || !result.succeeded {
+        let mut uncovered_contract_items: Vec<String> = Vec::new();
+        let mut successor_covered = false;
+        if retain_escalation || !result.succeeded {
             // Read the whole thread from the mailbox-authoritative root instead of
             // trusting the local session anchor (#22591 / #23693 / #23695). A
             // transport/parse failure is lookup-unavailable: it can never prove
@@ -5091,10 +8532,9 @@ fn process_task(
             let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
-            let clean_incomplete = result.succeeded
-                && !result.timed_out
-                && !result.cancelled
-                && result.error_detail.is_empty();
+            let clean_incomplete = coverage_eligible_report(&result);
+            successor_covered = clean_incomplete
+                && successor_resolves_to_readback_carrier(incomplete_successor.as_deref(), &readback);
             if readback.is_complete() && review_count >= MAX_THREAD_AUTO_REVIEWS {
                 thread_review_budget_exhausted = true;
                 notes.push(format!(
@@ -5105,45 +8545,129 @@ fn process_task(
                     "task #{}: halting auto-escalation — thread #{} reached auto-review budget ({}/{})",
                     t.id, readback_root, review_count, MAX_THREAD_AUTO_REVIEWS
                 ));
-                incomplete_without_dispatch = false;
-            } else if incomplete_without_dispatch && clean_incomplete {
-                let verdict = evaluate_acceptance_coverage(
-                    &contract_items,
-                    &readback,
-                    incomplete_successor.as_deref(),
-                    env_scope_gap,
+                retain_escalation = false;
+            } else if retain_escalation && clean_incomplete {
+                if result.timed_out {
+                    notes.push("timeout: complete report evaluated for acceptance coverage".to_string());
+                }
+                let pending_resource_owner = pending_resource_owner_ids(&contract_items, &readback);
+                if readback.is_complete() {
+                    if let Some(note) = resource_owner_pending_note(&pending_resource_owner) {
+                        notes.push(note);
+                    }
+                }
+                let cross_readback = if readback.is_complete() {
+                    Some(fetch_cross_thread_readback(&task_cfg, t.id))
+                } else {
+                    None
+                };
+                let detail_suffix = format!(
+                    "{}{}",
+                    readback.detail_suffix(),
+                    cross_readback.as_ref().map(CrossThreadReadback::detail_suffix).unwrap_or_default()
                 );
+                let verdict = match cross_readback.as_ref() {
+                    Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                        &contract_items,
+                        &readback,
+                        cross,
+                        incomplete_successor.as_deref(),
+                        env_scope_gap,
+                    ),
+                    None => evaluate_acceptance_coverage(
+                        &contract_items,
+                        &readback,
+                        incomplete_successor.as_deref(),
+                        env_scope_gap,
+                    ),
+                };
                 match verdict {
                     CoverageVerdict::Covered(covered_by) => {
-                        let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
+                        let classification =
+                            coverage_classification_summary(&contract_items, &readback);
                         notes.push(format!(
-                            "escalation skipped: thread #{} obligations covered by active task(s) {}",
-                            readback_root, summary.join(", ")
+                            "coverage classification: thread #{} {}",
+                            readback_root, classification
                         ));
                         log.log(&format!(
-                            "task #{}: skipping auto-escalation — thread #{} obligations covered by active task(s) {}",
-                            t.id, readback_root, summary.join(", ")
+                            "task #{}: coverage classification thread #{} — {}",
+                            t.id, readback_root, classification
                         ));
-                        incomplete_without_dispatch = false;
+                        if covered_by.is_empty() {
+                            notes.push(format!(
+                                "escalation skipped: thread #{} open item(s) are deferred (typed, external, or operator) with no active carrier",
+                                readback_root
+                            ));
+                            log.log(&format!(
+                                "task #{}: skipping auto-escalation — thread #{} open item(s) are deferred (typed, external, or operator) with no active carrier",
+                                t.id, readback_root
+                            ));
+                        } else {
+                            let summary: Vec<String> = covered_by.iter().take(4).map(|id| format!("#{}", id)).collect();
+                            notes.push(format!(
+                                "escalation skipped: thread #{} obligations covered by active task(s) {}",
+                                readback_root, summary.join(", ")
+                            ));
+                            log.log(&format!(
+                                "task #{}: skipping auto-escalation — thread #{} obligations covered by active task(s) {}",
+                                t.id, readback_root, summary.join(", ")
+                            ));
+                        }
+                        retain_escalation = false;
                     }
                     CoverageVerdict::Uncovered => {
+                        let classification =
+                            coverage_classification_summary(&contract_items, &readback);
+                        notes.push(format!(
+                            "coverage classification: thread #{} {} (actionable uncovered items retain escalation)",
+                            readback_root, classification
+                        ));
+                        uncovered_contract_items = match cross_readback.as_ref() {
+                            Some(cross) => unowned_open_contract_items_in_readback_cross_thread(
+                                &contract_items,
+                                &readback,
+                                cross,
+                            ),
+                            None => unowned_open_contract_items_in_readback(&contract_items, &readback),
+                        }
+                        .into_iter()
+                        .map(contract_item_dispatch_hint)
+                        .collect();
                         log.log(&format!(
-                            "task #{}: thread #{} lookup complete{} — no active carrier covers open items, retaining escalation route (pages read: {})",
-                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                            "task #{}: thread #{} lookup complete{} — coverage classification {} — no active carrier covers open items, retaining escalation route (pages read: {})",
+                            t.id, readback_root, detail_suffix, classification, readback.pages_fetched
                         ));
                     }
                     CoverageVerdict::LookupUnavailable => {
                         defer_review_for_lookup_unavailable = true;
+                        uncovered_contract_items = contract_items
+                            .iter()
+                            .filter(|item| !item.done && !item.human_approved)
+                            .map(contract_item_dispatch_hint)
+                            .collect();
+                        notes.push(format!(
+                            "coverage classification: thread #{} unknown — lookup unavailable{} (pages read: {}; not empty coverage or review_count=0)",
+                            readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
                         deferred_lookup_unavailable = Some((
                             readback_root,
                             readback.pages_fetched,
-                            readback.detail_suffix(),
+                            detail_suffix.clone(),
                         ));
                     }
                     CoverageVerdict::ReadbackIncomplete => {
+                        uncovered_contract_items = contract_items
+                            .iter()
+                            .filter(|item| !item.done && !item.human_approved)
+                            .map(contract_item_dispatch_hint)
+                            .collect();
+                        notes.push(format!(
+                            "coverage classification: thread #{} unknown — readback incomplete{} (pages read: {}; retaining escalation route)",
+                            readback_root, readback.detail_suffix(), readback.pages_fetched
+                        ));
                         log.log(&format!(
-                            "task #{}: thread #{} readback incomplete{} — retaining escalation route (pages read: {})",
-                            t.id, readback_root, readback.detail_suffix(), readback.pages_fetched
+                            "task #{}: thread #{} readback incomplete{} — coverage classification unknown, retaining escalation route (pages read: {})",
+                            t.id, readback_root, detail_suffix, readback.pages_fetched
                         ));
                     }
                 }
@@ -5165,18 +8689,38 @@ fn process_task(
             }
         }
         // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
-        // `successor_id` or open `relay-contract` and zero `relay-dispatch` / `relay-wait`,
+        // `successor_id` or open `relay-contract` and no dispatch / `relay-wait`,
         // run a 1-shot fast continuation on the same session to emit concrete dispatches
-        // instead of silently dropping the baton.
-        if incomplete_without_dispatch && task_cfg.agent_tier == "sota" && result.succeeded && !result.cancelled {
+        // instead of silently dropping the baton. A partial dispatch that left an
+        // unowned item also triggers this gate for the remaining unowned work.
+        if sota_closure_gate_enabled(
+            &gate,
+            retain_escalation,
+            defer_review_for_lookup_unavailable,
+            task_cfg.agent_tier.as_str(),
+            &result,
+        ) {
             let cap_board = scheduler::format_capacity_board(&fetch_squad_snapshot(&task_cfg), &cfg.name);
             let why = incomplete_successor.as_deref()
                 .or(env_scope_gap)
                 .unwrap_or("open relay-contract items remain");
+            let dispatch_context = if dispatched_ids.is_empty() {
+                "without emitting any `relay-dispatch` or `relay-wait` block"
+            } else {
+                "while a partial `relay-dispatch` left unowned open items"
+            };
+            let unowned_summary = if uncovered_contract_items.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nRemaining unowned items: {}.\nEvery ```relay-dispatch block MUST carry typed metadata `contract_id=<contract> environment=<env> scope=<item> covers=<item> reference_valid=true` and dispatch only those unowned items.",
+                    uncovered_contract_items.join(", ")
+                )
+            };
             let repair_prompt = format!(
-                "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) without emitting any `relay-dispatch` or `relay-wait` block.\n\
-                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists, or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}",
-                t.id, one_line(why, 180), cap_board
+                "[SOTA Action-Closure Gate for #{}]\nYour report declared unfinished work (`{}`) {}.\n\
+                 Do NOT leave unfinished work stranded. Emit concrete fenced ```relay-dispatch blocks now to idle specialists for the remaining unowned items only (never re-dispatch covered or pending-owner items), or a valid ```relay-wait block when the work depends on an external condition. A valid block needs `resume:` plus either `after: <seconds>` (10-7200) or `check: <shell>` with optional `interval: <seconds>` (10-300) and `timeout: <seconds>` (30-7200); otherwise state `successor_id: none` if genuinely no follow-up is needed.{}{}",
+                t.id, one_line(why, 180), dispatch_context, unowned_summary, cap_board
             );
             log.log(&format!("task #{}: SOTA Action-Closure Gate triggered ({}); requesting concrete dispatch(es) or relay-wait", t.id, one_line(why, 120)));
             let gate_res = run_cli(&task_cfg, c, t.id, &repair_prompt, &session_key, task_wt.as_ref(), Arc::clone(&t.cancel), log);
@@ -5229,13 +8773,13 @@ fn process_task(
                 }
             }
             if closure_gate_suppresses_escalation(added, wait_registered, cancelled) {
-                incomplete_without_dispatch = false;
+                retain_escalation = false;
                 if added > 0 {
                     notes.push(format!("sota_closure_gate: recovered {} dispatch(es)", added));
                 }
             }
         }
-        if incomplete_without_dispatch {
+        if retain_escalation {
             if let Some((root, pages, detail)) = deferred_lookup_unavailable.as_ref() {
                 notes.push(format!(
                     "escalation deferred: followup: incomplete (thread #{} lookup unavailable{}; keeping existing queue without a new review, pages read: {})",
@@ -5247,13 +8791,13 @@ fn process_task(
                 ));
             }
         }
-        if !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable {
+        if auto_review_permitted(defer_review_for_lookup_unavailable, thread_review_budget_exhausted) {
             if let Some(reviewer) = escalation_target_tiered(
                 &task_cfg,
                 t,
                 &next_chain,
                 &result,
-                incomplete_without_dispatch,
+                retain_escalation,
                 open_contract_items,
                 env_scope_gap.is_some(),
             ) {
@@ -5261,17 +8805,14 @@ fn process_task(
                 let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                     && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
                 let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
-                let reason = if let Some(ref succ) = incomplete_successor {
-                    format!("incomplete (successor={}) with no relay-dispatch", one_line(succ, 120))
-                } else if open_contract_items > 0 {
-                    format!("{} open relay-contract acceptance item(s) with no relay-dispatch", open_contract_items)
-                } else if !result.error_detail.is_empty() {
-                    result.error_detail.clone()
-                } else if result.timed_out {
-                    "turn timed out".into()
-                } else {
-                    "execution failed".into()
-                };
+                let reason = escalation_review_reason(
+                    incomplete_successor.as_deref(),
+                    successor_covered,
+                    &uncovered_contract_items,
+                    open_contract_items,
+                    &result,
+                    dispatched_ids.len(),
+                );
                 dispatched_targets.push(esc_to.clone());
                 notes.push(format!("escalating review -> {} (depth {})", esc_to, t.depth + 1));
                 pending_review = Some((esc_to, review_tier_label, reason));
@@ -5506,10 +9047,21 @@ fn main() {
     let start_bin_fp = exe_path.as_deref().and_then(binary_fingerprint);
     let mut update_pending = false;
     let mut drain_claim_paused = false;
+    let mut drain_overdue_logged = false;
     let mut drain_is_sigusr1 = false;
     let mut drain_started_at: Option<Instant> = None;
     let drain_marker = format!("/tmp/relay-draining-{}", cfg.name);
-    let _ = fs::remove_file(&drain_marker);
+    if env::var_os("RELAY_ROLLING_SUCCESSOR").is_none() {
+        let _ = fs::remove_file(&drain_marker);
+    }
+    let is_rolling_successor = env::var_os("RELAY_ROLLING_SUCCESSOR").is_some();
+    let rolling_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let mut rolling_spawn_attempts: u32 = 0;
+    let mut rolling_spawned = false;
+    let mut rolling_last_attempt: Option<Instant> = None;
+    let mut rolling_child: Option<std::process::Child> = None;
+    let mut rolling_spawned_at: Option<Instant> = None;
+    let mut rolling_drain_requested = false;
     let mut last_update_check = Instant::now();
     let mut last_gc_check = Instant::now() - Duration::from_secs(1800);
     let mut first_started: Option<Instant> = None;
@@ -5579,24 +9131,120 @@ fn main() {
                 }
             }
         }
-        if should_release_auto_drain(
+        // Claims never come back to an outdated image: the gate is derived from
+        // `drain_action`, so crossing the 180s deadline can only add an
+        // escalation line, never reopen claiming.
+        let drain_step = drain_action(
             drain_claim_paused,
             drain_is_sigusr1,
-            drain_started_at,
+            drain_started_at.map(|started| started.elapsed()),
             Duration::from_secs(MAX_AUTO_DRAIN_SECS),
-        ) {
-            drain_claim_paused = false;
-            let _ = fs::remove_file(&drain_marker);
+            drain_overdue_logged,
+        );
+        drain_claim_paused = drain_step != DrainAction::Claim;
+        if drain_step == DrainAction::PausedOverdue {
+            drain_overdue_logged = true;
             log.log(&format!(
-                "auto-update drain exceeded {}s with {} active slot(s) still running; resuming claims on free slots (will still auto-restart when naturally idle)",
+                "auto-update drain exceeded {}s with {} active slot(s) and {} async watcher(s) still running; claims stay paused for this outdated image, a bounded rolling successor serves new work, and this process exits once its in-flight work is idle",
                 MAX_AUTO_DRAIN_SECS,
                 active.load(Ordering::SeqCst),
+                active_watchers.load(Ordering::SeqCst),
             ));
         }
-        if update_pending && active.load(Ordering::SeqCst) == 0 && active_watchers.load(Ordering::SeqCst) == 0 {
+        if drain_marker_removable(drain_step, is_rolling_successor) {
+            // Not draining: drop a stale marker left by an earlier drain. A
+            // rolling successor inherits the outdated parent's marker until the
+            // parent exits.
             let _ = fs::remove_file(&drain_marker);
-            log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
-            break;
+        }
+        if let Some(child) = rolling_child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                log.log(&format!("rolling successor pid={} exited ({})", child.id(), status));
+                rolling_child = None;
+                rolling_spawned = false;
+                rolling_spawned_at = None;
+                rolling_last_attempt = Some(Instant::now());
+                rolling_drain_requested = false;
+            }
+        }
+        let auto_drain_overdue = !drain_is_sigusr1
+            && drain_started_at
+                .map(|started| started.elapsed() >= Duration::from_secs(MAX_AUTO_DRAIN_SECS))
+                .unwrap_or(false);
+        if !rolling_spawned
+            && rolling_successor_action(
+                drain_is_sigusr1,
+                auto_drain_overdue,
+                rolling_spawn_attempts,
+                rolling_last_attempt.map(|at| at.elapsed()),
+            ) == RollingAction::Spawn
+        {
+            rolling_spawn_attempts += 1;
+            rolling_last_attempt = Some(Instant::now());
+            match exe_path.as_deref() {
+                Some(path) => match spawn_rolling_successor(path, &rolling_args) {
+                    Ok(child) => {
+                        rolling_spawned = true;
+                        rolling_spawned_at = Some(Instant::now());
+                        log.log(&format!(
+                            "rolling successor spawned pid={} from {} (attempt {}/{}) while old image drains {} active slot(s) and {} async watcher(s)",
+                            child.id(), path.display(), rolling_spawn_attempts, MAX_ROLLING_SPAWN_ATTEMPTS,
+                            active.load(Ordering::SeqCst), active_watchers.load(Ordering::SeqCst),
+                        ));
+                        rolling_child = Some(child);
+                    }
+                    Err(error) => {
+                        log.log(&format!(
+                            "rolling successor spawn failed (attempt {}/{}): {}",
+                            rolling_spawn_attempts, MAX_ROLLING_SPAWN_ATTEMPTS, error,
+                        ));
+                    }
+                },
+                None => {
+                    log.log("rolling successor spawn skipped: current executable path unavailable");
+                }
+            }
+        }
+        if update_pending
+            && active.load(Ordering::SeqCst) == 0
+            && active_watchers.load(Ordering::SeqCst) == 0
+            && in_flight.lock().unwrap().is_empty()
+        {
+            // systemd's default KillMode=control-group reaps every process in
+            // the unit when the main process exits. Ask the rolling successor
+            // to drain and exit first so the supervisor restart never kills a
+            // turn or lease that the successor still owns.
+            let mut waiting_for_rolling = false;
+            if let Some(child) = rolling_child.as_mut() {
+                waiting_for_rolling = true;
+                // Give a freshly spawned child time to install its SIGUSR1
+                // handler before asking it to drain.
+                let signal_ready = rolling_spawned_at
+                    .map(|at| at.elapsed() >= Duration::from_secs(2))
+                    .unwrap_or(true);
+                if !rolling_drain_requested && signal_ready {
+                    rolling_drain_requested = true;
+                    let pid = child.id() as i32;
+                    // SAFETY: kill(2) with the pid of the child we spawned.
+                    let rc = unsafe { kill(pid, SIGUSR1) };
+                    if rc == 0 {
+                        log.log(&format!(
+                            "old drain idle; sent SIGUSR1 to rolling successor pid={} to finish its turns before old exit",
+                            pid
+                        ));
+                    } else {
+                        log.log(&format!(
+                            "old drain idle; failed to signal rolling successor pid={} (rc={}); waiting for it to exit",
+                            pid, rc
+                        ));
+                    }
+                }
+            }
+            if !waiting_for_rolling {
+                let _ = fs::remove_file(&drain_marker);
+                log.log("all slots and async wait watchers idle; exiting cleanly for supervisor auto-update restart");
+                break;
+            }
         }
         let done = turns.load(Ordering::SeqCst);
         let idle_since = *last_activity.lock().unwrap();
@@ -5929,120 +9577,6 @@ mod tests {
         assert!(d.nmem_hint.contains("rg/grep"));
     }
 
-    /// Isolated session dir for preamble-revision tests. The caller removes it.
-    fn preamble_cfg(tag: &str) -> Config {
-        let mut cfg = Config::default();
-        cfg.name = "pre".into();
-        cfg.runner = "pi".into();
-        cfg.runner_format = "pi-json".into();
-        cfg.preamble = "Team rule v1.".into();
-        cfg.nmem_hint = String::new();
-        cfg.preamble_mode = "first".into();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = env::temp_dir().join(format!("relay-preamble-{}-{}-{}", std::process::id(), tag, nanos));
-        let _ = fs::remove_dir_all(&dir);
-        cfg.session_dir = dir.to_string_lossy().into_owned();
-        cfg
-    }
-
-    fn preamble_args(cfg: &Config, resume: Option<&str>) -> Vec<String> {
-        let (cmd, _) = build_command(cfg, "t24199", resume, "task body");
-        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
-    }
-
-    #[test]
-    fn preamble_is_due_without_a_marker_and_not_due_after_seeding() {
-        let cfg = preamble_cfg("due");
-        assert!(preamble_due(&cfg, "t24199"), "an unseeded session must receive the preamble");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        assert!(!preamble_due(&cfg, "t24199"), "an unchanged revision must not be re-injected");
-        assert_eq!(seeded_revision(&cfg, "t24199").as_deref(), Some(preamble_hash(&cfg).as_str()));
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
-    #[test]
-    fn mark_seeded_records_the_full_preamble_digest() {
-        let cfg = preamble_cfg("marker");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        let raw = fs::read_to_string(seed_path(&cfg, "t24199")).expect("marker file missing");
-        let hash = preamble_hash(&cfg);
-        assert_eq!(raw, format!("{}\n", hash));
-        assert_eq!(hash.len(), 64);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{}", hash);
-        // The digest covers the harness preamble *and* the nmem hint and any preamble_file body.
-        assert_eq!(hash, sha256::hex(full_preamble(&cfg).as_bytes()));
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
-    #[test]
-    fn a_rule_change_makes_a_seeded_session_due_again() {
-        let mut cfg = preamble_cfg("revise");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        cfg.preamble = "Team rule v2.".into();
-        assert!(preamble_due(&cfg, "t24199"), "changed rules must be re-injected into a seeded session");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        assert!(!preamble_due(&cfg, "t24199"));
-        // A preamble_file body folded into `preamble` and the nmem hint both count.
-        cfg.preamble = "Team rule v2.\nfile body".into();
-        assert!(preamble_due(&cfg, "t24199"));
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        cfg.nmem_hint = "Use nmem.".into();
-        assert!(preamble_due(&cfg, "t24199"));
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
-    #[test]
-    fn legacy_flag_marker_is_stale_and_reseeds_once() {
-        let cfg = preamble_cfg("legacy");
-        let _ = fs::create_dir_all(&cfg.session_dir);
-        fs::write(seed_path(&cfg, "t24199"), "1\n").expect("write legacy marker");
-        assert!(preamble_due(&cfg, "t24199"), "a legacy `1` marker proves nothing about rule revision");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        assert!(!preamble_due(&cfg, "t24199"));
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
-    #[test]
-    fn preamble_modes_every_and_never_keep_their_meaning() {
-        let mut cfg = preamble_cfg("modes");
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        cfg.preamble_mode = "every".into();
-        assert!(preamble_due(&cfg, "t24199"), "every re-injects even on an unchanged revision");
-        cfg.preamble_mode = "never".into();
-        assert!(!preamble_due(&cfg, "t24199"), "never suppresses injection even without a marker");
-        cfg.preamble_mode = "first".into();
-        cfg.preamble = "   ".into();
-        cfg.nmem_hint = String::new();
-        assert!(!preamble_due(&cfg, "t24199"), "an empty preamble needs no marker");
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
-    #[test]
-    fn pi_and_codex_commands_carry_the_new_revision_after_a_rule_change() {
-        let mut cfg = preamble_cfg("commands");
-        // pi-json: first turn appends the system prompt, the seeded second turn does not.
-        assert!(preamble_args(&cfg, None).iter().any(|a| a == "--append-system-prompt"));
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        assert!(!preamble_args(&cfg, Some("sess-1")).iter().any(|a| a == "--append-system-prompt"));
-        cfg.preamble = "Team rule v2.".into();
-        let args = preamble_args(&cfg, Some("sess-1"));
-        let idx = args.iter().position(|a| a == "--append-system-prompt").expect("revision change must re-append");
-        assert!(args[idx + 1].contains("Team rule v2."), "{:?}", args);
-
-        // codex-json: the preamble rides on the prompt, so a rule change re-injects it there.
-        cfg.runner = "traex".into();
-        cfg.runner_format = "codex-json".into();
-        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
-        let (unchanged, unchanged_stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
-        let unchanged_blob = format!("{:?}{:?}", unchanged.get_args().collect::<Vec<_>>(), unchanged_stdin.is_some());
-        assert!(!unchanged_blob.contains("Team rule"), "an unchanged revision stays out of the prompt: {}", unchanged_blob);
-        cfg.preamble = "Team rule v3.".into();
-        let (resumed, stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
-        let resumed_blob = format!("{:?}{:?}", resumed.get_args().collect::<Vec<_>>(), stdin);
-        assert!(resumed_blob.contains("Team rule v3."), "codex re-injection: {}", resumed_blob);
-        let _ = fs::remove_dir_all(&cfg.session_dir);
-    }
-
     #[test]
     fn agy_prompt_includes_preamble_and_nmem_hint() {
         let mut cfg = Config::default();
@@ -6206,6 +9740,14 @@ mod tests {
     }
 
     #[test]
+    fn harness_profiles_dir_prefers_non_empty_override() {
+        assert_eq!(harness_profiles_dir(None), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some("")), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some("   ")), "/etc/relay-agents/harness");
+        assert_eq!(harness_profiles_dir(Some(" /tmp/empty-agents ")), "/tmp/empty-agents");
+    }
+
+    #[test]
     fn successor_declaration_tri_state_and_trace_source_filter() {
         use SuccessorDeclaration::{ExplicitNone, Incomplete, Undeclared};
         assert_eq!(parse_successor_declaration("report complete"), Undeclared);
@@ -6261,6 +9803,45 @@ mod tests {
         assert_eq!(resolve_incomplete_successor("report complete", "+100s >> successor_id: none\n+200s | successor_id: #13416"), None);
         // An incomplete successor in the final output always routes.
         assert_eq!(resolve_incomplete_successor("report incomplete\nsuccessor_id: #13416", ""), Some("#13416".into()));
+    }
+
+    #[test]
+    fn report_36484_trace_rule_and_close_paren_none_are_terminal() {
+        use SuccessorDeclaration::{ExplicitNone, Incomplete, Undeclared};
+        // Real report #36484 trace lines: the ownership rule contains
+        // `successor_id: none)` inside tool output. Neither direct trace
+        // extraction nor final resolution may produce a successor or escalate.
+        let trace = "+290s <- bash ok · 143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance i…\n+290s | 143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce enviro…";
+        assert_eq!(extract_successor_id(trace), None);
+        assert_eq!(resolve_incomplete_successor("report #36484 complete: 6/6 acceptance items verified.", trace), None);
+        let rule = "143: Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce enviro…";
+        assert_eq!(extract_successor_id(rule), None);
+        // An assistant >> echo of the rule is prose, not an explicit field.
+        assert_eq!(resolve_incomplete_successor("report complete", &format!("+500s >> {rule}")), None);
+        // ASCII/fullwidth close parentheses and quotes terminate explicit none.
+        assert_eq!(parse_successor_declaration("successor_id: none) while any requested acceptance item lacks concrete verification evidence;"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: none）等待操作员授权"), ExplicitNone);
+        assert_eq!(parse_successor_declaration("successor_id: \"none\""), ExplicitNone);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none) while any requested acceptance item lacks concrete verification evidence;", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: none）等待操作员授权", "+500s >> successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete\nsuccessor_id: \"none\"", "+500s >> successor_id: #13416"), None);
+        // Assistant trace declarations with close parentheses/quotes are terminal.
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: none)"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: none）"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: \"none\""), None);
+        // A real assistant non-none successor still routes and escalates.
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> successor_id: #13416)"), Some("#13416".into()));
+        assert_eq!(parse_successor_declaration("successor_id: #13416)"), Incomplete("#13416".into()));
+        // Mid-line mentions, fenced code, and blockquotes are not declarations.
+        assert_eq!(parse_successor_declaration("the rule says successor_id: #13416 in prose"), Undeclared);
+        assert_eq!(parse_successor_declaration("report\n```text\nsuccessor_id: #13416\n```"), Undeclared);
+        assert_eq!(parse_successor_declaration("report\n> successor_id: #13416"), Undeclared);
+        assert_eq!(resolve_incomplete_successor("report complete", "+500s >> > successor_id: #13416"), None);
+        assert_eq!(resolve_incomplete_successor("report complete", "+100s >> ```text\n+101s >> successor_id: #13416\n+102s >> ```"), None);
+        // Tool tags are ignored even when passed directly to extract_successor_id.
+        for tag in ["|", "<-", "->"] {
+            assert_eq!(extract_successor_id(&format!("+100s {} successor_id: #13416", tag)), None, "tag {tag}");
+        }
     }
 
     #[test]
@@ -6348,13 +9929,92 @@ mod tests {
     }
 
     #[test]
-    fn auto_drain_pause_expires_after_bound_but_sigusr1_holds() {
-        let old = Some(Instant::now() - Duration::from_secs(200));
-        let fresh = Some(Instant::now());
-        assert!(should_release_auto_drain(true, false, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, false, fresh, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(true, true, old, Duration::from_secs(180)));
-        assert!(!should_release_auto_drain(false, false, old, Duration::from_secs(180)));
+    fn auto_drain_boundary_never_resumes_claims_on_the_outdated_image() {
+        let bound = Duration::from_secs(MAX_AUTO_DRAIN_SECS);
+        let at = |secs: u64| Some(Duration::from_secs(secs));
+        // A binary update pauses claiming from the first detection tick.
+        assert_eq!(
+            drain_action(true, false, at(0), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS - 1), bound, false),
+            DrainAction::HoldPaused
+        );
+        // At and past the 180s deadline the outdated image must never claim
+        // again: the deadline only escalates a log line. RED before the fix,
+        // where crossing it cleared `drain_claim_paused` and the old runner
+        // claimed the covered task (baseline-handoff-180.json).
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS), bound, false),
+            DrainAction::PausedOverdue
+        );
+        for secs in [
+            MAX_AUTO_DRAIN_SECS,
+            MAX_AUTO_DRAIN_SECS + 600,
+            MAX_AUTO_DRAIN_SECS + 3600,
+        ] {
+            assert_ne!(
+                drain_action(true, false, at(secs), bound, false),
+                DrainAction::Claim,
+                "outdated image resumed claiming {secs}s into a binary-update drain"
+            );
+        }
+        // The escalation is logged once; the gate stays paused afterwards.
+        assert_eq!(
+            drain_action(true, false, at(MAX_AUTO_DRAIN_SECS + 601), bound, true),
+            DrainAction::HoldPaused
+        );
+        // An operator SIGUSR1 drain never claims either, without the auto-update
+        // escalation line, and an unknown drain age keeps the pause.
+        assert_eq!(
+            drain_action(true, true, at(MAX_AUTO_DRAIN_SECS + 60), bound, false),
+            DrainAction::HoldPaused
+        );
+        assert_eq!(
+            drain_action(true, false, None, bound, false),
+            DrainAction::HoldPaused
+        );
+        // No update detected and no operator drain: claims stay open.
+        assert_eq!(
+            drain_action(false, false, None, bound, false),
+            DrainAction::Claim
+        );
+    }
+
+    #[test]
+    fn rolling_successor_keeps_the_outdated_parent_drain_marker() {
+        // The outdated parent's marker must stay visible while its rolling
+        // successor serves new work; the successor only clears it when it is
+        // not a rolling successor and the loop is claiming.
+        assert!(drain_marker_removable(DrainAction::Claim, false));
+        assert!(!drain_marker_removable(DrainAction::Claim, true));
+        assert!(!drain_marker_removable(DrainAction::HoldPaused, false));
+        assert!(!drain_marker_removable(DrainAction::PausedOverdue, false));
+    }
+
+    #[test]
+    fn rolling_successor_is_bounded_and_skips_operator_drain() {
+        let retry = Duration::from_secs(ROLLING_SPAWN_RETRY_SECS);
+        // Operator SIGUSR1 drain and non-overdue drains never spawn a successor.
+        assert_eq!(rolling_successor_action(true, true, 0, None), RollingAction::None);
+        assert_eq!(rolling_successor_action(false, false, 0, None), RollingAction::None);
+        // Auto-update drain after the 180s boundary spawns once, then waits for
+        // the retry cooldown and stops at the bounded attempt cap.
+        assert_eq!(rolling_successor_action(false, true, 0, None), RollingAction::Spawn);
+        assert_eq!(
+            rolling_successor_action(false, true, 1, Some(Duration::from_secs(1))),
+            RollingAction::None
+        );
+        assert_eq!(rolling_successor_action(false, true, 1, Some(retry)), RollingAction::Spawn);
+        assert_eq!(
+            rolling_successor_action(false, true, MAX_ROLLING_SPAWN_ATTEMPTS, None),
+            RollingAction::None
+        );
+        assert_eq!(
+            rolling_successor_action(false, true, MAX_ROLLING_SPAWN_ATTEMPTS + 1, Some(retry)),
+            RollingAction::None
+        );
     }
 
     #[test]
@@ -6495,17 +10155,17 @@ mod tests {
         // invReviewOnlyNotCoverage: only `task` counts, never `review` or `msg`.
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 18920);
-        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into(), human_approved: false };
+        let covered_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #18920".into(), human_approved: false, approval_card: false };
         assert_eq!(all_open_contract_items_covered(&[covered_item.clone()], &active), vec![18920]);
         // invInvalidReferenceEscalates: reference to done/missing #17103 must NOT count as covered.
-        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into(), human_approved: false };
+        let bad_ref = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: remote daily CI".into(), evidence: "tracked by #17103".into(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[bad_ref], &active).is_empty());
         // invPartialCoverageEscalates: 1 covered + 1 uncovered must NOT suppress escalation.
-        let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into(), human_approved: false };
+        let uncovered = ContractItem { id: "paired-perf".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "pending".into(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[covered_item.clone(), uncovered], &active).is_empty());
         // invEnvMismatchEscalates: local task must NOT cover prod item.
-        let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into() }];
-        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into(), human_approved: false };
+        let local_only = vec![ActiveThreadTask { id: 18920, state: "running".into(), body: "local offline test for multi-block-merge".into(), owners: Vec::new()}];
+        let prod_item = ContractItem { id: "multi-block-merge".into(), done: false, head: String::new(), owner: "env: prod".into(), evidence: "tracked by #18920".into(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[prod_item], &local_only).is_empty());
         // relay-feedback parser
         let fbs = parse_feedbacks("text\n```relay-feedback\ncategory: scheduler\nseverity: high\ntitle: Escalation dedup boundary\nbody: Repro in #24413\n```\n");
@@ -6541,7 +10201,7 @@ mod tests {
                     evidence: format!(
                         "(contract_id=contract-sanitized-open environment={} scope={} reference={}) — sanitized open item",
                         env, scope, reference
-                    ), human_approved: false
+                    ), human_approved: false, approval_card: false
                 }
             })
             .collect()
@@ -6563,6 +10223,7 @@ mod tests {
                 "contract_id={} environment={} scope={} reference_valid={} reference=#{} covers={}",
                 contract, env, scope, ref_valid, id, covers
             ),
+            owners: Vec::new(),
         }
     }
 
@@ -6593,6 +10254,186 @@ mod tests {
     // edit and the gate is measured against mailbox history, not a synthetic
     // report invented next to the implementation.
     include!("../fixtures/coverage_replay.rs");
+    include!("../fixtures/timeout_report_replay.rs");
+
+    /// Authenticated paginated readback for the sanitized #26710 timeout
+    /// thread. `drop_id` removes a carrier (removed-successor control) and
+    /// `wrong_scope_id` mutates that carrier's scope/covers metadata.
+    fn timeout_report_readback(drop_id: Option<i64>, wrong_scope_id: Option<i64>) -> ThreadReadback {
+        let mut readback = ThreadReadback::new(17737, LookupState::Available);
+        readback.pages_fetched = 2;
+        readback.active_tasks = TIMEOUT_TASKS
+            .iter()
+            .filter(|(id, _, _)| Some(*id) != drop_id)
+            .map(|(id, state, body)| ActiveThreadTask {
+                id: *id,
+                state: (*state).into(),
+                body: if Some(*id) == wrong_scope_id {
+                    body.replace("candidate-readonly-probe", "unrelated-scope")
+                } else {
+                    (*body).into()
+                },
+                owners: Vec::new(),
+            })
+            .collect();
+        readback.queued_lead_msgs = TIMEOUT_QUEUED_LEAD
+            .iter()
+            .map(|(id, reply_to, body)| QueuedLeadMsg {
+                id: *id,
+                reply_to: *reply_to,
+                body: (*body).into(),
+            })
+            .collect();
+        readback
+    }
+
+    /// #26710 red/green: a complete report followed by a runner timeout keeps
+    /// its timeout status and open acceptance, and does not open a duplicate
+    /// review when the authenticated readback shows every actionable item is
+    /// carried by same-contract/environment/scope in-flight tasks. The queued
+    /// #18532 resource-owner approval is listed separately, never as execution
+    /// coverage.
+    #[test]
+    fn timeout_complete_report_covered_does_not_escalate() {
+        let (cfg, t) = escalation_fixture();
+        let res = RunResult {
+            output: REPORT_26710_TIMEOUT.into(),
+            succeeded: false,
+            timed_out: true,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let items = parse_contract_items(&res.output);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "final-self-contained-bundle",
+                "source-host-allocation-receipt",
+                "candidate-readonly-probe",
+                "paired-performance-and-ablation",
+                "dcdn-corpus",
+            ]
+        );
+        assert!(items.iter().filter(|i| !i.done).all(|i| !i.human_approved));
+        let successor = resolve_incomplete_successor(&res.output, "").expect("fixture successor");
+        assert_eq!(
+            parse_successor_entries(&successor),
+            Some((vec![24911, 25251, 20576, 17918, 18532], true))
+        );
+        let readback = timeout_report_readback(None, None);
+        assert!(relay_contract_block_complete(&res.output));
+        assert!(timeout_complete_report(&res));
+        assert!(coverage_eligible_report(&res));
+        assert_eq!(readback.pending_approval_msg_ids(), vec![18532, 25416]);
+        let pending_owner = pending_resource_owner_ids(&items, &readback);
+        assert_eq!(pending_owner, vec![18532], "#18532 is the resource-owner gate");
+        assert_eq!(
+            resource_owner_pending_note(&pending_owner).as_deref(),
+            Some("resource-owner pending (not execution coverage): #18532")
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, Some(&successor), None),
+            CoverageVerdict::Covered(vec![24911, 25251, 20576, 17918]),
+            "covered carriers must exclude the #18532 resource-owner approval"
+        );
+        // A complete report after timeout whose actionable items are carried by
+        // in-flight tasks must not open a duplicate review or re-dispatch them.
+        assert!(
+            escalation_target_tiered(&cfg, &t, &[], &res, false, open.len(), false).is_none(),
+            "timeout with a complete covered report must not escalate"
+        );
+        // The timeout outcome and every open acceptance item stay intact.
+        let report = report_json("velox", &res, &[]);
+        assert!(report.contains("\"status\":\"timeout\""), "{}", report);
+        assert!(report.contains("\"chip\":\"timed out — partial output\""), "{}", report);
+        assert_eq!(parse_contract_items(&res.output).iter().filter(|i| !i.done).count(), 5);
+    }
+
+    /// Negative controls for the #26710 timeout replay: removing a valid
+    /// successor carrier, changing a carrier's scope, truncating the report,
+    /// an unavailable readback, or a timeout carrying execution error detail
+    /// must all retain targeted recovery instead of suppressing escalation.
+    #[test]
+    fn timeout_complete_report_controls_retain_targeted_recovery() {
+        let (cfg, t) = escalation_fixture();
+        let base_res = RunResult {
+            output: REPORT_26710_TIMEOUT.into(),
+            succeeded: false,
+            timed_out: true,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let items = parse_contract_items(&base_res.output);
+        let open = items.iter().filter(|i| !i.done).count();
+        let successor = resolve_incomplete_successor(&base_res.output, "").expect("fixture successor");
+
+        // Removed successor carrier: #25251 disappears from the readback, so
+        // both its item and the successor reference are unresolved.
+        let removed = timeout_report_readback(Some(25251), None);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &removed, Some(&successor), None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(escalation_target_tiered(&cfg, &t, &[], &base_res, true, open, false).is_some());
+
+        // Even when every item is carried, an unresolved successor id fails closed.
+        let full = timeout_report_readback(None, None);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, Some("#24911, #99999"), None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Wrong scope: #25251 remains active but no longer names the item scope.
+        let wrong = timeout_report_readback(None, Some(25251));
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &wrong, Some(&successor), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            unowned_open_contract_items_in_readback(&items, &wrong)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["candidate-readonly-probe"]
+        );
+
+        // Truncated report: an unclosed relay-contract fence is never eligible
+        // for timeout coverage, and its successor declaration is gone.
+        let truncated_body = format!(
+            "{}```relay-contract\n- [ ] final-self-contained-bundle (contract_id=contract-tlb-pair environment=d2 scope=final-self-contained-bundle) — truncated",
+            REPORT_26710_TIMEOUT
+                .split("```relay-contract")
+                .next()
+                .expect("fixture has contract block")
+        );
+        let truncated = RunResult { output: truncated_body, ..base_res.clone() };
+        assert!(!relay_contract_block_complete(&truncated.output));
+        assert!(!timeout_complete_report(&truncated));
+        assert!(!coverage_eligible_report(&truncated));
+        assert!(resolve_incomplete_successor(&truncated.output, "").is_none());
+        assert!(escalation_target_tiered(&cfg, &t, &[], &truncated, true, 1, false).is_some());
+
+        // Unavailable lookup defers a review instead of proving coverage.
+        let unavailable = ThreadReadback::new(17737, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, Some(&successor), None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &base_res, true, open, false).is_some());
+
+        // A timeout carrying execution error detail is not a clean complete report.
+        let errored = RunResult { error_detail: "turn timed out".into(), ..base_res.clone() };
+        assert!(!timeout_complete_report(&errored));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &errored, true, open, false).is_some());
+    }
 
     #[test]
     fn coverage_replay_fixtures_cover_every_open_item() {
@@ -6616,6 +10457,13 @@ mod tests {
                     case.report, id, state
                 );
             }
+            for (id, state, _) in case.cross_tasks {
+                assert!(
+                    matches!(*state, "queued" | "running"),
+                    "report #{}: cross-thread task #{} is '{}', which never carries coverage",
+                    case.report, id, state
+                );
+            }
             let active: Vec<ActiveThreadTask> = case
                 .tasks
                 .iter()
@@ -6623,13 +10471,70 @@ mod tests {
                     id: *id,
                     state: (*state).into(),
                     body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect();
+            let cross_active: Vec<ActiveThreadTask> = case
+                .cross_tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
                 })
                 .collect();
             let mut readback = ThreadReadback::new(case.report, LookupState::Available);
             readback.active_tasks = active;
+            readback.queued_lead_msgs = case
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect();
+            readback.queued_receipts = case
+                .queued_receipts
+                .iter()
+                .map(|(id, reply_to, task_id, body)| QueuedReceiptMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    task_id: *task_id,
+                    body: (*body).into(),
+                })
+                .collect();
+            readback.done_task_ids = case.done_tasks.to_vec();
+            readback.reports = case
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
             readback.pages_fetched = 1;
+            let cross = if cross_active.is_empty() {
+                None
+            } else {
+                Some(CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks: cross_active,
+                    detail: None,
+                })
+            };
+            let verdict = match cross.as_ref() {
+                Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                    &items, &readback, cross, case.successor, None,
+                ),
+                None => evaluate_acceptance_coverage(&items, &readback, case.successor, None),
+            };
             assert_eq!(
-                evaluate_acceptance_coverage(&items, &readback, None, None),
+                verdict,
                 CoverageVerdict::Covered(case.covered_by.to_vec()),
                 "report #{}: open items [{}] must be covered by {:?}",
                 case.report,
@@ -6639,8 +10544,23 @@ mod tests {
             // Negative control 1: without the carriers the same report escalates.
             let mut bare = ThreadReadback::new(case.report, LookupState::Available);
             bare.pages_fetched = 1;
+            let bare_cross = if case.cross_tasks.is_empty() {
+                None
+            } else {
+                Some(CrossThreadReadback {
+                    lookup_state: LookupState::Available,
+                    active_tasks: Vec::new(),
+                    detail: None,
+                })
+            };
+            let bare_verdict = match bare_cross.as_ref() {
+                Some(cross) => evaluate_acceptance_coverage_cross_thread(
+                    &items, &bare, cross, case.successor, None,
+                ),
+                None => evaluate_acceptance_coverage(&items, &bare, case.successor, None),
+            };
             assert_eq!(
-                evaluate_acceptance_coverage(&items, &bare, None, None),
+                bare_verdict,
                 CoverageVerdict::Uncovered,
                 "report #{}: must still escalate when no active task carries its open items",
                 case.report
@@ -6648,12 +10568,2658 @@ mod tests {
             // Negative control 2: an unavailable lookup is never coverage.
             let unavailable = ThreadReadback::new(case.report, LookupState::Unavailable);
             assert_eq!(
-                evaluate_acceptance_coverage(&items, &unavailable, None, None),
+                evaluate_acceptance_coverage(&items, &unavailable, case.successor, None),
                 CoverageVerdict::LookupUnavailable,
                 "report #{}: an unavailable readback must not suppress escalation",
                 case.report
             );
         }
+    }
+
+    #[test]
+    fn report_24372_cross_thread_carriers_block_duplicate_dispatch_only() {
+        let items = parse_contract_items(REPORT_24372.body);
+        assert_eq!(
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "paired-performance-and-ablations",
+                "native-multi-block-publication",
+                "dcdn-original-corpus",
+            ]
+        );
+        let mut readback = ThreadReadback::new(19088, LookupState::Available);
+        readback.pages_fetched = 1;
+        let cross_from = |tasks: &[(i64, &str, &str)]| CrossThreadReadback {
+            lookup_state: LookupState::Available,
+            active_tasks: tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect(),
+            detail: None,
+        };
+        let both = cross_from(REPORT_24372.cross_tasks);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &both, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Covered(vec![25251, 24322])
+        );
+        // Suppression blocks duplicate dispatch but never closes an item.
+        assert_eq!(items.iter().filter(|i| !i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved));
+        assert_eq!(
+            unowned_open_contract_items_in_readback_cross_thread(&items, &readback, &both),
+            Vec::<&ContractItem>::new()
+        );
+
+        // Removing one carrier exposes only its corresponding continuation gap.
+        let only_24322 = cross_from(&[(24322, "queued", TASK_24373_24322)]);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &only_24322, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let gap_25251 = unowned_open_contract_items_in_readback_cross_thread(
+            &items, &readback, &only_24322,
+        );
+        assert_eq!(
+            gap_25251.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["paired-performance-and-ablations"]
+        );
+        let only_25251 = cross_from(&[(25251, "queued", TASK_24373_25251)]);
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &only_25251, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let gap_24322 = unowned_open_contract_items_in_readback_cross_thread(
+            &items, &readback, &only_25251,
+        );
+        assert_eq!(
+            gap_24322.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["native-multi-block-publication"]
+        );
+
+        // An unavailable state snapshot fails closed even when thread pages succeeded.
+        let mut unavailable = both;
+        unavailable.lookup_state = LookupState::Unavailable;
+        unavailable.active_tasks.clear();
+        assert_eq!(
+            evaluate_acceptance_coverage_cross_thread(
+                &items, &readback, &unavailable, REPORT_24372.successor, None,
+            ),
+            CoverageVerdict::LookupUnavailable
+        );
+    }
+
+    #[test]
+    fn parse_state_active_tasks_keeps_only_real_in_flight_tasks() {
+        let state_json = r#"{"version":"fixture","messages":[
+            {"id":25251,"kind":"task","state":"queued","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#25251"},
+            {"id":25251,"kind":"task","state":"running","body":"duplicate"},
+            {"id":24322,"kind":"task","state":"running","body":"contract_id=contract-24372 environment=isolated-worker scope=native-multi-block-publication covers=native-multi-block-publication reference_valid=true reference=#24322"},
+            {"id":17105,"kind":"task","state":"done","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#17105"},
+            {"id":24373,"kind":"review","state":"queued","body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#24373"},
+            {"id":18532,"kind":"msg","state":"queued","to":["@lead"],"body":"审批申请 contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#18532"},
+            {"id":24324,"kind":"task","state":"running","body_cut":true,"body":"contract_id=contract-24372 environment=tlb-source scope=paired-performance-and-ablations covers=paired-performance-and-ablations reference_valid=true reference=#24324"},
+            {"id":40000,"kind":"task","state":"running","body":"current message"}
+        ]}"#;
+        let parsed = parse_state_active_tasks(state_json, 40000).expect("valid state snapshot");
+        assert_eq!(
+            parsed.iter().map(|t| (t.id, t.state.as_str())).collect::<Vec<_>>(),
+            vec![(25251, "queued"), (24322, "running")]
+        );
+        // Fail closed on malformed or truncated state snapshots.
+        assert!(parse_state_active_tasks("{}", 40000).is_none());
+        assert!(parse_state_active_tasks("not json", 40000).is_none());
+        assert!(parse_state_active_tasks(r#"{"messages":[]"#, 40000).is_none());
+        assert!(parse_state_active_tasks(r#"{"messages":[{"kind":"task","state":"queued"}]}"#, 40000).is_none());
+        // A valid empty snapshot is an available zero-carrier state.
+        assert_eq!(parse_state_active_tasks(r#"{"messages":[]}"#, 40000), Some(Vec::new()));
+    }
+
+
+    #[test]
+    fn report_28819_external_deferrals_parse_and_fail_closed() {
+        let items = parse_contract_items(REPORT_28819.body);
+        assert_eq!(
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["source-host-allocation-receipt", "paired-performance-and-ablations", "dcdn-corpus"]
+        );
+        let json_quote = |text: &str| -> String {
+            let mut out = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        let wait_text = "Owner has not replied.\n\n```relay-wait\ncheck: probe-owner-reply\ninterval: 15m\ntimeout: 24h\nresume: report owner reply or record no-reply with open items\n```\n";
+        let wait_body = json_quote(&format!(
+            r#"{{"v":1,"status":"ok","narrative":{}}}"#,
+            json_quote(wait_text)
+        ));
+        let page_json = format!(
+            r##"{{"root":17922,"has_more":false,"messages":[{{"id":17922,"from":"velox","to":["#byte-devops"],"kind":"msg","state":"done","body":"root"}},{{"id":18532,"from":"opencode","to":["@lead"],"recipients":["lead"],"kind":"msg","state":"queued","reply_to":16691,"attempts":0,"body":"审批申请：候选 bundle 隔离暂存与独占测量租约。审批状态：待审批。"}},{{"id":28035,"from":"velox","to":["@lead"],"kind":"msg","state":"queued","reply_to":18532,"attempts":0,"body":"更新 #18532 资源申请绑定的最终制品摘要。"}},{{"id":22693,"from":"gw","kind":"task","state":"done","body":"external corpus owner request"}},{{"id":28285,"from":"gw","kind":"report","state":"done","reply_to":22693,"body":{wait_body}}},{{"id":17105,"from":"velox","kind":"task","state":"running","body":"{task17105}"}},{{"id":26782,"from":"gpt","kind":"task","state":"queued","body":"{task26782}"}},{{"id":27748,"from":"e2e","kind":"task","state":"queued","body":"{task27748}"}},{{"id":28819,"from":"velox","kind":"report","state":"done","reply_to":17922,"body":"current report"}},{{"id":28820,"from":"velox","kind":"review","state":"done","body":"review"}}]}}"##,
+            wait_body = wait_body,
+            task17105 = TASK_17105,
+            task26782 = TASK_26782,
+            task27748 = TASK_27748,
+        );
+        let page = parse_thread_page(&page_json, 28819);
+        assert_eq!(page.root, Some(17922));
+        assert_eq!(page.queued_lead_msgs.iter().map(|m| m.id).collect::<Vec<_>>(), vec![18532, 28035]);
+        assert_eq!(page.done_task_ids, vec![22693]);
+        assert_eq!(page.reports, vec![ThreadReportRef { id: 28285, reply_to: 22693, has_wait: true, approval_cards: Vec::new(), items: Vec::new() }]);
+        assert_eq!(
+            page.active_tasks.iter().map(|t| (t.id, t.state.as_str())).collect::<Vec<_>>(),
+            vec![(17105, "running"), (26782, "queued"), (27748, "queued")]
+        );
+        assert_eq!(page.review_count, 1);
+        let readback_from = |json: &str| {
+            let mut rb = ThreadReadback::new(17922, LookupState::Available);
+            rb.pages_fetched = 1;
+            assert!(merge_thread_page(&mut rb, &parse_thread_page(json, 28819), true));
+            rb
+        };
+        let readback = readback_from(&page_json);
+        assert_eq!(readback.pending_approval_msg_ids(), vec![18532, 28035]);
+        assert_eq!(readback.watcher_task_ids(), vec![22693]);
+        let successor = Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料");
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, successor, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // Without the annotated successor the running parent #17105 still
+        // covers the paired item through topic synonyms, and every acceptance
+        // item stays open with approval never granted.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        assert_eq!(items.iter().filter(|i| !i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        // Fail closed when the queued approval request is no longer queued.
+        let settled_approval = page_json.replace(
+            r#""id":18532,"from":"opencode","to":["@lead"],"recipients":["lead"],"kind":"msg","state":"queued""#,
+            r#""id":18532,"from":"opencode","to":["@lead"],"recipients":["lead"],"kind":"msg","state":"done""#,
+        );
+        assert_ne!(settled_approval, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&settled_approval), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // A lead-authored queued message never requests operator approval.
+        let lead_authored = page_json.replace(
+            r#""id":18532,"from":"opencode","#,
+            r#""id":18532,"from":"lead","#,
+        );
+        assert_ne!(lead_authored, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&lead_authored), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // Approval keywords are required; prose alone never seeds pending approval.
+        let no_keyword = page_json.replace(
+            "审批申请：候选 bundle 隔离暂存与独占测量租约。审批状态：待审批。",
+            "资源申请：候选 bundle 隔离暂存与独占测量租约。状态：待定。",
+        );
+        assert_ne!(no_keyword, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_keyword), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // A queued @lead message that says approval was granted never counts as
+        // pending approval.
+        let granted_body = page_json.replace(
+            "审批申请：候选 bundle 隔离暂存与独占测量租约。审批状态：待审批。",
+            "审批已通过：资源申请批准。",
+        );
+        assert_ne!(granted_body, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&granted_body), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // A done task whose report registered no relay-wait is not a watcher.
+        let no_wait = page_json.replace(
+            &wait_body,
+            &json_quote(
+                r#"{"v":1,"status":"ok","narrative":"Owner has not replied; no async wait registered."}"#,
+            ),
+        );
+        assert_ne!(no_wait, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_wait), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // A newer direct report settles the async watcher.
+        let newer_settled = page_json.replace(
+            r#"{"id":28819"#,
+            r#"{"id":28290,"from":"gw","kind":"report","state":"done","reply_to":22693,"body":"settled"},{"id":28819"#,
+        );
+        assert_ne!(newer_settled, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&newer_settled), successor, None),
+            CoverageVerdict::Uncovered
+        );
+        // The running parent alone still carries the paired item when the
+        // queued topic-only sibling is absent.
+        let no_topic_carrier = page_json.replace(
+            &format!(r#"{{"id":26782,"from":"gpt","kind":"task","state":"queued","body":"{}"}},"#, TASK_26782),
+            "",
+        );
+        assert_ne!(no_topic_carrier, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_topic_carrier), successor, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // With the running parent removed, the queued topic-only carrier
+        // #26782 resolves the paired item by itself.
+        let no_parent_carrier = page_json.replace(
+            &format!(r#"{{"id":17105,"from":"velox","kind":"task","state":"running","body":"{}"}},"#, TASK_17105),
+            "",
+        );
+        assert_ne!(no_parent_carrier, page_json);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_parent_carrier), None, None),
+            CoverageVerdict::Covered(vec![26782])
+        );
+        // Removing both paired-item carriers leaves it unowned and escalates.
+        let no_paired_carrier = no_parent_carrier.replace(
+            &format!(r#"{{"id":26782,"from":"gpt","kind":"task","state":"queued","body":"{}"}},"#, TASK_26782),
+            "",
+        );
+        assert_ne!(no_paired_carrier, no_parent_carrier);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback_from(&no_paired_carrier), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // An annotated successor without any external approval/watcher id fails
+        // closed even when every item is otherwise covered.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, Some("#17105（配对采样）"), None),
+            CoverageVerdict::Uncovered
+        );
+        // Trailing prose after an annotation fails closed.
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback,
+                Some("#17105（配对采样，等 #18532）；#22693（DCDN 原语料） trailing"),
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Pure successor lists may resolve to active, approval, or watcher ids.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, Some("#18532, #22693"), None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // A non-read-only carrier contradicting a pending approval fails closed.
+        let contradiction_items = parse_contract_items(
+            "```relay-contract\n- [ ] source-host-allocation-receipt (env: local, #18532) — pending resource receipt\n```\n"
+        );
+        let mut rb = readback_from(&page_json);
+        rb.active_tasks.push(ActiveThreadTask {
+            id: 29001,
+            state: "running".into(),
+            body: "source-host-allocation-receipt".into(),
+            owners: Vec::new(),
+        });
+        assert_eq!(
+            evaluate_acceptance_coverage(&contradiction_items, &rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let mut rb = readback_from(&page_json);
+        rb.active_tasks.push(ActiveThreadTask {
+            id: 29001,
+            state: "running".into(),
+            body: "source-host-allocation-receipt read_only=true".into(),
+            owners: Vec::new(),
+        });
+        assert_eq!(
+            evaluate_acceptance_coverage(&contradiction_items, &rb, None, None),
+            CoverageVerdict::Covered(vec![29001])
+        );
+        // Unavailable readback never suppresses escalation.
+        let unavailable = ThreadReadback::new(17922, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, successor, None),
+            CoverageVerdict::LookupUnavailable
+        );
+    }
+
+    #[test]
+    fn report_29887_coverage_classification_parse_and_fail_closed() {
+        let items = parse_contract_items(REPORT_29887.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "probe-upstreaming",
+                "source-host-allocation-receipt",
+                "paired-performance-and-ablations",
+                "dcdn-corpus",
+            ]
+        );
+        assert_eq!(open.len(), 4);
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        let active = |tasks: &[(i64, &str, &str)]| -> Vec<ActiveThreadTask> {
+            tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect()
+        };
+        let queued_lead = || -> Vec<QueuedLeadMsg> {
+            REPORT_29887
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect()
+        };
+        let readback = |tasks: &[(i64, &str, &str)], lead: Vec<QueuedLeadMsg>, watcher: bool| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks = active(tasks);
+            rb.queued_lead_msgs = lead;
+            rb.done_task_ids = REPORT_29887.done_tasks.to_vec();
+            rb.reports = REPORT_29887
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait && watcher,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
+            rb.pages_fetched = 2;
+            rb
+        };
+        let full = readback(REPORT_29887.tasks, queued_lead(), true);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035]);
+        assert_eq!(full.watcher_task_ids(), vec![22693]);
+        // Both queued probe tasks cover the first item; the running parent
+        // #17105 covers the paired/ablation item without an evidence reference.
+        let probe_item = items.iter().find(|i| i.id == "probe-upstreaming").expect("probe item");
+        let paired_item =
+            items.iter().find(|i| i.id == "paired-performance-and-ablations").expect("paired item");
+        let matching: Vec<i64> = full
+            .active_tasks
+            .iter()
+            .filter(|task| task_covers_contract_item(probe_item, task))
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(matching, vec![29077, 30658]);
+        let paired_matching: Vec<i64> = full
+            .active_tasks
+            .iter()
+            .filter(|task| task_covers_contract_item(paired_item, task))
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(paired_matching, vec![17105]);
+        let classes = classify_open_contract_items(&items, &full);
+        let class_of = |id: &str| -> OpenItemDisposition {
+            classes.iter().find(|(item, _)| item == id).expect("classified item").1.clone()
+        };
+        assert_eq!(
+            class_of("probe-upstreaming"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![29077],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("source-host-allocation-receipt"),
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![18532],
+                deferred: true,
+            }
+        );
+        assert_eq!(
+            class_of("paired-performance-and-ablations"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![17105],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("dcdn-corpus"),
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: vec![],
+                external_ids: vec![22693],
+                deferred: true,
+            }
+        );
+        let summary = coverage_classification_summary(&items, &full);
+        for expected in [
+            "probe-upstreaming=covered(#29077)",
+            "source-host-allocation-receipt=external-owner(#18532)",
+            "paired-performance-and-ablations=covered(#17105)",
+            "dcdn-corpus=downstream(#22693)",
+        ] {
+            assert!(summary.contains(expected), "missing classification {expected} in {summary}");
+        }
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![29077, 17105])
+        );
+        // Every open item stays open after classification; no approval granted.
+        assert_eq!(parse_contract_items(REPORT_29887.body).iter().filter(|i| !i.done).count(), 4);
+
+        // Partial coverage: removing the running parent leaves one actionable item.
+        let no_parent: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| *id != 17105)
+            .collect();
+        let partial = readback(&no_parent, queued_lead(), true);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let partial_classes = classify_open_contract_items(&items, &partial);
+        assert_eq!(
+            partial_classes
+                .iter()
+                .find(|(id, _)| id == "paired-performance-and-ablations")
+                .expect("paired class")
+                .1
+                .class,
+            "uncovered"
+        );
+        // Partial coverage: removing both queued probe tasks leaves probe-upstreaming unowned.
+        let no_probe: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| !matches!(*id, 29077 | 30658))
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(&no_probe, queued_lead(), true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Invalid reference: reference_valid=false on the only paired carrier escalates.
+        let invalid_tasks: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "paired 交错配对 performance 只切换 量化各自收益 reference_valid=false")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(&invalid_tasks, queued_lead(), true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Wrong environment: local item cannot be covered by a prod carrier.
+        let wrong_env_output = REPORT_29887.body.replace("env: 冻结 TLB 批次", "env: local");
+        assert_ne!(wrong_env_output, REPORT_29887.body);
+        let wrong_env_items = parse_contract_items(&wrong_env_output);
+        let wrong_env_tasks: Vec<(i64, &str, &str)> = REPORT_29887
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 environment=prod")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &wrong_env_items,
+                &readback(&wrong_env_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Settled approval message is no longer a pending external owner.
+        let no_approval: Vec<QueuedLeadMsg> = queued_lead()
+            .into_iter()
+            .filter(|msg| !matches!(msg.id, 18532 | 28035))
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(REPORT_29887.tasks, no_approval, true), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // A watcher whose latest report has no relay-wait is not downstream.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(REPORT_29887.tasks, queued_lead(), false), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Lookup timeout/HTTP/non-JSON/empty are explicit unknown states, never
+        // authoritative empty coverage or review_count=0.
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!unavailable.is_complete());
+        assert!(!auto_review_permitted(true, false));
+        // Structural truncation/readback gap retains escalation (fail closed).
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        let mut empty_available = ThreadReadback::new(10777, LookupState::Available);
+        assert!(!empty_available.is_complete());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &empty_available, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        empty_available.pages_fetched = 1;
+        assert!(empty_available.is_complete());
+    }
+
+    /// report #29810 / L1 review #29811: three open items on thread #10777.
+    /// The queued `@lead` approval #18532 (follow-up #28035) owns the source
+    /// host allocation, running #17105 carries paired sampling through topic
+    /// synonyms without the literal item id, and done #22693 with report #28285
+    /// registering `relay-wait` owns the DCDN item. The baseline unpaged 3s
+    /// read timed out and folded active/reviews to zero; the candidate readback
+    /// must suppress the L1 review while keeping all three items open.
+    #[test]
+    fn report_29810_operator_approval_topic_carrier_and_done_watcher_suppress_l1_review() {
+        let items = parse_contract_items(REPORT_29810.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "source-host-allocation-receipt",
+                "paired-performance-and-ablations",
+                "dcdn-original-corpus",
+            ]
+        );
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        let active = |tasks: &[(i64, &str, &str)]| -> Vec<ActiveThreadTask> {
+            tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect()
+        };
+        let queued_lead = || -> Vec<QueuedLeadMsg> {
+            REPORT_29810
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect()
+        };
+        let readback = |tasks: &[(i64, &str, &str)], lead: Vec<QueuedLeadMsg>, watcher: bool| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks = active(tasks);
+            rb.queued_lead_msgs = lead;
+            rb.done_task_ids = REPORT_29810.done_tasks.to_vec();
+            rb.reports = REPORT_29810
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait && watcher,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
+            rb.pages_fetched = 2;
+            rb
+        };
+        let full = readback(REPORT_29810.tasks, queued_lead(), true);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035]);
+        assert_eq!(full.watcher_task_ids(), vec![22693]);
+        // #17105 is a topic-synonym carrier: the literal item id is absent.
+        let paired_item =
+            items.iter().find(|i| i.id == "paired-performance-and-ablations").expect("paired item");
+        assert!(!TASK_17105.contains("paired-performance-and-ablations"));
+        assert!(full
+            .active_tasks
+            .iter()
+            .any(|task| task.id == 17105 && task_covers_contract_item(paired_item, task)));
+        let classes = classify_open_contract_items(&items, &full);
+        let class_of = |id: &str| -> OpenItemDisposition {
+            classes.iter().find(|(item, _)| item == id).expect("classified item").1.clone()
+        };
+        assert_eq!(
+            class_of("source-host-allocation-receipt"),
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![18532],
+                deferred: true,
+            }
+        );
+        assert_eq!(
+            class_of("paired-performance-and-ablations"),
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![17105],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            class_of("dcdn-original-corpus"),
+            OpenItemDisposition {
+                class: "downstream",
+                covered_ids: vec![],
+                external_ids: vec![22693],
+                deferred: true,
+            }
+        );
+        let summary = coverage_classification_summary(&items, &full);
+        for expected in [
+            "source-host-allocation-receipt=external-owner(#18532)",
+            "paired-performance-and-ablations=covered(#17105)",
+            "dcdn-original-corpus=downstream(#22693)",
+        ] {
+            assert!(summary.contains(expected), "missing classification {expected} in {summary}");
+        }
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![17105])
+        );
+        // Suppression keeps every open item open and grants no approval.
+        assert_eq!(parse_contract_items(REPORT_29810.body).iter().filter(|i| !i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved));
+
+        // Negative controls: removing the topic carrier, the queued @lead
+        // approval, or the watcher relay-wait must retain escalation.
+        let no_parent: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| *id != 17105)
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(&no_parent, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let no_approval: Vec<QueuedLeadMsg> =
+            queued_lead().into_iter().filter(|msg| !matches!(msg.id, 18532 | 28035)).collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(REPORT_29810.tasks, no_approval, true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(REPORT_29810.tasks, queued_lead(), false),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_tasks: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 reference_valid=false")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &items,
+                &readback(&invalid_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let wrong_env_output = REPORT_29810.body.replace("env: 冻结 TLB 批次", "env: local");
+        assert_ne!(wrong_env_output, REPORT_29810.body);
+        let wrong_env_items = parse_contract_items(&wrong_env_output);
+        let wrong_env_tasks: Vec<(i64, &str, &str)> = REPORT_29810
+            .tasks
+            .iter()
+            .map(|(id, state, body)| {
+                if *id == 17105 {
+                    (*id, *state, "同批交错配对 performance 只切换 量化各自收益 environment=prod")
+                } else {
+                    (*id, *state, *body)
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &wrong_env_items,
+                &readback(&wrong_env_tasks, queued_lead(), true),
+                None,
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Timeout/HTTP/non-JSON/empty readbacks stay explicit unknown.
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+    }
+
+    /// Isolated session dir for preamble-revision tests. The caller removes it.
+    fn preamble_cfg(tag: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.name = "pre".into();
+        cfg.runner = "pi".into();
+        cfg.runner_format = "pi-json".into();
+        cfg.preamble = "Team rule v1.".into();
+        cfg.nmem_hint = String::new();
+        cfg.preamble_mode = "first".into();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = env::temp_dir().join(format!("relay-preamble-{}-{}-{}", std::process::id(), tag, nanos));
+        let _ = fs::remove_dir_all(&dir);
+        cfg.session_dir = dir.to_string_lossy().into_owned();
+        cfg
+    }
+
+    fn preamble_args(cfg: &Config, resume: Option<&str>) -> Vec<String> {
+        let (cmd, _) = build_command(cfg, "t24199", resume, "task body");
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn preamble_is_due_without_a_marker_and_not_due_after_seeding() {
+        let cfg = preamble_cfg("due");
+        assert!(preamble_due(&cfg, "t24199"), "an unseeded session must receive the preamble");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"), "an unchanged revision must not be re-injected");
+        assert_eq!(seeded_revision(&cfg, "t24199").as_deref(), Some(preamble_hash(&cfg).as_str()));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn mark_seeded_records_the_full_preamble_digest() {
+        let cfg = preamble_cfg("marker");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        let raw = fs::read_to_string(seed_path(&cfg, "t24199")).expect("marker file missing");
+        let hash = preamble_hash(&cfg);
+        assert_eq!(raw, format!("{}\n", hash));
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{}", hash);
+        // The digest covers the harness preamble *and* the nmem hint and any preamble_file body.
+        assert_eq!(hash, sha256::hex(full_preamble(&cfg).as_bytes()));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn a_rule_change_makes_a_seeded_session_due_again() {
+        let mut cfg = preamble_cfg("revise");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.preamble = "Team rule v2.".into();
+        assert!(preamble_due(&cfg, "t24199"), "changed rules must be re-injected into a seeded session");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"));
+        // A preamble_file body folded into `preamble` and the nmem hint both count.
+        cfg.preamble = "Team rule v2.\nfile body".into();
+        assert!(preamble_due(&cfg, "t24199"));
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.nmem_hint = "Use nmem.".into();
+        assert!(preamble_due(&cfg, "t24199"));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn legacy_flag_marker_is_stale_and_reseeds_once() {
+        let cfg = preamble_cfg("legacy");
+        let _ = fs::create_dir_all(&cfg.session_dir);
+        fs::write(seed_path(&cfg, "t24199"), "1\n").expect("write legacy marker");
+        assert!(preamble_due(&cfg, "t24199"), "a legacy `1` marker proves nothing about rule revision");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_due(&cfg, "t24199"));
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn preamble_modes_every_and_never_keep_their_meaning() {
+        let mut cfg = preamble_cfg("modes");
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        cfg.preamble_mode = "every".into();
+        assert!(preamble_due(&cfg, "t24199"), "every re-injects even on an unchanged revision");
+        cfg.preamble_mode = "never".into();
+        assert!(!preamble_due(&cfg, "t24199"), "never suppresses injection even without a marker");
+        cfg.preamble_mode = "first".into();
+        cfg.preamble = "   ".into();
+        cfg.nmem_hint = String::new();
+        assert!(!preamble_due(&cfg, "t24199"), "an empty preamble needs no marker");
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+    #[test]
+    fn pi_and_codex_commands_carry_the_new_revision_after_a_rule_change() {
+        let mut cfg = preamble_cfg("commands");
+        // pi-json: first turn appends the system prompt, the seeded second turn does not.
+        assert!(preamble_args(&cfg, None).iter().any(|a| a == "--append-system-prompt"));
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        assert!(!preamble_args(&cfg, Some("sess-1")).iter().any(|a| a == "--append-system-prompt"));
+        cfg.preamble = "Team rule v2.".into();
+        let args = preamble_args(&cfg, Some("sess-1"));
+        let idx = args.iter().position(|a| a == "--append-system-prompt").expect("revision change must re-append");
+        assert!(args[idx + 1].contains("Team rule v2."), "{:?}", args);
+
+        // codex-json: the preamble rides on the prompt, so a rule change re-injects it there.
+        cfg.runner = "traex".into();
+        cfg.runner_format = "codex-json".into();
+        mark_seeded(&cfg, "t24199", &preamble_hash(&cfg));
+        let (unchanged, unchanged_stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
+        let unchanged_blob = format!("{:?}{:?}", unchanged.get_args().collect::<Vec<_>>(), unchanged_stdin.is_some());
+        assert!(!unchanged_blob.contains("Team rule"), "an unchanged revision stays out of the prompt: {}", unchanged_blob);
+        cfg.preamble = "Team rule v3.".into();
+        let (resumed, stdin) = build_command(&cfg, "t24199", Some("sess-1"), "task body");
+        let resumed_blob = format!("{:?}{:?}", resumed.get_args().collect::<Vec<_>>(), stdin);
+        assert!(resumed_blob.contains("Team rule v3."), "codex re-injection: {}", resumed_blob);
+        let _ = fs::remove_dir_all(&cfg.session_dir);
+    }
+
+
+    /// report #34485 / L1 review #34487: the open item head explicitly cites
+    /// two queued tasks (`#33285 (queued)` carrier and `#32962` prereq). The
+    /// default single page exceeded 3s and was folded into empty coverage and
+    /// review_count=0; a failed read must stay explicit unknown and must not
+    /// open a review, while full pagination covers via queued #33285 and
+    /// suppresses the L1 auto-review.
+    #[test]
+    fn report_34485_timeout_is_unknown_and_paginated_queued_carrier_suppresses_l1_review() {
+        let items = parse_contract_items(REPORT_34485.body);
+        let open: Vec<&str> =
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["#17105"]);
+        let item = items.iter().find(|i| !i.done).expect("open item");
+        assert_eq!(head_status_annotated_task_ids(&item.head), vec![33285]);
+        let cited = extract_hash_ids(&item.head);
+        assert!(cited.contains(&33285) && cited.contains(&32962), "cited={cited:?}");
+        assert_eq!(
+            REPORT_34485.tasks.iter().map(|(id, state, _)| (*id, *state)).collect::<Vec<_>>(),
+            vec![(33285, "queued"), (32962, "queued")]
+        );
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let carrier = REPORT_34485.tasks[0].2;
+        let prereq = REPORT_34485.tasks[1].2;
+        let page1 = format!(
+            r#"{{"root":10777,"has_more":true,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":33285,"kind":"task","state":"queued","body":"{}"}},{{"id":36000,"kind":"review","state":"done","body":"prior review"}}]}}"#,
+            carrier
+        );
+        let page2 = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":32962,"kind":"task","state":"queued","body":"{}"}}]}}"#,
+            prereq
+        );
+
+        // Default page exceeds the 3s read budget: explicit unknown, never
+        // empty coverage or review_count=0, and no auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 27748, expired, |_| {
+            fetched = true;
+            Ok((200, "{}".to_string()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // A second-page transport failure also stays explicit unknown and
+        // never counts the partial page's review as budget evidence.
+        let future = Instant::now() + Duration::from_secs(30);
+        let partial = read_thread_pages_until(&urls, 10777, 27748, future, |url| {
+            if url.contains("before=33285") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.detail.as_deref(), Some("transport error"));
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // Non-2xx and truncated/missing has_more are explicit unknown too.
+        for (status, body, expected) in [
+            (503u16, "down".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#.to_string(), CoverageVerdict::ReadbackIncomplete),
+        ] {
+            let rb = read_thread_pages_until(&urls, 10777, 27748, future, |_| Ok((status, body.clone())));
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(evaluate_acceptance_coverage(&items, &rb, None, None), expected);
+        }
+
+        // Full pagination succeeds: queued #33285 covers the item and the L1
+        // auto-review is suppressed; the queued prereq #32962 is not a carrier.
+        let full = read_thread_pages_until(&urls, 10777, 27748, future, |url| {
+            if url.contains("before=33285") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.reported_review_count(), 1);
+        assert_eq!(full.active_tasks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![33285, 32962]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 27748,
+            from: "opencode".into(),
+            kind: "task".into(),
+            body: "report #34485".into(),
+            reply_to: 0,
+            depth: 1,
+            chain: vec!["flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_34485.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let gate = escalation_gate_state(false, None, open.len(), None, 0);
+        assert!(gate.pending_obligation);
+        // Covered verdict clears retain_escalation in the main loop.
+        assert!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, open.len(), false).is_none());
+        // Without coverage the same clean incomplete report still routes to L1.
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("opencode".to_string())
+        );
+
+        // Complete readback at the review budget halts auto-escalation even
+        // before coverage; an incomplete readback never proves the budget.
+        let budget_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":33285,"kind":"task","state":"queued","body":"{}"}},{{"id":36001,"kind":"review","state":"done","body":"r1"}},{{"id":36002,"kind":"review","state":"done","body":"r2"}},{{"id":36003,"kind":"review","state":"done","body":"r3"}}]}}"#,
+            carrier
+        );
+        let at_budget = read_thread_pages_until(&urls, 10777, 27748, future, |_| Ok((200, budget_page.clone())));
+        assert!(at_budget.is_complete());
+        assert_eq!(at_budget.reported_review_count(), 3);
+        assert!(!auto_review_permitted(false, at_budget.review_count >= MAX_THREAD_AUTO_REVIEWS));
+        assert_eq!(timed_out.review_count, 0);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+    }
+
+    /// report #34941 / L1 review #34942: both open items delegate in their dash
+    /// prose (`由 @fd #20409/#21722/#27212 承接`, `由 @se #24322 承接`), but the
+    /// default 201-message page neither contains the older carriers nor finishes
+    /// within 3s (6,288,484 B / 8.97 s; `curl -m 3` rc=28 at 163,840 B). The old
+    /// single-page loop folded that timeout into `active=[]` / `review_count=0`
+    /// and raised the false L1 review. Full pagination must cover the items
+    /// across pages; a timeout, truncated body, non-JSON body, or missing
+    /// carrier must stay explicit unknown or uncovered and never clear
+    /// `review_count` to an authoritative zero.
+    #[test]
+    fn report_34941_paginated_delegation_receipt_and_timeout_unknown() {
+        let items = parse_contract_items(REPORT_34941.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["native-multi-block-publish-api", "worker-trigger-and-receipt"]);
+        let native = items.iter().find(|i| i.id == "native-multi-block-publish-api").expect("native item");
+        let worker = items.iter().find(|i| i.id == "worker-trigger-and-receipt").expect("worker item");
+        assert_eq!(
+            coverage_head_delegation(&native.head),
+            HeadDelegation::Valid { owners: vec!["fd".into()], task_ids: vec![20409, 21722, 27212] }
+        );
+        assert_eq!(
+            coverage_head_delegation(&worker.head),
+            HeadDelegation::Valid { owners: vec!["se".into()], task_ids: vec![24322] }
+        );
+        let malformed = parse_contract_items(
+            "```relay-contract\n- [ ] bad-item (env: local) — 由 @fd #20409/#abc 承接\n```\n",
+        );
+        assert_eq!(coverage_head_delegation(&malformed[0].head), HeadDelegation::Invalid);
+
+        let task_body = |id: i64| -> &'static str {
+            REPORT_34941.tasks.iter().find(|(tid, _, _)| *tid == id).expect("fixture task").2
+        };
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        // Page 1 is the default 201-message window; older carriers live on page 2.
+        let page1 = format!(
+            r#"{{"root":10777,"has_more":true,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":36001,"kind":"review","state":"done","body":"prior review"}},{{"id":20409,"kind":"task","state":"running","to":["@fd"],"recipients":["fd"],"body":"{}"}},{{"id":21722,"kind":"task","state":"running","to":["@fd"],"recipients":["fd"],"body":"{}"}}]}}"#,
+            task_body(20409),
+            task_body(21722)
+        );
+        let page2 = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":36002,"kind":"review","state":"done","body":"prior review 2"}},{{"id":27212,"kind":"task","state":"queued","to":["@fd"],"recipients":["fd"],"body":"{}"}},{{"id":24322,"kind":"task","state":"queued","to":["@se"],"recipients":["se"],"body":"{}"}}]}}"#,
+            task_body(27212),
+            task_body(24322)
+        );
+        let future = Instant::now() + Duration::from_secs(30);
+        let full = read_thread_pages_until(&urls, 10777, 20788, future, |url| {
+            if url.contains("before=20409") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.reported_review_count(), 2);
+        assert_eq!(
+            full.active_tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![20409, 21722, 27212, 24322]
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, Some("#24322"), None),
+            CoverageVerdict::Covered(vec![20409, 24322])
+        );
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 20788,
+            from: "flowkit".into(),
+            kind: "task".into(),
+            body: "report #34941".into(),
+            reply_to: 0,
+            depth: 2,
+            chain: vec!["gpt".into(), "flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_34941.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        // Covered: retain_escalation is cleared and no review is opened.
+        assert!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, open.len(), false).is_none());
+        // Without coverage the same clean incomplete report still escalates.
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("gpt".to_string())
+        );
+
+        // Default page exceeds the 3s read budget: explicit unknown, never
+        // empty coverage or review_count=0, and no auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 20788, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, Some("#24322"), None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+        let gate = escalation_gate_state(false, Some("#24322"), open.len(), None, 0);
+        assert!(gate.pending_obligation);
+        assert!(!sota_closure_gate_enabled(&gate, true, true, "standard", &clean));
+
+        // A later-page failure keeps the page-1 evidence but reports the review
+        // count as unknown instead of clearing it to zero.
+        let partial = read_thread_pages_until(&urls, 10777, 20788, future, |url| {
+            if url.contains("before=20409") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.detail.as_deref(), Some("transport error"));
+        assert_eq!(partial.active_tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![20409, 21722]);
+        assert_eq!(partial.review_count, 1);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, Some("#24322"), None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        // Truncated (cut at the old 163,840 B boundary), non-JSON, and non-2xx
+        // bodies are explicit unknown; truncation is structural incompleteness.
+        assert!(response_structurally_truncated(&page1[..page1.len() / 2]));
+        assert!(response_structurally_truncated(
+            r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}"#
+        ));
+        assert!(!response_structurally_truncated(
+            r#"{"root":10777,"has_more":false,"messages":[]}"#
+        ));
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        let truncated = read_thread_pages_until(&urls, 10777, 20788, future, |_| {
+            Ok((200, truncated_body.clone()))
+        });
+        assert_eq!(truncated.lookup_state, LookupState::Incomplete);
+        assert_eq!(truncated.detail.as_deref(), Some("truncated response"));
+        assert_eq!(truncated.pages_fetched, 0);
+        assert_eq!(truncated.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &truncated, Some("#24322"), None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        let non_json = read_thread_pages_until(&urls, 10777, 20788, future, |_| {
+            Ok((200, "<html>gateway error</html>".to_string()))
+        });
+        assert_eq!(non_json.lookup_state, LookupState::Unavailable);
+        assert_eq!(non_json.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &non_json, Some("#24322"), None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        // A queued callback receipt for a settled subtask (#20409) covers the
+        // explicitly delegated item even after #20409 left the active set.
+        let receipt_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":20409,"kind":"task","state":"done","to":["@fd"],"recipients":["fd"],"body":"{}"}},{{"id":21722,"kind":"task","state":"done","to":["@fd"],"recipients":["fd"],"body":"{}"}},{{"id":27212,"kind":"task","state":"done","to":["@fd"],"recipients":["fd"],"body":"{}"}},{{"id":24322,"kind":"task","state":"queued","to":["@se"],"recipients":["se"],"body":"{}"}},{{"id":45472,"from":"fd","kind":"msg","state":"queued","reply_to":45443,"body":"@flowkit Delegated subtask #20409 finished (report #45443, status=error) by fd. Continue from report #45443."}}]}}"#,
+            task_body(20409),
+            task_body(21722),
+            task_body(27212),
+            task_body(24322)
+        );
+        let receipt = read_thread_pages_until(&urls, 10777, 20788, future, |_| {
+            Ok((200, receipt_page.clone()))
+        });
+        assert!(receipt.is_complete());
+        assert_eq!(receipt.done_task_ids, vec![20409, 21722, 27212]);
+        assert_eq!(receipt.queued_receipt_task_ids(), vec![20409]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &receipt, Some("#24322"), None),
+            CoverageVerdict::Covered(vec![20409, 24322])
+        );
+        // The delegation owner binding is enforced when the carrier exposes one.
+        let wrong_owner_page = receipt_page.replace(
+            r#"{"id":24322,"kind":"task","state":"queued","to":["@se"],"recipients":["se"]"#,
+            r#"{"id":24322,"kind":"task","state":"queued","to":["@fd"],"recipients":["fd"]"#,
+        );
+        assert_ne!(wrong_owner_page, receipt_page);
+        let wrong_owner = read_thread_pages_until(&urls, 10777, 20788, future, |_| {
+            Ok((200, wrong_owner_page.clone()))
+        });
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &wrong_owner, Some("#24322"), None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Truly uncovered: only the prereq carrier is active, so both items stay
+        // actionable and the report still escalates.
+        let uncovered_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":27212,"kind":"task","state":"queued","to":["@fd"],"recipients":["fd"],"body":"{}"}}]}}"#,
+            task_body(27212)
+        );
+        let uncovered = read_thread_pages_until(&urls, 10777, 20788, future, |_| {
+            Ok((200, uncovered_page.clone()))
+        });
+        assert!(uncovered.is_complete());
+        assert_eq!(uncovered.reported_review_count(), 0);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &uncovered, Some("#24322"), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            unowned_open_contract_items_in_readback(&items, &uncovered)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["native-multi-block-publish-api", "worker-trigger-and-receipt"]
+        );
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("gpt".to_string())
+        );
+    }
+
+    /// report #37397 / L1 review #37398: two open items on thread #10777.
+    /// `differential-performance-tlb` delegates to `#17105/#17894/#20576/#18532`
+    /// (three done tasks plus the queued `@lead` allocation approval); queued
+    /// `#33285` continues that work and cites `#17105`, so the cross-task owner
+    /// reference covers it. `differential-performance-dcdn` is external-owner
+    /// prose (`owner response missing`) and defers without escalation. The
+    /// default page is 6,288,354 B and `curl -m 3` exits rc=28 at 81,920 B; a
+    /// timeout/truncated/non-2xx/non-JSON read must stay explicit unknown and
+    /// never zero `review_count`. Removing the carrier, mutating the item
+    /// environment, or citing an invalid id must still escalate.
+    #[test]
+    fn report_37397_cross_task_owner_reference_and_timeout_unknown() {
+        let items = parse_contract_items(REPORT_37397.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["differential-performance-tlb", "differential-performance-dcdn"]);
+        let tlb =
+            items.iter().find(|i| i.id == "differential-performance-tlb").expect("tlb item");
+        assert_eq!(
+            coverage_head_delegation(&tlb.head),
+            HeadDelegation::Valid { owners: vec![], task_ids: vec![17105, 17894, 20576, 18532] }
+        );
+        let dcdn =
+            items.iter().find(|i| i.id == "differential-performance-dcdn").expect("dcdn item");
+        assert!(item_external_owner(dcdn));
+        assert_eq!(
+            REPORT_37397.tasks.iter().map(|(id, state, _)| (*id, *state)).collect::<Vec<_>>(),
+            vec![(33285, "queued")]
+        );
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let carrier = REPORT_37397.tasks[0].2;
+        let approval = REPORT_37397.queued_lead[0].2;
+        // Page 1 is the default 201-message window; the older done owners live
+        // on page 2, exactly as the paginated readback must recover them.
+        let page1 = format!(
+            r#"{{"root":10777,"has_more":true,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":36001,"kind":"review","state":"done","body":"prior review"}},{{"id":33285,"kind":"task","state":"queued","to":["@se"],"recipients":["se"],"body":"{}"}},{{"id":18532,"kind":"msg","state":"queued","from":"flowkit","to":["@lead"],"body":"{}"}}]}}"#,
+            carrier, approval
+        );
+        let page2 = r#"{"root":10777,"has_more":false,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"},{"id":17105,"kind":"task","state":"done","body":"done"},{"id":17894,"kind":"task","state":"done","body":"done"},{"id":20576,"kind":"task","state":"done","body":"done"}]}"#.to_string();
+        let future = Instant::now() + Duration::from_secs(30);
+        let full = read_thread_pages_until(&urls, 10777, 23885, future, |url| {
+            if url.contains("before=18532") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.reported_review_count(), 1);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532]);
+        assert_eq!(full.done_task_ids, vec![17105, 17894, 20576]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let classes = classify_open_contract_items(&items, &full);
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "differential-performance-tlb")
+                .expect("tlb class")
+                .1,
+            OpenItemDisposition {
+                class: "covered",
+                covered_ids: vec![33285],
+                external_ids: vec![],
+                deferred: false,
+            }
+        );
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(id, _)| id == "differential-performance-dcdn")
+                .expect("dcdn class")
+                .1,
+            OpenItemDisposition {
+                class: "external-owner",
+                covered_ids: vec![],
+                external_ids: vec![],
+                deferred: true,
+            }
+        );
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 23885,
+            from: "flowkit".into(),
+            kind: "task".into(),
+            body: "report #37397".into(),
+            reply_to: 0,
+            depth: 2,
+            chain: vec!["flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_37397.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        assert!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, open.len(), false)
+                .is_none()
+        );
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, open.len(), false),
+            Some("gpt".to_string())
+        );
+
+        // Default page exceeds the 3s read budget (`curl -m 3` rc=28 at 81,920
+        // B): explicit unknown, never empty coverage or review_count=0, and no
+        // auto-review is permitted.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 23885, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_eq!(timed_out.review_count, 0);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        // A later-page transport failure keeps page-1 evidence but reports the
+        // review count as unknown instead of clearing it to zero.
+        let partial = read_thread_pages_until(&urls, 10777, 23885, future, |url| {
+            if url.contains("before=18532") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.review_count, 1);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        // Non-2xx, non-JSON, and truncated bodies stay explicit unknown.
+        for status in [500u16, 503u16] {
+            let rb = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+                Ok((status, "down".to_string()))
+            });
+            assert_eq!(rb.lookup_state, LookupState::Unavailable);
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(
+                evaluate_acceptance_coverage(&items, &rb, None, None),
+                CoverageVerdict::LookupUnavailable
+            );
+        }
+        let non_json = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, "<html>gateway error</html>".to_string()))
+        });
+        assert_eq!(non_json.lookup_state, LookupState::Unavailable);
+        assert_eq!(non_json.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &non_json, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        assert!(response_structurally_truncated(&truncated_body));
+        let truncated = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, truncated_body.clone()))
+        });
+        assert_eq!(truncated.lookup_state, LookupState::Incomplete);
+        assert_eq!(truncated.detail.as_deref(), Some("truncated response"));
+        assert_eq!(truncated.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &truncated, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+
+        // Negative control: without queued #33285 the TLB item is actionable
+        // even though the approval #18532 and done owners are present.
+        let no_carrier_page = format!(
+            r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":18532,"kind":"msg","state":"queued","from":"flowkit","to":["@lead"],"body":"{}"}},{{"id":17105,"kind":"task","state":"done","body":"done"}},{{"id":17894,"kind":"task","state":"done","body":"done"}},{{"id":20576,"kind":"task","state":"done","body":"done"}}]}}"#,
+            approval
+        );
+        let no_carrier = read_thread_pages_until(&urls, 10777, 23885, future, |_| {
+            Ok((200, no_carrier_page.clone()))
+        });
+        assert!(no_carrier.is_complete());
+        assert_eq!(no_carrier.reported_review_count(), 0);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &no_carrier, None, None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(unowned_open_contract_items_in_readback(&items, &no_carrier)
+            .iter()
+            .any(|i| i.id == "differential-performance-tlb"));
+
+        // Wrong environment and invalid reference still fail closed.
+        let wrong_env = REPORT_37397.body.replace("env: frozen 106-block replay", "env: local");
+        assert_ne!(wrong_env, REPORT_37397.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_env), &full, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_ref = REPORT_37397
+            .body
+            .replace("owned by #17105/#17894/#20576/#18532", "owned by #17105/#17894/#20576/#99999");
+        assert_ne!(invalid_ref, REPORT_37397.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref), &full, None, None),
+            CoverageVerdict::Uncovered
+        );
+    }
+
+    /// report #36362: two open items. `differential-performance-tlb` is carried
+    /// by queued #33285; `differential-performance-dcdn` cites terminal reports
+    /// #28285 (24h `relay-wait`) and #33412 (external-owner items plus
+    /// structured `relay-blocker` blocks). Both defer without escalation; a
+    /// newer non-deferral report settles #33412, and an uncovered item, wrong
+    /// environment, invalid reference, or failed read still escalates.
+    #[test]
+    fn report_36362_terminal_deferral_reports_structured_blocker_and_settling() {
+        let items = parse_contract_items(REPORT_36362.body);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(open, vec!["differential-performance-tlb", "differential-performance-dcdn"]);
+
+        let terminal_report_body = "```relay-contract\n\
+- [ ] original-snapshot (env: external-owner) — owner has not replied\n\
+- [ ] original-queries (env: external-owner) — owner has not replied\n\
+```\n\
+```relay-blocker\n\
+kind: human-authorization\n\
+target: item:original-snapshot\n\
+owner: resource-owner\n\
+reason: original snapshot export is not authorized\n\
+```\n\
+```relay-blocker\n\
+kind: human-authorization\n\
+target: item:original-queries\n\
+owner: resource-owner\n\
+reason: query list export is not authorized\n\
+```\n";
+        let terminal_items = parse_contract_items(terminal_report_body);
+        assert_eq!(
+            terminal_items
+                .iter()
+                .filter(|i| !i.done)
+                .map(|i| (i.id.as_str(), i.human_approved, item_external_owner(i)))
+                .collect::<Vec<_>>(),
+            vec![("original-snapshot", true, true), ("original-queries", true, true)]
+        );
+        let terminal_ref = ThreadReportRef {
+            id: 33412,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: terminal_items,
+        };
+        assert!(report_is_terminal_deferral(&terminal_ref));
+        // An executable open item or an empty report never seeds deferral.
+        let executable_ref = ThreadReportRef {
+            id: 33413,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: parse_contract_items(
+                "```relay-contract\n- [ ] original-snapshot (env: external-owner) — owner has not replied\n- [ ] executable-followup (env: local) — needs work\n```\n",
+            ),
+        };
+        assert!(!report_is_terminal_deferral(&executable_ref));
+        assert!(!report_is_terminal_deferral(&ThreadReportRef {
+            id: 33414,
+            reply_to: 21676,
+            has_wait: false,
+            approval_cards: Vec::new(),
+            items: Vec::new(),
+        }));
+
+        let make_readback = |reports: Vec<ThreadReportRef>| {
+            let mut rb = ThreadReadback::new(10777, LookupState::Available);
+            rb.active_tasks.push(ActiveThreadTask {
+                id: 33285,
+                state: "queued".into(),
+                body: TASK_37397_33285.into(),
+                owners: Vec::new(),
+            });
+            rb.done_task_ids = REPORT_36362.done_tasks.to_vec();
+            rb.reports = reports;
+            rb.pages_fetched = 1;
+            rb
+        };
+        let wait_ref = ThreadReportRef {
+            id: 28285,
+            reply_to: 22693,
+            has_wait: true,
+            approval_cards: Vec::new(),
+            items: Vec::new(),
+        };
+        let readback = make_readback(vec![wait_ref.clone(), terminal_ref.clone()]);
+        assert_eq!(readback.terminal_deferral_report_ids(), vec![28285, 33412]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        let classes = classify_open_contract_items(&items, &readback);
+        let dcdn = classes
+            .iter()
+            .find(|(id, _)| id == "differential-performance-dcdn")
+            .expect("dcdn class")
+            .1
+            .clone();
+        assert_eq!(dcdn.class, "downstream");
+        assert_eq!(dcdn.external_ids, vec![28285, 33412]);
+        assert!(dcdn.deferred);
+
+        // A newer non-deferral report for the same parent settles #33412.
+        let settled = make_readback(vec![
+            wait_ref,
+            terminal_ref,
+            ThreadReportRef {
+                id: 33420,
+                reply_to: 21676,
+                has_wait: false,
+                approval_cards: Vec::new(),
+                items: Vec::new(),
+            },
+        ]);
+        assert_eq!(settled.terminal_deferral_report_ids(), vec![28285]);
+        let only_33412_body = REPORT_36362.body.replace("(#28285/#33412)", "(#33412)");
+        assert_ne!(only_33412_body, REPORT_36362.body);
+        let only_33412_items = parse_contract_items(&only_33412_body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&only_33412_items, &readback, None, None),
+            CoverageVerdict::Covered(vec![33285])
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&only_33412_items, &settled, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // Wrong environment, invalid reference, and a truly uncovered item
+        // still escalate.
+        let wrong_env_body = REPORT_36362.body.replace("env: frozen TLB replay", "env: local");
+        assert_ne!(wrong_env_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&wrong_env_body), &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_ref_body = REPORT_36362.body.replace("owned by #17105/#33285", "owned by #99999");
+        assert_ne!(invalid_ref_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref_body), &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let uncovered_body = REPORT_36362.body.replace(
+            "owned by #17105/#33285 (allocation receipt #33870, gate #33967), not re-dispatched.",
+            "unowned and executable.",
+        );
+        assert_ne!(uncovered_body, REPORT_36362.body);
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&uncovered_body), &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+    }
+
+    /// report #34631 / L1 review #34635: a report with zero relay-contract
+    /// items declared an already-queued successor
+    /// (`#22147 (pre-existing authorized successor; no duplicate created)`).
+    /// The annotation must not be treated as an unresolved prose obligation,
+    /// while the referenced id still has to resolve to an active carrier.
+    #[test]
+    fn existing_successor_annotation_resolves_zero_open_item_report() {
+        let successor = "#22147 (pre-existing authorized successor; no duplicate created)";
+        assert_eq!(parse_successor_entries(successor), Some((vec![22147], false)));
+        assert_eq!(
+            parse_successor_entries("#22147 (waiting on operator)"),
+            Some((vec![22147], true))
+        );
+        assert_eq!(parse_successor_entries("#22147 (pending approval)"), Some((vec![22147], true)));
+        assert!(annotation_is_existing_successor("pre-existing authorized successor; no duplicate created"));
+        assert!(!annotation_is_existing_successor("waiting on #22147"));
+        assert!(!annotation_is_existing_successor("pending operator authorization"));
+
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks.push(ActiveThreadTask {
+            id: 22147,
+            state: "queued".into(),
+            body: "authorized successor for report #34631".into(),
+            owners: vec!["flowkit".into()],
+        });
+        assert!(successor_resolves_to_readback_carrier(Some(successor), &readback));
+        assert_eq!(
+            evaluate_acceptance_coverage(&[], &readback, Some(successor), None),
+            CoverageVerdict::Covered(vec![22147])
+        );
+        assert_eq!(
+            acceptance_coverage_suppresses_escalation(&[], &readback.active_tasks, Some(successor), None),
+            vec![22147]
+        );
+        // Zero open items with no successor or an unresolved successor never suppresses.
+        assert_eq!(evaluate_acceptance_coverage(&[], &readback, None, None), CoverageVerdict::Uncovered);
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &[],
+                &readback,
+                Some("#99999 (pre-existing authorized successor)"),
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // A prose annotation naming an unresolved wait still fails closed.
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &[],
+                &readback,
+                Some("#22147 (waiting on operator)"),
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        let mut empty = ThreadReadback::new(10777, LookupState::Available);
+        empty.pages_fetched = 1;
+        assert_eq!(
+            evaluate_acceptance_coverage(&[], &empty, Some(successor), None),
+            CoverageVerdict::Uncovered
+        );
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 21503,
+            from: "flowkit".into(),
+            kind: "task".into(),
+            body: "report #34631".into(),
+            reply_to: 0,
+            depth: 2,
+            chain: vec!["gpt".into(), "flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: "Report complete.\n\nsuccessor_id: #22147 (pre-existing authorized successor; no duplicate created)\n".into(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        assert!(escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, false, 0, false).is_none());
+        assert_eq!(
+            escalation_target_tiered(&cfg, &t, &["flowkit".into()], &clean, true, 0, false),
+            Some("opencode".to_string())
+        );
+    }
+
+    #[test]
+    fn successor_entries_parse_pure_and_annotated_lists() {
+        assert_eq!(parse_successor_entries("#17105, #22693"), Some((vec![17105, 22693], false)));
+        assert_eq!(
+            parse_successor_entries("#17105（配对采样，等 #18532）；#22693（DCDN 原语料"),
+            Some((vec![17105, 18532, 22693], true))
+        );
+        assert_eq!(
+            parse_successor_entries("#10（a（b））；#11（c）"),
+            Some((vec![10, 11], true))
+        );
+        // Status-only annotations with whitespace before the paren are carrier
+        // state, not prose (#29695: `#28975 (queued @flowkit, existing`).
+        assert_eq!(
+            parse_successor_entries("#28975 (queued @flowkit, existing"),
+            Some((vec![28975], false))
+        );
+        assert_eq!(parse_successor_entries("#28975（queued）"), Some((vec![28975], false)));
+        // A status-only entry followed by an annotated entry keeps both.
+        assert_eq!(
+            parse_successor_entries("#28975 (queued @flowkit, existing); #17105（配对采样）"),
+            Some((vec![28975, 17105], true))
+        );
+        for bad in [
+            "",
+            "phase-2",
+            "#<id>",
+            "waiting on #17105",
+            "#17105（配对） trailing",
+            "#17105（a（b",
+            "#17105（a)",
+            "#17105（a）x",
+            "#17105, phase-2",
+        ] {
+            assert_eq!(parse_successor_entries(bad), None, "must fail closed: {bad}");
+        }
+    }
+
+    #[test]
+    fn approval_pending_deferral_gate_keeps_acceptance_open() {
+        let positive_items = parse_contract_items(REPORT_23598.body);
+        assert_eq!(positive_items.iter().filter(|i| !i.done).count(), 2);
+        let carrier = ActiveThreadTask {
+            id: 22923,
+            state: "queued".into(),
+            body: "contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true preflight".into(),
+            owners: Vec::new(),
+        };
+        let readback = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = ThreadReadback::new(23598, LookupState::Available);
+            rb.active_tasks = tasks;
+            rb.pages_fetched = 1;
+            rb
+        };
+        // Positive: a read-only same-contract same-environment carrier owns
+        // preflight; the build item awaits explicit approval; acceptance stays
+        // open and no review is created.
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![carrier.clone()]), Some("#22923"), None),
+            CoverageVerdict::Covered(vec![22923])
+        );
+        assert_eq!(
+            evaluate_open_contract_items(&positive_items, &[carrier.clone()]),
+            Some(OpenItemCoverage {
+                covered_by: vec![22923],
+                deferred: vec!["release-artifact-abi-gate".into(), "online-effect".into()],
+            })
+        );
+        let mut running = carrier.clone();
+        running.state = "running".into();
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![running]), Some("#22923"), None),
+            CoverageVerdict::Covered(vec![22923])
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![carrier.clone()]), None, None),
+            CoverageVerdict::Covered(vec![22923])
+        );
+        // Missing read-only carrier retains escalation.
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // A matching non-read-only carrier is a contradiction.
+        let non_read_only = ActiveThreadTask {
+            id: 22923,
+            state: "queued".into(),
+            body: "contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true".into(),
+            owners: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![non_read_only]), Some("#22923"), None),
+            CoverageVerdict::Uncovered
+        );
+        // Invalid reference, environment mismatch, and wrong contract retain escalation.
+        for body in [
+            "contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=false read_only=true",
+            "contract_id=contract-release-abi environment=local scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true",
+            "contract_id=contract-other environment=scm scope=release-artifact-abi-gate covers=release-artifact-abi-gate reference_valid=true read_only=true",
+        ] {
+            let bad = ActiveThreadTask { id: 22923, state: "queued".into(), body: body.into(), owners: Vec::new()};
+            assert_eq!(
+                evaluate_acceptance_coverage(&positive_items, &readback(vec![bad]), Some("#22923"), None),
+                CoverageVerdict::Uncovered,
+                "carrier body must not suppress: {}",
+                body
+            );
+        }
+        // Prose or inactive successors retain escalation even with a carrier.
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &positive_items,
+                &readback(vec![carrier.clone()]),
+                Some("#22923 (queued @e2e) 等待操作员授权"),
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &readback(vec![carrier.clone()]), Some("#99999"), None),
+            CoverageVerdict::Uncovered
+        );
+        // Incomplete readback retains escalation.
+        let mut incomplete = ThreadReadback::new(23598, LookupState::Incomplete);
+        incomplete.active_tasks = vec![carrier.clone()];
+        incomplete.pages_fetched = 1;
+        assert_eq!(
+            evaluate_acceptance_coverage(&positive_items, &incomplete, Some("#22923"), None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        // Out-of-scope item claimed by an active carrier is a contradiction.
+        let out_of_scope_owner = ActiveThreadTask {
+            id: 22930,
+            state: "queued".into(),
+            body: "contract_id=contract-release-abi environment=prod scope=online-effect covers=online-effect reference_valid=true read_only=true".into(),
+            owners: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &positive_items,
+                &readback(vec![carrier.clone(), out_of_scope_owner]),
+                Some("#22923"),
+                None
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // Prose-only deferral, runnable deferred item, and approval-granted item
+        // without a carrier stay actionable and escalate.
+        let untyped = parse_contract_items("```relay-contract\n- [ ] release-artifact-abi-gate (env: scm) — 构建申请见 #22925，等待操作员授权\n- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=out-of-scope runnable_in_scope=false) — unknown by scope\n```\n");
+        assert_eq!(
+            evaluate_acceptance_coverage(&untyped, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        let runnable = parse_contract_items("```relay-contract\n- [ ] release-artifact-abi-gate (contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate deferral=out-of-scope runnable_in_scope=true) — still executable\n- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=out-of-scope runnable_in_scope=false) — unknown by scope\n```\n");
+        assert_eq!(
+            evaluate_acceptance_coverage(&runnable, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        let granted = parse_contract_items("```relay-contract\n- [ ] release-artifact-abi-gate (contract_id=contract-release-abi environment=scm scope=release-artifact-abi-gate deferral=none runnable_in_scope=true) — approved, unowned\n- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=out-of-scope runnable_in_scope=false) — unknown by scope\n```\n");
+        assert_eq!(
+            evaluate_acceptance_coverage(&granted, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Carrier-less typed deferrals suppress escalation with no covering
+        // task while every deferred item stays open (both deferral kinds).
+        let out_of_scope_only = parse_contract_items("```relay-contract\n- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=out-of-scope runnable_in_scope=false) — unknown by scope\n```\n");
+        assert_eq!(
+            evaluate_open_contract_items(&out_of_scope_only, &[]),
+            Some(OpenItemCoverage {
+                covered_by: vec![],
+                deferred: vec!["online-effect".into()],
+            })
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&out_of_scope_only, &readback(vec![]), None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        let unauthorized_only = parse_contract_items("```relay-contract\n- [ ] online-effect (contract_id=contract-release-abi environment=prod scope=online-effect deferral=unauthorized runnable_in_scope=false) — no production authorization\n```\n");
+        assert_eq!(
+            evaluate_acceptance_coverage(&unauthorized_only, &readback(vec![]), None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        let unauthorized_owner = ActiveThreadTask {
+            id: 22930,
+            state: "queued".into(),
+            body: "contract_id=contract-release-abi environment=prod scope=online-effect covers=online-effect reference_valid=true read_only=true".into(),
+            owners: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&unauthorized_only, &readback(vec![unauthorized_owner]), None, None),
+            CoverageVerdict::Uncovered
+        );
+    }
+
+    /// Exact #29038 mixed operator-gated shape: both remaining open items are
+    /// operator-deferred by narrow prose, so a complete readback with no
+    /// executable uncovered item suppresses the false L1 escalation while
+    /// every item stays open. Fetch failures, incomplete readbacks, unresolved
+    /// successors, environment-scope gaps, and claiming non-read-only carriers
+    /// remain fail-closed.
+    #[test]
+    fn operator_deferred_items_suppress_false_escalation_and_keep_acceptance_open() {
+        let report = "Report.\n\n\
+            ```relay-contract\n\
+            - [x] patch-applicability (env: d2 隔离副本, `da124c7a`) — apply --check rc 0\n\
+            - [x] owner-identification (env: 只读) — 目录属操作员家目录\n\
+            - [ ] launcher-owner-apply (env: 共享私有目录) — 需操作员指定所有者、变更窗口与单一接线方案（private-entry vs entry-wiring 互斥）\n\
+            - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 需解除 #13089 停令；未启动回放\n\
+            ```\n";
+        let items = parse_contract_items(report);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items.iter().filter(|i| i.done).count(), 2);
+        let open: Vec<&ContractItem> = items.iter().filter(|i| !i.done).collect();
+        assert_eq!(open.len(), 2);
+        assert!(
+            open.iter().all(|i| item_deferral_kind_ctx(i, DeferralContext::empty())
+                == Some(DeferralKind::OperatorDeferred)),
+            "both open items must classify operator-deferred: {:?}",
+            open
+        );
+        // Classification never closes an acceptance item or grants approval.
+        assert!(open.iter().all(|i| !i.done && !i.human_approved && !i.approval_card));
+        let readback = |state: LookupState, pages: usize| {
+            let mut rb = ThreadReadback::new(29038, state);
+            rb.pages_fetched = pages;
+            rb
+        };
+        assert_eq!(
+            evaluate_open_contract_items(&items, &[]),
+            Some(OpenItemCoverage {
+                covered_by: vec![],
+                deferred: vec!["launcher-owner-apply".into(), "private-cube-final-sha".into()],
+            })
+        );
+        assert!(unowned_open_contract_items(&items, &[]).is_empty());
+        // Complete empty readback proves no executable uncovered item exists;
+        // the `#13089` reference inside the deferred item never fails coverage.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        // Fetch failure, incomplete readback, and zero-page readback stay fail-closed.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Unavailable, 0), None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Incomplete, 1), None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 0), None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        // An unresolved successor or environment-scope gap still escalates.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), Some("#13089"), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(LookupState::Available, 1), None, Some("environment=prod")),
+            CoverageVerdict::Uncovered
+        );
+        // A claiming non-read-only carrier contradicts a pending operator gate;
+        // an explicit read-only preflight carrier is allowed and still keeps
+        // the item open.
+        let mut claimed = readback(LookupState::Available, 1);
+        claimed.active_tasks = vec![ActiveThreadTask {
+            id: 29001,
+            state: "running".into(),
+            body: "launcher-owner-apply".into(),
+            owners: Vec::new(),
+        }];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &claimed, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let mut read_only = readback(LookupState::Available, 1);
+        read_only.active_tasks = vec![ActiveThreadTask {
+            id: 29001,
+            state: "queued".into(),
+            body: "launcher-owner-apply read_only=true".into(),
+            owners: Vec::new(),
+        }];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &read_only, None, None),
+            CoverageVerdict::Covered(vec![29001])
+        );
+
+        // #29474 mixed shape: one operator-deferred item and one executable item.
+        // Suppression requires the executable item to be covered by a
+        // same-contract same-environment active carrier.
+        let mixed = parse_contract_items(
+            "```relay-contract\n\
+             - [x] scm-artifact-gate (env: scm) — done\n\
+             - [ ] online-cache-effect (contract_id=contract-x environment=prod scope=online-cache-effect) — 需获准部署\n\
+             - [ ] row-cache-switch (contract_id=contract-x environment=d2 scope=row-cache-switch) — pending\n\
+             ```\n",
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&mixed[1], DeferralContext::empty()),
+            Some(DeferralKind::OperatorDeferred),
+            "deployment approval item is operator-deferred"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&mixed[2], DeferralContext::empty()),
+            None,
+            "executable item stays actionable"
+        );
+        let carrier = ActiveThreadTask {
+            id: 29474,
+            state: "running".into(),
+            body: "contract_id=contract-x environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true reference=#29474".into(),
+            owners: Vec::new(),
+        };
+        let with_carrier = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = readback(LookupState::Available, 1);
+            rb.active_tasks = tasks;
+            rb
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &with_carrier(vec![carrier]), None, None),
+            CoverageVerdict::Covered(vec![29474])
+        );
+        // Missing carrier, invalid reference, wrong environment, and wrong
+        // contract on the executable item all retain escalation.
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &with_carrier(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        for body in [
+            "contract_id=contract-x environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=false",
+            "contract_id=contract-x environment=prod scope=row-cache-switch covers=row-cache-switch reference_valid=true",
+            "contract_id=contract-other environment=d2 scope=row-cache-switch covers=row-cache-switch reference_valid=true",
+        ] {
+            let bad = ActiveThreadTask { id: 29474, state: "running".into(), body: body.into(), owners: Vec::new()};
+            assert_eq!(
+                evaluate_acceptance_coverage(&mixed, &with_carrier(vec![bad]), None, None),
+                CoverageVerdict::Uncovered,
+                "carrier must not suppress: {}",
+                body
+            );
+        }
+    }
+
+    /// #29695 mixed contract: one open item covered by queued #28975 through
+    /// the status-annotated head reference `#28975（queued）`, and one
+    /// operator-halt item (`所有者/窗口`, unresolved `#13089` stop order).
+    /// The complete readback suppresses the false L1 escalation; an explicit
+    /// bound `relay-approve` card defers the halt item the same way, while a
+    /// covered successor never becomes the escalation reason for a genuinely
+    /// uncovered executable item.
+    #[test]
+    fn report_29695_covered_queued_task_and_operator_halt_mixed_contract() {
+        let items = parse_contract_items(REPORT_29695.body);
+        assert_eq!(
+            items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["strict-type-and-seal-ownership", "private-cube-final-sha"]
+        );
+        let open: Vec<&ContractItem> = items.iter().filter(|i| !i.done).collect();
+        assert_eq!(
+            head_status_annotated_task_ids(&open[0].head),
+            vec![28975],
+            "status-annotated head reference names the queued carrier"
+        );
+        assert!(
+            head_status_annotated_task_ids(&open[1].head).is_empty(),
+            "#13089 in halt prose is not a status-annotated carrier"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(open[0], DeferralContext::empty()),
+            None,
+            "covered item stays executable for carrier matching"
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(open[1], DeferralContext::empty()),
+            Some(DeferralKind::OperatorDeferred),
+            "owner/window + unresolved stop order defers the halt item"
+        );
+        let carrier = ActiveThreadTask {
+            id: 28975,
+            state: "queued".into(),
+            body: TASK_28975.into(),
+            owners: Vec::new(),
+        };
+        let mut readback = ThreadReadback::new(29695, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![carrier];
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Covered(vec![28975])
+        );
+        assert!(successor_resolves_to_readback_carrier(REPORT_29695.successor, &readback));
+        // Without the queued carrier the same report escalates.
+        let mut bare = ThreadReadback::new(29695, LookupState::Available);
+        bare.pages_fetched = 1;
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &bare, REPORT_29695.successor, None),
+            CoverageVerdict::Uncovered
+        );
+        assert!(!successor_resolves_to_readback_carrier(REPORT_29695.successor, &bare));
+
+        // Head references only cover when the annotation is status-only and
+        // names an active state; plain `#N` mentions and prose stay ignored.
+        let plain = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (regression from #24413) — pending\n```\n",
+        );
+        assert!(head_status_annotated_task_ids(&plain[0].head).is_empty());
+        let prose = parse_contract_items(
+            "```relay-contract\n- [ ] perf-gate (from #24413（配对采样）) — pending\n```\n",
+        );
+        assert!(head_status_annotated_task_ids(&prose[0].head).is_empty());
+        let active = ActiveThreadTask { id: 24413, state: "queued".into(), body: "other work".into(), owners: Vec::new()};
+        assert!(all_open_contract_items_covered(&prose, &[active]).is_empty());
+
+        // A bound relay-approve card also defers the halt item (#29695 variant).
+        let card = "```relay-approve\n\
+            item: private-cube-final-sha\n\
+            target: d2 private P1/Q8\n\
+            scope: replay binding\n\
+            risks: shared private launcher\n\
+            constraints: owner window only\n\
+            ```\n";
+        let carded = format!(
+            "{}\n```relay-contract\n\
+             - [ ] strict-type-and-seal-ownership (env: Flowkit origin/main) — @flowkit #28975（queued）\n\
+             - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 所有者/窗口与 #13089 停令未解除\n\
+             ```\n",
+            card
+        );
+        let carded_items = parse_contract_items(&carded);
+        assert!(carded_items[1].approval_card, "complete bound card binds halt item");
+        assert_eq!(
+            item_deferral_kind_ctx(&carded_items[1], DeferralContext::empty()),
+            Some(DeferralKind::ApprovalCard)
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&carded_items, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Covered(vec![28975])
+        );
+
+        // Operator-gate wording variants: paired owner/window without the word
+        // `operator`, and explicit unresolved halt phrasing. Generic
+        // `等待操作员授权` stays actionable.
+        for (text, expected) in [
+            ("所有者/窗口与 #13089 停令未解除，未启动回放", true),
+            ("owner/window designation pending", true),
+            ("停令仍生效，未启动回放", true),
+            ("stop order not lifted", true),
+            ("人工审批待确认", true),
+            ("等待操作员授权", false),
+            ("pending local test", false),
+        ] {
+            assert_eq!(text_operator_deferred(text), expected, "wording: {text}");
+        }
+        // An unrelated `owner #N` plus `window` in free prose does not defer.
+        assert!(!text_operator_deferred(
+            "(env: source-host, owner #38157 @se) — 窗口 15:30Z 结束后验证并清理"
+        ));
+
+        // Escalation reason: a covered successor must not mask the truly
+        // uncovered item; when all items are deferred/covered it stays covered.
+        let result = RunResult {
+            output: String::new(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let uncovered = vec!["executable-check (contract_id=c1 environment=d2 scope=executable-check)".to_string()];
+        let reason = escalation_review_reason(
+            REPORT_29695.successor,
+            true,
+            &uncovered,
+            1,
+            &result,
+            0,
+        );
+        assert!(
+            reason.contains("executable-check") && !reason.contains("successor="),
+            "covered successor must not become the reason: {reason}"
+        );
+        let reason_no_hint = escalation_review_reason(REPORT_29695.successor, true, &[], 2, &result, 0);
+        assert!(!reason_no_hint.contains("successor="), "{reason_no_hint}");
+        assert!(reason_no_hint.contains("2 open relay-contract"));
+        let reason_uncovered_successor =
+            escalation_review_reason(Some("#99999"), false, &[], 1, &result, 0);
+        assert!(reason_uncovered_successor.contains("successor=#99999"));
+        // A mixed report with an extra uncovered executable item still
+        // escalates, and the reason names that item rather than #28975.
+        let mixed_uncovered = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] strict-type-and-seal-ownership (env: Flowkit origin/main) — @flowkit #28975（queued）\n\
+             - [ ] private-cube-final-sha (env: d2 私有 P1/Q8) — 所有者/窗口与 #13089 停令未解除\n\
+             - [ ] executable-check (env: d2) — pending test\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed_uncovered, &readback, REPORT_29695.successor, None),
+            CoverageVerdict::Uncovered
+        );
+        let hints: Vec<String> = unowned_open_contract_items_in_readback(&mixed_uncovered, &readback)
+            .into_iter()
+            .map(contract_item_dispatch_hint)
+            .collect();
+        assert_eq!(hints, vec!["executable-check".to_string()]);
+    }
+
+    /// Structured ```relay-approve cards and narrow operator-gate phrases bind
+    /// per item; malformed/unbound cards, generic `等待操作员授权`, and item ids
+    /// alone never suppress.
+    #[test]
+    fn structured_relay_approve_and_operator_gate_classification() {
+        let readback = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = ThreadReadback::new(29038, LookupState::Available);
+            rb.pages_fetched = 1;
+            rb.active_tasks = tasks;
+            rb
+        };
+        let card = "```relay-approve\n\
+            item: launcher-owner-apply\n\
+            target: shared-private-dir\n\
+            scope: launcher wiring\n\
+            risks: shared directory write\n\
+            constraints: operator window only\n\
+            ```\n";
+        let with_executable = format!(
+            "{}\n```relay-contract\n\
+             - [ ] launcher-owner-apply (env: shared) — pending wiring\n\
+             - [ ] executable-check (contract_id=c1 environment=d2 scope=executable-check) — pending test\n\
+             ```\n",
+            card
+        );
+        let items = parse_contract_items(&with_executable);
+        assert!(items[0].approval_card, "complete bound card binds its item");
+        assert_eq!(
+            item_deferral_kind_ctx(&items[0], DeferralContext::empty()),
+            Some(DeferralKind::ApprovalCard)
+        );
+        assert_eq!(
+            item_deferral_kind_ctx(&items[1], DeferralContext::empty()),
+            None,
+            "card never defers an unbound item"
+        );
+        // The card alone cannot suppress while the executable item is uncovered.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        let executable_carrier = ActiveThreadTask {
+            id: 22584,
+            state: "running".into(),
+            body: "contract_id=c1 environment=d2 scope=executable-check covers=executable-check reference_valid=true reference=#22584".into(),
+            owners: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![executable_carrier]), None, None),
+            CoverageVerdict::Covered(vec![22584])
+        );
+        // Missing required card fields, empty values, or an unbound id fail closed.
+        for bad_card in [
+            "```relay-approve\nitem: launcher-owner-apply\nscope: s\nrisks: r\nconstraints: c\n```\n",
+            "```relay-approve\nitem: launcher-owner-apply\ntarget: t\nscope: s\nrisks: \nconstraints: c\n```\n",
+            "```relay-approve\nitem: some-other-item\ntarget: t\nscope: s\nrisks: r\nconstraints: c\n```\n",
+            "```relay-approve\nitem: approval\n```\n",
+        ] {
+            let report = format!(
+                "{}```relay-contract\n- [ ] launcher-owner-apply (env: shared) — pending wiring\n```\n",
+                bad_card
+            );
+            let parsed = parse_contract_items(&report);
+            assert!(!parsed[0].approval_card, "card must not bind: {}", bad_card);
+            assert_eq!(item_deferral_kind_ctx(&parsed[0], DeferralContext::empty()), None);
+            assert_eq!(
+                evaluate_acceptance_coverage(&parsed, &readback(vec![]), None, None),
+                CoverageVerdict::Uncovered
+            );
+        }
+        // Generic approval prose remains actionable; narrow operator-gate
+        // phrases classify only the matching item.
+        let prose = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] waiting-approval (env: scm) — 等待操作员授权\n\
+             - [ ] owner-window (env: shared) — 需操作员指定所有者与变更窗口\n\
+             - [ ] stop-lift (env: d2) — 需解除 #13089 停令；未启动回放\n\
+             - [ ] deploy-gate (env: prod) — 需获准部署\n\
+             - [ ] deploy-auth (env: prod) — 部署授权待确认\n\
+             - [ ] stop-lift-en (env: d2) — stopped by operator; lift stop order pending\n\
+             - [ ] pipe-owner | owner: operator | evidence: pending\n\
+             - [ ] operator-window-sync (env: d2) — pending local test\n\
+             ```\n",
+        );
+        let states: Vec<(&str, Option<DeferralKind>)> = prose
+            .iter()
+            .map(|i| (i.id.as_str(), item_deferral_kind_ctx(i, DeferralContext::empty())))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("waiting-approval", None),
+                ("owner-window", Some(DeferralKind::OperatorDeferred)),
+                ("stop-lift", Some(DeferralKind::OperatorDeferred)),
+                ("deploy-gate", Some(DeferralKind::OperatorDeferred)),
+                ("deploy-auth", Some(DeferralKind::OperatorDeferred)),
+                ("stop-lift-en", Some(DeferralKind::OperatorDeferred)),
+                ("pipe-owner", Some(DeferralKind::OperatorDeferred)),
+                ("operator-window-sync", None),
+            ]
+        );
+    }
+
+    /// Exact #29279 shape: a report whose open items cite a same-task-chain
+    /// or thread-ancestor pending `relay-approve` card. Inheritance defers
+    /// matching items without ever granting approval or closing them; invalid
+    /// references, environment mismatch, promoted items, malformed or
+    /// non-ancestor cards, and incomplete/unavailable lookups fail closed.
+    #[test]
+    fn report_29279_inherited_pending_approval_and_classification() {
+        let json_quote = |text: &str| -> String {
+            let mut out = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        let ancestor_narrative = "#18271 复核：发布制品 ABI 门禁仍阻塞。\n\n\
+            ```relay-approve\n\
+            item: 一次 SCM 候选构建，仅在只读复查仍无匹配制品、且确认支持精确组合和仅构建模式时生效\n\
+            target: SCM 92943 / data/tide/tide_engine\n\
+            scope: 仅构建并读取制品；独立目录、独占本地端口\n\
+            risks: 构建会写入 SCM 任务和制品记录\n\
+            constraints: 不允许改用后继 SHA\n\
+            ```\n\n\
+            ```relay-contract\n\
+            - [x] locate-artifact (env: scm) — 上轮查询 0 条匹配\n\
+            - [ ] release-artifact-abi-gate (env: scm) — 缺精确组合的制品与绑定回执\n\
+            ```\n";
+        let ancestor_body = json_quote(&format!(
+            "{{\"v\":1,\"status\":\"ok\",\"narrative\":{}}}",
+            json_quote(ancestor_narrative)
+        ));
+        let page_with_report = |report_id: i64, report_reply_to: i64, task_reply_to: i64, report_body: &str| -> String {
+            format!(
+                r#"{{"root":10777,"has_more":false,"messages":[{{"id":10777,"kind":"msg","state":"done","body":"root"}},{{"id":18271,"kind":"review","state":"done","reply_to":10777,"body":"review"}},{{"id":22014,"kind":"review","state":"done","reply_to":18271,"body":"review"}},{{"id":{report_id},"kind":"report","state":"done","reply_to":{report_reply_to},"body":{report_body}}},{{"id":22930,"kind":"msg","state":"done","reply_to":{task_reply_to},"body":"@se Delegated subtask finished (report #{report_id})"}}]}}"#,
+                report_id = report_id,
+                report_reply_to = report_reply_to,
+                task_reply_to = task_reply_to,
+                report_body = report_body,
+            )
+        };
+        let readback_for = |page: &str, msg_id: i64| -> ThreadReadback {
+            match read_server_pages("https://mailbox.test", 29279, msg_id, |_| Ok((200, page.to_string()))) {
+                ServerReadback::Complete(rb) => rb,
+                other => panic!("expected complete readback, got {:?}", other),
+            }
+        };
+        let items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 构建批准；操作员未确认候选身份\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        let page = page_with_report(22925, 22014, 22925, &ancestor_body);
+        let readback = readback_for(&page, 22930);
+        assert_eq!(readback.current_msg_id, 22930);
+        assert_eq!(readback.inherited_approval().report_ids, vec![22925]);
+        let classification = classify_contract_items_in_readback(&items, &readback);
+        let labels: Vec<(&str, &str)> = classification
+            .iter()
+            .map(|c| (c.id.as_str(), c.label))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("release-artifact-abi-gate", "operator-deferred"),
+                ("online-effect", "operator-deferred"),
+            ]
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        assert!(items.iter().all(|item| !item.done && !item.human_approved && !item.approval_card));
+        // Same-task-chain report replying to the current task inherits too.
+        let chain_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 见 #29280 待批回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        let chain_page = page_with_report(29280, 22930, 22925, &ancestor_body);
+        let chain_rb = readback_for(&chain_page, 22930);
+        assert_eq!(chain_rb.inherited_approval().report_ids, vec![29280]);
+        assert_eq!(
+            evaluate_acceptance_coverage(&chain_items, &chain_rb, None, None),
+            CoverageVerdict::Covered(vec![])
+        );
+        // Invalid reference, wrong environment, promoted item, malformed card,
+        // and non-ancestor report all retain escalation.
+        let invalid_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #99999 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&invalid_items, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let invalid_classification = classify_contract_items_in_readback(&invalid_items, &readback);
+        let invalid_labels: Vec<&str> = invalid_classification
+            .iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(invalid_labels, vec!["uncovered", "operator-deferred"]);
+        let wrong_env = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: prod) — 见 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&wrong_env, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let promoted = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm, deferral=none runnable_in_scope=true) — 缺同源 SCM 制品与 #22925 构建批准；操作员未确认候选身份\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&promoted, &readback, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let malformed_narrative = "```relay-approve\n\
+            item: 一次 SCM 候选构建\n\
+            target: t\n\
+            scope: s\n\
+            risks: r\n\
+            ```\n\n\
+            ```relay-contract\n\
+            - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 回执\n\
+            ```\n";
+        let malformed_body = json_quote(&format!(
+            "{{\"v\":1,\"status\":\"ok\",\"narrative\":{}}}",
+            json_quote(malformed_narrative)
+        ));
+        let malformed_rb = readback_for(&page_with_report(22925, 22014, 22925, &malformed_body), 22930);
+        assert!(malformed_rb.inherited_approval().report_ids.is_empty());
+        let malformed_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 缺同源 SCM 制品与 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&malformed_items, &malformed_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        let non_ancestor_rb = readback_for(&page_with_report(22925, 99999, 18271, &ancestor_body), 22930);
+        assert!(non_ancestor_rb.inherited_approval().report_ids.is_empty());
+        let non_ancestor_items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] release-artifact-abi-gate (env: scm) — 见 #22925 回执\n\
+             - [ ] online-effect (env: prod) — 按原任务范围保持 unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&non_ancestor_items, &non_ancestor_rb, None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Lookup failure and incomplete readback inherit nothing and fail closed.
+        let mut incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        incomplete.pages_fetched = 1;
+        assert!(incomplete.inherited_approval().report_ids.is_empty());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &incomplete, None, None),
+            CoverageVerdict::ReadbackIncomplete
+        );
+        let unavailable = ThreadReadback::new(10777, LookupState::Unavailable);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &unavailable, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+    }
+
+    /// Exact #32538 shape: five open items are covered when #22361 (env-owner
+    /// binding `#22361 @fd`) and #26294 (reworded CJK task body) are active.
+    /// A missing carrier, wrong owner, malformed binding, or one genuinely
+    /// unowned executable item still escalates.
+    #[test]
+    fn report_32538_env_owner_binding_and_normalized_rewording_coverage() {
+        const BODY_22361: &str = r##"接续 #16780，在已授权的非生产隔离环境启动两套真实 FringeDB reader，为两张 Frontier Cube 写入 @se 冻结的合成输入。两端使用独立目录、端口和 catalog，各持互不重叠的逻辑分片；独立读回表、分片 ID 与摘要，确认同一 SQL 分组键在两端有不同贡献。交付给 @se 和 #16780：reader 就绪回执（实例、监听地址、目录、源码 SHA、制品 digest、启动及读回命令与输出），以及按 query ID / scan task / 逻辑分片关联两端执行回执的办法。可先准备启动和采集，不必等语料。若缺隔离宿主或租约，报具体缺项及所需授权，不借用生产 reader，不重启 !1646。"##;
+        const BODY_26294: &str = r##"接 #26050，承接 #15746 的隔离 Gateway 请求矩阵。先与 @gw 的 #26055 回调确认唯一执行者；若已有人接跑则复用其回执，不并跑。复用冻结夹具，待 @fd #22361 交付 reader-ready.json 并核验两套存活实例、隔离目录/catalog、源码 SHA、运行制品摘要和分片读回后，才启动隔离 Gateway。对 SQL1/SQL2 各保留三条首请求：单地址负控必须检出 B 漏读；独立冷态首个双地址；同进程同资源组单地址预热后首个双地址（记录元数据代次，不清缓存、不重启、不以重试覆盖首请求）。逐条交付命令、query ID、实际下发地址、scan task、两端执行及合并回执；与独立 oracle 核对分片无缺失、无额外、恰好一次及逐键结果，并验证 SQL2 原生全 NULL KLL 组保留且三个分位数均为 NULL。缺回执则保留 unknown；不改生产，不启动 #13413/#14508，不接管 #13409。"##;
+        let items = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #22361 @fd) — unknown，absent，任务 queued attempts=0\n\
+             - [ ] SQL1/SQL2 单地址负控 (env: 隔离 Gateway + 双 reader) — unknown，缺 reader\n\
+             - [ ] 冷缓存双地址首请求与预热后首个双地址 (env: 隔离 Gateway) — unknown\n\
+             - [ ] 逐请求身份/实际下发/scan task/两端执行/合并端逐键对账 (env: 隔离) — unknown\n\
+             - [ ] SQL2 原生全 NULL KLL 路径回执 (env: 隔离原生执行) — unknown\n\
+             ```\n",
+        );
+        assert_eq!(items.len(), 5);
+        let task_22361 = || ActiveThreadTask {
+            id: 22361,
+            state: "queued".into(),
+            body: BODY_22361.into(),
+            owners: vec!["fd".into()],
+        };
+        let task_26294 = || ActiveThreadTask {
+            id: 26294,
+            state: "queued".into(),
+            body: BODY_26294.into(),
+            owners: vec!["se".into()],
+        };
+        let readback = |tasks: Vec<ActiveThreadTask>| {
+            let mut rb = ThreadReadback::new(32538, LookupState::Available);
+            rb.pages_fetched = 1;
+            rb.active_tasks = tasks;
+            rb
+        };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![task_22361(), task_26294()]), None, None),
+            CoverageVerdict::Covered(vec![22361, 26294])
+        );
+        // Missing #22361 leaves reader-ready.json unowned.
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Wrong recipient owner cannot satisfy `(env: #22361 @fd)`.
+        let wrong_owner = ActiveThreadTask { owners: vec!["se".into()], ..task_22361() };
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback(vec![wrong_owner, task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Malformed or zero env-owner bindings fail closed.
+        let malformed = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #0 @fd) — unknown\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&malformed, &readback(vec![task_22361()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // One genuinely unowned executable item still escalates.
+        let mixed = parse_contract_items(
+            "```relay-contract\n\
+             - [ ] reader-ready.json (env: #22361 @fd) — unknown\n\
+             - [ ] SQL2 原生全 NULL KLL 路径回执 (env: 隔离原生执行) — unknown\n\
+             - [ ] unowned-wal-compaction-probe (env: local) — pending\n\
+             ```\n",
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&mixed, &readback(vec![task_22361(), task_26294()]), None, None),
+            CoverageVerdict::Uncovered
+        );
+        // Paginated readback and /v1/state snapshots both retain recipient owners.
+        let page = parse_thread_page(
+            r#"{"root":10725,"has_more":false,"messages":[{"id":10725,"kind":"msg","state":"done","body":"root"},{"id":22361,"kind":"task","state":"queued","to":["@fd"],"recipients":["fd"],"body":"reader-ready.json"}]}"#,
+            32538,
+        );
+        assert_eq!(page.active_tasks.len(), 1);
+        assert_eq!(page.active_tasks[0].owners, vec!["fd".to_string()]);
+        let state = parse_state_active_tasks(
+            r#"{"messages":[{"id":26294,"kind":"task","state":"running","to":["@se"],"recipients":["se"],"body":"gateway matrix"}]}"#,
+            32538,
+        )
+        .expect("valid state snapshot");
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].owners, vec!["se".to_string()]);
     }
 
     #[test]
@@ -6674,6 +13240,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=#1099 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &stale_task_ref).is_empty());
         // A task reference naming the task plus another id is rejected too.
@@ -6682,6 +13249,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=true reference=\"#1005,#1099\" covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &multi_ref_task).is_empty());
         // mismatched typed reference: the item's `#<id>` must name the active task.
@@ -6689,7 +13257,7 @@ mod tests {
         assert!(all_open_contract_items_covered(&mismatched_items, &owners).is_empty());
         // Typed items require typed task metadata: a bare task body cannot opt out.
         let mut bare_task = owners[..4].to_vec();
-        bare_task.push(ActiveThreadTask { id: 1005, state: "running".into(), body: "working on dcdn-archive".into() });
+        bare_task.push(ActiveThreadTask { id: 1005, state: "running".into(), body: "working on dcdn-archive".into(), owners: Vec::new()});
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &bare_task).is_empty());
         // A task with matching typed identity but no reference_valid also fails.
         let mut no_flag_task = owners[..4].to_vec();
@@ -6697,6 +13265,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         });
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &no_flag_task).is_empty());
         // A placeholder reference_valid on the item is falsey and invalidates coverage.
@@ -6710,6 +13279,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference_valid=revoked reference=#1005 covers=dcdn-archive".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &revoked).is_empty());
         // Item-side reference_valid=false invalidates coverage too.
@@ -6718,7 +13288,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=false".into(), human_approved: false
+            evidence: "contract_id=contract-sanitized-open environment=local scope=dcdn-archive reference=#1005 reference_valid=false".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(&[item_invalidated], &owners[4..]).is_empty());
     }
@@ -6747,6 +13317,7 @@ mod tests {
             id: 1005,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open scope=dcdn-archive reference_valid=true reference=#1005 covers=dcdn-archive — local dry run".into(),
+            owners: Vec::new(),
         };
         assert!(all_open_contract_items_covered(&coverage_test_items(None), &prose_env).is_empty());
         // Typed environment metadata wins over contradicting prose.
@@ -6755,12 +13326,13 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference=#1001 — prod verify later".into(), human_approved: false
+            evidence: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference=#1001 — prod verify later".into(), human_approved: false, approval_card: false
         };
         let env_task = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=worker-merge reference_valid=true reference=#1001 covers=worker-merge — local dry run then prod verify".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[env_item], &env_task), vec![1001]);
         // Internal bucket spellings and bold emphasis are accepted.
@@ -6769,12 +13341,13 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=remote_ci scope=worker-merge".into(), human_approved: false
+            evidence: "contract_id=contract-sanitized-open environment=remote_ci scope=worker-merge".into(), human_approved: false, approval_card: false
         };
         let remote_task = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "**contract_id=contract-sanitized-open** environment=remote_ci scope=worker-merge reference_valid=true covers=worker-merge".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[remote_item], &remote_task), vec![1001]);
     }
@@ -6795,18 +13368,20 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=contract-sanitized-open environment=local scope=ci reference=#1001".into(), human_approved: false
+            evidence: "contract_id=contract-sanitized-open environment=local scope=ci reference=#1001".into(), human_approved: false, approval_card: false
         };
         let scope_ci = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=ci reference_valid=true reference=#1001 covers=ci".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[scoped_item.clone()], &scope_ci), vec![1001]);
         let scope_id = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=mr-gate reference_valid=true reference=#1001 covers=mr-gate".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[scoped_item], &scope_id), vec![1001]);
         // Metadata is found on either owner or evidence, case-insensitively, and
@@ -6816,12 +13391,13 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "Contract_ID=contract-sanitized-open Environment=local Scope=worker-merge Reference=\"#1001\"".into(),
-            evidence: String::new(), human_approved: false
+            evidence: String::new(), human_approved: false, approval_card: false
         };
         let multi_covers = vec![ActiveThreadTask {
             id: 1001,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=other reference_valid=true reference=#1001 covers=other covers=worker-merge".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[owner_meta], &multi_covers), vec![1001]);
         // review/msg-only and terminal tasks are excluded by parse_thread_active_work.
@@ -6839,12 +13415,13 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending MR !1646".into(), human_approved: false
+            evidence: "pending MR !1646".into(), human_approved: false, approval_card: false
         };
         let legacy_task = vec![ActiveThreadTask {
             id: 1200,
             state: "running".into(),
             body: "implement mr_ci_green and wait for CI".into(),
+            owners: Vec::new(),
         }];
         assert_eq!(all_open_contract_items_covered(&[legacy_item.clone()], &legacy_task), vec![1200]);
         // But an explicit untyped reference on a legacy item never covers.
@@ -6853,19 +13430,20 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending MR !1646 reference=stale-confirmation".into(), human_approved: false
+            evidence: "pending MR !1646 reference=stale-confirmation".into(), human_approved: false, approval_card: false
         };
         let legacy_stale_task = vec![ActiveThreadTask {
             id: 1200,
             state: "running".into(),
             body: "contract_id=contract-sanitized-open environment=local scope=mr_ci_green reference_valid=true reference=#1200 covers=mr_ci_green".into(),
+            owners: Vec::new(),
         }];
         assert!(all_open_contract_items_covered(&[legacy_stale], &legacy_stale_task).is_empty());
     }
 
     #[test]
     fn coverage_head_summary_prose_and_url_queries_are_not_typed_metadata() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // A URL query parameter in the head summary must not parse as `reference=`.
         let url_item = parse_contract_items(
             "```relay-contract\n- [ ] perf-gate (see https://ci.example.com/run?reference=%2344) — pending\n```\n",
@@ -6891,7 +13469,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pre-reference=nine out-of-scope=x see https://ci.example.com/run?reference=%2344".into(), human_approved: false
+            evidence: "pre-reference=nine out-of-scope=x see https://ci.example.com/run?reference=%2344".into(), human_approved: false, approval_card: false
         };
         let hyphen_task = task(1200, "implement perf-gate pre-reference=#9 out-of-scope=x");
         assert_eq!(all_open_contract_items_covered(&[hyphen_item], &hyphen_task), vec![1200]);
@@ -6899,7 +13477,7 @@ mod tests {
 
     #[test]
     fn coverage_head_groups_and_legacy_env_label() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // Legacy labelled `env:` in the head still enforces the environment gate.
         for line in [
             "- [ ] perf-gate (env: prod) — pending",
@@ -6939,7 +13517,7 @@ mod tests {
 
     #[test]
     fn coverage_legacy_env_ignores_head_summary_prose() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         for line in [
             "- [ ] perf-gate (do not touch prod) — pending",
             "- [ ] perf-gate (local dry run, remote scheduled later) — pending",
@@ -6958,34 +13536,34 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: prod".into(),
-            evidence: "pending".into(), human_approved: false
+            evidence: "pending".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(&[prod_owner], &task(1200, "local perf-gate test")).is_empty());
     }
 
     #[test]
     fn coverage_suppression_decision_counts_only_open_items() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         let covered_item = ContractItem {
             id: "worker-merge".into(),
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=worker-merge".into(), human_approved: false
+            evidence: "contract_id=c1 environment=local scope=worker-merge".into(), human_approved: false, approval_card: false
         };
         let done_item = ContractItem {
             id: "old-item".into(),
             done: true,
             head: String::new(),
             owner: String::new(),
-            evidence: String::new(), human_approved: false
+            evidence: String::new(), human_approved: false, approval_card: false
         };
         let uncovered_item = ContractItem {
             id: "other-item".into(),
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=other-item".into(), human_approved: false
+            evidence: "contract_id=c1 environment=local scope=other-item".into(), human_approved: false, approval_card: false
         };
         let active = task(
             1001,
@@ -7007,7 +13585,7 @@ mod tests {
 
     #[test]
     fn acceptance_coverage_legacy_env_metadata_grammar_and_pipe_format() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         // Legacy env-scoped item: a task body without an env keyword does not
         // conflict and still dedupes by naming the item id.
         let legacy_env_item = ContractItem {
@@ -7015,7 +13593,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: local".into(),
-            evidence: "pending".into(), human_approved: false
+            evidence: "pending".into(), human_approved: false, approval_card: false
         };
         assert_eq!(
             all_open_contract_items_covered(
@@ -7030,7 +13608,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "env: prod".into(),
-            evidence: "tracked by #1200".into(), human_approved: false
+            evidence: "tracked by #1200".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(
             &[legacy_prod_item],
@@ -7043,7 +13621,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: "@gw #17103".into(),
-            evidence: "pending".into(), human_approved: false
+            evidence: "pending".into(), human_approved: false, approval_card: false
         };
         assert_eq!(
             all_open_contract_items_covered(&[owner_hash_item], &task(1200, "implement mr_ci_green")),
@@ -7055,7 +13633,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "pending".into(), human_approved: false
+            evidence: "pending".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(&[short_id_item.clone()], &task(1200, "decision making")).is_empty());
         assert_eq!(
@@ -7083,7 +13661,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id = c1 environment = local scope = worker-merge reference = \"#1001\"".into(), human_approved: false
+            evidence: "contract_id = c1 environment = local scope = worker-merge reference = \"#1001\"".into(), human_approved: false, approval_card: false
         };
         let spaced_task = task(
             1001,
@@ -7095,7 +13673,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "reference=1200".into(), human_approved: false
+            evidence: "reference=1200".into(), human_approved: false, approval_card: false
         };
         let numeric_task = task(
             1200,
@@ -7128,7 +13706,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=c1 environment=local scope=worker-merge reference=#1001 reference_valid=no".into(), human_approved: false
+            evidence: "contract_id=c1 environment=local scope=worker-merge reference=#1001 reference_valid=no".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(
             &[falsey_item],
@@ -7144,7 +13722,7 @@ mod tests {
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: "contract_id=<id> environment=local scope=worker-merge reference=#1001".into(), human_approved: false
+            evidence: "contract_id=<id> environment=local scope=worker-merge reference=#1001".into(), human_approved: false, approval_card: false
         };
         assert!(all_open_contract_items_covered(&[placeholder_item], &pipe_task).is_empty());
         let placeholder_task = task(
@@ -7156,18 +13734,18 @@ mod tests {
 
     #[test]
     fn acceptance_coverage_edge_cases_legacy_ids_cjk_and_conflicts() {
-        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into() }];
+        let task = |id: i64, body: &str| vec![ActiveThreadTask { id, state: "running".into(), body: body.into(), owners: Vec::new()}];
         let item = |id: &str, evidence: &str| ContractItem {
             id: id.into(),
             done: false,
             head: String::new(),
             owner: String::new(),
-            evidence: evidence.into(), human_approved: false
+            evidence: evidence.into(), human_approved: false, approval_card: false
         };
         // Zero open items never fabricate coverage from unrelated active tasks.
-        let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into() }];
+        let active = vec![ActiveThreadTask { id: 18920, state: "queued".into(), body: "unrelated work".into(), owners: Vec::new()}];
         assert!(all_open_contract_items_covered(&[], &active).is_empty());
-        let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new(), human_approved: false };
+        let done_item = ContractItem { id: "x".into(), done: true, head: String::new(), owner: String::new(), evidence: String::new(), human_approved: false, approval_card: false };
         assert!(all_open_contract_items_covered(&[done_item], &active).is_empty());
         // Legacy ids with separators still match as contiguous tokens.
         for (id, body) in [
@@ -8289,6 +14867,319 @@ mod tests {
     }
 
     #[test]
+    fn escalation_gate_retains_partial_dispatch_obligations() {
+        // #24614 sanitized rollout case: one owner-pending item, one in-flight
+        // packaging task, one dependency probe. A partial dispatch must not
+        // discharge the remaining unowned item.
+        let gate_no_dispatch = escalation_gate_state(false, None, 3, None, 0);
+        assert!(gate_no_dispatch.pending_obligation);
+        assert!(gate_no_dispatch.incomplete_without_dispatch);
+        let gate_partial = escalation_gate_state(false, None, 3, None, 1);
+        assert!(gate_partial.pending_obligation, "partial dispatch must keep the pending obligation");
+        assert!(!gate_partial.incomplete_without_dispatch, "zero-dispatch-only SOTA continuation stays gated on no dispatch");
+        let gate_successor = escalation_gate_state(false, Some("#41011"), 0, None, 1);
+        assert!(gate_successor.pending_obligation, "unresolved successor survives partial dispatch");
+        assert!(!gate_successor.incomplete_without_dispatch);
+        let gate_env_gap = escalation_gate_state(false, None, 0, Some("environment=prod"), 1);
+        assert!(gate_env_gap.pending_obligation, "environment-scope gap survives partial dispatch");
+        assert!(!gate_env_gap.incomplete_without_dispatch);
+        let gate_human = escalation_gate_state(true, None, 3, None, 1);
+        assert!(!gate_human.pending_obligation);
+        assert!(!gate_human.incomplete_without_dispatch);
+        let gate_human_zero = escalation_gate_state(true, None, 3, None, 0);
+        assert!(!gate_human_zero.pending_obligation);
+        assert!(!gate_human_zero.incomplete_without_dispatch);
+        let gate_clean = escalation_gate_state(false, None, 0, None, 1);
+        assert!(!gate_clean.pending_obligation);
+        assert!(!gate_clean.incomplete_without_dispatch);
+
+        let report = "Report.\n\n```relay-contract\n- [ ] source-host-allocation-receipt (contract_id=contract-sanitized-rollout environment=owner scope=source-host-allocation-receipt) — pending owner decision\n- [ ] final-bundle-sha256 (contract_id=contract-sanitized-rollout environment=d2 scope=final-bundle-sha256) — packaging in flight\n- [ ] candidate-readonly-probe (contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe) — probe in flight\n```\n";
+        let items = parse_contract_items(report);
+        assert_eq!(items.iter().filter(|item| !item.done).count(), 3);
+        let page_json = r#"{"root":41000,"has_more":false,"messages":[{"id":41011,"kind":"task","state":"running","body":"contract_id=contract-sanitized-rollout environment=d2 scope=final-bundle-sha256 covers=final-bundle-sha256 reference_valid=true"},{"id":41012,"kind":"task","state":"queued","body":"contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe covers=candidate-readonly-probe reference_valid=true"}]}"#;
+        let page = parse_thread_page(page_json, 41099);
+        let mut readback = ThreadReadback::new(41000, LookupState::Available);
+        readback.pages_fetched = 1;
+        assert!(merge_thread_page(&mut readback, &page, true));
+        // Owner blocker missing: partial dispatch still leaves the owner item unowned.
+        let owner_item = items
+            .iter()
+            .find(|item| item.id == "source-host-allocation-receipt")
+            .expect("owner item present");
+        assert!(
+            readback
+                .active_tasks
+                .iter()
+                .all(|task| !task_covers_contract_item(owner_item, task)),
+            "no active carrier matches the owner item"
+        );
+        assert_eq!(evaluate_acceptance_coverage(&items, &readback, None, None), CoverageVerdict::Uncovered);
+        let unowned = unowned_open_contract_items(&items, &readback.active_tasks);
+        assert_eq!(
+            unowned.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["source-host-allocation-receipt"]
+        );
+        // Owner blocker valid: coverage is confirmed only because the gate now
+        // runs the readback after a partial dispatch.
+        let with_blocker = format!(
+            "{}```relay-blocker\nkind: human-authorization\ntarget: item:source-host-allocation-receipt\nowner: resource-owner\nreason: host allocation pending\n```\n",
+            report
+        );
+        let blocked_items = parse_contract_items(&with_blocker);
+        match evaluate_acceptance_coverage(&blocked_items, &readback, None, None) {
+            CoverageVerdict::Covered(ids) => {
+                let set: std::collections::BTreeSet<i64> = ids.into_iter().collect();
+                assert_eq!(set, [41011, 41012].into_iter().collect());
+            }
+            other => panic!("expected covered verdict, got {:?}", other),
+        }
+        // Resolved successor ids keep coverage; an unresolved successor id or an
+        // environment-scope gap retains escalation after a partial dispatch.
+        assert!(matches!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, Some("#41011, #41012"), None),
+            CoverageVerdict::Covered(_)
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, Some("#41011, #41012, #41013"), None),
+            CoverageVerdict::Uncovered
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &readback, None, Some("environment=prod")),
+            CoverageVerdict::Uncovered
+        );
+        // Removing the in-flight packaging task turns coverage back to Uncovered.
+        let only_probe = r#"{"root":41000,"has_more":false,"messages":[{"id":41012,"kind":"task","state":"queued","body":"contract_id=contract-sanitized-rollout environment=source-host scope=candidate-readonly-probe covers=candidate-readonly-probe reference_valid=true"}]}"#;
+        let mut missing_bundle = ThreadReadback::new(41000, LookupState::Available);
+        missing_bundle.pages_fetched = 1;
+        assert!(merge_thread_page(&mut missing_bundle, &parse_thread_page(only_probe, 41099), true));
+        assert_eq!(evaluate_acceptance_coverage(&blocked_items, &missing_bundle, None, None), CoverageVerdict::Uncovered);
+        // SOTA closure gate eligibility: zero-dispatch keeps the gate when lookup
+        // is unavailable, a partial dispatch defers on unavailable lookup, and a
+        // verified unowned item triggers the gate.
+        let ok_res = RunResult {
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            output: String::new(),
+            trace_tail: String::new(),
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+        };
+        assert!(sota_closure_gate_enabled(&gate_no_dispatch, true, true, "sota", &ok_res));
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &ok_res));
+        assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &ok_res));
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, false, "standard", &ok_res));
+    }
+
+    /// Report #46657 fixture: two open `external-owner` items in one contract,
+    /// optionally each bound by a valid `human-authorization` blocker.
+    fn report_46657_output(blockers: usize) -> String {
+        let mut out = String::from(
+            "Report: the carrier task is still todo, nothing is dispatchable.\n\n\
+             ```relay-contract\n\
+             - [ ] original-snapshot (contract_id=contract-dcdn-origin environment=external-owner scope=original-snapshot) — owner has not replied\n\
+             - [ ] original-queries (contract_id=contract-dcdn-origin environment=external-owner scope=original-queries) — owner has not replied\n\
+             ```\n",
+        );
+        if blockers >= 1 {
+            out.push_str("```relay-blocker\nkind: human-authorization\ntarget: item:original-snapshot\nowner: resource-owner\nreason: original snapshot export is not authorized\n```\n");
+        }
+        if blockers >= 2 {
+            out.push_str("```relay-blocker\nkind: human-authorization\ntarget: item:original-queries\nowner: resource-owner\nreason: query list export is not authorized\n```\n");
+        }
+        out
+    }
+
+    /// The codex/traex stream behind #46657: one non-fatal hooks-config warning
+    /// arrives as `item type=error`, the turn still completes.
+    fn report_46657_stream_state() -> runner::StreamState {
+        let mut st = runner::StreamState::new();
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"thread.started","thread_id":"01a2b3c4"}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(r#"{"type":"turn.started"}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config /work/.trae/cli/hooks.json: unknown field SessionStart, expected one of description, version, hooks"}}"#,
+            &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Report."}}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":90000,"cached_input_tokens":0,"output_tokens":900}}"#, &mut st);
+        st
+    }
+
+    fn escalation_fixture() -> (Config, Task) {
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 46657, from: "flowkit".into(), kind: "task".into(),
+            body: "contract_id=contract-dcdn-origin environment=external-owner scope=original-snapshot covers=original-snapshot reference_valid=true".into(),
+            reply_to: 28287, depth: 2, chain: vec!["gpt".into(), "opencode".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        (cfg, t)
+    }
+
+    /// #46658 red/green: a successful turn that only produced a non-fatal
+    /// warning must keep `error_detail` empty so the two open items bound by
+    /// valid `relay-blocker` blocks suppress escalation, as they did before the
+    /// warning was misread as an execution failure.
+    #[test]
+    fn nonfatal_warning_keeps_human_authorized_items_suppressed() {
+        let (cfg, t) = escalation_fixture();
+        let st = report_46657_stream_state();
+        assert!(st.last_error.is_empty(), "warning became last_error: {}", st.last_error);
+        assert!(st.warning.contains("failed to parse hooks config"), "{}", st.warning);
+        let error_detail = resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0));
+        assert!(error_detail.is_empty(), "clean successful run reported a failure: {}", error_detail);
+
+        let output = report_46657_output(2);
+        let items = parse_contract_items(&output);
+        assert_eq!(items.iter().filter(|item| !item.done).count(), 2);
+        assert!(items.iter().all(|item| item.human_approved), "both items are bound by a valid blocker");
+        let res = RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail,
+            stderr_tail: String::new(),
+            trace_tail: st.trace.join("\n"),
+        };
+        assert!(is_human_auth_blocked_only(None, &items, None, &res));
+        let gate = escalation_gate_state(true, None, 2, None, 0);
+        assert!(!gate.pending_obligation);
+        assert_eq!(
+            human_auth_skip_note(true, 0),
+            Some("escalation skipped: awaiting operator authorization")
+        );
+        assert_eq!(human_auth_skip_note(false, 0), None);
+        // The report notes the operator gate and opens no L1 review.
+        assert!(escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_none());
+        // The pre-fix state: the same warning in error_detail defeats both gates.
+        let poisoned = RunResult { error_detail: "failed to parse hooks config".into(), ..res.clone() };
+        assert!(!is_human_auth_blocked_only(None, &items, None, &poisoned));
+        assert!(escalation_target_tiered(&cfg, &t, &[], &poisoned, true, 2, false).is_some());
+    }
+
+    /// Missing or partially missing blockers must still escalate: only a fully
+    /// bound report suppresses the review.
+    #[test]
+    fn unbound_or_mixed_items_still_escalate() {
+        let (cfg, t) = escalation_fixture();
+        let clean = |output: String| RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        for blockers in [0usize, 1] {
+            let res = clean(report_46657_output(blockers));
+            let items = parse_contract_items(&res.output);
+            assert!(!is_human_auth_blocked_only(None, &items, None, &res), "blockers={}", blockers);
+            let gate = escalation_gate_state(false, None, 2, None, 0);
+            assert!(gate.pending_obligation && gate.incomplete_without_dispatch);
+            assert_eq!(human_auth_skip_note(false, 0), None);
+            assert!(
+                escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_some(),
+                "blockers={} must still reach a reviewer",
+                blockers
+            );
+        }
+    }
+
+    /// A real failure still escalates even when every item carries a valid
+    /// blocker, and non-fatal warnings never fake one.
+    #[test]
+    fn real_failure_still_escalates_but_warnings_do_not() {
+        let (cfg, t) = escalation_fixture();
+        let mut st = runner::StreamState::new();
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"failed to parse hooks config"}}"#, &mut st);
+        runner::Flavor::CodexJson.parse_line(
+            r#"{"type":"turn.failed","error":{"message":"provider returned 402 insufficient_balance"}}"#, &mut st);
+        assert_eq!(st.last_error, "provider returned 402 insufficient_balance");
+        let error_detail = resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0));
+        assert_eq!(error_detail, "provider returned 402 insufficient_balance");
+        let res = RunResult {
+            output: report_46657_output(2),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail,
+            stderr_tail: String::new(),
+            trace_tail: st.trace.join("\n"),
+        };
+        let items = parse_contract_items(&res.output);
+        assert!(!is_human_auth_blocked_only(None, &items, None, &res));
+        let gate = escalation_gate_state(false, None, 2, None, 0);
+        assert!(gate.pending_obligation);
+        assert!(escalation_target_tiered(&cfg, &t, &[], &res, gate.incomplete_without_dispatch, 2, false).is_some());
+
+        // A non-zero exit is a real failure even without `turn.failed`; the last
+        // warning is kept as context so rate-limit classification still works.
+        let exit = resolve_error_detail("", "429 Too Many Requests", false, false, false, false, Some(1));
+        assert!(exit.starts_with("runner exited with status 1"), "{}", exit);
+        assert!(is_rate_limit_error(&exit));
+        // Operator stop and timeout keep their own routes and are not rewritten.
+        assert!(resolve_error_detail("", "warn", false, false, true, false, None).is_empty());
+        assert!(resolve_error_detail("", "warn", false, false, false, true, None).is_empty());
+        // A self fence always reports its own detail.
+        assert_eq!(
+            resolve_error_detail("", "warn", true, false, false, false, None),
+            "lease renewal lost (self-fenced)"
+        );
+    }
+
+    /// An unavailable thread readback defers a clean incomplete report instead of
+    /// opening a review, while a complete readback in budget still may review.
+    #[test]
+    fn unavailable_lookup_defers_clean_incomplete() {
+        let output = report_46657_output(2);
+        let items = parse_contract_items(&output);
+        let mut readback = ThreadReadback::new(28285, LookupState::Unavailable);
+        readback.detail = Some("transport timeout".into());
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &readback, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        let st = report_46657_stream_state();
+        let res = RunResult {
+            output,
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: resolve_error_detail(&st.last_error, &st.warning, false, true, false, false, Some(0)),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let clean_incomplete = res.succeeded && !res.timed_out && !res.cancelled && res.error_detail.is_empty();
+        assert!(clean_incomplete, "a warning-only successful turn is clean incomplete work");
+        // Defer: keep the existing queue without a new review.
+        assert!(!auto_review_permitted(true, false));
+        // A complete readback inside budget may review; an exhausted budget never does.
+        assert!(auto_review_permitted(false, false));
+        assert!(!auto_review_permitted(false, true));
+        // No SOTA closure-gate repair dispatch on an unavailable lookup either:
+        // a standard-tier report never runs the gate, and a partial dispatch that
+        // cannot verify coverage defers rather than re-dispatching.
+        let gate = escalation_gate_state(false, None, 2, None, 0);
+        assert!(!sota_closure_gate_enabled(&gate, true, true, "standard", &res));
+        let gate_partial = escalation_gate_state(false, None, 2, None, 1);
+        assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &res));
+        assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &res));
+    }
+
+    #[test]
     fn thread_page_pagination_anchor_human_approval_and_successor_resolution() {
         // A paginated response exposes the authoritative root and the cursor for
         // the next page even when the local session anchor differs (#23693).
@@ -8306,11 +15197,11 @@ mod tests {
         assert!(items[3].human_approved);
         assert!(!items[0].human_approved);
         let active = vec![
-            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
-            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=local scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
-            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=local scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
-            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
-            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=local scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=local scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into(), owners: Vec::new()},
         ];
         let covered = acceptance_coverage_suppresses_escalation(&items, &active, Some("#20576, #17105"), None);
         assert!(!covered.is_empty());
@@ -8323,11 +15214,11 @@ mod tests {
         assert!(acceptance_coverage_suppresses_escalation(&no_approval, &active, Some("#20576, #17105"), None).is_empty());
         // A wrong-environment carrier cannot satisfy a local item.
         let prod_active = vec![
-            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=prod scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into() },
-            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=prod scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into() },
-            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=prod scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into() },
-            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into() },
-            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into() },
+            ActiveThreadTask { id: 22584, state: "running".into(), body: "contract_id=c1 environment=prod scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 22147, state: "running".into(), body: "contract_id=c1 environment=prod scope=effective-controls reference_valid=true reference=#22147 covers=effective-controls".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20577, state: "running".into(), body: "contract_id=c1 environment=prod scope=paired-performance reference_valid=true reference=#20577 covers=paired-performance".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 20576, state: "running".into(), body: "follow-up carrier for successor #20576".into(), owners: Vec::new()},
+            ActiveThreadTask { id: 17105, state: "running".into(), body: "follow-up carrier for successor #17105".into(), owners: Vec::new()},
         ];
         assert!(acceptance_coverage_suppresses_escalation(&items, &prod_active, Some("#20576, #17105"), None).is_empty());
         // Successor prose with an incidental id fails closed.
@@ -8365,6 +15256,7 @@ mod tests {
             Ok((503, "service unavailable".into())),
             Ok((200, "not json".into())),
             Ok((200, r#"{"root":10777}"#.into())),
+            Ok((200, r#"{"root":10777,"has_more":false,"messages":[]}"#.into())),
         ];
         for case in unavailable_cases {
             let result = read_server_pages("https://mailbox.example.com", 10777, 22589, |_| case.clone());
@@ -8378,6 +15270,10 @@ mod tests {
             }
         }
 
+        // An empty messages array is unavailable, never an authoritative empty thread.
+        let empty_page = parse_thread_page(r#"{"root":10777,"has_more":false,"messages":[]}"#, 22589);
+        assert!(!empty_page.has_messages);
+        assert_eq!(empty_page.root, None);
         // A valid messages array with missing structural fields is Incomplete
         // (fail closed), while whitespace around the key is tolerated.
         let missing_has_more = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
@@ -8454,6 +15350,7 @@ mod tests {
             id: 22584,
             state: "running".into(),
             body: "contract_id=c1 environment=local scope=offline-guards reference_valid=true reference=#22584 covers=offline-guards".into(),
+            owners: Vec::new(),
         });
         assert_eq!(evaluate_acceptance_coverage(&items, &covered, None, None), CoverageVerdict::Covered(vec![22584]));
         let mut empty = ThreadReadback::new(10777, LookupState::Available);
@@ -8515,9 +15412,887 @@ mod tests {
     }
 
     #[test]
+    fn large_thread_pagination_preserves_active_tasks_and_all_lead_directives() {
+        let root_id: i64 = 10777;
+        let pad = "x".repeat(10_000);
+        let lead_ids: std::collections::BTreeSet<i64> = [
+            50000, 49990, 49980, 49900, 49890, 49880, 49800, 49790, 49780, 49700, 49690, 49680,
+            49600,
+        ]
+        .into_iter()
+        .collect();
+        let task_ids = [20409i64, 21722, 24322];
+        let mut pages: Vec<String> = Vec::new();
+        let mut expected_lead_ids: Vec<i64> = vec![root_id];
+        for page_index in 0..5i64 {
+            let has_more = page_index < 4;
+            let mut messages: Vec<String> = Vec::new();
+            messages.push(format!(
+                "{{\"id\":{},\"from\":\"lead\",\"kind\":\"msg\",\"state\":\"done\",\"body\":\"root human directive {}\"}}",
+                root_id, root_id
+            ));
+            let newest = 50_000 - page_index * 99;
+            for offset in 0..99i64 {
+                let (id, from, kind, state, body) = if page_index == 4 && offset < 3 {
+                    let task_id = task_ids[offset as usize];
+                    let state = if offset == 2 { "queued" } else { "running" };
+                    let body = format!(
+                        "contract_id=contract-28063 environment=local scope=multi-block-merge reference_valid=true reference=#{} covers=multi-block-merge {}",
+                        task_id, pad
+                    );
+                    (task_id, "fd", "task", state, body)
+                } else {
+                    let id = newest - offset;
+                    if lead_ids.contains(&id) {
+                        expected_lead_ids.push(id);
+                        (id, "lead", "task", "queued", format!("lead directive {}", id))
+                    } else {
+                        (id, "fd", "msg", "done", format!("worker reply {} {}", id, pad))
+                    }
+                };
+                messages.push(format!(
+                    "{{\"id\":{},\"from\":\"{}\",\"kind\":\"{}\",\"state\":\"{}\",\"body\":\"{}\"}}",
+                    id, from, kind, state, body
+                ));
+            }
+            pages.push(format!(
+                "{{\"root\":{},\"has_more\":{},\"messages\":[{}]}}",
+                root_id,
+                has_more,
+                messages.join(",")
+            ));
+        }
+        let total_bytes: usize = pages.iter().map(|page| page.len()).sum();
+        assert!(
+            total_bytes > 4_600_000,
+            "large-thread fixture must exceed 4.6 MB, got {} bytes",
+            total_bytes
+        );
+        assert_eq!(expected_lead_ids.len(), 14);
+
+        let mut calls = 0usize;
+        let result = read_server_pages("https://mailbox.example.com", root_id, 9999, |url| {
+            assert!(url.contains("limit=100"), "unexpected readback URL: {}", url);
+            let body = pages.get(calls).cloned().ok_or(())?;
+            calls += 1;
+            Ok((200, body))
+        });
+        assert_eq!(calls, 5, "every has_more page must be fetched");
+        match result {
+            ServerReadback::Complete(readback) => {
+                assert!(readback.is_complete());
+                assert_eq!(readback.pages_fetched, 5);
+                assert_eq!(readback.root, root_id);
+                let task_ids_seen: Vec<i64> = readback.active_tasks.iter().map(|t| t.id).collect();
+                for task_id in task_ids {
+                    assert!(task_ids_seen.contains(&task_id), "missing active task #{}", task_id);
+                }
+                assert_eq!(readback.lead_directives.len(), 14, "all lead directives must be preserved");
+                expected_lead_ids.sort_unstable();
+                let directive_ids: Vec<i64> = readback.lead_directives.iter().map(|(id, _)| *id).collect();
+                assert_eq!(directive_ids, expected_lead_ids);
+                assert_eq!(readback.lead_directives[0].1, format!("root human directive {}", root_id));
+                for (id, body) in &readback.lead_directives[1..] {
+                    assert_eq!(body, &format!("lead directive {}", id));
+                }
+                let items = parse_contract_items(
+                    "```relay-contract\n- [ ] multi-block-merge (contract_id=contract-28063 environment=local scope=multi-block-merge) — pending\n```\n",
+                );
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::Covered(vec![20409])
+                );
+                let block = render_lead_directive_block(root_id, &readback);
+                assert!(!block.contains("UNKNOWN"), "complete readback must not warn: {}", block);
+                assert_eq!(block.matches("- [#").count(), 14);
+                for id in &expected_lead_ids {
+                    assert!(block.contains(&format!("[#{}]", id)), "missing directive #{}", id);
+                }
+            }
+            other => panic!("expected complete large-thread readback, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lead_prefetch_and_failed_lookup_never_silently_suppress() {
+        let items = parse_contract_items(
+            "```relay-contract\n- [ ] multi-block-merge (contract_id=contract-28063 environment=local scope=multi-block-merge) — pending\n```\n",
+        );
+        let partial_page1 = r#"{"root":10777,"has_more":true,"messages":[{"id":10777,"from":"lead","kind":"msg","state":"done","body":"root rule"},{"id":30001,"from":"fd","kind":"task","state":"running","body":"contract_id=contract-28063 environment=local scope=multi-block-merge reference_valid=true reference=#30001 covers=multi-block-merge"},{"id":30000,"from":"fd","kind":"msg","state":"done","body":"oldest"}]}"#;
+        let missing_has_more = r#"{"root":10777,"messages":[{"id":10777,"kind":"msg","state":"done","body":"root"}]}"#;
+
+        // A structurally incomplete readback keeps partial evidence but must
+        // retain escalation instead of suppressing it as covered.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |url| {
+            if url.contains("before=") {
+                Ok((200, missing_has_more.into()))
+            } else {
+                Ok((200, partial_page1.into()))
+            }
+        }) {
+            ServerReadback::Incomplete(readback) => {
+                assert_eq!(readback.lookup_state, LookupState::Incomplete);
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+                assert_eq!(readback.lead_directives, vec![(10777, "root rule".to_string())]);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::ReadbackIncomplete
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("incomplete"));
+                assert!(block.contains("pages read: 1"));
+                assert!(block.contains("Partial human"));
+                assert!(block.contains("[#10777] root rule"));
+            }
+            other => panic!("expected incomplete readback, got {:?}", other),
+        }
+
+        // A later-page transport failure is lookup-unavailable: it retains the
+        // partial evidence, defers escalation, and must not suppress coverage.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |url| {
+            if url.contains("before=") {
+                Ok((503, "down".into()))
+            } else {
+                Ok((200, partial_page1.into()))
+            }
+        }) {
+            ServerReadback::Unavailable(readback) => {
+                assert_eq!(readback.lookup_state, LookupState::Unavailable);
+                assert_eq!(readback.pages_fetched, 1);
+                assert_eq!(readback.active_tasks.len(), 1);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::LookupUnavailable
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("unavailable"));
+                assert!(block.contains("pages read: 1"));
+                assert!(block.contains("[#10777] root rule"));
+            }
+            other => panic!("expected unavailable readback, got {:?}", other),
+        }
+
+        // A first-page failure yields a warning with no partial directives.
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |_| Err(())) {
+            ServerReadback::Unavailable(readback) => {
+                assert_eq!(readback.pages_fetched, 0);
+                assert_eq!(
+                    evaluate_acceptance_coverage(&items, &readback, None, None),
+                    CoverageVerdict::LookupUnavailable
+                );
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(block.contains("UNKNOWN"));
+                assert!(block.contains("unavailable"));
+                assert!(!block.contains("Partial human"));
+            }
+            other => panic!("expected unavailable readback, got {:?}", other),
+        }
+
+        // Only a complete readback with zero directives is an authoritative
+        // empty block; zero fetched pages is still unknown.
+        let mut empty = ThreadReadback::new(10777, LookupState::Available);
+        empty.pages_fetched = 1;
+        assert_eq!(render_lead_directive_block(10777, &empty), "");
+        let zero_pages = ThreadReadback::new(10777, LookupState::Available);
+        let zero_block = render_lead_directive_block(10777, &zero_pages);
+        assert!(zero_block.contains("UNKNOWN"));
+        assert!(zero_block.contains("no pages fetched"));
+
+        // 14 lead directives on a complete page are all preserved (the old
+        // root-plus-latest-11 truncation is removed) and rendered without warning.
+        let mut dir_messages = vec![
+            "{\"id\":10777,\"from\":\"lead\",\"kind\":\"msg\",\"body\":\"root\"}".to_string(),
+        ];
+        for i in 0..13i64 {
+            let id = 20000 + i;
+            dir_messages.push(format!(
+                "{{\"id\":{},\"from\":\"lead\",\"kind\":\"task\",\"body\":\"directive {}\"}}",
+                id, id
+            ));
+        }
+        let complete_json = format!(
+            "{{\"root\":10777,\"has_more\":false,\"messages\":[{}]}}",
+            dir_messages.join(",")
+        );
+        let parsed = parse_thread_lead_directives(&complete_json, 9999);
+        assert_eq!(parsed.len(), 14, "directives must not be truncated to 12");
+        assert_eq!(parsed[0], (10777, "root".to_string()));
+        assert_eq!(parsed[13], (20012, "directive 20012".to_string()));
+        match read_server_pages("https://mailbox.example.com", 10777, 9999, |_| {
+            Ok((200, complete_json.clone()))
+        }) {
+            ServerReadback::Complete(readback) => {
+                let block = render_lead_directive_block(10777, &readback);
+                assert!(!block.contains("UNKNOWN"));
+                assert_eq!(block.matches("- [#").count(), 14);
+                assert!(block.contains("[#20012] directive 20012"));
+            }
+            other => panic!("expected complete readback, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn coverage_error_classes_never_suppress_escalation() {
+        let owners = coverage_test_owners();
+        let complete = |active: Vec<ActiveThreadTask>| {
+            let mut readback = ThreadReadback::new(10777, LookupState::Available);
+            readback.pages_fetched = 1;
+            readback.active_tasks = active;
+            readback
+        };
+        // #26206 invalid_reference: reference_valid=false cannot cover.
+        let mut invalid_reference = owners[..4].to_vec();
+        invalid_reference.push(coverage_test_task(
+            1006,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "dcdn-archive",
+            false,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1006"))),
+                &complete(invalid_reference),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 untyped_text_reference: prose reference cannot establish coverage.
+        let mut untyped = owners[..4].to_vec();
+        untyped.push(coverage_test_task(
+            1006,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "dcdn-archive",
+            true,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "stale-confirmation"))),
+                &complete(untyped),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 wrong_contract: a different contract cannot cover.
+        let mut wrong_contract = owners[..4].to_vec();
+        wrong_contract.push(coverage_test_task(
+            1010,
+            "running",
+            "contract-other",
+            "local",
+            "dcdn-archive",
+            true,
+            "dcdn-archive",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1010"))),
+                &complete(wrong_contract),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+        // #26206 wrong_scope: a task scoped to off-arm cannot cover dcdn-archive.
+        let mut wrong_scope = owners[..4].to_vec();
+        wrong_scope.push(coverage_test_task(
+            1011,
+            "running",
+            "contract-sanitized-open",
+            "local",
+            "off-arm",
+            true,
+            "off-arm",
+        ));
+        assert_eq!(
+            evaluate_acceptance_coverage(
+                &coverage_test_items(Some(("dcdn-archive", "#1011"))),
+                &complete(wrong_scope),
+                None,
+                None,
+            ),
+            CoverageVerdict::Uncovered
+        );
+    }
+
+    #[test]
+    fn lookup_total_timeout_and_review_count_are_explicit_unknown() {
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let readback = read_thread_pages_until(
+            &["https://mailbox.example.com".to_string()],
+            10777,
+            9999,
+            expired,
+            |_| {
+                fetched = true;
+                Ok((200, "{}".to_string()))
+            },
+        );
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(readback.lookup_state, LookupState::Unavailable);
+        assert_eq!(readback.pages_fetched, 0);
+        assert_eq!(readback.detail.as_deref(), Some("total timeout"));
+        assert_eq!(readback.reported_review_count(), -1);
+        let cfg = Config::default();
+        assert!(fetch_http_body_until(&cfg, "https://mailbox.invalid", expired).is_err());
+        let future = Instant::now() + Duration::from_secs(30);
+        let transport = read_thread_pages_until(
+            &["https://mailbox.example.com".to_string()],
+            10777,
+            9999,
+            future,
+            |_| Err(()),
+        );
+        assert_eq!(transport.lookup_state, LookupState::Unavailable);
+        assert_eq!(transport.detail.as_deref(), Some("transport error"));
+        assert_eq!(transport.reported_review_count(), -1);
+        let incomplete = ThreadReadback::new(10777, LookupState::Incomplete);
+        assert_eq!(incomplete.reported_review_count(), -1);
+        let mut complete = ThreadReadback::new(10777, LookupState::Available);
+        complete.pages_fetched = 2;
+        complete.review_count = 3;
+        assert_eq!(complete.reported_review_count(), 3);
+    }
+
+    #[test]
+    fn approval_msg_granted_filters_pending_approval_seed() {
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.queued_lead_msgs.push(QueuedLeadMsg {
+            id: 18532,
+            reply_to: Some(16691),
+            body: "审批申请：候选 bundle 隔离暂存、只读访问及独占测量租约。审批状态：待审批。".into(),
+        });
+        assert_eq!(readback.pending_approval_msg_ids(), vec![18532]);
+        readback.lead_directives.push((
+            32984,
+            "@opencode [APPROVED #32965 · source-host-allocation-receipt (#18532)] 操作员已批准".into(),
+        ));
+        assert!(readback.approval_msg_granted(18532));
+        assert!(!readback.approval_msg_granted(99999));
+        assert!(readback.pending_approval_msg_ids().is_empty());
+    }
+
+    #[test]
+    fn indirect_known_task_reference_covers_and_invalid_fails_closed() {
+        let output = "```relay-contract\n\
+- [ ] source-host-allocation-receipt (env: #18532 @lead) — queued attempts=0；四项资源字段仍缺。\n\
+- [ ] final-switchable-worker-manifest (env: #24911 @fd) — queued；等待 fd 最终清单。\n\
+```\n";
+        let items = parse_contract_items(output);
+        let item = items.iter().find(|i| i.id == "final-switchable-worker-manifest").expect("item");
+        let carrier = ActiveThreadTask {
+            id: 32962,
+            state: "queued".into(),
+            body: "接 #26782/#32053 缺口，沿既有 #20989/#24911 与 MR !1435，不另开任务或 MR。".into(),
+            owners: Vec::new(),
+        };
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![carrier.clone()];
+        readback.done_task_ids = vec![24911];
+        let cross = CrossThreadReadback {
+            lookup_state: LookupState::Available,
+            active_tasks: vec![ActiveThreadTask {
+                id: 40000,
+                state: "running".into(),
+                body: "cross thread carrier".into(),
+                owners: Vec::new(),
+            }],
+            detail: None,
+        };
+        assert_eq!(readback.known_task_ids(None), vec![32962, 24911]);
+        assert_eq!(readback.known_task_ids(Some(&cross)), vec![32962, 24911, 40000]);
+        assert!(task_covers_contract_item_with_known(item, &carrier, &[24911]));
+        assert!(!task_covers_contract_item_with_known(item, &carrier, &[]));
+        // Invalid head reference fails closed even though the carrier cites a known task.
+        let invalid = ContractItem {
+            head: format!("{} (env: #99999 @fd)", item.id),
+            ..item.clone()
+        };
+        assert!(!task_covers_contract_item_with_known(&invalid, &carrier, &[24911]));
+        // Environment conflict still rejects an otherwise valid indirect reference.
+        let prod_item = ContractItem {
+            head: format!("{} (env: prod #24911)", item.id),
+            ..item.clone()
+        };
+        let local_carrier = ActiveThreadTask {
+            id: 32962,
+            state: "queued".into(),
+            body: "local offline continuation referencing #24911".into(),
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(&prod_item, &local_carrier, &[24911]));
+    }
+
+    #[test]
+    fn downstream_and_unrecoverable_defer_only_unowned_untyped_items() {
+        let output = "```relay-contract\n\
+- [ ] first (env: batch) — 待交付\n\
+- [ ] downstream-item (env: batch) — unknown，阻塞于上两项；未计时\n\
+- [ ] dcdn (env: snapshot) — 原快照与 26 条查询不可恢复，不用 TLB 替代\n\
+- [ ] typed-downstream (contract_id=c1 environment=batch scope=typed-downstream) — 阻塞于上两项\n\
+- [ ] typed-dcdn (contract_id=c1 environment=snapshot scope=typed-dcdn) — 原快照不可恢复\n\
+```\n";
+        let items = parse_contract_items(output);
+        let class_of = |items: &[ContractItem], readback: &ThreadReadback, id: &str| {
+            classify_contract_items_in_readback(items, readback)
+                .into_iter()
+                .find(|c| c.id == id)
+                .expect("classified item")
+                .label
+        };
+        let mut readback = ThreadReadback::new(10777, LookupState::Available);
+        readback.pages_fetched = 1;
+        readback.active_tasks = vec![ActiveThreadTask {
+            id: 32984,
+            state: "running".into(),
+            body: "first item carrier".into(),
+            owners: Vec::new(),
+        }];
+        assert_eq!(class_of(&items, &readback, "first"), "covered");
+        assert_eq!(class_of(&items, &readback, "downstream-item"), "operator-deferred");
+        assert_eq!(class_of(&items, &readback, "dcdn"), "operator-deferred");
+        assert_eq!(class_of(&items, &readback, "typed-downstream"), "uncovered");
+        assert_eq!(class_of(&items, &readback, "typed-dcdn"), "uncovered");
+        // Before prior items are satisfied, downstream prose stays actionable.
+        let mut bare = ThreadReadback::new(10777, LookupState::Available);
+        bare.pages_fetched = 1;
+        assert_eq!(class_of(&items, &bare, "first"), "uncovered");
+        assert_eq!(class_of(&items, &bare, "downstream-item"), "uncovered");
+        assert_eq!(class_of(&items, &bare, "dcdn"), "operator-deferred");
+        // An active carrier that names an untyped unrecoverable item still owns it.
+        let mut owned = ThreadReadback::new(10777, LookupState::Available);
+        owned.pages_fetched = 1;
+        owned.active_tasks = vec![
+            ActiveThreadTask {
+                id: 32984,
+                state: "running".into(),
+                body: "first item carrier".into(),
+                owners: Vec::new(),
+            },
+            ActiveThreadTask {
+                id: 38089,
+                state: "running".into(),
+                body: "original DCDN 保持 unknown（外部不可恢复），不派替代样本".into(),
+                owners: Vec::new(),
+            },
+        ];
+        assert_eq!(class_of(&items, &owned, "dcdn"), "covered");
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &owned, None, None),
+            CoverageVerdict::Uncovered,
+            "typed items without carriers must still keep escalation"
+        );
+    }
+
+    #[test]
     fn direct_recipient_requires_single_named_agent() {
         assert!(is_direct_recipient("opencode", &["opencode".to_string()]));
         assert!(!is_direct_recipient("opencode", &["opencode".to_string(), "se".to_string()]));
         assert!(!is_direct_recipient("opencode", &[]));
+    }
+
+    /// report #32739 / L1 review #32741: 9 contract items (3 closed / 6 open),
+    /// zero `relay-dispatch`/`relay-wait`/`relay-approve`/`relay-blocker`
+    /// blocks. The default page (201 msgs / 35 reviews / has_more=true) plus
+    /// `curl -m 3` rc=28 folded into `(active=[], review_count=0)`. Full
+    /// pagination with MR !1435 matching (#17894/#32924), the queued `@lead`
+    /// approval chain (#18532/#28035/#32595), and external-owner unrecoverable
+    /// `original-DCDN` must cover all six open items and suppress L1/SOTA;
+    /// partial coverage, promoted executable items, default-page omissions, and
+    /// failed reads must still escalate or stay explicit unknown.
+    #[test]
+    fn report_32739_mr_approval_external_coverage_and_timeout_unknown() {
+        let items = parse_contract_items(REPORT_32739.body);
+        assert_eq!(items.len(), 9);
+        let open: Vec<&str> = items.iter().filter(|i| !i.done).map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open,
+            vec![
+                "effective-off-arm-merged",
+                "source-host-allocation-receipt",
+                "final-switchable-worker-manifest",
+                "candidate-process-read-106",
+                "paired-performance-and-ablations",
+                "original-DCDN",
+            ]
+        );
+        assert_eq!(items.iter().filter(|i| i.done).count(), 3);
+        assert!(items.iter().all(|i| !i.human_approved && !i.approval_card));
+        assert_eq!(REPORT_32739.body.matches("```relay-contract").count(), 1);
+        for tag in ["relay-dispatch", "relay-wait", "relay-approve", "relay-blocker"] {
+            assert!(
+                !REPORT_32739.body.contains(&format!("```{}", tag)),
+                "report #32739 has no {} block",
+                tag
+            );
+        }
+
+        let task_body = |id: i64| -> &'static str {
+            REPORT_32739.tasks.iter().find(|(tid, _, _)| *tid == id).expect("fixture task").2
+        };
+        let lead_body = |id: i64| -> &'static str {
+            REPORT_32739.queued_lead.iter().find(|(mid, _, _)| *mid == id).expect("fixture lead").2
+        };
+        // MR !1435 matching: neither #17894 nor #32924 repeats the item slug.
+        let effective = items.iter().find(|i| i.id == "effective-off-arm-merged").expect("effective item");
+        for carrier_id in [17894, 32924] {
+            let carrier = ActiveThreadTask {
+                id: carrier_id,
+                state: if carrier_id == 17894 { "running".into() } else { "queued".into() },
+                body: task_body(carrier_id).into(),
+                owners: Vec::new(),
+            };
+            assert!(!task_names_item_id(&carrier.body, "effective-off-arm-merged"));
+            assert!(task_covers_contract_item_with_known(effective, &carrier, &[17894, 32924]));
+        }
+        // An invalid cited task id fails closed even when the MR matches.
+        let invalid_mr = ContractItem {
+            head: format!("{} (MR !1435 / #99999)", effective.id),
+            ..effective.clone()
+        };
+        let fd_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: task_body(17894).into(),
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(&invalid_mr, &fd_carrier, &[17894, 32924]));
+        // Environment conflict still rejects MR matching.
+        let prod_mr = ContractItem {
+            head: format!("{} (env: prod MR !1435)", effective.id),
+            ..effective.clone()
+        };
+        let local_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: format!("local offline {}", task_body(17894)),
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(&prod_mr, &local_carrier, &[17894, 32924]));
+        // Without the MR citation the two carriers no longer cover the item.
+        let no_mr_body = task_body(17894).replace("MR !1435", "待定变更");
+        let no_mr_carrier = ActiveThreadTask {
+            id: 17894,
+            state: "running".into(),
+            body: no_mr_body,
+            owners: Vec::new(),
+        };
+        assert!(!task_covers_contract_item_with_known(effective, &no_mr_carrier, &[17894, 32924]));
+
+        let fixture_readback = || {
+            let mut rb = ThreadReadback::new(32739, LookupState::Available);
+            rb.pages_fetched = 2;
+            rb.active_tasks = REPORT_32739
+                .tasks
+                .iter()
+                .map(|(id, state, body)| ActiveThreadTask {
+                    id: *id,
+                    state: (*state).into(),
+                    body: (*body).into(),
+                    owners: Vec::new(),
+                })
+                .collect();
+            rb.queued_lead_msgs = REPORT_32739
+                .queued_lead
+                .iter()
+                .map(|(id, reply_to, body)| QueuedLeadMsg {
+                    id: *id,
+                    reply_to: *reply_to,
+                    body: (*body).into(),
+                })
+                .collect();
+            rb.done_task_ids = REPORT_32739.done_tasks.to_vec();
+            rb.reports = REPORT_32739
+                .reports
+                .iter()
+                .map(|(id, reply_to, has_wait)| ThreadReportRef {
+                    id: *id,
+                    reply_to: *reply_to,
+                    has_wait: *has_wait,
+                    approval_cards: Vec::new(),
+                    items: Vec::new(),
+                })
+                .collect();
+            rb
+        };
+        let full_fixture = fixture_readback();
+        assert_eq!(full_fixture.pending_approval_msg_ids(), vec![18532, 28035, 32595]);
+        let pending_owner = pending_resource_owner_ids(&items, &full_fixture);
+        assert_eq!(pending_owner, vec![18532]);
+        assert_eq!(
+            resource_owner_pending_note(&pending_owner).as_deref(),
+            Some("resource-owner pending (not execution coverage): #18532")
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full_fixture, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        let classes: Vec<(String, &'static str)> = classify_open_contract_items(&items, &full_fixture)
+            .into_iter()
+            .map(|(id, disposition)| (id, disposition.class))
+            .collect();
+        let class_of = |id: &str| classes.iter().find(|(item_id, _)| item_id == id).expect("class").1;
+        assert_eq!(class_of("effective-off-arm-merged"), "covered");
+        assert_eq!(class_of("source-host-allocation-receipt"), "external-owner");
+        assert_eq!(class_of("final-switchable-worker-manifest"), "covered");
+        assert_eq!(class_of("paired-performance-and-ablations"), "covered");
+        assert_eq!(class_of("original-DCDN"), "external-owner");
+        let labels = classify_contract_items_in_readback(&items, &full_fixture);
+        let label_of = |id: &str| labels.iter().find(|c| c.id == id).expect("label").label;
+        assert_eq!(label_of("candidate-process-read-106"), "operator-deferred");
+        assert_eq!(label_of("source-host-allocation-receipt"), "operator-deferred");
+        assert_eq!(label_of("original-DCDN"), "operator-deferred");
+
+        let mut cfg = Config::default();
+        cfg.name = "flowkit".into();
+        cfg.agent_tier = "standard".into();
+        cfg.l1_review_agent = "opencode".into();
+        cfg.escalation_agent = "gpt".into();
+        let t = Task {
+            id: 31718,
+            from: "e2e".into(),
+            kind: "task".into(),
+            body: "report #32739".into(),
+            reply_to: 0,
+            depth: 1,
+            chain: vec!["gpt".into(), "flowkit".into()],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let clean = RunResult {
+            output: REPORT_32739.body.to_string(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: String::new(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        let gate = escalation_gate_state(false, None, open.len(), None, 0);
+        assert!(gate.pending_obligation);
+        assert!(escalation_target_tiered(&cfg, &t, &["gpt".into(), "flowkit".into()], &clean, false, open.len(), false).is_none());
+        assert!(escalation_target_tiered(&cfg, &t, &["gpt".into(), "flowkit".into()], &clean, true, open.len(), false).is_some());
+
+        // Default page: 35 reviews, five newer carriers; #24911/#18532/#28035
+        // live outside the 201-message page (ids < min_nonroot 25520).
+        let task_msg = |id: i64, state: &str| {
+            format!(
+                r#"{{"id":{},"kind":"task","state":"{}","body":"{}"}}"#,
+                id,
+                state,
+                task_body(id)
+            )
+        };
+        let lead_msg = |id: i64, reply_to: i64| {
+            format!(
+                r#"{{"id":{},"from":"flowkit","kind":"msg","state":"queued","to":["@lead"],"reply_to":{},"body":"{}"}}"#,
+                id,
+                reply_to,
+                lead_body(id)
+            )
+        };
+        let mut page1_msgs: Vec<String> = vec![r#"{"id":10777,"kind":"msg","state":"done","body":"root"}"#.into()];
+        for i in 0..35 {
+            page1_msgs.push(format!(
+                r#"{{"id":{},"kind":"review","state":"done","body":"prior review"}}"#,
+                36000 + i
+            ));
+        }
+        for (id, state) in [(17894, "running"), (32924, "queued"), (20989, "running"), (30658, "queued"), (29077, "queued")] {
+            page1_msgs.push(task_msg(id, state));
+        }
+        let page1 = format!(r#"{{"root":10777,"has_more":true,"messages":[{}]}}"#, page1_msgs.join(","));
+        let mut page2_msgs: Vec<String> = vec![r#"{"id":10777,"kind":"msg","state":"done","body":"root"}"#.into()];
+        page2_msgs.push(task_msg(24911, "queued"));
+        page2_msgs.push(lead_msg(18532, 16691));
+        page2_msgs.push(lead_msg(28035, 18532));
+        page2_msgs.push(lead_msg(32595, 28035));
+        for id in [25251, 17105, 26782, 26947, 20576] {
+            page2_msgs.push(format!(r#"{{"id":{},"kind":"task","state":"done","body":"done"}}"#, id));
+        }
+        page2_msgs.push(r#"{"id":31381,"kind":"report","state":"done","reply_to":25251,"body":"timeout"}"#.into());
+        let page2 = format!(r#"{{"root":10777,"has_more":false,"messages":[{}]}}"#, page2_msgs.join(","));
+
+        let urls = vec!["https://mailbox.example.com".to_string()];
+        let future = Instant::now() + Duration::from_secs(30);
+        let full = read_thread_pages_until(&urls, 10777, 31718, future, |url| {
+            if url.contains("before=17894") {
+                Ok((200, page2.clone()))
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(full.lookup_state, LookupState::Available);
+        assert!(full.is_complete());
+        assert_eq!(full.pages_fetched, 2);
+        assert_eq!(full.review_count, 35);
+        assert_eq!(full.reported_review_count(), 35);
+        assert_eq!(full.pending_approval_msg_ids(), vec![18532, 28035, 32595]);
+        assert_eq!(
+            full.active_tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![17894, 32924, 20989, 30658, 29077, 24911]
+        );
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &full, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        assert!(!auto_review_permitted(full.is_complete(), full.review_count >= MAX_THREAD_AUTO_REVIEWS));
+
+        // Timeout / transport / non-2xx / non-JSON / truncated reads are
+        // explicit unknown and never clear review_count to an authoritative 0.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut fetched = false;
+        let timed_out = read_thread_pages_until(&urls, 10777, 31718, expired, |_| {
+            fetched = true;
+            Ok((200, page1.clone()))
+        });
+        assert!(!fetched, "expired deadline must fail before spawning a fetch");
+        assert_eq!(timed_out.lookup_state, LookupState::Unavailable);
+        assert_eq!(timed_out.pages_fetched, 0);
+        assert_eq!(timed_out.detail.as_deref(), Some("total timeout"));
+        assert_eq!(timed_out.reported_review_count(), -1);
+        assert_ne!(timed_out.reported_review_count(), timed_out.review_count as i64);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &timed_out, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+        assert!(!auto_review_permitted(true, false));
+
+        let partial = read_thread_pages_until(&urls, 10777, 31718, future, |url| {
+            if url.contains("before=17894") {
+                Err(())
+            } else {
+                Ok((200, page1.clone()))
+            }
+        });
+        assert_eq!(partial.lookup_state, LookupState::Unavailable);
+        assert_eq!(partial.pages_fetched, 1);
+        assert_eq!(partial.review_count, 35);
+        assert_eq!(partial.reported_review_count(), -1);
+        assert_eq!(
+            evaluate_acceptance_coverage(&items, &partial, None, None),
+            CoverageVerdict::LookupUnavailable
+        );
+
+        let truncated_body = page1[..page1.len() / 2].to_string();
+        assert!(response_structurally_truncated(&truncated_body));
+        for (status, body, expected) in [
+            (503u16, "down".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, "<html>gateway error</html>".to_string(), CoverageVerdict::LookupUnavailable),
+            (200u16, truncated_body, CoverageVerdict::ReadbackIncomplete),
+        ] {
+            let rb = read_thread_pages_until(&urls, 10777, 31718, future, |_| Ok((status, body.clone())));
+            assert_eq!(rb.reported_review_count(), -1);
+            assert_eq!(evaluate_acceptance_coverage(&items, &rb, None, None), expected);
+        }
+
+        // Default-page-only view: approval chain present, #24911 omitted ->
+        // manifest item uncovered and the report still escalates.
+        let mut default_page = ThreadReadback::new(32739, LookupState::Available);
+        default_page.pages_fetched = 1;
+        default_page.review_count = 35;
+        default_page.active_tasks = full_fixture
+            .active_tasks
+            .iter()
+            .filter(|task| task.id != 24911)
+            .cloned()
+            .collect();
+        default_page.queued_lead_msgs = full_fixture.queued_lead_msgs.clone();
+        default_page.done_task_ids = full_fixture.done_task_ids.clone();
+        assert_eq!(evaluate_acceptance_coverage(&items, &default_page, None, None), CoverageVerdict::Uncovered);
+        assert_eq!(
+            unowned_open_contract_items_in_readback(&items, &default_page)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["final-switchable-worker-manifest", "candidate-process-read-106"]
+        );
+
+        // Partial coverage: dropping the queued approval chain leaves
+        // source-host-allocation-receipt uncovered.
+        let mut no_approval = fixture_readback();
+        no_approval.queued_lead_msgs.clear();
+        assert_eq!(evaluate_acceptance_coverage(&items, &no_approval, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&items, &no_approval)
+            .iter()
+            .any(|i| i.id == "source-host-allocation-receipt"));
+        // A granted approval no longer defers the resource-owner item.
+        let mut granted = fixture_readback();
+        granted.lead_directives.push((
+            32984,
+            "@flowkit [APPROVED #32965 · source-host-allocation-receipt (#18532)] 操作员已批准".into(),
+        ));
+        assert!(granted.pending_approval_msg_ids().is_empty());
+        assert_eq!(evaluate_acceptance_coverage(&items, &granted, None, None), CoverageVerdict::Uncovered);
+
+        // Dropping the MR !1435 carriers leaves effective-off-arm-merged
+        // uncovered; terminal carriers stay terminal and cannot cover.
+        let mut no_mr = fixture_readback();
+        no_mr.active_tasks.retain(|task| task.id != 17894 && task.id != 32924);
+        assert_eq!(evaluate_acceptance_coverage(&items, &no_mr, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&items, &no_mr)
+            .iter()
+            .any(|i| i.id == "effective-off-arm-merged"));
+        let mut terminal_mr = fixture_readback();
+        terminal_mr.active_tasks.retain(|task| task.id != 17894 && task.id != 32924);
+        terminal_mr.done_task_ids.extend([17894, 32924]);
+        assert_eq!(evaluate_acceptance_coverage(&items, &terminal_mr, None, None), CoverageVerdict::Uncovered);
+
+        // A report that drops the MR citation no longer covers the item.
+        let no_mr_report = REPORT_32739
+            .body
+            .replace("effective-off-arm-merged (MR !1435)", "effective-off-arm-merged (env: d2)");
+        let no_mr_items = parse_contract_items(&no_mr_report);
+        assert_eq!(evaluate_acceptance_coverage(&no_mr_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
+        let invalid_ref_report = REPORT_32739
+            .body
+            .replace("effective-off-arm-merged (MR !1435)", "effective-off-arm-merged (MR !1435 / #99999)");
+        assert_eq!(
+            evaluate_acceptance_coverage(&parse_contract_items(&invalid_ref_report), &full_fixture, None, None),
+            CoverageVerdict::Uncovered
+        );
+
+        // A promoted original-DCDN (bare unknown, no unrecoverable/external
+        // owner wording) is executable and must escalate.
+        let original_line = "- [ ] original-DCDN (env: 原快照) — unknown，原快照与 26 条查询不可恢复；external owner（Lark task 03774c39 todo）。";
+        let promoted_line = "- [ ] original-DCDN (env: 原快照) — unknown（Lark task 03774c39 todo）。";
+        let promoted_report = REPORT_32739.body.replace(original_line, promoted_line);
+        assert_ne!(promoted_report, REPORT_32739.body);
+        let promoted_items = parse_contract_items(&promoted_report);
+        assert_eq!(evaluate_acceptance_coverage(&promoted_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
+        assert!(unowned_open_contract_items_in_readback(&promoted_items, &full_fixture)
+            .iter()
+            .any(|i| i.id == "original-DCDN"));
+        // A structured human-authorization relay-blocker bound to the promoted
+        // item still suppresses; an unbound/garbage item does not.
+        let blocked_report = format!(
+            "{}\n```relay-blocker\nkind: human-authorization\ntarget: item:original-DCDN\nowner: external-owner\nreason: original snapshot is unrecoverable\n```\n",
+            promoted_report
+        );
+        let blocked_items = parse_contract_items(&blocked_report);
+        assert!(blocked_items.iter().find(|i| i.id == "original-DCDN").expect("item").human_approved);
+        assert_eq!(
+            evaluate_acceptance_coverage(&blocked_items, &full_fixture, None, None),
+            CoverageVerdict::Covered(vec![17894, 24911, 20989])
+        );
+        let garbage_report = format!(
+            "{}\n```relay-contract\n- [ ] unowned-executable (env: d2) — unknown\n```\n",
+            REPORT_32739.body
+        );
+        let garbage_items = parse_contract_items(&garbage_report);
+        assert_eq!(evaluate_acceptance_coverage(&garbage_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
     }
 }

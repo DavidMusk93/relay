@@ -7,6 +7,9 @@
  *      reports `stopped` and suppresses SOTA Guard
  *   4. Persistent JoinBarrier across drain-on-update restarts
  *   5. Tracked/cancellable async `relay-wait` watchers across stop & drain
+ *   6. Runner event classification: a non-fatal warning (harness notice, recovered
+ *      provider error) is NOT a failure and MUST NOT disable the
+ *      human-authorization / clean-incomplete escalation gates (#46658)
  *
  * Run:
  *   tla web/spec/relay_loop_resilience.ts
@@ -259,4 +262,118 @@ export function invNoOrphanWaitAfterStop(): boolean {
 
 export function invWorkerNeverPostsToDeadNode(): boolean {
   return !workerPostedToDeadNode;
+}
+
+/* ------------------------------------------------------------------ */
+/* Runner event classification: warning is not a failure (#46658)      */
+/* ------------------------------------------------------------------ */
+
+// relay-loop turns one CLI event stream into `RunResult.error_detail`. That
+// string is a gate input: non-empty disables `is_human_auth_blocked_only` and
+// `clean_incomplete`, so a report whose open items are all bound by valid
+// `relay-blocker` blocks gets escalated anyway.
+//
+// ```text
+// +-------------------------+      +--------------------------+
+// | layer: runner events    |      | layer: gate input        |
+// | item/global error       | ---> | warning only (trace)     |
+// | turn.failed / exit != 0 | ---> | error_detail = failure   |
+// +-------------------------+      +--------------------------+
+// ```
+let runnerPhase = "idle"; // "idle" | "running" | "completed" | "failed" | "nonzero_exit" | "fenced"
+let warningSeen = false; // non-fatal: item type=error, session `error`, recovered provider error
+let failureSeen = false; // real: unrecovered turn.failed, non-zero exit, lease self-fence
+let blockerBound = false; // every open obligation is bound by a valid human-authorization blocker
+let settled = false;
+let reportEscalated = false;
+let operatorGateNoted = false;
+
+export function startRun() {
+  if (runnerPhase !== "idle") return;
+  runnerPhase = "running";
+  warningSeen = false;
+  failureSeen = false;
+  blockerBound = false;
+  settled = false;
+  reportEscalated = false;
+  operatorGateNoted = false;
+}
+
+// A warning never touches the failure input.
+export function nonFatalWarningArrives() {
+  if (runnerPhase !== "running") return;
+  warningSeen = true;
+}
+
+// A real failure is recorded as a failure.
+export function realFailureArrives() {
+  if (runnerPhase !== "running") return;
+  failureSeen = true;
+  runnerPhase = "failed";
+}
+
+// A completed turn retires a failure the CLI already recovered from.
+export function turnCompletes() {
+  if (runnerPhase !== "running") return;
+  failureSeen = false;
+  runnerPhase = "completed";
+}
+
+export function runExitsNonZero() {
+  if (runnerPhase !== "running") return;
+  failureSeen = true;
+  runnerPhase = "nonzero_exit";
+}
+
+export function runSelfFenced() {
+  if (runnerPhase !== "running") return;
+  failureSeen = true;
+  runnerPhase = "fenced";
+}
+
+export function blockersBoundForEveryOpenItem() {
+  if (runnerPhase !== "running") return;
+  blockerBound = true;
+}
+
+// Derived gate inputs, exactly as relay-loop computes them.
+function errorDetailNonEmpty(): boolean {
+  return failureSeen || runnerPhase === "nonzero_exit" || runnerPhase === "fenced";
+}
+
+function cleanIncomplete(): boolean {
+  return runnerPhase === "completed" && !errorDetailNonEmpty();
+}
+
+function humanAuthGateActive(): boolean {
+  return cleanIncomplete() && blockerBound;
+}
+
+export function settleReport() {
+  if (runnerPhase === "idle" || runnerPhase === "running") return;
+  settled = true;
+  if (humanAuthGateActive()) {
+    // Every open item waits on the operator: note it, open no review.
+    operatorGateNoted = true;
+    reportEscalated = false;
+  } else {
+    // Unblocked items and real failures both need a reviewer.
+    operatorGateNoted = false;
+    reportEscalated = true;
+  }
+}
+
+// A non-fatal warning alone never turns a completed run into a failure.
+export function invWarningIsNeverFailureDetail(): boolean {
+  return !(warningSeen && runnerPhase === "completed" && errorDetailNonEmpty());
+}
+
+// Bound obligations never escalate and always surface the operator gate.
+export function invBoundObligationsNeverEscalate(): boolean {
+  return !(humanAuthGateActive() && reportEscalated) && !(humanAuthGateActive() && settled && !operatorGateNoted);
+}
+
+// A real failure always escalates, even when every item carries a blocker.
+export function invRealFailureAlwaysEscalates(): boolean {
+  return !(failureSeen && settled && !reportEscalated);
 }

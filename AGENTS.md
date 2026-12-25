@@ -33,8 +33,8 @@ make test              # DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/O
 make test-agent        # relay-loop unit tests + end-to-end execution-trace/silence-budget proof
 make web-test          # web unit suites (node --test web/test/*.test.mjs)
 make web-build-check   # web/dist must equal a fresh build of web/src (committed dist)
-make spec-check        # tla-ts model of the notify planner, zero invariant violations
-make spec-mutate       # the same model must catch 7 re-introduced defects (not in ci)
+make spec-check        # tla-ts notify planner + relay-loop failure partitioning, zero violations
+make spec-mutate       # both models must catch their re-introduced defects (not in ci)
 make verify-filc       # Fil-C 0.686 gate (needs scripts/toolchain.sh fetch)
 make release           # Zig 0.17.0 / LLVM 22.1.8 release + MANIFEST.txt
 make toolchain-proxy-test  # pinned toolchain egress resolution (no download)

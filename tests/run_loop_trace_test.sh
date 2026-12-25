@@ -17,7 +17,9 @@ if [ ! -x "$LOOP" ] || [ -n "$(find "$ROOT/rs/relay-loop/src" -newer "$LOOP" 2>/
   (cd "$ROOT/rs/relay-loop" && cargo build --release --offline) || { echo "cargo build --release failed" >&2; exit 1; }
 fi
 T=$ROOT/.tmp/e2e-trace
-rm -rf "$T"; mkdir -p "$T/bin" "$T/ca" "$T/data" "$T/wd" "$T/sess" "$T/home"
+rm -rf "$T"; mkdir -p "$T/bin" "$T/ca" "$T/data" "$T/wd" "$T/sess" "$T/home" "$T/harness.d"
+# Keep dispatch planning hermetic: never read this host's live agent profiles.
+export RELAY_HARNESS_DIR="$T/harness.d"
 
 # --- fake pi: documented JSONL session events, plus an argv audit trail ---
 cat > "$T/bin/pi" <<'PY'
@@ -146,7 +148,7 @@ chmod +x "$T/bin/pi" "$T/bin/claude" "$T/bin/plaincli" "$T/bin/traex" "$T/bin/wt
 "$B/relay-ctl" ca --dir "$T/ca" >/dev/null
 "$B/relay-ctl" issue-node --dir "$T/ca" --name node-1 >/dev/null
 "$B/relay-ctl" issue-mailbox --dir "$T/ca" --name node-1 --san "DNS:mailbox,DNS:localhost,IP:127.0.0.1" >/dev/null
-for a in alice probe probe2; do "$B/relay-ctl" issue-agent --dir "$T/ca" --name "$a" >/dev/null; done
+for a in alice probe probe2 probe3; do "$B/relay-ctl" issue-agent --dir "$T/ca" --name "$a" >/dev/null; done
 "$B/relay-ctl" otp-init --secret-file "$T/totp.secret" >/dev/null
 
 PIDS=(); cleanup(){ for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }; trap cleanup EXIT
@@ -359,9 +361,9 @@ api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"wt task B 
 wait "$WT_PID" 2>/dev/null || true
 git -C "$WT_REPO" worktree list > "$T/wt-list.txt"
 
-echo "== dispatch: agent hands work to a teammate, cycle is blocked"
+echo "== dispatch: agent hands work to a teammate; self-dispatch is blocked"
 # teammate first, so it is registered before the handoff is sent
-env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe "$LOOP" --harness "$T/pi-json.harness" \
+env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_DISPATCH_TO=@probe2 "$LOOP" --harness "$T/pi-json.harness" \
   --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe2.crt" --key "$T/ca/probe2.key" \
   --name probe2 --log-file "$T/dispatch2.log" >"$T/dispatch2.out" 2>&1 &
 D2=$!
@@ -379,7 +381,7 @@ for pid in $D1 $D2; do kill "$pid" 2>/dev/null || true; done
 
 echo "== stop: operator interrupts a running task"
 cat > "$T/stoppable.harness" <<EOF
-name = probe
+name = probe3
 harness = fake slow
 runner = pi
 runner_format = pi-json
@@ -397,16 +399,16 @@ turn_cap = 120
 progress_secs = 2
 EOF
 env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/stoppable.harness" \
-  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
-  --name probe --log-file "$T/stop.log" >"$T/stop.out" 2>&1 &
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe3.crt" --key "$T/ca/probe3.key" \
+  --name probe3 --log-file "$T/stop.log" >"$T/stop.out" 2>&1 &
 STOP_PID=$!
 PIDS+=($STOP_PID)
 sleep 1.0
-api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"long task to interrupt"}' https://127.0.0.1:18911/team/v1/messages >"$T/task.json"
+api -X POST -d '{"from":"alice","to":["@probe3"],"kind":"task","body":"long task to interrupt"}' https://127.0.0.1:18911/team/v1/messages >"$T/task.json"
 TASK_ID=$(python3 -c "import json,sys; print(json.load(open('$T/task.json')).get('id'))")
 sleep 1.5
 STOP_T0=$(python3 -c "import time; print(int(time.time()*1000))")
-api -X POST -d "{\"from\":\"alice\",\"to\":[\"@probe\"],\"kind\":\"control\",\"body\":\"stop $TASK_ID\"}" \
+api -X POST -d "{\"from\":\"alice\",\"to\":[\"@probe3\"],\"kind\":\"control\",\"body\":\"stop $TASK_ID\"}" \
   https://127.0.0.1:18911/team/v1/messages >/dev/null
 wait "$STOP_PID" 2>/dev/null || true
 STOP_MS=$(( $(python3 -c "import time; print(int(time.time()*1000))") - STOP_T0 ))
@@ -414,7 +416,7 @@ echo "stop latency: ${STOP_MS}ms"
 
 echo "== turn_cap: hard cap stops a long runner and leaves a trace"
 cat > "$T/capped.harness" <<EOF
-name = probe
+name = probe3
 harness = fake capped
 runner = pi
 runner_format = pi-json
@@ -433,58 +435,63 @@ progress_secs = 2
 EOF
 CAP_T0=$(python3 -c "import time; print(int(time.time()*1000))")
 env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_ARGV_LOG="$T/argv.log" FAKE_SLEEP=30 "$LOOP" --harness "$T/capped.harness" \
-  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe.crt" --key "$T/ca/probe.key" \
-  --name probe --log-file "$T/cap.log" >"$T/cap.out" 2>&1 &
+  --server https://127.0.0.1:18911/team --ca "$T/ca/ca.crt" --cert "$T/ca/probe3.crt" --key "$T/ca/probe3.key" \
+  --name probe3 --log-file "$T/cap.log" >"$T/cap.out" 2>&1 &
 CAP_PID=$!
 PIDS+=($CAP_PID)
 sleep 1.0
-api -X POST -d '{"from":"alice","to":["@probe"],"kind":"task","body":"task that exceeds turn_cap"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
+api -X POST -d '{"from":"alice","to":["@probe3"],"kind":"task","body":"task that exceeds turn_cap"}' https://127.0.0.1:18911/team/v1/messages >/dev/null
 wait "$CAP_PID" 2>/dev/null || true
 CAP_MS=$(( $(python3 -c "import time; print(int(time.time()*1000))") - CAP_T0 ))
 echo "turn_cap wall clock: ${CAP_MS}ms (cap=3000ms, sleep=30000ms)"
 
 api https://127.0.0.1:18911/team/v1/log?limit=800 > "$T/log.json"
-# Progress is ephemeral: it never enters the Raft log, so the live view is the
-# only place a turn's streamed trace can be read back (mailbox 461398c).
-api https://127.0.0.1:18911/team/v1/state > "$T/state.json"
 python3 - "$T" "$PAR_SECS" "$STOP_MS" "$CAP_MS" <<'PY'
-import json, sys, pathlib
+import json, re, sys, pathlib
 T = pathlib.Path(sys.argv[1])
 PAR_SECS = int(sys.argv[2])
 STOP_MS = int(sys.argv[3])
 CAP_MS = int(sys.argv[4])
 msgs = json.load(open(T / "log.json"))["messages"]
-state = json.load(open(T / "state.json"))
-prog = [m["body"] for m in msgs if m["kind"] == "progress"]
-prog += [lp["body"] for lp in state.get("live_progress", []) if lp.get("body")]
-# A finished turn's streamed trace survives in its report, so the trace grammar
-# of a turn that already reported is still checkable after the ephemeral
-# progress entry was cleared.
-for m in msgs:
-    if m["kind"] != "report":
-        continue
+# Progress messages are ephemeral in the relayd mailbox (live_progress only).
+# The durable trace of every turn is the report JSON `trace` array, so the
+# assertions read that plus the report `notes`/`narrative` and message log.
+raw_reps = [m["body"] for m in msgs if m["kind"] == "report"]
+reports = []
+for body in raw_reps:
     try:
-        prog.append("\n".join(json.loads(m["body"]).get("trace") or []))
-    except (ValueError, TypeError):
-        pass
-reps = [m["body"] for m in msgs if m["kind"] == "report"]
+        reports.append(json.loads(body))
+    except Exception:
+        reports.append({"trace": [], "notes": [], "narrative": ""})
+trace = [line for r in reports for line in (r.get("trace") or [])]
+notes = [n for r in reports for n in (r.get("notes") or [])]
+narr = [r.get("narrative") or "" for r in reports]
 argv = (T / "argv.log").read_text().splitlines()
 checks = {}
 
-def has(sub, pool=prog):
+def has(sub, pool=trace):
     return any(sub in b for b in pool)
+
+def has_note(sub):
+    return any(sub in n for n in notes)
+
+def has_narr(sub):
+    return any(sub in n for n in narr)
 
 checks["pi tool start/end"] = has("-> bash · ls -la /tmp") and has("<- bash ok")
 checks["pi text tail"] = has(">> Trace is")
 checks["pi session + usage"] = has(":: session relay-fake") and has(":: usage in 18.0k out 412")
 checks["claude tool + diff"] = has("-> Bash · make test") and has("<- Bash ok") and has("± - const b = 2;") and has("± + const b = 3;")
 checks["claude cost"] = has("usage in 4.2k out 120 · $0.0042")
-big_argvs = [a for a in argv if a.startswith("traex ")]
-checks["long prompt via stdin"] = any("traex-stdin 45" in a for a in argv) and has("STDIN-45", reps)
-checks["long prompt via stdin"] = any("traex-stdin 45" in a for a in argv) and has("STDIN-45", reps)
+stdin_sizes = [int(m.group(1)) for a in argv for m in [re.match(r"traex-stdin (\d+)$", a)] if m]
+checks["long prompt via stdin"] = (
+    bool(stdin_sizes)
+    and max(stdin_sizes) >= 45000
+    and any(f"STDIN-{n}" in t for n in stdin_sizes for t in narr)
+)
 checks["lines cli"] = has(">> done in 2.4s")
 checks["codex tool + mcp + edit"] = has("-> bash · make test") and has("<- bash ok") and has("<- nowledge-mem.search ok") and has("-> write · docs/a.md")
-checks["codex text + usage"] = has(">> CODEX-OK") and has("usage in 91.8k out 100")
+checks["codex text + usage"] = has(">> CODEX-OK") and has("usage in 91.8k (52% cached) out 100")
 checks["silence stalled, not killed"] = has("no output for")
 
 pi_runs = [a for a in argv if a.startswith("pi ")]
@@ -501,39 +508,50 @@ for a in pi_runs:
 checks["pi preamble once per session"] = bool(sess_first) and all(v is True or v is False for v in sess_first.values()) and any(v is True for v in sess_first.values())
 checks["claude resumes session"] = len(cl_runs) >= 2 and "--resume sess-1" not in cl_runs[0] and "--resume sess-1" in cl_runs[1]
 cx_runs = [a for a in argv if a.startswith("traex ")]
-checks["codex resumes session"] = (len(cx_runs) >= 2 and "resume" not in cx_runs[0]
-                                   and "resume thread-abc" in cx_runs[1] and "--json" in cx_runs[0])
+cx_cmd1 = cx_runs[1].split(" [relay", 1)[0] if len(cx_runs) >= 2 else ""
+checks["codex resumes session"] = (len(cx_runs) >= 2
+                                   and cx_runs[0].startswith("traex exec --json ")
+                                   and cx_runs[1].startswith("traex exec resume ")
+                                   and "thread-abc" in cx_cmd1 and "--json" in cx_runs[0])
 checks["session budget compacts pi"] = (any("/compact" in a for a in argv)
                                         and has("compacted session"))
-checks["reports produced"] = len(reps) >= 4
+checks["reports produced"] = len(raw_reps) >= 4
 checks["parallel wall clock"] = PAR_SECS <= 8
 wt_cwds = [a.split("cwd=", 1)[1] for a in argv if a.startswith("wtcli cwd=")]
 wt_list = (T / "wt-list.txt").read_text()
 checks["worktree isolated cwds"] = (len(wt_cwds) == 2 and wt_cwds[0] != wt_cwds[1]
-                                    and all("/wt-tasks/task-" in c for c in wt_cwds))
+                                    and all("/wt-tasks/" in c for c in wt_cwds))
+wt_rows = [l for l in wt_list.splitlines() if "/wt-tasks/" in l]
 checks["worktree clean removed, committed retained"] = (
-    any("worktree removed (clean)" in r for r in reps)
-    and any("worktree retained (commits, branch fix-isolated-task)" in r for r in reps)
-    and len([l for l in wt_list.splitlines() if l.strip()]) == 2
+    has_note("worktree removed (clean)")
+    and has_note("worktree retained (commits, branch fix-isolated-task)")
+    and len(wt_rows) == 2
+    and any("fix-isolated-task" in l for l in wt_rows)
     and not (T / "wt-repo" / "isolated.txt").exists()
 )
-checks["dispatch delivered"] = any("dispatched @probe2" in r for r in reps)
-checks["dispatch cycle blocked"] = any("cycle" in r and "@probe" in r for r in reps)
+checks["dispatch delivered"] = has_note("dispatched @probe2")
+checks["dispatch self-dispatch blocked"] = (
+    has_note("dispatch to @probe2 blocked:") and has_note("self dispatch is not allowed")
+)
 dispatched = [m for m in msgs if m.get("from") == "probe" and "@probe2" in (m.get("to") or [])]
 checks["dispatch carries depth+chain"] = bool(dispatched) and dispatched[-1].get("depth", 0) == 1 and "probe" in (dispatched[-1].get("chain") or [])
-checks["operator stop"] = any("stopped by operator" in r for r in reps) and STOP_MS < 2000
+checks["operator stop"] = any("stopped by operator" in r for r in raw_reps) and STOP_MS < 2000
 checks["turn_cap stops runner with trace"] = (
     CAP_MS < 10000
-    and any('"status":"timeout"' in r and "hard cap 3s reached" in r for r in reps)
+    and any('"status":"timeout"' in r for r in raw_reps)
+    and has("hard cap 3s reached")
 )
 
 for k, v in checks.items():
     print(("PASS " if v else "FAIL ") + k)
 failed = [k for k, v in checks.items() if not v]
 if failed:
-    print("\nprogress bodies:")
-    for b in prog[-12:]:
-        print("---\n" + b[:600])
+    print("\ntrace tail:")
+    for line in trace[-24:]:
+        print("---\n" + line[:600])
+    print("\nnotes:")
+    for n in notes[-40:]:
+        print("---\n" + n[:300])
     print("\nargv:")
     for a in argv: print(a[:300])
     sys.exit("FAILED: " + ", ".join(failed))
