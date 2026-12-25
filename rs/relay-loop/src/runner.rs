@@ -494,6 +494,112 @@ fn flush_pending_text(st: &mut StreamState) {
 /* pi --mode json                                                      */
 /* ------------------------------------------------------------------ */
 
+/// Summarize a provider error payload into one bounded line that keeps the
+/// HTTP status, provider error code, and workspace id when present. A pi
+/// provider rejection arrives as e.g.
+/// `402: {"code":"insufficient_balance","details":{"workspace_id":"ws-1"},...}`;
+/// the report and error_detail need `HTTP 402 insufficient_balance
+/// (workspace ws-1)` rather than a truncated raw blob or an empty report.
+pub fn summarize_provider_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return String::new(); }
+    let low = trimmed.to_ascii_lowercase();
+
+    let mut status: Option<u16> = None;
+    let leading: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if leading.len() == 3 && trimmed[leading.len()..].trim_start().starts_with(':') {
+        if let Ok(n) = leading.parse::<u16>() { status = Some(n); }
+    }
+    if status.is_none() {
+        if let Some(idx) = low.find("http ") {
+            let digits: String = low[idx + 5..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 3 { status = digits.parse().ok(); }
+        }
+    }
+
+    let mut code: Option<String> = None;
+    if let Some(at) = find_key(trimmed, "code") {
+        let bytes = trimmed.as_bytes();
+        let mut i = at + 6; // len("\"code\"")
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b':') { i += 1; }
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'"') {
+            if let Some(v) = read_json_string(bytes, &mut i) {
+                if !v.trim().is_empty() { code = Some(v); }
+            }
+        }
+    }
+    if code.is_none() {
+        if let Some(idx) = low.find("[code=") {
+            let rest = &trimmed[idx + 6..];
+            let end = rest.find(|c: char| c == ']' || c.is_whitespace()).unwrap_or(rest.len());
+            let v = rest[..end].trim();
+            if !v.is_empty() { code = Some(v.to_string()); }
+        }
+    }
+
+    let mut workspace: Option<String> = None;
+    for key in ["workspace_id", "workspaceId"] {
+        let Some(at) = find_key(trimmed, key) else { continue };
+        let bytes = trimmed.as_bytes();
+        let mut i = at + key.len() + 2;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b':') { i += 1; }
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'"') {
+            if let Some(v) = read_json_string(bytes, &mut i) {
+                if !v.trim().is_empty() { workspace = Some(v); break; }
+            }
+        }
+    }
+    if workspace.is_none() {
+        for key in ["workspaceId=", "workspace_id="] {
+            let Some(idx) = trimmed.find(key) else { continue };
+            let rest = &trimmed[idx + key.len()..];
+            let end = rest.find(|c: char| {
+                matches!(c, '&' | '"' | ')' | ']' | ' ' | '\t' | '\n' | '\r')
+            }).unwrap_or(rest.len());
+            let v = rest[..end].trim();
+            if !v.is_empty() { workspace = Some(v.to_string()); break; }
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = status { parts.push(format!("HTTP {}", s)); }
+    if let Some(c) = code { parts.push(c); }
+    if parts.is_empty() {
+        return one_line(trimmed, 240);
+    }
+    let mut out = parts.join(" ");
+    if let Some(ws) = workspace {
+        out.push_str(&format!(" (workspace {})", one_line(&ws, 80)));
+    }
+    out
+}
+
+/// Extract a terminal provider error from a pi-json `message_end` (assistant
+/// message) or `result` event. Only `stopReason=error` / `isError=true` with an
+/// `errorMessage` is a failure; successful messages and retry warnings return
+/// `None` so they can never poison `last_error`.
+fn pi_terminal_error(line: &str) -> Option<String> {
+    let is_error = json_str_field(line, "stopReason")
+        .map(|s| s.eq_ignore_ascii_case("error"))
+        .unwrap_or(false)
+        || line.contains("\"isError\":true");
+    if !is_error { return None; }
+    let msg = json_str_field(line, "errorMessage")
+        .or_else(|| json_str_field(line, "finalError"))
+        .or_else(|| json_str_field(line, "error"))
+        .unwrap_or_default();
+    let msg = msg.trim();
+    if msg.is_empty() {
+        Some("provider returned stopReason=error".to_string())
+    } else {
+        Some(summarize_provider_error(msg))
+    }
+}
+
 fn pi_line(line: &str, st: &mut StreamState) {
     let Some(t) = json_str_field(line, "type") else { return };
     st.touch();
@@ -503,6 +609,49 @@ fn pi_line(line: &str, st: &mut StreamState) {
             st.turns += 1;
             st.status = format!("{} · thinking", st.turn_label());
             push_raw_trace(st, "::", &format!("turn {} started", st.turns));
+        }
+        "message_end" => {
+            flush_pending_text(st);
+            let role = json_str_field(line, "role").unwrap_or_default();
+            if role.is_empty() || role == "assistant" {
+                if let Some(err) = pi_terminal_error(line) {
+                    st.last_error = err.clone();
+                    push_raw_trace(st, "!!", &format!("provider error: {}", one_line(&err, 180)));
+                    st.status = format!("{} · failed", st.turn_label());
+                } else {
+                    // A successful assistant message after an automatic retry
+                    // retires the earlier error; non-fatal warnings never touch
+                    // `last_error`.
+                    let stop = json_str_field(line, "stopReason").unwrap_or_default();
+                    if matches!(stop.as_str(), "stop" | "length" | "toolUse") {
+                        st.last_error.clear();
+                    }
+                }
+            }
+        }
+        "auto_retry_start" => {
+            let msg = json_str_field(line, "errorMessage").unwrap_or_default();
+            let clean = one_line(&msg, 180);
+            if !clean.is_empty() { st.warning = clean.clone(); }
+            push_raw_trace(st, "!!", &format!("auto retry: {}", clean));
+            st.status = format!("{} · retrying", st.turn_label());
+        }
+        "auto_retry_end" => {
+            if line.contains("\"success\":false") {
+                let msg = json_str_field(line, "finalError")
+                    .or_else(|| json_str_field(line, "errorMessage"))
+                    .unwrap_or_default();
+                let err = if msg.trim().is_empty() {
+                    "provider retry failed".to_string()
+                } else {
+                    summarize_provider_error(&msg)
+                };
+                st.last_error = err.clone();
+                push_raw_trace(st, "!!", &format!("provider error: {}", one_line(&err, 180)));
+                st.status = format!("{} · failed", st.turn_label());
+            } else {
+                st.status = format!("{} · retry recovered", st.turn_label());
+            }
         }
         "tool_execution_start" => {
             flush_pending_text(st);
@@ -567,7 +716,16 @@ fn pi_line(line: &str, st: &mut StreamState) {
                 st.status = format!("{} · reasoning…", st.turn_label());
             }
         }
-        "result" | "agent_settled" => { flush_pending_text(st); report_usage(st); }
+        "result" => {
+            flush_pending_text(st);
+            if let Some(err) = pi_terminal_error(line) {
+                st.last_error = err.clone();
+                push_raw_trace(st, "!!", &format!("provider error: {}", one_line(&err, 180)));
+                st.status = format!("{} · failed", st.turn_label());
+            }
+            report_usage(st);
+        }
+        "agent_settled" => { flush_pending_text(st); report_usage(st); }
         _ => {}
     }
 }
@@ -1167,6 +1325,63 @@ mod tests {
         st.turns = 1;
         report_usage(&mut st);
         assert!(format_progress(20, &st).contains(":: usage in 18.0k out 412"));
+    }
+
+    #[test]
+    fn pi_provider_402_message_end_sets_last_error_with_http_status_and_workspace() {
+        let mut st = StreamState::new();
+        Flavor::PiJson.parse_line(r#"{"type":"session","id":"relay-pi-402","version":3}"#, &mut st);
+        Flavor::PiJson.parse_line(r#"{"type":"turn_start"}"#, &mut st);
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"billingReason\":\"first_recharge_required\",\"workspace_id\":\"ws-sanitized-402\"},\"message\":\"workspace needs recharge (HTTP 402)\",\"type\":\"insufficient_balance\"}"}}"#,
+            &mut st);
+        assert_eq!(
+            st.last_error,
+            "HTTP 402 insufficient_balance (workspace ws-sanitized-402)"
+        );
+        assert!(st.last_error.contains("HTTP 402"), "{}", st.last_error);
+        assert!(st.last_error.contains("insufficient_balance"), "{}", st.last_error);
+        assert!(st.last_error.contains("ws-sanitized-402"), "{}", st.last_error);
+        assert!(st.trace.iter().any(|l| l.contains("!! provider error: HTTP 402")), "{:?}", st.trace);
+        assert!(st.text.trim().is_empty(), "a rejected turn produced no text");
+
+        // The second provider payload form has code=null and only carries the
+        // workspace id in the recharge URL; classification must still keep both.
+        let mut st2 = StreamState::new();
+        Flavor::PiJson.parse_line(
+            r#"{"type":"result","stopReason":"error","errorMessage":"402: {\"code\":null,\"message\":\"[code=insufficient_balance] recharge https://console.example.test/dashboard?workspaceId=ws-url-402&billing=recharge (out of its allowance)\",\"type\":\"api_error\"}"}"#,
+            &mut st2);
+        assert_eq!(
+            st2.last_error,
+            "HTTP 402 insufficient_balance (workspace ws-url-402)"
+        );
+    }
+
+    #[test]
+    fn pi_nonfatal_retry_warning_and_success_never_poison_last_error() {
+        let mut st = StreamState::new();
+        // A retry notice with an errorMessage is non-fatal: pi keeps running.
+        Flavor::PiJson.parse_line(
+            r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"529 overloaded"}"#,
+            &mut st);
+        assert!(st.last_error.is_empty(), "warning became last_error: {}", st.last_error);
+        assert!(st.warning.contains("529 overloaded"), "{}", st.warning);
+        // The retried assistant message succeeds and settles cleanly.
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop","usage":{"input":10,"output":2}}}"#,
+            &mut st);
+        assert!(st.last_error.is_empty(), "successful message became last_error: {}", st.last_error);
+
+        // An earlier failed message is retired by a later successful response.
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"workspace_id\":\"ws-retry-402\"}}"}}"#,
+            &mut st);
+        assert!(st.last_error.contains("HTTP 402"), "{}", st.last_error);
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}"#,
+            &mut st);
+        assert!(st.last_error.is_empty(), "recovered turn kept an old failure: {}", st.last_error);
+        assert!(st.warning.contains("529 overloaded"), "warning stays visible: {}", st.warning);
     }
 
     #[test]
