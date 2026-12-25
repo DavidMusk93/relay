@@ -1,24 +1,74 @@
 // Auto-UI runtime: text sanitization + quantized decision-tree inference.
 //
-// The model artifact (auto-ui-model.ts) is produced by web/auto-ui/train.mjs
-// from the shared feature extractor in auto-ui-features.ts. Inference is
-// integer-only until the final softmax, so it is deterministic and tiny.
-// Rendering stays in markdown.ts: this module only answers "what kind of
-// block is this, and how sure am I?" — callers must still validate structure
-// and fall back losslessly when a renderer cannot preserve the source.
-import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES } from './auto-ui-features.js?v=bd924eb3';
+// Two committed model artifacts are produced by web/auto-ui/train.mjs from the
+// shared 92-feature extractor in auto-ui-features.ts:
+//   - auto-ui-model.ts      12-class block/UI router
+//   - auto-ui-lang-model.ts 11-class code-language detector
+// Inference is integer-only until the final softmax (plus a calibrated
+// temperature), so it is deterministic and tiny. Rendering stays in
+// markdown.ts: this module only answers "what kind of block is this, how sure
+// am I, and which code language does it look like?" — callers must still
+// validate structure and fall back losslessly when a renderer cannot preserve
+// the source.
+import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS, AUTO_UI_WORD_HASH_START, } from './auto-ui-features.js?v=9df9b309';
 // @ts-ignore - generated TS module without literal tuple narrowing
-import { AUTO_UI_MODEL } from './auto-ui-model.js?v=b8f71202';
+import { AUTO_UI_MODEL } from './auto-ui-model.js?v=26d6000f';
+// @ts-ignore - generated TS module without literal tuple narrowing
+import { AUTO_UI_LANG_MODEL } from './auto-ui-lang-model.js?v=b19c5d77';
 const MODEL = AUTO_UI_MODEL;
+const LANG_MODEL = AUTO_UI_LANG_MODEL;
 const LABELS = AUTO_UI_LABELS;
+const LANG_LABELS = AUTO_UI_CODE_LANGS;
 const LEAF_SCALE = Number(MODEL.leafScale) || 32;
+const TEMPERATURE = Number(MODEL.temperature) || 1;
+const LANG_LEAF_SCALE = Number(LANG_MODEL.leafScale) || 32;
+const LANG_TEMPERATURE = Number(LANG_MODEL.temperature) || 1;
 const TREES = MODEL.trees;
+const LANG_TREES = LANG_MODEL.trees;
 function walkTree(tree, x) {
     let node = tree;
     while (node.length === 4) {
         node = x[node[0]] <= node[1] ? node[2] : node[3];
     }
     return node[0];
+}
+function predict(model, labels, text, maskWordHash = false) {
+    const features = extractAutoUiFeatures(text);
+    if (maskWordHash) {
+        for (let i = AUTO_UI_WORD_HASH_START; i < features.length; i++)
+            features[i] = 0;
+    }
+    const trees = model.trees;
+    const scale = Number(model.leafScale) || 32;
+    const temperature = Number(model.temperature) || 1;
+    const rawScores = new Array(labels.length);
+    for (let k = 0; k < labels.length; k++) {
+        let sum = 0;
+        const classTrees = trees[k] || [];
+        for (let t = 0; t < classTrees.length; t++)
+            sum += walkTree(classTrees[t], features);
+        rawScores[k] = sum;
+    }
+    let max = -Infinity;
+    for (let k = 0; k < rawScores.length; k++)
+        if (rawScores[k] > max)
+            max = rawScores[k];
+    const denom = scale * temperature;
+    const exps = rawScores.map((v) => Math.exp((v - max) / denom));
+    const total = exps.reduce((a, b) => a + b, 0) || 1;
+    let best = 0;
+    for (let k = 1; k < exps.length; k++)
+        if (exps[k] > exps[best])
+            best = k;
+    const scores = {};
+    for (let k = 0; k < labels.length; k++)
+        scores[labels[k]] = Math.round((exps[k] / total) * 10000) / 10000;
+    return {
+        label: labels[best],
+        confidence: Math.round((exps[best] / total) * 10000) / 10000,
+        scores,
+        features,
+    };
 }
 /**
  * Sanitize raw user/model text before rendering: strip ANSI escape sequences,
@@ -48,38 +98,16 @@ export function sanitizeAutoUiText(raw) {
 }
 /**
  * Classify one raw block into the Auto-UI taxonomy. Pure and deterministic.
- * The returned confidence is the softmax probability of the winning label.
+ * The returned confidence is the temperature-calibrated softmax probability.
  */
 export function classifyAutoUiBlock(raw) {
-    const text = String(raw ?? '');
-    const features = extractAutoUiFeatures(text);
-    const rawScores = new Array(LABELS.length);
-    for (let k = 0; k < LABELS.length; k++) {
-        let sum = 0;
-        const classTrees = TREES[k] || [];
-        for (let t = 0; t < classTrees.length; t++)
-            sum += walkTree(classTrees[t], features);
-        rawScores[k] = sum;
-    }
-    let max = -Infinity;
-    for (let k = 0; k < rawScores.length; k++)
-        if (rawScores[k] > max)
-            max = rawScores[k];
-    const exps = rawScores.map((v) => Math.exp((v - max) / LEAF_SCALE));
-    const total = exps.reduce((a, b) => a + b, 0) || 1;
-    let best = 0;
-    for (let k = 1; k < exps.length; k++)
-        if (exps[k] > exps[best])
-            best = k;
-    const scores = {};
-    for (let k = 0; k < LABELS.length; k++)
-        scores[LABELS[k]] = Math.round((exps[k] / total) * 10000) / 10000;
-    return {
-        label: LABELS[best],
-        confidence: Math.round((exps[best] / total) * 10000) / 10000,
-        scores,
-        features,
-    };
+    const result = predict(MODEL, LABELS, String(raw ?? ''));
+    return result;
+}
+/** Classify the code language of a code-like block (11 languages). */
+export function classifyCodeLanguage(raw) {
+    const result = predict(LANG_MODEL, LANG_LABELS, String(raw ?? ''), true);
+    return { lang: result.label, confidence: result.confidence, scores: result.scores };
 }
 export function autoUiModelInfo() {
     return {
@@ -88,5 +116,9 @@ export function autoUiModelInfo() {
         features: AUTO_UI_FEATURES.slice(),
         treeCount: TREES.reduce((n, ts) => n + ts.length, 0),
         leafScale: LEAF_SCALE,
+        temperature: TEMPERATURE,
+        langLabels: LANG_LABELS.slice(),
+        langTreeCount: LANG_TREES.reduce((n, ts) => n + ts.length, 0),
+        langTemperature: LANG_TEMPERATURE,
     };
 }

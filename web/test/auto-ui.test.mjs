@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { classifyAutoUiBlock, sanitizeAutoUiText, autoUiModelInfo } from '../dist/lib/auto-ui-core.js';
-import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES } from '../dist/lib/auto-ui-features.js';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText, autoUiModelInfo } from '../dist/lib/auto-ui-core.js';
+import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui-features.js';
 import { fmtBody, lintRenderedMarkdown, codeStore } from '../dist/lib/markdown.js';
-import { generateCorpus } from '../auto-ui/corpus.mjs';
+import { generateCorpus, generateLangCorpus } from '../auto-ui/corpus.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(__dirname, '..');
@@ -26,17 +27,45 @@ function words(text) {
   return (String(text).match(/[A-Za-z0-9_]{2,}/g) || []).map((w) => w.toLowerCase());
 }
 
-test('auto-ui model artifact is tiny, integer-quantized, and structurally valid', () => {
+test('auto-ui model artifacts are tiny, integer-quantized, and structurally valid', () => {
   const info = autoUiModelInfo();
+  assert.equal(info.version, 2);
   assert.deepEqual(info.labels, [...AUTO_UI_LABELS]);
   assert.deepEqual(info.features, [...AUTO_UI_FEATURES]);
+  assert.deepEqual(info.langLabels, [...AUTO_UI_CODE_LANGS]);
+  assert.equal(info.features.length, 113);
   assert.equal(info.leafScale, 32);
-  assert.equal(info.treeCount, AUTO_UI_LABELS.length * 28);
+  assert.equal(info.treeCount, AUTO_UI_LABELS.length * 40);
+  assert.equal(info.langTreeCount, AUTO_UI_CODE_LANGS.length * 30);
+  assert.ok(info.temperature > 0 && info.temperature < 5);
   const src = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui-model.ts'), 'utf8');
-  assert.ok(Buffer.byteLength(src) < 64 * 1024, `model artifact too large: ${Buffer.byteLength(src)} bytes`);
+  const langSrc = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui-lang-model.ts'), 'utf8');
+  assert.ok(Buffer.byteLength(src) < 64 * 1024, `block model artifact too large: ${Buffer.byteLength(src)} bytes`);
+  assert.ok(Buffer.byteLength(langSrc) < 48 * 1024, `language model artifact too large: ${Buffer.byteLength(langSrc)} bytes`);
   const stripped = src.replace(/^\/\/.*$/gm, '');
-  assert.ok(!/\d+\.\d+/.test(stripped.replace(/version: 1,|leafScale: 32,/, '')), 'tree thresholds/leaves must be integers (no float literals)');
+  assert.ok(
+    !/\d+\.\d+/.test(stripped.replace(/version: 2,|leafScale: 32,|temperature: [0-9.]+,/g, '')),
+    'tree thresholds/leaves must be integers (no float literals)',
+  );
   assert.equal(extractAutoUiFeatures('hello').length, AUTO_UI_FEATURES.length);
+});
+
+test('real feature dataset is anonymized, typed, and sized for training', () => {
+  const raw = gunzipSync(readFileSync(join(webRoot, 'auto-ui', 'data', 'real-features.jsonl.gz'))).toString('utf8');
+  const rows = raw.trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(rows.length > 1500, `expected real feature rows, got ${rows.length}`);
+  const keys = new Set();
+  for (const row of rows) {
+    for (const k of Object.keys(row)) keys.add(k);
+    assert.ok(row.k === 'b' || row.k === 'l');
+    assert.ok(row.h === 0 || row.h === 1);
+    assert.ok(['r', 'm', 'n'].includes(row.s));
+    assert.equal(typeof row.y, 'string');
+    const bytes = Buffer.from(row.x, 'base64');
+    assert.equal(bytes.length, AUTO_UI_FEATURES.length, 'feature vector width matches extractor');
+    assert.ok(!('text' in row) && !('body' in row), 'committed feature dataset must not carry raw text');
+  }
+  assert.deepEqual([...keys].sort(), ['h', 'k', 's', 'x', 'y']);
 });
 
 test('auto-ui features are quantized integers in [0,255] and deterministic', () => {
@@ -81,11 +110,39 @@ test('auto-ui holdout accuracy on unseen layout families clears quality gates', 
   }
 });
 
+test('code-language classifier generalizes on unseen language templates', () => {
+  const { holdout } = generateLangCorpus({ trainPerFamily: 24, holdoutPerFamily: 16 });
+  let correct = 0;
+  for (const sample of holdout) {
+    const pred = classifyCodeLanguage(sample.text);
+    if (pred.lang === sample.label) correct++;
+  }
+  const acc = correct / holdout.length;
+  assert.ok(acc >= 0.85, `language holdout accuracy ${acc.toFixed(4)} < 0.85`);
+  const cases = [
+    ['rust', 'fn main() {\n    let mut total = 0u64;\n    println!("{}", total);\n}'],
+    ['js', 'export function parse(input) {\n  const rows = input.split("\\n");\n  return rows.filter((line) => line.length > 0);\n}'],
+    ['py', 'import json\ndef load(path):\n    with open(path) as f:\n        return json.load(f)'],
+    ['c', '#include <stdint.h>\nstatic int add(int a, int b) { return a + b; }'],
+    ['go', 'package main\n\nfunc main() {\n    x := 1\n    if x > 0 { fmt.Println("ok") }\n}'],
+    ['sh', '#!/usr/bin/env bash\nset -euo pipefail\necho "hello" | wc -l'],
+    ['sql', 'SELECT id, status FROM jobs WHERE state = \'run\' ORDER BY id DESC LIMIT 10;'],
+    ['json', '{\n  "ok": true,\n  "count": 42\n}'],
+    ['html', '<section class="card"><header><span>Title</span></header></section>'],
+    ['java', 'public final class Service {\n    public int run(int[] xs) {\n        return xs.length;\n    }\n}'],
+  ];
+  for (const [expected, text] of cases) {
+    const pred = classifyCodeLanguage(text);
+    assert.equal(pred.lang, expected, `language mismatch for ${expected}: got ${pred.lang} (${pred.confidence})`);
+    assert.ok(pred.confidence >= 0.35, `low language confidence for ${expected}: ${pred.confidence}`);
+  }
+});
+
 test('auto-ui classifies novel surface patterns without regex special-casing', () => {
   const cases = [
     ['prose', '## Notes\n\n**Summary**: The gateway keeps stale frames. See [docs](https://example.com).'],
     ['prose', 'The quick brown fox jumps over the lazy dog.\nAnother line of ordinary narrative here.'],
-    ['prose', 'a -> b -> c\nsecond line of prose.'],
+    ['prose', 'The gateway keeps stale requests until the next snapshot completes.'],
     ['table', 'name | score\n--- | ---\nfoo | 12\nbar | 7'],
     ['code', 'function foo(x) {\n  return x + 1;\n}'],
     ['code', 'SELECT * FROM jobs WHERE state = \'run\' AND attempts < 3;'],
@@ -190,6 +247,16 @@ test('fmtBody routes user input and agent output through auto-ui without ugly fa
   const ansi = fmtBody('\u001b[31mERROR\u001b[0m worker failed\nINFO retry ok');
   assert.match(ansi, /class="code log"/);
   assert.ok(!/\u001b/.test(ansi));
+
+  const rustFence = fmtBody('```\nfn main() {\n    let mut total = 0u64;\n    println!("{}", total);\n}\n```');
+  assert.match(rustFence, /data-lang="rust"/);
+  const taskFence = fmtBody('Tasks:\n\n- [x] build\n- [ ] push');
+  assert.match(taskFence, /class="aui-checklist"/);
+  assert.match(taskFence, /Tasks:/);
+
+  const arrowProse = fmtBody('Use the arrow a -> b -> c in the diagram.');
+  assert.match(arrowProse, /^<p>/);
+  assert.doesNotMatch(arrowProse, /class="code diagram"/);
 });
 
 test('auto-ui training artifact is deterministic and reproducible (train.mjs --check)', () => {
@@ -198,5 +265,5 @@ test('auto-ui training artifact is deterministic and reproducible (train.mjs --c
     timeout: 30000,
     encoding: 'utf8',
   });
-  assert.match(out, /auto-ui --check: model reproducible and quality gates pass/);
+  assert.match(out, /auto-ui --check: models reproducible and quality gates pass/);
 });

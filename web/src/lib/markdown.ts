@@ -2,7 +2,7 @@ import { esc } from './text.js';
 import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
-import { classifyAutoUiBlock, sanitizeAutoUiText } from './auto-ui-core.js';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 
@@ -321,11 +321,11 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
 
 const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'trace-noise']);
 const AUTO_UI_FENCE_MIN: Record<string, number> = {
-  diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.55, table: 0.55,
+  diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.5, table: 0.55,
   'chart-data': 0.55, json: 0.58, code: 0.58, callout: 0.55, 'trace-noise': 0.5,
 };
 const AUTO_UI_PROSE_MIN: Record<string, number> = {
-  diff: 0.62, log: 0.62, diagram: 0.62, kv: 0.62, checklist: 0.62, json: 0.65,
+  diff: 0.62, log: 0.62, diagram: 0.62, kv: 0.62, checklist: 0.5, json: 0.65,
   'chart-data': 0.66, code: 0.72, 'trace-noise': 0.58,
 };
 
@@ -407,25 +407,10 @@ function looksLikeNoiseBlock(code: string): boolean {
 }
 
 function guessCodeLang(code: string): string {
-  const t = String(code ?? '').trim();
-  if (!t) return '';
-  if (/^[{\[]/.test(t)) {
-    try { JSON.parse(t); return 'json'; } catch {}
-  }
-  const score: Record<string, number> = { rust: 0, js: 0, py: 0, c: 0, sh: 0, sql: 0, go: 0, tla: 0 };
-  for (const line of t.split('\n')) {
-    if (/^\s*(?:fn |let mut |pub fn |impl |use [a-z_]+::|struct \w+)/.test(line)) score.rust += 2;
-    if (/^\s*(?:def |import \w+$|from \w+ import |class \w+.*?:|print\()/.test(line)) score.py += 2;
-    if (/^\s*(?:export |const |let |function |import .* from ['"])|=>/.test(line)) score.js += 2;
-    if (/^\s*#include|^\s*#define|\b(?:uint\d+_t|size_t|printf|malloc)\b/.test(line)) score.c += 2;
-    if (/^\s*(?:package main|func |defer )/.test(line)) score.go += 2;
-    if (/^\s*(?:SELECT|INSERT|UPDATE|DELETE|CREATE TABLE|FROM|WHERE)\b/i.test(line)) score.sql += 2;
-    if (/^#!\/|^\s*(?:set -e|echo |fi$|done$)/.test(line)) score.sh += 2;
-    if (/\b(?:MODULE|EXTENDS|VARIABLES|THEOREM)\b|\\in|==/.test(line)) score.tla += 2;
-  }
-  let best = '', bestScore = 0;
-  for (const [k, v] of Object.entries(score)) if (v > bestScore) { best = k; bestScore = v; }
-  return bestScore >= 2 ? best : '';
+  // Secondary model: 11-class code-language detector, then existing highlighter
+  // normalizes aliases (js/ts, c/cpp, etc.). Low-confidence results stay plain.
+  const pred = classifyCodeLanguage(code);
+  return pred.confidence >= 0.3 ? pred.lang : '';
 }
 
 function autoStoreCode(code: string, id?: string): string {
@@ -1312,4 +1297,31 @@ export function fmtBody(raw: unknown): string {
     if (issues.length) renderLintObserver(issues, String(raw ?? '').slice(0, 140));
   }
   return html;
+}
+
+/**
+ * Shared structural validator for Auto-UI labels. Used by the renderer path
+ * (defence in depth before dispatch) and by the offline literal-label
+ * harvester (web/auto-ui/harvest.mjs), so weak labels and runtime validation
+ * obey the same lossless contract.
+ */
+export function autoUiValidateBlock(code: string, label: string): boolean {
+  switch (label) {
+    case 'diff': return looksLikeDiffBlock(code);
+    case 'log': return looksLikeLogBlock(code);
+    case 'diagram': return looksLikeDiagramBlock(code);
+    case 'kv': return renderKvBlock(code) !== null;
+    case 'checklist': return renderChecklistBlock(code) !== null;
+    case 'table': return renderPipeTableBlock(code) !== null;
+    case 'chart-data': return renderChartCard(code) !== null || renderCsvTableBlock(code) !== null;
+    case 'json': { try { JSON.parse(String(code).trim()); return true; } catch { return false; } }
+    case 'callout': {
+      const lines = nonBlankLines(code);
+      return lines.length > 0 && lines.every((l) => /^\s*>/.test(l));
+    }
+    case 'code': return looksLikeCodeBlock(code);
+    case 'trace-noise': return looksLikeNoiseBlock(code);
+    case 'prose': return true;
+    default: return false;
+  }
 }

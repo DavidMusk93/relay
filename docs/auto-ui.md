@@ -1,18 +1,25 @@
-# Auto-UI: a trained block classifier for arbitrary Markdown
+# Auto-UI: trained block and language models for arbitrary Markdown
 
-`auto-ui` is Relay's rendering router for agent output and human input. A tiny
-quantized decision-tree ensemble (40 integer features, 12 classes, ~13 KB of
-source) classifies each text block into a UI primitive — prose, table, code,
-diff, log, diagram, key-value, checklist, callout, chart-data, JSON, or
-trace-noise — and the renderer dispatches to a lossless component. When the
-model is unsure or a structural validator cannot prove the source survives
-intact, rendering falls back to plain Markdown or an escaped code figure. No
-block is ever dropped or stretched into an ugly layout.
+`auto-ui` is Relay's rendering router for agent output and human input. Two
+small quantized decision-tree ensembles classify every text block:
+
+- a **12-class block model** (113 integer features, 40 boosting rounds, depth 4,
+  480 trees, ~41 KB) routes blocks to lossless UI primitives — prose, table,
+  code, diff, log, diagram, key-value, checklist, callout, chart-data, JSON, or
+  trace-noise;
+- an **11-class code-language model** (30 boosting rounds, depth 4, 330 trees,
+  ~26 KB) detects the language of unlabeled code blocks for syntax
+  highlighting.
+
+Both models are temperature-calibrated on holdout data and run on CPU with zero
+dependencies. When the model is unsure or a structural validator cannot prove
+the source survives intact, rendering falls back to plain Markdown or an
+escaped code figure. No block is ever dropped or stretched into an ugly layout.
 
 The training path follows the same pattern as small browser ML extractors such
-as Webxtract: measure per-block layout cues, train tiny decision trees on
-labeled blocks, quantize thresholds and leaves to integers, ship the model as
-source, and run inference on CPU with zero dependencies.
+as Webxtract: measure per-block layout and lexical cues, train tiny decision
+trees on labeled blocks, quantize thresholds and leaves to integers, ship the
+models as source, and run inference on CPU.
 
 ## Architecture
 
@@ -31,7 +38,7 @@ source, and run inference on CPU with zero dependencies.
                               v
   classify       +--------------------------+
                  | auto-ui block classifier |
-                 | 40 features -> 336 trees |
+                 | 113 features -> 480 trees|
                  +--------------------------+
                               | label + confidence
                               v
@@ -45,26 +52,47 @@ source, and run inference on CPU with zero dependencies.
             | rich primitive  |   | safe fallback    |
             | lossless card   |   | markdown / code  |
             +-----------------+   +------------------+
+
+  code block     +--------------------------+
+                 | language classifier      |
+                 | 11 classes -> 330 trees  |
+                 +--------------------------+
+                              | language + confidence
+                              v
+                 +--------------------------+
+                 | syntax highlighter       |
+                 | or plain escaped code    |
+                 +--------------------------+
 ```
 
 ```text
   offline        +--------------------------+
-                 | web/auto-ui/corpus.mjs   |
-                 | synthetic + real blocks  |
+                 | synthetic corpus         |
+                 | relay repo + state       |
+                 | nmem memory sample       |
                  +--------------------------+
-                              | labeled blocks
+                              | blocks / labels
+                              v
+                 +--------------------------+
+                 | harvest.mjs              |
+                 | structural weak labels   |
+                 +--------------------------+
+                              | anonymized feature rows only
+                              v
+                 +--------------------------+
+                 | real-features.jsonl.gz   |
+                 | 2,147 block + 443 lang   |
+                 +--------------------------+
+                              | + synthetic corpus
                               v
                  +--------------------------+
                  | train.mjs                |
-                 | gradient-boosted trees   |
-                 | integer quantization     |
+                 | GBDT + temperature       |
                  +--------------------------+
-                              | generated artifact
-                              v
-                 +--------------------------+
-                 | auto-ui-model.ts         |
-                 | committed, reproducible  |
-                 +--------------------------+
+                    |                     |
+                    | block model         | language model
+                    v                     v
+            auto-ui-model.ts      auto-ui-lang-model.ts
 ```
 
 ## Block taxonomy
@@ -73,7 +101,7 @@ source, and run inference on CPU with zero dependencies.
 | ------------- | -------------------------------------------------------- | ------------------------------------------------------- |
 | `prose`       | existing Markdown pipeline                               | Markdown AST                                            |
 | `table`       | `.md-table` with alignment and auto-chart button         | header + separator + consistent pipe rows               |
-| `code`        | syntax-highlighted code figure                           | language guess only drives highlighting                 |
+| `code`        | syntax-highlighted code figure                           | language model guess drives highlighting only           |
 | `diff`        | diff rows with line numbers and intraline marks          | unified diff / patch headers with changed lines         |
 | `log`         | severity-tinted log figure with err/warn/ok pills        | at least one severity or log-level cue                  |
 | `diagram`     | monospace diagram figure, exact character grid preserved | box drawing, tree glyphs, or arrow-only layout          |
@@ -84,30 +112,51 @@ source, and run inference on CPU with zero dependencies.
 | `json`        | JSON-highlighted code figure                             | `JSON.parse` succeeds                                   |
 | `trace-noise` | collapsed `<details>` for progress/heartbeat lines       | timestamps, elapsed tokens, spinners, or repeated lines |
 
-## Features and model
+## Features and models
 
 `web/src/lib/auto-ui-features.ts` is the single feature definition imported by
-both training and browser inference, so the two can never drift. Features are
-language-agnostic shape cues: line/size statistics, pipe and separator density,
-task boxes, ordered/bullet ratios, key-value separators, diff and hunk markers,
-JSON shape, quote/indent/comment ratios, timestamp and elapsed-time density,
-severity words (English and Chinese), box-drawing and arrow density, code
-punctuation, duplicate lines, progress glyphs, chart-spec keys, and Markdown
-markup ratio. Every feature is quantized to an integer in `[0, 255]`.
+both training and browser inference, so the two can never drift. The 113
+language-agnostic shape cues cover: line/size statistics, pipe and separator
+density, task boxes and glyph checklists, ordered/bullet ratios, key-value
+separators and sections, diff/hunk markers, JSON and chart-spec shape,
+quote/indent/comment ratios, timestamp and elapsed-time density, severity words
+(English and Chinese), box-drawing, arrows, tree glyphs, structural
+punctuation, code keyword ratios, per-language keyword cues (ten code
+languages), Markdown markup ratios, and 32 hashed word-frequency buckets. Every
+feature is quantized to an integer in `[0, 255]`.
 
-`web/auto-ui/train.mjs` fits a 12-class softmax gradient-boosted ensemble of
-depth-3 trees (28 rounds) with Newton leaf values, quantizes leaves to a scale
-of 32, and writes `web/src/lib/auto-ui-model.ts`. Training is deterministic:
-`node web/auto-ui/train.mjs --check` regenerates the artifact in memory and
-fails if the committed file or any quality gate differs.
+`web/auto-ui/train.mjs` fits two softmax gradient-boosted ensembles with Newton
+leaf values and balanced class weights, quantizes leaves to a scale of 32, and
+calibrates a temperature on holdout data to minimise log loss. The language
+model masks the hashed word buckets so it generalizes from syntax cues rather
+than memorised vocabulary. Training is deterministic: `node
+web/auto-ui/train.mjs --check` regenerates both artifacts in memory and fails
+if the committed files or any quality gate differ.
 
-`web/auto-ui/corpus.mjs` generates train and holdout splits separated by layout
-family. Holdout templates never appear in training — patch envelopes, pytest
-and go-test logs, Chinese compact logs, env and ini key-value blocks, glyph
-checklists, Unicode diagrams, compact chart JSON, numeric CSV series, bracket
-timestamps — so the holdout score measures generalization to unseen patterns.
-Real labeled blocks can be added under `web/auto-ui/real/*.jsonl` as
-`{"text": "...", "label": "..."}` lines and are mixed into training.
+Training data combines:
+
+| Source                             | Purpose                                                                    |
+| ---------------------------------- | -------------------------------------------------------------------------- |
+| Synthetic family-split corpus      | covers every block class and all 11 languages with unseen holdout families |
+| Relay repo Markdown + source files | real documents, reports, code, tables, diagrams and prose                  |
+| Relay live state messages/reports  | real agent narratives, diffs, docs, progress traces from the cluster       |
+| Nmem memory sample (260 memories)  | real structured memory documents (tables, diagrams, checklists)            |
+
+`web/auto-ui/harvest.mjs` extracts blocks, assigns labels with explicit fence
+tags plus the shared structural validators, deduplicates, splits by source
+group, and writes **only quantized feature vectors + labels** to
+`web/auto-ui/data/real-features.jsonl.gz`. Raw text, memory IDs and message IDs
+stay in gitignored `.tmp/` for local review. The current dataset holds 2,147
+block rows (1,653 train / 414 holdout) and 443 language rows (365 / 78).
+
+Latest measured quality on the committed artifacts:
+
+| Model            | Holdout set        | Accuracy | Macro F1 | Log loss | ECE   |
+| ---------------- | ------------------ | -------- | -------- | -------- | ----- |
+| block (12-class) | synthetic families | 1.000    | 1.000    | —        | —     |
+| block (12-class) | real anonymized    | 0.973    | 0.950    | 0.095    | 0.011 |
+| language (11)    | synthetic families | 0.902    | —        | —        | —     |
+| language (11)    | real anonymized    | 0.949    | 0.893    | —        | —     |
 
 ## Sanitizing noise
 
@@ -121,7 +170,7 @@ operators can expand them when needed.
 
 ## Integration
 
-`web/src/lib/markdown.ts` calls the classifier in two places:
+`web/src/lib/markdown.ts` calls the block classifier in two places:
 
 | Input                             | Route                                                                                 |
 | --------------------------------- | ------------------------------------------------------------------------------------- |
@@ -129,28 +178,29 @@ operators can expand them when needed.
 | Free prose segments               | Sanitize, classify whole segment, then per-block for mixed prose + structured content |
 
 Explicit language tags (`diff`, `lint`, `rust`, `json`, etc.) keep their
-existing syntax-highlighted code path; the model routes ambiguous and plain
-text, where regex heuristics previously grew without bound. Validators reject
-malformed candidates (single-line key-value, broken JSON, inconsistent tables)
-so the fallback renders the original content instead of a broken card.
+existing syntax-highlighted code path; the block model routes ambiguous and
+plain text, and the language model replaces the old regex language heuristic
+for unlabeled code. Validators reject malformed candidates (single-line
+key-value, broken JSON, inconsistent tables) so the fallback renders the
+original content instead of a broken card.
 
 ## Commands
 
 ```bash
-make web-build        # compile TypeScript and refresh committed web/dist
-make web-test         # includes auto-ui runtime, holdout accuracy, and reproducibility gates
-make web-build-check  # fail if web/dist does not match web/src
-make docs-check       # Markdown layout gate
-make auto-ui-train    # retrain model + metrics from the corpus
-make auto-ui-check    # verify committed model is reproducible and passes gates
+make web-build         # compile TypeScript and refresh committed web/dist
+make web-test          # includes auto-ui runtime, holdout accuracy, and reproducibility gates
+make web-build-check   # fail if web/dist does not match web/src
+make docs-check        # Markdown layout gate
+make auto-ui-build     # build dist then run harvest.mjs to refresh anonymized features
+make auto-ui-train     # train both models + metrics from synthetic + committed features
+make auto-ui-check     # verify committed models are reproducible and pass gates
 ```
 
 ## Boundaries
 
-- The classifier is a router, not a parser. It never rewrites block text.
-- Holdout metrics come from the synthetic family-split corpus; real-world drift
-  should be measured by adding labeled samples under `web/auto-ui/real/` and
-  retraining.
+- The classifiers are routers, not parsers. They never rewrite block text.
+- Real-world drift should be measured by refreshing the nmem/relay harvest and
+  running `make auto-ui-build && make auto-ui-train` followed by the web gates.
 - Diagram rendering preserves the exact character grid; vectorization of ASCII
   diagrams is a separate, lossless-geometry problem and is not part of this
   layer.

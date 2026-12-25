@@ -163,6 +163,9 @@ web-build-check:
 	@test -d web/node_modules || (cd web && npm ci --no-audit --no-fund)
 	@cd web && npm run build && { test -z "$$(git status --porcelain -- dist)" || { git status --porcelain -- dist; git diff --stat -- dist; echo "web/dist does not match web/src: run 'make web-build' and commit web/dist."; exit 1; }; }
 
+auto-ui-build:
+	cd web && npm run build && node auto-ui/harvest.mjs
+
 auto-ui-train:
 	cd web && npm run build && node auto-ui/train.mjs
 
@@ -214,4 +217,4 @@ ci: test verify-filc release docs-check web-build-check spec-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-train auto-ui-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check ci clean
+.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-build auto-ui-train auto-ui-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check ci clean

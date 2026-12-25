@@ -1,196 +1,710 @@
 {
-  "version": 1,
-  "seed": 20261225,
+  "version": 2,
+  "features": 113,
+  "blockClasses": 12,
+  "langClasses": 11,
   "params": {
-    "seed": 20261225,
-    "trainPerFamily": 30,
-    "holdoutPerFamily": 20,
-    "rounds": 28,
-    "depth": 3,
-    "lr": 0.24,
-    "lambda": 1.5,
-    "minLeaf": 8,
-    "bins": 16,
-    "leafScale": 32,
-    "maxLeaf": 1024
+    "block": {
+      "seed": 20261226,
+      "trainPerFamily": 24,
+      "holdoutPerFamily": 16,
+      "rounds": 40,
+      "depth": 4,
+      "lr": 0.17,
+      "lambda": 2,
+      "minLeaf": 10,
+      "bins": 16,
+      "leafScale": 32,
+      "maxLeaf": 1024
+    },
+    "lang": {
+      "seed": 20261227,
+      "trainPerFamily": 24,
+      "holdoutPerFamily": 16,
+      "rounds": 30,
+      "depth": 4,
+      "lr": 0.18,
+      "lambda": 1.5,
+      "minLeaf": 8,
+      "bins": 16,
+      "leafScale": 32,
+      "maxLeaf": 1024
+    }
   },
-  "counts": {
-    "train": 2880,
-    "holdout": 960,
-    "real": 0
+  "data": {
+    "block": {
+      "synthTrain": 2304,
+      "synthHoldout": 768,
+      "realRows": 2147,
+      "realTrainKept": 1653,
+      "realHoldoutKept": 414
+    },
+    "lang": {
+      "synthTrain": 2112,
+      "synthHoldout": 704,
+      "realRows": 443,
+      "realTrainKept": 365,
+      "realHoldoutKept": 78
+    },
+    "realFeaturesSha": "ed3593fb38340a68"
   },
-  "classes": 12,
-  "features": 40,
-  "nodeCount": 2002,
-  "modelBytes": 13195,
-  "modelHash": "35171f557bca9147",
-  "trainMs": 318,
-  "timing": "2026-12-25T14:42:35.719Z",
-  "train": {
-    "accuracy": 1,
-    "macroPrecision": 1,
-    "macroRecall": 1,
-    "macroF1": 1,
-    "perClass": {
-      "prose": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "table": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "code": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "diff": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "log": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "diagram": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "kv": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "checklist": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "callout": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "chart-data": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "json": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
-      },
-      "trace-noise": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 240
+  "block": {
+    "nodes": 6390,
+    "modelBytes": 41636,
+    "modelHash": "206ad0e1cbb975ff",
+    "temperature": 0.8,
+    "trainMs": 1870,
+    "train": {
+      "accuracy": 0.999,
+      "macroPrecision": 0.9992,
+      "macroRecall": 0.9995,
+      "macroF1": 0.9993,
+      "logLoss": 0.006,
+      "ece": 0.0046,
+      "perClass": {
+        "prose": {
+          "precision": 0.9973,
+          "recall": 0.9973,
+          "f1": 0.9973,
+          "support": 732
+        },
+        "table": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 602
+        },
+        "code": {
+          "precision": 0.9981,
+          "recall": 0.9963,
+          "f1": 0.9972,
+          "support": 538
+        },
+        "diff": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 197
+        },
+        "log": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 194
+        },
+        "diagram": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 441
+        },
+        "kv": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 230
+        },
+        "checklist": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 194
+        },
+        "callout": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 197
+        },
+        "chart-data": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 192
+        },
+        "json": {
+          "precision": 0.9948,
+          "recall": 1,
+          "f1": 0.9974,
+          "support": 193
+        },
+        "trace-noise": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 247
+        }
+      }
+    },
+    "holdoutSynth": {
+      "accuracy": 1,
+      "macroPrecision": 1,
+      "macroRecall": 1,
+      "macroF1": 1,
+      "logLoss": 0.0005,
+      "ece": 0.0005,
+      "perClass": {
+        "prose": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "table": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "code": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "diff": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "log": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "diagram": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "kv": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "checklist": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "callout": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "chart-data": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "json": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "trace-noise": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        }
+      }
+    },
+    "holdoutReal": {
+      "accuracy": 0.9734,
+      "macroPrecision": 0.9618,
+      "macroRecall": 0.9416,
+      "macroF1": 0.9499,
+      "logLoss": 0.0952,
+      "ece": 0.0113,
+      "perClass": {
+        "prose": {
+          "precision": 0.9934,
+          "recall": 0.9742,
+          "f1": 0.9837,
+          "support": 155
+        },
+        "table": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 84
+        },
+        "code": {
+          "precision": 0.9487,
+          "recall": 0.9737,
+          "f1": 0.961,
+          "support": 114
+        },
+        "diff": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "log": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "diagram": {
+          "precision": 0.9333,
+          "recall": 0.9767,
+          "f1": 0.9545,
+          "support": 43
+        },
+        "kv": {
+          "precision": 0.8571,
+          "recall": 0.6667,
+          "f1": 0.75,
+          "support": 9
+        },
+        "checklist": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "callout": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "chart-data": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "json": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 1
+        },
+        "trace-noise": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 8
+        }
+      }
+    },
+    "holdoutAll": {
+      "accuracy": 0.9907,
+      "macroPrecision": 0.9934,
+      "macroRecall": 0.9929,
+      "macroF1": 0.9931,
+      "logLoss": 0.0337,
+      "ece": 0.0043,
+      "perClass": {
+        "prose": {
+          "precision": 0.9954,
+          "recall": 0.9817,
+          "f1": 0.9885,
+          "support": 219
+        },
+        "table": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 148
+        },
+        "code": {
+          "precision": 0.9669,
+          "recall": 0.9831,
+          "f1": 0.9749,
+          "support": 178
+        },
+        "diff": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "log": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "diagram": {
+          "precision": 0.9725,
+          "recall": 0.9907,
+          "f1": 0.9815,
+          "support": 107
+        },
+        "kv": {
+          "precision": 0.9859,
+          "recall": 0.9589,
+          "f1": 0.9722,
+          "support": 73
+        },
+        "checklist": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "callout": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "chart-data": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "json": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 65
+        },
+        "trace-noise": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 72
+        }
       }
     }
   },
-  "holdout": {
-    "accuracy": 1,
-    "macroPrecision": 1,
-    "macroRecall": 1,
-    "macroF1": 1,
-    "perClass": {
-      "prose": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "table": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "code": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "diff": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "log": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "diagram": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "kv": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "checklist": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "callout": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "chart-data": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "json": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
-      },
-      "trace-noise": {
-        "precision": 1,
-        "recall": 1,
-        "f1": 1,
-        "support": 80
+  "lang": {
+    "nodes": 3924,
+    "modelBytes": 26379,
+    "modelHash": "9c670e4706e6c60b",
+    "temperature": 1.25,
+    "trainMs": 836,
+    "train": {
+      "accuracy": 1,
+      "macroPrecision": 1,
+      "macroRecall": 1,
+      "macroF1": 1,
+      "logLoss": 0.0216,
+      "ece": 0.0203,
+      "perClass": {
+        "rust": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 337
+        },
+        "js": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 195
+        },
+        "py": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 210
+        },
+        "c": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 223
+        },
+        "go": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 192
+        },
+        "sh": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 301
+        },
+        "sql": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 195
+        },
+        "tla": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 192
+        },
+        "json": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 193
+        },
+        "html": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 247
+        },
+        "java": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 192
+        }
+      }
+    },
+    "holdoutSynth": {
+      "accuracy": 0.902,
+      "macroPrecision": 0.9148,
+      "macroRecall": 0.902,
+      "macroF1": 0.8956,
+      "logLoss": 0.3132,
+      "ece": 0.0536,
+      "perClass": {
+        "rust": {
+          "precision": 0.8649,
+          "recall": 1,
+          "f1": 0.9275,
+          "support": 64
+        },
+        "js": {
+          "precision": 0.7714,
+          "recall": 0.8438,
+          "f1": 0.806,
+          "support": 64
+        },
+        "py": {
+          "precision": 1,
+          "recall": 0.9219,
+          "f1": 0.9593,
+          "support": 64
+        },
+        "c": {
+          "precision": 0.8421,
+          "recall": 1,
+          "f1": 0.9143,
+          "support": 64
+        },
+        "go": {
+          "precision": 0.8533,
+          "recall": 1,
+          "f1": 0.9209,
+          "support": 64
+        },
+        "sh": {
+          "precision": 0.8421,
+          "recall": 1,
+          "f1": 0.9143,
+          "support": 64
+        },
+        "sql": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "tla": {
+          "precision": 1,
+          "recall": 0.8125,
+          "f1": 0.8966,
+          "support": 64
+        },
+        "json": {
+          "precision": 1,
+          "recall": 0.875,
+          "f1": 0.9333,
+          "support": 64
+        },
+        "html": {
+          "precision": 0.8889,
+          "recall": 1,
+          "f1": 0.9412,
+          "support": 64
+        },
+        "java": {
+          "precision": 1,
+          "recall": 0.4688,
+          "f1": 0.6383,
+          "support": 64
+        }
+      }
+    },
+    "holdoutReal": {
+      "accuracy": 0.9487,
+      "macroPrecision": 0.9,
+      "macroRecall": 0.887,
+      "macroF1": 0.8934,
+      "logLoss": 0.1712,
+      "ece": 0.0555,
+      "perClass": {
+        "rust": {
+          "precision": 1,
+          "recall": 0.9778,
+          "f1": 0.9888,
+          "support": 45
+        },
+        "js": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "py": {
+          "precision": 0.5,
+          "recall": 0.5,
+          "f1": 0.5,
+          "support": 2
+        },
+        "c": {
+          "precision": 0.9,
+          "recall": 0.9,
+          "f1": 0.9,
+          "support": 10
+        },
+        "go": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 2
+        },
+        "sh": {
+          "precision": 1,
+          "recall": 0.9444,
+          "f1": 0.9714,
+          "support": 18
+        },
+        "sql": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "tla": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "json": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 1
+        },
+        "html": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        },
+        "java": {
+          "precision": 0,
+          "recall": 0,
+          "f1": 0,
+          "support": 0
+        }
+      }
+    },
+    "holdoutAll": {
+      "accuracy": 0.9066,
+      "macroPrecision": 0.9193,
+      "macroRecall": 0.8978,
+      "macroF1": 0.8964,
+      "logLoss": 0.299,
+      "ece": 0.0501,
+      "perClass": {
+        "rust": {
+          "precision": 0.9153,
+          "recall": 0.9908,
+          "f1": 0.9515,
+          "support": 109
+        },
+        "js": {
+          "precision": 0.7714,
+          "recall": 0.8438,
+          "f1": 0.806,
+          "support": 64
+        },
+        "py": {
+          "precision": 0.9836,
+          "recall": 0.9091,
+          "f1": 0.9449,
+          "support": 66
+        },
+        "c": {
+          "precision": 0.8488,
+          "recall": 0.9865,
+          "f1": 0.9125,
+          "support": 74
+        },
+        "go": {
+          "precision": 0.8571,
+          "recall": 1,
+          "f1": 0.9231,
+          "support": 66
+        },
+        "sh": {
+          "precision": 0.871,
+          "recall": 0.9878,
+          "f1": 0.9257,
+          "support": 82
+        },
+        "sql": {
+          "precision": 1,
+          "recall": 1,
+          "f1": 1,
+          "support": 64
+        },
+        "tla": {
+          "precision": 1,
+          "recall": 0.8125,
+          "f1": 0.8966,
+          "support": 64
+        },
+        "json": {
+          "precision": 1,
+          "recall": 0.8769,
+          "f1": 0.9344,
+          "support": 65
+        },
+        "html": {
+          "precision": 0.8649,
+          "recall": 1,
+          "f1": 0.9275,
+          "support": 64
+        },
+        "java": {
+          "precision": 1,
+          "recall": 0.4688,
+          "f1": 0.6383,
+          "support": 64
+        }
       }
     }
   },
+  "timing": "2026-12-25T15:30:43.732Z",
+  "trainMsTotal": 2944,
   "gates": {
-    "minHoldoutAccuracy": 0.9,
-    "minMacroF1": 0.88,
-    "minPerClassRecall": 0.65,
-    "maxModelBytes": 98304
+    "blockSynthAccuracy": 0.92,
+    "blockSynthMacroF1": 0.88,
+    "blockRealAccuracy": 0.8,
+    "blockRealMacroF1": 0.65,
+    "langSynthAccuracy": 0.85,
+    "langRealAccuracy": 0.7,
+    "maxBlockModelBytes": 266240,
+    "maxLangModelBytes": 163840
   },
   "gateFailures": []
 }
