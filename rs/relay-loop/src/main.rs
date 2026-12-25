@@ -1157,6 +1157,13 @@ fn provider_billing_detail(res: &RunResult) -> Option<String> {
     }
 }
 
+/// Output-derived task side effects (dispatch, feedback, contract items, waits)
+/// are only parsed for a non-cancelled turn with no provider billing failure.
+/// Preamble-only text from a rejected 402 turn must not trigger mutations.
+fn output_side_effects_allowed(res: &RunResult) -> bool {
+    !res.cancelled && !res.output.trim().is_empty() && provider_billing_detail(res).is_none()
+}
+
 /// A terminal failure event in the runner stream (for example a pi-json
 /// assistant `message_end` with `stopReason=error`, or a codex `turn.failed`)
 /// is a real failure even when the CLI exits 0; otherwise the empty output is
@@ -8642,31 +8649,19 @@ fn process_task(
         return false;
     }
     result.output = unwrap_nested_report_json(&result.output);
-    if result.output.trim().is_empty() {
-        if let Some(detail) = provider_billing_detail(&result) {
-            result.output = provider_billing_narrative(&cfg.name, &detail, false);
-            let low_trace = result.trace_tail.to_ascii_lowercase();
-            if !low_trace.contains("402") && !low_trace.contains("insufficient_balance") {
-                if !result.trace_tail.is_empty() { result.trace_tail.push('\n'); }
-                result.trace_tail.push_str(&format!(
-                    "+0s !! provider billing error: {}",
-                    one_line(&detail, 300)
-                ));
-            }
-        }
-    }
+    let billing_detail = provider_billing_detail(&result);
     log.log(&format!("task #{} done in {}s succeeded={} out_bytes={} slot={} session={} rl_retries={}",
         t.id, t0.elapsed().as_secs(), result.succeeded, result.output.len(), slot, session_key, rl_attempts));
 
     let mut notes: Vec<String> = Vec::new();
-    if let Some(detail) = provider_billing_detail(&result) {
+    if let Some(detail) = billing_detail.as_deref() {
         notes.push(format!(
             "operator blocker: provider billing error ({}) — automatic retries and review skipped",
-            one_line(&detail, 160)
+            one_line(detail, 160)
         ));
         log.log(&format!(
             "task #{}: provider billing error ({}); routing to operator blocker without gate repair or review",
-            t.id, one_line(&detail, 180)
+            t.id, one_line(detail, 180)
         ));
     }
     if rl_attempts > 0 {
@@ -8731,7 +8726,7 @@ fn process_task(
     let mut dispatched_ids: Vec<i64> = Vec::new();
     let mut next_chain = t.chain.clone();
     if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
-    if cfg.allow_dispatch && !result.output.trim().is_empty() {
+    if cfg.allow_dispatch && output_side_effects_allowed(&result) {
         let parsed_dispatches = parse_dispatches(&result.output);
         let batch_pairs: Vec<(String, String)> = parsed_dispatches.iter()
             .map(|d| (d.to.clone(), d.body.clone()))
@@ -8789,22 +8784,30 @@ fn process_task(
         );
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
-    let has_async_wait = schedule_relay_wait(
-        &result.output,
-        result.cancelled,
-        cfg,
-        t.id,
-        thread_root,
-        t.depth,
-        chain_csv(&next_chain),
-        task_cfg.workdir.clone(),
-        active_watchers,
-        cancels,
-        active_server_idx,
-        log,
-        &mut notes,
-    );
-    let contract_items = parse_contract_items(&result.output);
+    let has_async_wait = if billing_detail.is_some() {
+        false
+    } else {
+        schedule_relay_wait(
+            &result.output,
+            result.cancelled,
+            cfg,
+            t.id,
+            thread_root,
+            t.depth,
+            chain_csv(&next_chain),
+            task_cfg.workdir.clone(),
+            active_watchers,
+            cancels,
+            active_server_idx,
+            log,
+            &mut notes,
+        )
+    };
+    let contract_items = if billing_detail.is_some() {
+        Vec::new()
+    } else {
+        parse_contract_items(&result.output)
+    };
     let open_contract_items = contract_items.iter().filter(|i| !i.done).count();
     let env_scope_gap = detect_env_scope_gap(&t.body, &result.output, &contract_items);
     if let Some(gap) = env_scope_gap {
@@ -8814,7 +8817,7 @@ fn process_task(
         notes.push(cnote);
     }
     // Record any structured ```relay-feedback blocks into the maintained numbered ledger.
-    if !result.cancelled && !result.output.trim().is_empty() {
+    if output_side_effects_allowed(&result) {
         let feedbacks = parse_feedbacks(&result.output);
         if !feedbacks.is_empty() && cfg.feedback_ledger.trim().is_empty() {
             log.log(&format!("task #{}: relay-feedback skipped: feedback_ledger is not configured", t.id));
@@ -8835,7 +8838,7 @@ fn process_task(
         }
     }
     let mut pending_review: Option<(String, &'static str, String)> = None;
-    if cfg.allow_dispatch && !has_async_wait && provider_billing_detail(&result).is_none() {
+    if cfg.allow_dispatch && !has_async_wait && billing_detail.is_none() {
         let human_auth_only = is_human_auth_blocked_only(
             incomplete_successor.as_deref(),
             &contract_items,
@@ -15866,6 +15869,8 @@ reason: query list export is not authorized\n\
         assert!(narrative.contains("req-sanitized-402"), "{}", narrative);
         assert!(narrative.contains("```relay-blocker"), "{}", narrative);
         assert!(narrative.contains("owner: operator"), "{}", narrative);
+        assert_eq!(narrative.matches("Provider billing error").count(), 1, "{}", narrative);
+        assert_eq!(narrative.matches("```relay-blocker").count(), 1, "{}", narrative);
         assert!(
             report.contains("provider error: HTTP 402") || report.contains("provider billing error"),
             "{}", report
@@ -15898,6 +15903,8 @@ reason: query list export is not authorized\n\
         assert!(narrative.contains("req-partial-402"), "{}", narrative);
         assert!(narrative.contains("```relay-blocker"), "{}", narrative);
         assert!(narrative.contains("owner: operator"), "{}", narrative);
+        assert_eq!(narrative.matches("Provider billing error").count(), 1, "{}", narrative);
+        assert_eq!(narrative.matches("```relay-blocker").count(), 1, "{}", narrative);
         assert!(chip.contains("req-partial-402"), "{}", chip);
         assert!(!report.contains("empty report output"), "{}", report);
 
@@ -15917,6 +15924,33 @@ reason: query list export is not authorized\n\
         assert_eq!(clean_narrative, "normal answer");
         assert!(clean.contains("\"status\":\"ok\""), "{}", clean);
         assert!(!clean.contains("relay-blocker"), "{}", clean);
+    }
+
+    /// Preamble-only output that contains dispatch/feedback-looking text must
+    /// not trigger output-derived side effects once a provider billing error is
+    /// present.
+    #[test]
+    fn pi_json_provider_402_preamble_suppresses_output_side_effects() {
+        let billing = RunResult {
+            output: "```relay-dispatch\nto: @velox\nkind: task\nbody: should not run\n```\n```relay-feedback\ncategory: x\ntitle: preamble feedback\nbody: should not record\n```".into(),
+            succeeded: false,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+            error_detail: "HTTP 402 insufficient_balance (workspace ws-side-402)".into(),
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+        assert!(!output_side_effects_allowed(&billing));
+        assert_eq!(parse_dispatches(&billing.output).len(), 1, "parser sees the preamble");
+        assert_eq!(parse_feedbacks(&billing.output).len(), 1, "parser sees the preamble");
+
+        let normal = RunResult { output: "normal report".into(), succeeded: true, error_detail: String::new(), ..billing.clone() };
+        assert!(output_side_effects_allowed(&normal));
+        let cancelled = RunResult { cancelled: true, ..normal.clone() };
+        assert!(!output_side_effects_allowed(&cancelled));
+        let empty = RunResult { output: String::new(), ..normal };
+        assert!(!output_side_effects_allowed(&empty));
     }
 
     /// Non-fatal pi-json warnings (auto-retry notice, recovered error) never

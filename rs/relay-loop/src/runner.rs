@@ -225,6 +225,24 @@ pub(crate) fn json_number_field(line: &str, key: &str) -> Option<i64> {
     line.get(start..i)?.parse().ok()
 }
 
+/// Boolean-valued JSON field, tolerating whitespace around the colon.
+pub(crate) fn json_bool_field(line: &str, key: &str) -> Option<bool> {
+    let at = find_key(line, key)?;
+    let bytes = line.as_bytes();
+    let mut i = at + key.len() + 2;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b':') { i += 1; }
+    skip_ws(bytes, &mut i);
+    let rest = line.get(i..)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn json_float_field(line: &str, key: &str) -> Option<f64> {
     let at = find_key(line, key)?;
     let bytes = line.as_bytes();
@@ -581,15 +599,27 @@ pub fn summarize_provider_error(raw: &str) -> String {
         }
     }
     if request_id.is_none() {
-        // Provider messages carry the id in prose: `(HTTP 402, request id <id>)`.
-        for marker in ["request id ", "request_id=", "requestid=", "request-id="] {
-            let Some(idx) = low.find(marker) else { continue };
-            let rest = &trimmed[idx + marker.len()..];
-            let end = rest.find(|c: char| {
-                matches!(c, ')' | ']' | ',' | ';' | '"' | '&' | ' ' | '\t' | '\n' | '\r')
-            }).unwrap_or(rest.len());
-            let v = rest[..end].trim();
-            if !v.is_empty() { request_id = Some(v.to_string()); break; }
+        // Provider messages carry the id in prose or headers:
+        // `request id <id>`, `request_id: <id>`, `requestId=<id>`, `x-request-id: <id>`.
+        let bytes = trimmed.as_bytes();
+        'markers: for marker in ["request id", "request_id", "requestid", "request-id", "x-request-id"] {
+            let mut search = 0usize;
+            while let Some(rel) = low[search..].find(marker) {
+                let idx = search + rel;
+                let mut j = idx + marker.len();
+                skip_ws(bytes, &mut j);
+                if j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=') {
+                    j += 1;
+                    skip_ws(bytes, &mut j);
+                }
+                let rest = &trimmed[j..];
+                let end = rest.find(|c: char| {
+                    matches!(c, ')' | ']' | ',' | ';' | '"' | '&' | ' ' | '\t' | '\n' | '\r')
+                }).unwrap_or(rest.len());
+                let v = rest[..end].trim().trim_end_matches(['.', ':', ';', ',']);
+                if !v.is_empty() { request_id = Some(v.to_string()); break 'markers; }
+                search = idx + marker.len();
+            }
         }
     }
 
@@ -616,7 +646,7 @@ pub fn summarize_provider_error(raw: &str) -> String {
 fn pi_terminal_error(line: &str) -> Option<String> {
     let stop = json_str_field(line, "stopReason").unwrap_or_default();
     let terminal_stop = stop.eq_ignore_ascii_case("error") || stop.eq_ignore_ascii_case("aborted");
-    let is_error = terminal_stop || line.contains("\"isError\":true");
+    let is_error = terminal_stop || json_bool_field(line, "isError") == Some(true);
     if !is_error { return None; }
     let msg = json_str_field(line, "errorMessage")
         .or_else(|| json_str_field(line, "finalError"))
@@ -668,7 +698,7 @@ fn pi_line(line: &str, st: &mut StreamState) {
             st.status = format!("{} · retrying", st.turn_label());
         }
         "auto_retry_end" => {
-            if line.contains("\"success\":false") {
+            if json_bool_field(line, "success") == Some(false) {
                 let msg = json_str_field(line, "finalError")
                     .or_else(|| json_str_field(line, "errorMessage"))
                     .unwrap_or_default();
@@ -1430,6 +1460,52 @@ mod tests {
             &mut st4);
         assert!(st4.last_error.is_empty(), "normal turn poisoned: {}", st4.last_error);
         assert!(st4.text.contains("normal answer"), "{}", st4.text);
+    }
+
+    #[test]
+    fn pi_provider_error_request_id_variants_and_spaced_booleans() {
+        // Prose separator variants and trailing punctuation are normalized.
+        for (prose, want) in [
+            ("recharge needed (HTTP 402, request id: req-colon-402).", "req-colon-402"),
+            ("recharge needed (HTTP 402, request_id: req-underscore-402)", "req-underscore-402"),
+            ("recharge needed (HTTP 402, requestId=req-url-402)", "req-url-402"),
+            ("recharge needed (HTTP 402, x-request-id: req-header-402)", "req-header-402"),
+        ] {
+            let raw = format!(
+                r#"{{"type":"message_end","message":{{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402: {{\"code\":\"insufficient_balance\",\"details\":{{\"workspace_id\":\"ws-req-402\"}},\"message\":\"{prose}\"}}"}}}}"#
+            );
+            let mut st = StreamState::new();
+            Flavor::PiJson.parse_line(&raw, &mut st);
+            assert!(
+                st.last_error.contains(want),
+                "prose {prose:?} -> {}",
+                st.last_error
+            );
+            assert!(
+                !st.last_error.contains(&format!("{want}.")),
+                "trailing punctuation kept: {}",
+                st.last_error
+            );
+        }
+
+        // Spaced JSON booleans are still terminal.
+        let mut spaced = StreamState::new();
+        Flavor::PiJson.parse_line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"isError": true,"errorMessage":"402: {\"code\":\"insufficient_balance\",\"details\":{\"workspace_id\":\"ws-spaced-402\"}}"}}"#,
+            &mut spaced);
+        assert!(spaced.last_error.contains("HTTP 402 insufficient_balance"), "{}", spaced.last_error);
+
+        // Spaced auto_retry_end failure is terminal; spaced success is recovered.
+        let mut retry_failed = StreamState::new();
+        Flavor::PiJson.parse_line(
+            r#"{"type":"auto_retry_end","success": false,"finalError":"402: {\"code\":\"insufficient_balance\",\"details\":{\"workspace_id\":\"ws-retry-fail\"}}"}"#,
+            &mut retry_failed);
+        assert!(retry_failed.last_error.contains("HTTP 402"), "{}", retry_failed.last_error);
+        let mut retry_ok = StreamState::new();
+        Flavor::PiJson.parse_line(
+            r#"{"type":"auto_retry_end","success": true}"#,
+            &mut retry_ok);
+        assert!(retry_ok.last_error.is_empty(), "{}", retry_ok.last_error);
     }
 
     #[test]
