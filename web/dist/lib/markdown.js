@@ -1,7 +1,8 @@
-import { esc } from './text.js';
-import { unwrapNestedReportJson } from './report.js';
+import { esc } from './text.js?v=6600c36b';
+import { unwrapNestedReportJson } from './report.js?v=48bce44f';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=9c14bc90';
-import { splitDirectiveLine, renderDirectivePill } from './directives.js';
+import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
+import { classifyAutoUiBlock, sanitizeAutoUiText } from './auto-ui-core.js?v=3c3de6de';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;
@@ -171,7 +172,7 @@ function renderListItem(text) {
     return `<li>${mdTextLine(text)}</li>`;
 }
 export function mdBlock(raw, headings) {
-    const src = String(raw ?? '').replace(/\r\n/g, '\n');
+    const src = sanitizeAutoUiText(raw).replace(/\r\n/g, '\n');
     if (!src.trim())
         return '';
     // Pre-extract safe <details><summary>...</summary>...</details> blocks before AST lexing
@@ -299,6 +300,396 @@ export function mdBlock(raw, headings) {
     };
     const tokens = marked.lexer(preprocessed, { gfm: true, breaks: false });
     return renderTokens(tokens);
+}
+/* ---------- auto-ui: model-routed lossless block renderers ---------- */
+const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'trace-noise']);
+const AUTO_UI_FENCE_MIN = {
+    diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.55, table: 0.55,
+    'chart-data': 0.55, json: 0.58, code: 0.58, callout: 0.55, 'trace-noise': 0.5,
+};
+const AUTO_UI_PROSE_MIN = {
+    diff: 0.62, log: 0.62, diagram: 0.62, kv: 0.62, checklist: 0.62, json: 0.65,
+    'chart-data': 0.66, code: 0.72, 'trace-noise': 0.58,
+};
+function nonBlankLines(text) {
+    return String(text ?? '').split('\n').filter((l) => l.trim().length > 0);
+}
+function looksLikeDiffBlock(code) {
+    const lines = nonBlankLines(code);
+    if (lines.length < 2)
+        return false;
+    let head = 0, hunk = 0, plus = 0, minus = 0;
+    for (const raw of lines) {
+        const t = raw.trim();
+        if (/^(?:diff --git |index [0-9a-f]{4,}\.\.|--- (?:\S|\/dev\/null)|\+\+\+ \S|\*\*\* (?:Begin Patch|End Patch|Update File:|Add File:|Delete File:))/.test(t))
+            head++;
+        else if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(t))
+            hunk++;
+        else if (/^\+(?!\+)/.test(t))
+            plus++;
+        else if (/^-(?!--|-\s*[-|+])/.test(t))
+            minus++;
+    }
+    if (head >= 1 && (plus + minus > 0 || hunk > 0))
+        return true;
+    if (hunk >= 1 && plus + minus > 0)
+        return true;
+    return false;
+}
+function looksLikeLogBlock(code) {
+    const lines = nonBlankLines(code);
+    if (!lines.length)
+        return false;
+    let sev = 0, lvl = 0;
+    for (const raw of lines) {
+        const t = raw.trim();
+        if (/\b(?:ERROR|FATAL|PANIC|FAIL(?:ED|URE)?|BLOCKED|WARNING|WARN|SKIP(?:PED)?|FLAKY|PASS(?:ED)?|OK|SUCCESS)\b|error(?:\[[A-Z0-9]+\])?:|warning:|^\s*[✓✔✗✘✖]\s|Traceback|AssertionError/.test(t))
+            sev++;
+        if (/^\s*\[?(?:INFO|DEBUG|TRACE|NOTICE|WARN(?:ING)?|ERROR|FATAL)\]?[:\]\s]|^\s*error\[|\b[\w./-]+\.(?:rs|ts|tsx|js|mjs|py|c|cc|cpp|h|hpp|go|sql|tla|md|json|toml|ya?ml):\d+/.test(t))
+            lvl++;
+    }
+    return sev >= 1 || lvl >= 2;
+}
+function looksLikeDiagramBlock(code) {
+    const lines = nonBlankLines(code);
+    if (lines.length < 2)
+        return false;
+    let box = 0, tree = 0, arrow = 0;
+    for (const raw of lines) {
+        const t = raw.trim();
+        if (/[┌┐└┘├┤┬┴┼╔╗╚╝╭╮╰╯]/.test(t) && (/[─│]/.test(t) || /[┌┐└┘└┘]/.test(t)))
+            box++;
+        else if (/\+[-=]{2,}\+/.test(t) || (/\|/.test(t) && /[-+]{3,}/.test(t)))
+            box++;
+        if (/^\s*[├└│]/.test(raw))
+            tree++;
+        if (/-->|->|=>|──|==>|⇒|→/.test(t))
+            arrow++;
+    }
+    if (box >= 1)
+        return true;
+    if (tree >= 2)
+        return true;
+    return arrow >= 2 && lines.every((l) => !/[.!?。！？]\s*$/.test(l.trim()));
+}
+function looksLikeCodeBlock(code) {
+    const lines = nonBlankLines(code);
+    if (lines.length < 2)
+        return false;
+    const text = lines.join('\n');
+    let cues = 0;
+    if (/^\s*(?:fn |pub fn |def |class |function |const |let |var |import |#include|package |func |SELECT |FROM |WHERE |#!\/)/m.test(text))
+        cues += 2;
+    if (/[{};]\s*$|=>|[=!<>]=|::|&&|\|\|/m.test(text))
+        cues += 1;
+    if (/^\s*(?:\/\/|#(?:\s|!)|\/\*|\*)/m.test(text))
+        cues += 1;
+    const proseLines = lines.filter((l) => /[.!?。！？]\s*$/.test(l.trim()) && !/[{}();=]/.test(l)).length;
+    if (proseLines >= lines.length * 0.7)
+        return false;
+    return cues >= 2;
+}
+function looksLikeNoiseBlock(code) {
+    const lines = nonBlankLines(code);
+    if (lines.length < 2)
+        return false;
+    if (lines.every((l) => /^\s*[-*+]\s+/.test(l)))
+        return false;
+    let hits = 0;
+    for (const raw of lines) {
+        const t = raw.trim();
+        if (/^(?:\+\d+(?:\.\d+)?s\b|\[\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\]|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}\b)/.test(t))
+            hits++;
+        else if (/\b\d+(?:\.\d+)?(?:s|ms|µs|us)\b|\b\d+%|=\d+\b/.test(t))
+            hits++;
+        else if (/^\s*(?:[•●○◐◑◒◓]|\.{2,}|…|[\u2800-\u28ff])/.test(raw))
+            hits++;
+    }
+    if (hits >= Math.ceil(lines.length * 0.5))
+        return true;
+    const set = new Set(lines.map((l) => l.trim()));
+    return lines.length >= 3 && set.size <= Math.ceil(lines.length / 3);
+}
+function guessCodeLang(code) {
+    const t = String(code ?? '').trim();
+    if (!t)
+        return '';
+    if (/^[{\[]/.test(t)) {
+        try {
+            JSON.parse(t);
+            return 'json';
+        }
+        catch { }
+    }
+    const score = { rust: 0, js: 0, py: 0, c: 0, sh: 0, sql: 0, go: 0, tla: 0 };
+    for (const line of t.split('\n')) {
+        if (/^\s*(?:fn |let mut |pub fn |impl |use [a-z_]+::|struct \w+)/.test(line))
+            score.rust += 2;
+        if (/^\s*(?:def |import \w+$|from \w+ import |class \w+.*?:|print\()/.test(line))
+            score.py += 2;
+        if (/^\s*(?:export |const |let |function |import .* from ['"])|=>/.test(line))
+            score.js += 2;
+        if (/^\s*#include|^\s*#define|\b(?:uint\d+_t|size_t|printf|malloc)\b/.test(line))
+            score.c += 2;
+        if (/^\s*(?:package main|func |defer )/.test(line))
+            score.go += 2;
+        if (/^\s*(?:SELECT|INSERT|UPDATE|DELETE|CREATE TABLE|FROM|WHERE)\b/i.test(line))
+            score.sql += 2;
+        if (/^#!\/|^\s*(?:set -e|echo |fi$|done$)/.test(line))
+            score.sh += 2;
+        if (/\b(?:MODULE|EXTENDS|VARIABLES|THEOREM)\b|\\in|==/.test(line))
+            score.tla += 2;
+    }
+    let best = '', bestScore = 0;
+    for (const [k, v] of Object.entries(score))
+        if (v > bestScore) {
+            best = k;
+            bestScore = v;
+        }
+    return bestScore >= 2 ? best : '';
+}
+function autoStoreCode(code, id) {
+    const cid = id || ('c' + (++codeSeq));
+    codeStore.set(cid, code);
+    return cid;
+}
+function autoCodeFigure(code, lang, id, labelOverride) {
+    const cid = autoStoreCode(code, id);
+    const lines = code.split('\n');
+    const label = labelOverride || lang || 'code';
+    const langKind = normLang(lang) || 'plain';
+    const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
+    return `<figure class="code" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><pre><code>${highlightCode(code, lang)}</code></pre></figure>`;
+}
+function autoDiagramFigure(code, id) {
+    const cid = autoStoreCode(code, id);
+    const lines = code.split('\n');
+    const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
+    return `<figure class="code diagram" data-lang="diagram"><figcaption><span>diagram</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><pre><code>${esc(code)}</code></pre></figure>`;
+}
+function autoDiffFigure(code, id, label = 'diff') {
+    const cid = autoStoreCode(code, id);
+    const { html: diffHtml, adds, dels } = renderDiff(code);
+    const stats = `<span class="code-stats"><span class="diff-stat-add">+${adds}</span> <span class="diff-stat-del">−${dels}</span></span>`;
+    return `<figure class="code diff" data-lang="diff"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><div class="diff-scroll">${diffHtml}</div></figure>`;
+}
+function autoLogFigure(code, id, label) {
+    const cid = autoStoreCode(code, id);
+    const { html: logHtml, errs, warns, oks } = renderLogBlock(code);
+    const pills = [];
+    if (errs)
+        pills.push(`<span class="md-lint lint-err">${errs} err</span>`);
+    if (warns)
+        pills.push(`<span class="md-lint lint-warn">${warns} warn</span>`);
+    if (oks)
+        pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
+    const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
+    return `<figure class="code log" data-lang="log"><figcaption><span>${esc(label || 'log')}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+}
+function autoNoiseFigure(code) {
+    const n = nonBlankLines(code).length;
+    return `<details class="md-details aui-noise"><summary>${n} progress lines folded</summary><div class="md-details-body"><pre class="aui-noise-raw">${esc(code)}</pre></div></details>`;
+}
+function renderKvBlock(code) {
+    const rows = [];
+    let kvCount = 0, rawCount = 0;
+    for (const line of code.split('\n')) {
+        const t = line.trim();
+        if (!t)
+            continue;
+        const sec = t.match(/^\[([^\]\n]+)\]$/);
+        if (sec) {
+            rows.push(`<div class="aui-kv-sec">${mdInline(esc(t))}</div>`);
+            continue;
+        }
+        if (/^[#;]/.test(t)) {
+            rows.push(`<div class="aui-kv-com">${esc(t)}</div>`);
+            continue;
+        }
+        const kv = t.match(/^(?:[-*]\s+)?([A-Za-z_][A-Za-z0-9_.-]{0,40})\s*([:=])\s*(.*)$/);
+        if (kv && kv[3].length) {
+            kvCount++;
+            rows.push(`<div class="aui-kv-row"><dt>${esc(kv[1])}</dt><dd>${mdInline(esc(kv[3]))}</dd></div>`);
+        }
+        else {
+            rawCount++;
+            rows.push(`<div class="aui-kv-row aui-kv-raw"><dt>·</dt><dd>${mdInline(esc(t))}</dd></div>`);
+        }
+    }
+    if (kvCount < 2 || rawCount > kvCount)
+        return null;
+    return `<dl class="aui-kv" aria-label="Key-value block">${rows.join('')}</dl>`;
+}
+function renderChecklistBlock(code) {
+    const items = [];
+    let matched = 0, raw = 0;
+    for (const line of code.split('\n')) {
+        const t = line.trim();
+        if (!t)
+            continue;
+        let done = false, text = '', ok = false, m;
+        if ((m = t.match(/^(?:[-*+]\s+)?\[([ xX])\]\s+(.*)$/))) {
+            done = m[1].toLowerCase() === 'x';
+            text = m[2];
+            ok = true;
+        }
+        else if ((m = t.match(/^([✓✔✗✘×○◐☐◻◼])\s+(.*)$/))) {
+            done = /[✓✔◼]/.test(m[1]);
+            text = m[2];
+            ok = true;
+        }
+        if (ok) {
+            matched++;
+            items.push(`<li class="task-item ${done ? 'done' : 'todo'}"><span class="task-box" aria-hidden="true">${done ? '✓' : ''}</span><span>${mdInline(esc(text))}</span></li>`);
+        }
+        else {
+            raw++;
+            items.push(`<li class="aui-check-raw">${mdInline(esc(t))}</li>`);
+        }
+    }
+    if (matched < 2 || raw > matched)
+        return null;
+    return `<ul class="aui-checklist" aria-label="Checklist">${items.join('')}</ul>`;
+}
+function renderPipeTableBlock(code) {
+    const lines = nonBlankLines(code).map((l) => l.trim());
+    if (lines.length < 3)
+        return null;
+    const sepIdx = lines.findIndex((l) => mdTableSep(l));
+    if (sepIdx < 1)
+        return null;
+    if (sepIdx > 1)
+        return null;
+    const header = mdTableRow(lines[0]) || [];
+    const aligns = mdTableAligns(lines[sepIdx]);
+    if (!header.length)
+        return null;
+    const rows = [];
+    for (let i = sepIdx + 1; i < lines.length; i++) {
+        if (!lines[i].includes('|'))
+            return null;
+        const cells = mdTableRow(lines[i]) || [];
+        if (cells.length > header.length)
+            return null;
+        rows.push(cells);
+    }
+    if (!rows.length)
+        return null;
+    return mdTableHtml(header, rows, aligns);
+}
+function renderCsvTableBlock(code) {
+    const rows = nonBlankLines(code).map((l) => l.split(',').map((c) => c.trim()));
+    if (rows.length < 2 || rows[0].length < 2)
+        return null;
+    const width = rows[0].length;
+    if (rows.some((r) => r.length !== width))
+        return null;
+    if (!rows.slice(1).some((r) => r.slice(1).some((c) => /^-?\d+(?:\.\d+)?%?$/.test(c))))
+        return null;
+    return mdTableHtml(rows[0], rows.slice(1));
+}
+/**
+ * Route a model-predicted label to a lossless renderer. Returns null whenever
+ * the structural validator cannot guarantee the source survives intact, so
+ * callers always have a safe fallback (markdown or escaped code figure).
+ */
+function renderAutoUiStructured(code, label, id) {
+    switch (label) {
+        case 'diff':
+            return looksLikeDiffBlock(code) ? autoDiffFigure(code, id, 'diff') : null;
+        case 'log':
+            return looksLikeLogBlock(code) ? autoLogFigure(code, id, 'log') : null;
+        case 'diagram':
+            return looksLikeDiagramBlock(code) ? autoDiagramFigure(code, id) : null;
+        case 'kv':
+            return renderKvBlock(code);
+        case 'checklist':
+            return renderChecklistBlock(code);
+        case 'table':
+            return renderPipeTableBlock(code);
+        case 'chart-data': {
+            const chartHtml = renderChartCard(code);
+            if (chartHtml)
+                return chartHtml;
+            return renderCsvTableBlock(code);
+        }
+        case 'json': {
+            try {
+                JSON.parse(String(code).trim());
+            }
+            catch {
+                return null;
+            }
+            return autoCodeFigure(code, 'json', id, 'json');
+        }
+        case 'callout': {
+            const lines = nonBlankLines(code);
+            if (!lines.length || !lines.every((l) => /^\s*>/.test(l)))
+                return null;
+            return mdBlock(code);
+        }
+        case 'code':
+            return looksLikeCodeBlock(code) ? autoCodeFigure(code, guessCodeLang(code), id) : null;
+        case 'trace-noise':
+            return looksLikeNoiseBlock(code) ? autoNoiseFigure(code) : null;
+        default:
+            return null;
+    }
+}
+function renderProseSegment(seg, headings) {
+    const text = String(seg ?? '').trim();
+    if (!text)
+        return '';
+    const lineCount = nonBlankLines(text).length;
+    const chunks = text.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
+    const whole = classifyAutoUiBlock(text);
+    const wholeMin = AUTO_UI_PROSE_MIN[whole.label];
+    let wholeAllowed = true;
+    if (chunks.length > 1) {
+        // Mixed prose + structured block: only render the whole segment as one
+        // structure when its leading chunk is itself part of that structure.
+        const lead = classifyAutoUiBlock(chunks[0]);
+        const leadMin = AUTO_UI_PROSE_MIN[lead.label];
+        wholeAllowed = AUTO_UI_STRUCTURAL.has(lead.label) && leadMin !== undefined && lead.confidence >= leadMin;
+    }
+    if (wholeAllowed && AUTO_UI_STRUCTURAL.has(whole.label) && wholeMin !== undefined && whole.confidence >= wholeMin) {
+        if (lineCount >= 2 || whole.label === 'json') {
+            const auto = renderAutoUiStructured(text, whole.label);
+            if (auto)
+                return auto;
+        }
+    }
+    if (chunks.length === 1)
+        return mdBlock(text, headings);
+    let out = '';
+    let buf = [];
+    const flush = () => {
+        if (buf.length) {
+            out += mdBlock(buf.join('\n\n'), headings);
+            buf = [];
+        }
+    };
+    for (const rawChunk of chunks) {
+        const chunk = rawChunk.trim();
+        if (!chunk)
+            continue;
+        const pred = classifyAutoUiBlock(chunk);
+        const minConf = AUTO_UI_PROSE_MIN[pred.label];
+        if (AUTO_UI_STRUCTURAL.has(pred.label) && minConf !== undefined && pred.confidence >= minConf) {
+            const chunkLines = nonBlankLines(chunk).length;
+            if (chunkLines >= 2 || pred.label === 'json') {
+                const auto = renderAutoUiStructured(chunk, pred.label);
+                if (auto) {
+                    flush();
+                    out += auto;
+                    continue;
+                }
+            }
+        }
+        buf.push(chunk);
+    }
+    flush();
+    return out;
 }
 function isAsciiDiagram(lang, code) {
     if (lang && !/^(text|ascii|diagram|txt)$/i.test(lang))
@@ -934,7 +1325,8 @@ function normalizeFlattenedMarkdown(src) {
     return segs.join('```');
 }
 export function fmtBody(raw) {
-    const unwrapped = normalizeFlattenedMarkdown(unwrapNestedReportJson(String(raw ?? '')));
+    const cleanRaw = sanitizeAutoUiText(raw);
+    const unwrapped = normalizeFlattenedMarkdown(unwrapNestedReportJson(cleanRaw));
     const { fmHtml, rest: afterFm } = splitFrontmatter(unwrapped);
     const { preludeHtml, mainMd: rest } = collapseIntermediateTurns(afterFm);
     const parts = rest.split(/```/);
@@ -973,11 +1365,20 @@ export function fmtBody(raw) {
                     return;
                 }
             }
-            if (!lang || /^(text|txt)$/i.test(lang)) {
+            const plainFence = !lang || /^(text|txt|plain|output)$/i.test(lang);
+            if (plainFence) {
                 const receiptHtml = renderReceiptCard(code, id);
                 if (receiptHtml) {
                     html += receiptHtml;
                     return;
+                }
+                const pred = classifyAutoUiBlock(code);
+                if (pred.confidence >= (AUTO_UI_FENCE_MIN[pred.label] ?? 0.6)) {
+                    const autoHtml = renderAutoUiStructured(code, pred.label, id);
+                    if (autoHtml) {
+                        html += autoHtml;
+                        return;
+                    }
                 }
             }
             const lines = code.split('\n');
@@ -1003,14 +1404,15 @@ export function fmtBody(raw) {
                 const diagram = isAsciiDiagram(lang, code);
                 const cls = `code${diagram ? ' diagram' : ''}`;
                 const label = diagram ? 'diagram' : (lang || 'code');
-                const langKind = diagram ? 'diagram' : (normLang(lang) || 'plain');
-                const body = diagram ? esc(code) : highlightCode(code, lang);
+                const effectiveLang = !lang ? guessCodeLang(code) : lang;
+                const langKind = diagram ? 'diagram' : (normLang(effectiveLang) || 'plain');
+                const body = diagram ? esc(code) : highlightCode(code, effectiveLang);
                 const lineBadge = lines.length > 1 ? `<span class="code-lines">${lines.length}L</span>` : '';
                 html += `<figure class="${cls}" data-lang="${esc(langKind)}"><figcaption><span>${esc(label)}</span>${lineBadge}<div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button></figcaption><pre><code>${body}</code></pre></figure>`;
             }
         }
         else if (seg.trim()) {
-            html += mdBlock(seg, headings);
+            html += renderProseSegment(seg, headings);
         }
     });
     if (headings.length >= 3) {

@@ -1,7 +1,7 @@
 // Modular interactive charting ("Intelligent UI") for Relay FE.
 // Zero external dependencies: renders theme-aware inline SVG + accessible table
 // fallback from fenced ```relay-chart JSON blocks.
-import { esc } from './text.js';
+import { esc } from './text.js?v=6600c36b';
 const PALETTE = [
     'var(--accent)',
     'var(--signal)',

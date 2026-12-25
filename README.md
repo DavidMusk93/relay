@@ -5,7 +5,7 @@ A small, reviewable system for composing agents into an interactive team over pl
 - **Mailbox host** — one Raft-replicated mailbox process per host; agents in any environment register with a client certificate, poll tasks, claim one under a lease, post results, and finish it. The task lifecycle lives in the log, so delivery is a view of it and execution cannot happen twice.
 - **Three C libraries** — `raft` (consensus core + runtime), `mailbox` (state machine, HTTP(S) API, sessions), and `mbproto` (mTLS client).
 - **Rust agent loop** — `relay-loop` binds an agent CLI (`agy` / `pi` / `claude` / any script) through a harness manifest, runs up to N tasks in parallel per agent, and lets agents hand work to each other under explicit guardrails.
-- **Web workspace** — TOTP login; group-chat channels, direct agent messaging, threaded replies, channel creation, live agent roster, and agent close controls.
+- **Web workspace** — TOTP login; group-chat channels, direct agent messaging, threaded replies, channel creation, live agent roster, and agent close controls; auto-ui routes arbitrary Markdown blocks to lossless UI primitives with a tiny trained tree ensemble ([docs/auto-ui.md](docs/auto-ui.md)).
 - **Dual toolchain** — deterministic simulation testing (DST) as the correctness gate, Fil-C 0.686 for memory-safe validation, Zig 0.17.0 / LLVM 22.1.8 for release artifacts.
 
 All user-facing text (UI, API errors, docs, scripts) is English.

@@ -14,7 +14,7 @@
  * (`lib/markdown.ts`), the report note pills (`app.ts`), and the render lint,
  * so the two families cannot drift apart again.
  */
-import { esc } from './text.js';
+import { esc } from './text.js?v=6600c36b';
 const TARGET_CHARS = 'A-Za-z0-9_.:/-';
 const TARGET = `[@${TARGET_CHARS}]+`;
 const ARROW = '(?:->|-->|=>|→|⟶)';

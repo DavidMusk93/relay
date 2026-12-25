@@ -27,26 +27,34 @@ if (existsSync(fontsSrc)) {
 
 const hashOf = (p) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8);
 
-// Version every ./lib/*.js import inside dist/app.js (and nested ./charts.js
-// inside dist/lib/markdown.js) so CDN/browser caches cannot serve a mismatched
-// module export after a deploy.
+const libDir = join(dist, 'lib');
+const libFiles = readdirSync(libDir).filter((f) => f.endsWith('.js'));
+const libHash = new Map(libFiles.map((name) => [name, hashOf(join(libDir, name))]));
+
+// Version every relative ./lib/*.js import from app.js and every relative
+// ./NAME.js import between dist/lib modules (markdown -> charts/auto-ui-core,
+// auto-ui-core -> auto-ui-features/auto-ui-model) so CDN/browser caches cannot
+// serve a mismatched module after a deploy.
 let appJs = readFileSync(join(dist, 'app.js'), 'utf8');
-for (const mod of readdirSync(join(dist, 'lib')).filter(f => f.endsWith('.js'))) {
-  const v = hashOf(join(dist, 'lib', mod));
+for (const mod of libFiles) {
+  const v = libHash.get(mod);
   appJs = appJs.replaceAll(`'./lib/${mod}'`, `'./lib/${mod}?v=${v}'`);
   appJs = appJs.replaceAll(`"./lib/${mod}"`, `"./lib/${mod}?v=${v}"`);
 }
 writeFileSync(join(dist, 'app.js'), appJs);
 
-const mdPath = join(dist, 'lib', 'markdown.js');
-let mdJs = readFileSync(mdPath, 'utf8');
-const chartsV = hashOf(join(dist, 'lib', 'charts.js'));
-const markedV = hashOf(join(vendorDst, 'marked.esm.js'));
-mdJs = mdJs.replaceAll(`'./charts.js'`, `'./charts.js?v=${chartsV}'`);
-mdJs = mdJs.replaceAll(`"./charts.js"`, `"./charts.js?v=${chartsV}"`);
-mdJs = mdJs.replaceAll(`'../vendor/marked.esm.js'`, `'../vendor/marked.esm.js?v=${markedV}'`);
-mdJs = mdJs.replaceAll(`"../vendor/marked.esm.js"`, `"../vendor/marked.esm.js?v=${markedV}"`);
-writeFileSync(mdPath, mdJs);
+for (const name of libFiles) {
+  const p = join(libDir, name);
+  let js = readFileSync(p, 'utf8');
+  js = js.replace(/(['"])\.\/([A-Za-z0-9_.-]+\.js)\1/g, (m, q, dep) => {
+    const v = libHash.get(dep);
+    return v ? `${q}./${dep}?v=${v}${q}` : m;
+  });
+  const markedV = hashOf(join(vendorDst, 'marked.esm.js'));
+  js = js.replaceAll(`'../vendor/marked.esm.js'`, `'../vendor/marked.esm.js?v=${markedV}'`);
+  js = js.replaceAll(`"../vendor/marked.esm.js"`, `"../vendor/marked.esm.js?v=${markedV}"`);
+  writeFileSync(p, js);
+}
 
 const cssV = hashOf(join(dist, 'style.css'));
 const appV = hashOf(join(dist, 'app.js'));
