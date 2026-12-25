@@ -9331,6 +9331,59 @@ fn process_task(
         // for the restarted agent, so skip posting a spurious "stopped by operator" report.
         return false;
     }
+    // First-principles completion gate: a clean report (no structured
+    // obligation and no dispatch/wait) must still not drop work that the
+    // canonical Relay Todo module infers as open. The Todo module evaluates
+    // the task prompt plus this provisional report; if it finds open work, the
+    // loop schedules a continuation task instead of ending the lineage.
+    let mut todo_gate_items: Vec<TodoGateItem> = Vec::new();
+    let mut todo_gate_attempt: usize = 0;
+    let clean_terminal_candidate = result.succeeded
+        && t.kind != "review"
+        && billing_detail.is_none()
+        && !has_async_wait
+        && incomplete_successor.is_none()
+        && open_contract_items == 0
+        && env_scope_gap.is_none()
+        && dispatched_ids.is_empty()
+        && pending_review.is_none()
+        && budget_human_escalation.is_none();
+    if clean_terminal_candidate {
+        let draft_reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
+        match evaluate_todo_gate(&cfg.name, t, &draft_reply) {
+            Ok(items) if !items.is_empty() => {
+                todo_gate_items = items;
+                todo_gate_attempt = todo_continuation_attempt(&t.body) + 1;
+                let summary = todo_gate_items
+                    .iter()
+                    .map(|i| format!("{}:{} ({})", i.category, i.id, i.lifecycle))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
+                    notes.push(format!(
+                        "todo_gate: open {} — scheduling continuation {}/{}",
+                        summary, todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                    ));
+                } else {
+                    notes.push(format!(
+                        "todo_gate: open {} — continuation budget exhausted ({}/{}), escalating to human",
+                        summary, MAX_TODO_CONTINUATIONS, MAX_TODO_CONTINUATIONS
+                    ));
+                }
+                log.log(&format!(
+                    "task #{}: todo gate open ({}) attempt {}/{}",
+                    t.id, one_line(&summary, 160), todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log.log(&format!(
+                    "task #{}: todo gate skipped (evaluator unavailable: {})",
+                    t.id, one_line(&e, 160)
+                ));
+            }
+        }
+    }
     let mut reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);
     if let Some((verdict, source)) = review_verdict {
         reply = attach_review_verdict_json(reply, verdict, source);
@@ -9384,6 +9437,31 @@ fn process_task(
                         cb_depth, &chain_csv(&next_chain), log,
                     ) {
                         log.log(&format!("callback #{} -> {} for report #{} (depth {})", cb_id, cb_to, rid, cb_depth));
+                    }
+                }
+            }
+            if !todo_gate_items.is_empty() {
+                if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
+                    let body = todo_gate_prompt(&cfg.name, t.id, rid, todo_gate_attempt, &todo_gate_items);
+                    let to = format!("@{}", cfg.name);
+                    if let Some(cid) = retry_send_ex(c, &cfg.name, &to, &body, "task", rid, 0, "", log) {
+                        log.log(&format!(
+                            "todo gate continuation #{} -> {} for task #{} (report #{}, attempt {}/{})",
+                            cid, to, t.id, rid, todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                        ));
+                    }
+                } else {
+                    let ids = todo_gate_items
+                        .iter()
+                        .map(|i| i.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let body = format!(
+                        "Relay Todo gate: task #{} report #{} still has open Todo item(s) [{}] after {} automatic continuation(s); human decision required.",
+                        t.id, rid, ids, MAX_TODO_CONTINUATIONS
+                    );
+                    if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
+                        log.log(&format!("todo gate escalation #{} for task #{} (report #{})", eid, t.id, rid));
                     }
                 }
             }
@@ -9512,6 +9590,234 @@ fn preflight_missing_tools(cfg: &Config) -> Vec<String> {
         }
     }
     missing
+}
+
+/// Maximum automatic todo-gate continuations for one task lineage before the
+/// loop escalates to a human instead of re-dispatching forever.
+const MAX_TODO_CONTINUATIONS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TodoGateItem {
+    id: String,
+    category: String,
+    priority: String,
+    agent: String,
+    title: String,
+    evidence: String,
+    suggested_prompt: String,
+    lifecycle: String,
+}
+
+/// Extract the JSON objects inside a named array field. Used only for the
+/// fixed, small output of `scripts/todo-eval.mjs`.
+fn split_json_array_objects<'a>(json_text: &'a str, key: &str) -> Vec<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let mut offset = 0usize;
+    while let Some(rel) = json_text[offset..].find(&pat) {
+        let key_end = offset + rel + pat.len();
+        let after_key = &json_text[key_end..];
+        if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
+            let value = after_colon.trim_start();
+            if value.starts_with('[') {
+                return split_message_objects(&value[1..]);
+            }
+        }
+        offset = key_end;
+    }
+    Vec::new()
+}
+
+/// Locate a repository asset relative to the running binary, cwd, or
+/// `RELAY_REPO_ROOT`. The deployed binary lives under the repository, while
+/// tests run from the crate directory.
+fn find_repo_asset(rel: &str) -> Option<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(v) = env::var("RELAY_REPO_ROOT") {
+        if !v.trim().is_empty() {
+            roots.push(std::path::PathBuf::from(v));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Some(exe) = self_exe_path() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        while let Some(p) = cur {
+            roots.push(p.clone());
+            cur = p.parent().map(|x| x.to_path_buf());
+        }
+    }
+    for root in roots {
+        let candidate = root.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_todo_gate_output(text: &str) -> Vec<TodoGateItem> {
+    let mut out = Vec::new();
+    for chunk in split_json_array_objects(text, "todos") {
+        let id = runner::json_str_field(chunk, "id").unwrap_or_default();
+        let category = runner::json_str_field(chunk, "category").unwrap_or_default();
+        let lifecycle = runner::json_str_field(chunk, "lifecycle")
+            .unwrap_or_else(|| "open".to_string());
+        if id.is_empty() || category.is_empty() {
+            continue;
+        }
+        // A done, already-running, or already-queued Todo is not stranded work.
+        if matches!(lifecycle.as_str(), "done" | "queued" | "running") {
+            continue;
+        }
+        // Review SLA is surfaced separately by the mailbox/escalation path.
+        if category == "review_sla" {
+            continue;
+        }
+        out.push(TodoGateItem {
+            id,
+            category,
+            priority: runner::json_str_field(chunk, "priority").unwrap_or_default(),
+            agent: runner::json_str_field(chunk, "agent").unwrap_or_default(),
+            title: runner::json_str_field(chunk, "title").unwrap_or_default(),
+            evidence: runner::json_str_field(chunk, "evidence").unwrap_or_default(),
+            suggested_prompt: runner::json_str_field(chunk, "suggestedPrompt").unwrap_or_default(),
+            lifecycle,
+        });
+    }
+    out
+}
+
+fn todo_eval_command(input: &str) -> Result<String, String> {
+    let script = find_repo_asset("scripts/todo-eval.mjs")
+        .ok_or_else(|| "scripts/todo-eval.mjs not found".to_string())?;
+    let module = find_repo_asset("web/dist/lib/todo.js")
+        .ok_or_else(|| "web/dist/lib/todo.js not found".to_string())?;
+    let mut child = Command::new("node")
+        .arg(&script)
+        .arg(&module)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn node: {}", e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("write todo-eval stdin: {}", e))?;
+    }
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(8) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("todo-eval timed out after 8s".to_string());
+            }
+            Err(e) => return Err(format!("wait todo-eval: {}", e)),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("read todo-eval output: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "todo-eval exit {}: {}",
+            output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+            one_line(err.trim(), 240)
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("todo-eval stdout: {}", e))
+}
+
+/// Build the task/report pair the Todo module should evaluate. This is a
+/// task-local projection of the same message shape the web Todo module reads:
+/// the task prompt defines the requested work, the provisional report is the
+/// just-finished agent output. Other historical thread reports are irrelevant
+/// to whether this task dropped an open obligation.
+fn todo_gate_input_json(cfg_name: &str, t: &Task, provisional_report: &str) -> String {
+    let root = format!(
+        "{{\"id\":{},\"from\":{},\"kind\":\"task\",\"to\":[\"@{}\"],\"state\":\"done\",\"reply_to\":0,\"ts\":0,\"body\":{}}}",
+        t.id,
+        json_string(&t.from),
+        cfg_name,
+        json_string(&t.body),
+    );
+    let report = format!(
+        "{{\"id\":{},\"from\":{},\"kind\":\"report\",\"to\":[\"#byte-devops\"],\"state\":\"done\",\"reply_to\":{},\"ts\":{},\"body\":{}}}",
+        t.id + 1,
+        json_string(cfg_name),
+        t.id,
+        now_epoch_secs().saturating_mul(1000),
+        json_string(provisional_report),
+    );
+    format!("{{\"messages\":[{},{}],\"live_progress\":[]}}", root, report)
+}
+
+fn evaluate_todo_gate(cfg_name: &str, t: &Task, provisional_report: &str) -> Result<Vec<TodoGateItem>, String> {
+    let input = todo_gate_input_json(cfg_name, t, provisional_report);
+    let out = todo_eval_command(&input)?;
+    if runner::json_bool_field(&out, "ok") == Some(false) {
+        return Err("todo-eval returned ok=false".to_string());
+    }
+    Ok(parse_todo_gate_output(&out))
+}
+
+fn todo_continuation_attempt(body: &str) -> usize {
+    let Some(pos) = body.find("[relay-todo ") else { return 0; };
+    let rest = &body[pos..];
+    let Some(end) = rest.find(']') else { return 0; };
+    let head = &rest[..end];
+    let Some(apos) = head.find("attempt=") else { return 0; };
+    head[apos + "attempt=".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0)
+}
+
+fn todo_gate_prompt(
+    cfg_name: &str,
+    task_id: i64,
+    report_id: i64,
+    attempt: usize,
+    items: &[TodoGateItem],
+) -> String {
+    let ids = items
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut details = String::new();
+    for item in items.iter().take(4) {
+        details.push_str(&format!(
+            "- [{}] {} (priority={}, lifecycle={})\n  evidence: {}\n  next: {}\n",
+            item.category,
+            one_line(&item.title, 160),
+            item.priority,
+            item.lifecycle,
+            one_line(&item.evidence, 260),
+            one_line(&item.suggested_prompt, 240),
+        ));
+    }
+    format!(
+        "[relay-todo {} attempt={}] @{} Relay's Todo module still finds open work after report #{} (task #{}):\n{}\n\
+         Continue the remaining work now and report concrete command results. If the work is waiting on an external build/condition, register a legal ```relay-wait block; for multi-step acceptance, track each item in a ```relay-contract block with evidence. Do not end with a clean status=ok while any item above remains open. (automatic continuation {}/{})",
+        ids,
+        attempt,
+        cfg_name,
+        report_id,
+        task_id,
+        details,
+        attempt,
+        MAX_TODO_CONTINUATIONS,
+    )
 }
 
 fn main() {
@@ -17407,5 +17713,58 @@ reason: query list export is not authorized\n\
         );
         let garbage_items = parse_contract_items(&garbage_report);
         assert_eq!(evaluate_acceptance_coverage(&garbage_items, &full_fixture, None, None), CoverageVerdict::Uncovered);
+    }
+
+    #[test]
+    fn todo_gate_parses_open_items_and_filters_closed_or_review_sla() {
+        let out = r#"{"ok":true,"todos":[
+            {"id":"61666:ci_mr","category":"ci_mr","priority":"P0","agent":"fd","title":"CI pending","evidence":"build still running","suggestedPrompt":"check CI","lifecycle":"open"},
+            {"id":"61666:review_sla","category":"review_sla","priority":"P0","agent":"opencode","title":"SLA","evidence":"late","suggestedPrompt":"escalate","lifecycle":"open"},
+            {"id":"61666:done","category":"e2e","priority":"P1","agent":"fd","title":"done","evidence":"ok","suggestedPrompt":"none","lifecycle":"done"},
+            {"id":"61666:active","category":"seed_rollout","priority":"P1","agent":"fd","title":"running","evidence":"active","suggestedPrompt":"wait","lifecycle":"running"}
+        ]}"#;
+        let items = parse_todo_gate_output(out);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "61666:ci_mr");
+        assert_eq!(items[0].category, "ci_mr");
+        assert_eq!(items[0].suggested_prompt, "check CI");
+    }
+
+    #[test]
+    fn todo_continuation_attempt_reads_marker() {
+        assert_eq!(todo_continuation_attempt("ordinary task"), 0);
+        assert_eq!(todo_continuation_attempt("[relay-todo 61666:ci_mr attempt=2] continue"), 2);
+        assert_eq!(todo_continuation_attempt("prefix [relay-todo 1:x attempt=10] tail"), 10);
+        assert_eq!(todo_continuation_attempt("[relay-todo bad]"), 0);
+    }
+
+    #[test]
+    fn todo_gate_catches_64047_pending_ci_through_todo_module() {
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let task = Task {
+            id: 61666,
+            from: "lead".into(),
+            kind: "task".into(),
+            body: "@fd 基于 #61436 继续：\n- 及时提交相关mr，默认值要最佳。\n- 然后通过种子节点发布，测试，输出报告。".into(),
+            reply_to: 0,
+            depth: 0,
+            chain: vec![],
+            cancel: Arc::new(CancelHandle::new()),
+        };
+        let narrative = "当前状态：\n\n- FDB MR !1442 已合并（`825cae62`），CI 9 项全部通过。\n- SE pin MR !3166 的 6/7 项 pre-merge 检查通过；`Jenkins Coverage Gate`（build 4952）仍在运行。\n\n继续等待构建完成，完成后自动继续合并、部署与验证。";
+        let provisional = format!(
+            "{{\"v\":1,\"status\":\"ok\",\"narrative\":{},\"trace\":[],\"notes\":[\"session: t58168 (x)\"]}}",
+            json_string(narrative)
+        );
+        let items = evaluate_todo_gate("fd", &task, &provisional).expect("todo module evaluates #64047 shape");
+        assert!(
+            items.iter().any(|i| i.id == "61666:ci_mr" && i.category == "ci_mr" && i.lifecycle == "open"),
+            "expected open ci_mr Todo from canonical module, got {:?}", items
+        );
+        let prompt = todo_gate_prompt("fd", task.id, 64047, 1, &items);
+        assert!(prompt.starts_with("[relay-todo 61666:ci_mr attempt=1]"));
+        assert!(prompt.contains("pre-merge CI"));
     }
 }

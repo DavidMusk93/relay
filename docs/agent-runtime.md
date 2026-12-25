@@ -891,6 +891,20 @@ pass. Before round 3, a `fail` bounces silently back to the executor that
 requested the review (the last agent in the review task's chain) as a `task`
 with the findings and round counter; a failed verdict never wakes the human.
 
+### Todo-module completion gate
+
+- A clean `status=ok` report with no `relay-dispatch`, `relay-wait`,
+  `relay-contract`, incomplete `successor_id`, review escalation, or async wait
+  is no longer treated as terminal when work remains.
+- The loop asks the canonical web Todo module (`web/dist/lib/todo.js` via
+  `scripts/todo-eval.mjs`) for open Todos inferred from the task prompt and
+  provisional report.
+- When a non-done Todo remains, the report notes `todo_gate: open ...` and the
+  loop emits a continuation `task` to the same agent in the same thread,
+  marked `[relay-todo <id> attempt=N]`.
+- After `MAX_TODO_CONTINUATIONS` (3) automatic continuations, the loop records
+  one `review_escalation` for human decision instead of looping forever.
+
 ## Attention bar and meaningful unread
 
 The header shows the first screen as an **Attention bar** above the feed: it
