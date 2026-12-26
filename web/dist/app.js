@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintO
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=25f8648d';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js?v=34a136fe';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js?v=cbe8663e';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from './lib/todo.js?v=b2b2be15';

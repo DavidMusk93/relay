@@ -249,10 +249,11 @@ test('computeAdaptiveRunBodyHeight claims empty viewport space below in focus an
 });
 
 test('computeRunWindowStart mounts latest window first and steps cleanly to full history', () => {
-  assert.equal(computeRunWindowStart(25, RUN_LAZY_INITIAL), 0);
+  assert.equal(computeRunWindowStart(RUN_LAZY_INITIAL - 1, RUN_LAZY_INITIAL), 0);
+  assert.equal(computeRunWindowStart(RUN_LAZY_INITIAL, RUN_LAZY_INITIAL), 0);
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL), 180 - RUN_LAZY_INITIAL);
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP), 180 - (RUN_LAZY_INITIAL + RUN_LAZY_STEP));
-  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP * 2), 0);
+  assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL + RUN_LAZY_STEP * 20), 0);
   assert.equal(computeRunWindowStart(180, RUN_LAZY_INITIAL, true), 0);
 });
 

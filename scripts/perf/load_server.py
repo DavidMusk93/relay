@@ -54,7 +54,8 @@ def build_state():
                     "v": 1,
                     "status": "stopped",
                     "chip": "stopped by operator — partial output",
-                    "narrative": ("## Result 39\n\n- checked 42 cases\n- **all passed**\n\n"
+                    "narrative": ("## Result 39\n\n- checked 42 cases\n- **all passed**\n"
+                                  "42 tests: 42 passed, 0 failed.\n\n"
                                   "MR tide/velox!255 and https://code.byted.org/tide/velox/-/pipelines/1; "
                                   "changed `scripts/relay_ops.py`.\n\n"
                                   "```bash\nmake test\n```\n\n"
@@ -84,12 +85,15 @@ def build_state():
                          "reply_to": root if i % 5 == 0 else mid + i - 1,
                          "body": f"## checkpoint {i}\n\n- iteration {i} verified" if i % 25 == 24
                                  else f"note {i}: still iterating on the renderer"})
+    live_progress = []
     for i in range(5):
         tid = 7000 + i
         messages.append({"id": tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
                          "ts": now - 60_000 - i * 1000, "reply_to": 0, "body": f"live task {i}"})
         messages.append({"id": 7100 + i, "from": agents[i % 3], "to": ["#chatroom"], "kind": "progress",
                          "ts": now - 50_000, "reply_to": tid, "body": trace(tid, "bash npm run build")})
+        live_progress.append({"task_id": tid, "from": agents[i % 3], "ts": now - 50_000,
+                              "seq": i + 1, "body": trace(tid, "bash npm run build")})
     probe_id = 7500
     messages.append({"id": probe_id, "from": "lead", "to": ["@pi-od"], "kind": "probe",
                      "ts": now - 40_000, "reply_to": 0, "body": "self-check: report your tool versions"})
@@ -102,6 +106,19 @@ def build_state():
                      "ts": now - 37_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
     messages.append({"id": probe_id + 4, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
                      "ts": now - 36_000, "reply_to": probe_id + 2, "body": "**Findings**\n\n- one\n- two"})
+    # A report whose /api/state body is a 4 KiB preview and whose full body is
+    # fetched on demand from /api/messages/{thread}.
+    cut_root = 8100
+    cut_id = 8101
+    full_cut_body = json.dumps({"v": 1, "status": "ok",
+                                "narrative": "## Full report\n\nFULL_REPORT_MARKER\n\n"
+                                             + ("- complete body detail\n" * 20)})
+    messages.append({"id": cut_root, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 15_000, "reply_to": 0, "body": "cut body probe"})
+    cut_preview = full_cut_body[:96] + "\u2026"
+    messages.append({"id": cut_id, "from": "pi-od", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 14_000, "reply_to": cut_root, "body": cut_preview,
+                     "body_cut": True, "body_bytes": len(full_cut_body)})
     # A legacy plain-text report (written before the structured protocol) and a
     # retired agent: both still appear in stored state and must render cleanly.
     messages.append({"id": 6000, "from": "lead", "to": ["#chatroom"], "kind": "task",
@@ -114,6 +131,8 @@ def build_state():
                              "---\ndispatched @pi-go (depth 1, message #9002)"})
     messages.sort(key=lambda m: m["id"])
     return {
+        "_full_cut_report": {"id": cut_id, "body": full_cut_body,
+                             "body_bytes": len(full_cut_body)},
         "cluster": {"role": "leader", "term": 40, "commit": 900, "node": 1},
         "groups": [{"name": "chatroom", "members": agents},
                    {"name": "byte-devops", "members": ["se", "velox", "fd", "e2e", "flowkit"]}],
@@ -129,6 +148,7 @@ def build_state():
             {"name": "fringedb", "harness": "traex · old", "caps": ["fd"], "groups": ["byte-devops"], "online": False, "pending": 0, "closed": 1, "slots": 3},
         ],
         "messages": messages[-300:],
+        "live_progress": live_progress,
     }
 
 
@@ -166,13 +186,31 @@ class Handler(BaseHTTPRequestHandler):
         if url == "/api/auth/status":
             return self._json({"authenticated": True, "otp_configured": True})
         if url == "/api/state":
-            return self._json(self.state)
+            payload = {k: v for k, v in self.state.items() if not k.startswith("_")}
+            if "since=" in self.path:
+                # Delta poll: metadata + live progress only; existing messages stay client-side.
+                payload = {**payload, "delta": True, "messages": []}
+            return self._json(payload)
         if url == "/api/metrics":
             return self._json({"mailbox": {"messages_total": 300, "message_body_bytes": 900000,
                                            "active_conns": 9, "feedback_open": 0, "feedback_total": 0}, "ops": {}})
         if url.startswith("/api/messages/"):
-            root = int(url.rsplit("/", 1)[-1])
-            msgs = [m for m in self.state["messages"] if m["id"] == root or m.get("reply_to") == root]
+            mid = int(url.rsplit("/", 1)[-1])
+            root = mid
+            by_id = {m["id"]: m for m in self.state["messages"]}
+            if mid in by_id and by_id[mid].get("reply_to"):
+                root = by_id[mid]["reply_to"]
+            msgs = []
+            for m in self.state["messages"]:
+                if m["id"] != root and m.get("reply_to") != root:
+                    continue
+                copy = dict(m)
+                full = self.state.get("_full_cut_report")
+                if full and m["id"] == full["id"]:
+                    copy["body"] = full["body"]
+                    copy["body_bytes"] = full["body_bytes"]
+                    copy.pop("body_cut", None)
+                msgs.append(copy)
             return self._json({"root": root, "has_more": False, "messages": msgs})
         self.send_response(404)
         self.end_headers()
