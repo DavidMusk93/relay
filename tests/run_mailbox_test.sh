@@ -107,6 +107,21 @@ assert len(prog) == 0, f'ephemeral progress must stay out of the state message w
 live = [p for p in state.get('live_progress', []) if p.get('task_id') == tid and p.get('from') == 'alice']
 assert len(live) == 1 and '319s' in live[0]['body'], live
 print('state window ok: task', tid, 'messages in state', len(ids))
+# Long reports are previewed in /state (never bloating every 1.5s poll) while
+# ?active=1 returns only queued/running task bodies for relay-loop checks.
+long_body = 'R' * 20000
+st, rep = call('POST', '/api/messages', {'from': 'lead', 'to': ['#chatroom'], 'kind': 'report', 'body': long_body, 'reply_to': tid})
+assert st == 200, (st, rep)
+st, state = call('GET', '/api/state')
+rm = next((m for m in state['messages'] if m['id'] == rep['id']), None)
+assert rm and rm.get('body_cut') is True, rm
+assert len(rm.get('body') or '') == 8192 and rm.get('body_bytes') == 20000, (len(rm.get('body') or ''), rm.get('body_bytes'))
+st, active = call('GET', '/api/state?active=1')
+assert st == 200 and isinstance(active.get('messages'), list), active
+assert all(m.get('kind') == 'task' and m.get('state') in ('queued', 'running') for m in active['messages']), active['messages']
+assert all(not m.get('body_cut') for m in active['messages']), 'active tasks carry full bodies'
+assert rep['id'] not in [m['id'] for m in active['messages']], 'active view must exclude reports'
+print('state preview/active ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
 PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }
