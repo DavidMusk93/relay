@@ -564,6 +564,11 @@ def update_nav_charts_and_cut_body(browser):
                 })(),
                 overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
                 autoBtn: document.querySelectorAll('.rc-auto-btn').length,
+                terminal: (() => {
+                    const el = document.querySelector('.aui-terminal-block, .aui-layer-terminal');
+                    return el ? {kind: el.getAttribute('data-terminal'), token: el.getAttribute('data-terminal-token'), left: Math.round(el.getBoundingClientRect().left), width: Math.round(el.getBoundingClientRect().width)} : null;
+                })(),
+                blockLefts: [...document.querySelectorAll('.reply-body > *, .report-narrative > *, .report-narrative .aui-layer, .reply-body .aui-layer')].slice(0, 16).map(e => Math.round(e.getBoundingClientRect().left)),
                 headerTop: Math.round(document.getElementById('focusBar').getBoundingClientRect().top),
                 feedTop: Math.round(document.getElementById('feedScroll').getBoundingClientRect().top),
                 rightGap: (() => {
@@ -587,6 +592,12 @@ def update_nav_charts_and_cut_body(browser):
             problems.append(f"{label}: message paragraph leaves {info['rightGap']}px blank on the right")
         if not info["chart"] or not info["chartFits"]:
             problems.append(f"{label}: test summary chart must render inside the viewport, saw {info}")
+        term = info.get("terminal")
+        if not term or term.get("kind") != "err" or term.get("token") not in ("FAIL", "失败"):
+            problems.append(f"{label}: terminal red outcome was not sensed/rendered: {term}")
+        lefts = info.get("blockLefts") or []
+        if lefts and max(lefts) - min(lefts) > 1:
+            problems.append(f"{label}: adjacent auto-ui blocks misalign horizontally: {lefts}")
         if info.get("chartRightGap", 999) > 48:
             problems.append(f"{label}: report chart leaves {info.get('chartRightGap')}px blank on the right")
         if info["autoBtn"] < 1:

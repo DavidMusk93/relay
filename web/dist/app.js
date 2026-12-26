@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, testSummaryChart } from './lib/markdown.js?v=414b9c2b';
-import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, testSummaryChart } from './lib/markdown.js?v=535fc9b2';
+import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=dac06550';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=33e4afd1';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js?v=cbe8663e';
@@ -44,8 +44,19 @@ function copyText(text, done) {
     else
         fallback();
 }
-function reportChip(text) {
-    return text ? `<div class="report-status">${esc(text)}</div>` : '';
+function reportChip(text, status = '') {
+    if (!text)
+        return '';
+    const s = String(status || '').toLowerCase();
+    let tone = '';
+    if (['error', 'failed', 'failure', 'fail'].includes(s) || /\b(?:fail(?:ed|ure)?|error|timed out|blocked|rejected)\b/i.test(String(text)))
+        tone = 'err';
+    else if (['timeout', 'stopped', 'partial', 'warn', 'warning'].includes(s) || /\b(?:stopped|partial|timeout|timed out)\b/i.test(String(text)))
+        tone = 'warn';
+    else if (['ok', 'success', 'succeeded', 'passed', 'done'].includes(s) || /\b(?:passed|succeeded|success|green|verified)\b/i.test(String(text)))
+        tone = 'ok';
+    const cls = tone ? ` st-${tone}` : '';
+    return `<div class="report-status${cls}"${tone ? ` data-tone="${tone}"` : ''}>${esc(text)}</div>`;
 }
 function reportNotes(notes, id = 0, hasDiff = false, narrative = '') {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
@@ -1324,7 +1335,7 @@ function reportChartHtml(f) {
 }
 function fmtReport(raw, id) {
     const f = reportFields(raw);
-    let html = reportChip(f.chip);
+    let html = reportChip(f.chip, f.status);
     html += outcomeBar(f.trace);
     html += diffCard(f.diff, id, '');
     html += docsStrip(f.docs, id, f.narrative);
@@ -1416,7 +1427,7 @@ function replyHtml(c) {
     }
     else {
         const f = reportFields(raw);
-        html = reportChip(f.chip);
+        html = reportChip(f.chip, f.status);
         html += outcomeBar(f.trace);
         html += diffCard(f.diff, c.id, c.from || '');
         html += docsStrip(f.docs, c.id, f.narrative);

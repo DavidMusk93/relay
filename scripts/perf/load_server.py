@@ -65,7 +65,8 @@ def build_state():
                                   "@@ -1,2 +1,2 @@\n-x = 1\n+x = 2\n```\n\n"
                                   "| case | result | notes |\n| --- | --- | --- |\n"
                                   "| mailbox model | pass | 4 seeds |\n"
-                                  "| mTLS integration | fail | transport |"),
+                                  "| mTLS integration | fail | transport |\n\n"
+                                  "**VERDICT: FAIL**"),
                     "trace": ["+120s -> bash · make test",
                               "+121s <- bash ok 1.2s · 64/64 seeds passed",
                               "+122s | seed 64 ok",

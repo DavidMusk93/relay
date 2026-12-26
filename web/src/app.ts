@@ -41,8 +41,15 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 
 
 
-  function reportChip(text) {
-    return text ? `<div class="report-status">${esc(text)}</div>` : '';
+  function reportChip(text, status = '') {
+    if (!text) return '';
+    const s = String(status || '').toLowerCase();
+    let tone = '';
+    if (['error', 'failed', 'failure', 'fail'].includes(s) || /\b(?:fail(?:ed|ure)?|error|timed out|blocked|rejected)\b/i.test(String(text))) tone = 'err';
+    else if (['timeout', 'stopped', 'partial', 'warn', 'warning'].includes(s) || /\b(?:stopped|partial|timeout|timed out)\b/i.test(String(text))) tone = 'warn';
+    else if (['ok', 'success', 'succeeded', 'passed', 'done'].includes(s) || /\b(?:passed|succeeded|success|green|verified)\b/i.test(String(text))) tone = 'ok';
+    const cls = tone ? ` st-${tone}` : '';
+    return `<div class="report-status${cls}"${tone ? ` data-tone="${tone}"` : ''}>${esc(text)}</div>`;
   }
   function reportNotes(notes, id = 0, hasDiff = false, narrative = '') {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
@@ -1236,7 +1243,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
-    let html = reportChip(f.chip);
+    let html = reportChip(f.chip, f.status);
     html += outcomeBar(f.trace);
     html += diffCard(f.diff, id, '');
     html += docsStrip(f.docs, id, f.narrative);
@@ -1323,7 +1330,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         : `<div class="reply-body kind-wrap" id="body-${esc(c.id)}">${renderKindBody(c, raw)}</div>`) + cutNotice(c);
     } else {
       const f = reportFields(raw);
-      html = reportChip(f.chip);
+      html = reportChip(f.chip, f.status);
       html += outcomeBar(f.trace);
       html += diffCard(f.diff, c.id, c.from || '');
       html += docsStrip(f.docs, c.id, f.narrative);

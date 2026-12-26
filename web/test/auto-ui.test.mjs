@@ -209,7 +209,7 @@ test('fmtBody routes user input and agent output through auto-ui without ugly fa
   assert.match(kv, /<dt>HOST<\/dt><dd>db\.local<\/dd>/);
 
   const log = fmtBody('```\n2026-12-25T10:00:00Z ERROR worker failed\n2026-12-25T10:00:01Z INFO retry ok\n```');
-  assert.match(log, /class="code log"/);
+  assert.match(log, /class="code log[^"]*"/);
   assert.match(log, /class="log-line log-err"/);
 
   const checklist = fmtBody('Tasks:\n\n✓ wrote model\n○ add tests\n○ deploy');
@@ -245,7 +245,7 @@ test('fmtBody routes user input and agent output through auto-ui without ugly fa
   assert.ok(!/class="aui-kv"/.test(prose));
 
   const ansi = fmtBody('\u001b[31mERROR\u001b[0m worker failed\nINFO retry ok');
-  assert.match(ansi, /class="code log"/);
+  assert.match(ansi, /class="code log[^"]*"/);
   assert.ok(!/\u001b/.test(ansi));
 
   const rustFence = fmtBody('```\nfn main() {\n    let mut total = 0u64;\n    println!("{}", total);\n}\n```');
@@ -317,7 +317,7 @@ test('every Auto-UI label has its own lossless renderer surface', () => {
     ['table', '| name | score |\n| --- | --- |\n| foo | 12 |\n| bar | 7 |', /class="md-table"/],
     ['code', 'function parse(input) {\n  const rows = input.split("\\n");\n  return rows.filter(Boolean);\n}', /<figure class="code"/],
     ['diff', '--- a/f.c\n+++ b/f.c\n@@ -1,2 +1,2 @@\n-old_call();\n+new_call();', /class="code diff"/],
-    ['log', '2026-12-25T10:00:00Z ERROR worker failed\n2026-12-25T10:00:01Z INFO retry ok', /class="code log"/],
+    ['log', '2026-12-25T10:00:00Z ERROR worker failed\n2026-12-25T10:00:01Z INFO retry ok', /class="code log[^"]*"/],
     ['diagram', '┌─────┐\n│ api │──▶ db\n└─────┘', /class="code diagram"/],
     ['kv', 'HOST=db.local\nPORT=5432\nMODE=strict', /class="aui-kv"/],
     ['checklist', '✓ wrote model\n○ add tests\n○ deploy', /class="aui-checklist-wrap"/],

@@ -2744,3 +2744,101 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
 .report-chart .rc-card { width: 100%; max-width: 100%; }
 .report-chart .rc-body { width: 100%; }
 .report-chart .rc-donut-wrap { justify-content: flex-start; gap: 20px; }
+
+/* ==========================================================================
+   Auto-UI v3: adjacent element alignment, terminal outcome colour & interaction
+   ========================================================================== */
+:root { --aui-pad: 12px; }
+
+/* Every block-level auto-ui module shares the same outer edges and gutters. */
+.body > *, .reply-body > *, .report-narrative > * { box-sizing: border-box; max-width: 100%; }
+.aui-kv, .aui-checklist-wrap, .aui-callout, .aui-json, .aui-noise, .md-details,
+.md-receipt, .md-table, figure.code, .diff-card, .report-notes, .aui-prose-layered,
+.body .rc-card, .reply-body .rc-card {
+  width: 100%; max-width: 100%; margin-left: 0; margin-right: 0;
+}
+.aui-json-hd, .aui-json-tree,
+.aui-noise > summary, .aui-noise-raw,
+.aui-callout, .aui-kv-row, .aui-kv-sec, .aui-kv-com,
+.md-details > summary, .md-details-body,
+.md-receipt .receipt-hd, .receipt-row,
+.code figcaption, .code pre,
+.report-notes, .report-chart .rc-card, .rc-card,
+.kb-task, .kb-escalation, .kb-request {
+  padding-left: var(--aui-pad);
+  padding-right: var(--aui-pad);
+}
+.aui-checklist-hd { padding-left: var(--aui-pad); padding-right: var(--aui-pad); }
+.aui-checklist-wrap .aui-checklist, .aui-checklist { padding: 6px 0; }
+.aui-checklist-wrap .task-item, .aui-checklist .task-item { padding: 4px var(--aui-pad); }
+.aui-checklist-wrap .aui-check-raw { padding: 3px var(--aui-pad) 3px calc(var(--aui-pad) + 24px); }
+.log-line { padding: 1px var(--aui-pad); }
+figure.code.diff .diff-scroll, figure.code.log .log-scroll { margin: 0; }
+figure.code + figure.code, .aui-kv + .aui-kv, .md-table + .md-table { margin-top: 10px; }
+
+/* Layered prose is one aligned card: all layers share a 12px inner gutter. */
+.aui-prose-layered {
+  display: flex; flex-direction: column; gap: 0;
+  border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  background: var(--surface);
+}
+.aui-layer { width: 100%; min-width: 0; padding: 10px var(--aui-pad); border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; }
+.aui-layer:first-child { border-top: 0; }
+.aui-layer-lead { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--accent); padding: 10px var(--aui-pad); }
+.aui-layer-point { padding: 10px var(--aui-pad); border-left: 0; }
+.aui-layer-section { padding: 10px var(--aui-pad); border-top: 1px solid var(--line); }
+.aui-layer-lead + .aui-layer-section { border-top: 0; }
+.aui-layer > :first-child { margin-top: 0; }
+.aui-layer > :last-child { margin-bottom: 0; }
+.aui-layer-terminal { transition: background .18s var(--ease), box-shadow .18s var(--ease); }
+.aui-layer-terminal[data-terminal="ok"] { background: var(--ok-soft); box-shadow: inset 3px 0 0 var(--ok); }
+.aui-layer-terminal[data-terminal="err"] { background: var(--danger-soft); box-shadow: inset 3px 0 0 var(--danger); }
+.aui-layer-terminal:hover, .aui-layer-terminal:focus-within { filter: saturate(1.16); }
+
+/* Terminal outcome block: sensed at the end of prose/report output. */
+.aui-terminal-block {
+  --term-color: var(--accent);
+  --term-bg: var(--accent-soft);
+  margin: 10px 0 0; padding: 9px var(--aui-pad);
+  border-radius: 9px;
+  background: var(--term-bg);
+  box-shadow: inset 3px 0 0 var(--term-color);
+  transition: background .18s var(--ease), box-shadow .18s var(--ease), filter .18s var(--ease), transform .12s var(--ease);
+  outline: none;
+}
+.aui-terminal-block[data-terminal="ok"] { --term-color: var(--ok); --term-bg: var(--ok-soft); }
+.aui-terminal-block[data-terminal="err"] { --term-color: var(--danger); --term-bg: var(--danger-soft); }
+.aui-terminal-block > :first-child { margin-top: 0; }
+.aui-terminal-block > :last-child { margin-bottom: 0; }
+.aui-terminal-block > figure.code, .aui-terminal-block > .rc-card, .aui-terminal-block > .md-table { margin-top: 0; margin-bottom: 0; }
+.aui-terminal-block:hover, .aui-terminal-block:focus-visible {
+  background: color-mix(in srgb, var(--term-bg) 82%, var(--term-color) 18%);
+  box-shadow: inset 3px 0 0 var(--term-color), 0 0 0 1.5px color-mix(in srgb, var(--term-color) 45%, transparent);
+  filter: saturate(1.15);
+}
+.aui-terminal-block:active { transform: translateY(1px); }
+
+/* Log/code figures that end with a green/red terminal verdict. */
+figure.code.log[data-terminal="ok"] { border-top-color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok-soft), inset 3px 0 0 var(--ok); }
+figure.code.log[data-terminal="err"] { border-top-color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger-soft), inset 3px 0 0 var(--danger); }
+figure.code.log[data-terminal="ok"] > figcaption { background: var(--ok-soft); }
+figure.code.log[data-terminal="err"] > figcaption { background: var(--danger-soft); }
+figure.code.log[data-terminal] { transition: box-shadow .18s var(--ease), filter .18s var(--ease); }
+figure.code.log[data-terminal]:hover { filter: saturate(1.12); }
+
+/* Report status chip: semantic tone with interactive hover/focus response. */
+.report-status.st-ok { background: var(--ok-soft); color: var(--ok); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 28%, transparent); }
+.report-status.st-err { background: var(--danger-soft); color: var(--danger); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 32%, transparent); }
+.report-status.st-warn { background: var(--warn-soft); color: var(--warn); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 30%, transparent); }
+.report-status { transition: filter .16s var(--ease), box-shadow .16s var(--ease), background .16s var(--ease); }
+.report-status:hover { filter: saturate(1.15); }
+
+/* Inline verdict/lint tones react to pointer and keyboard focus. */
+.md-lint { transition: transform .12s var(--ease), filter .16s var(--ease), box-shadow .16s var(--ease); }
+.md-lint:hover { transform: translateY(-1px); filter: saturate(1.22); }
+.aui-terminal-block .md-lint, figure.code.log[data-terminal] .md-lint { box-shadow: inset 0 0 0 1px currentColor; }
+
+@media (prefers-reduced-motion: reduce) {
+  .aui-terminal-block, .aui-layer-terminal, .report-status, .md-lint, figure.code.log[data-terminal] { transition: none; }
+  .aui-terminal-block:active { transform: none; }
+}

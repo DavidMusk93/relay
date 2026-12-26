@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBody, mdBlock, codeStore, extractMdPaths, lintRenderedMarkdown, testSummaryChart } from '../dist/lib/markdown.js';
+import { fmtBody, mdBlock, codeStore, extractMdPaths, lintRenderedMarkdown, testSummaryChart, detectTerminalOutcome } from '../dist/lib/markdown.js';
 
 test('paragraphs, headings, lists and quotes', () => {
   const html = mdBlock('## Title\n\npara one\nline two\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---');
@@ -213,7 +213,7 @@ test('inline lint badges, table verdict tinting, TLA+ syntax, and lint/log diagn
   assert.match(html, /<span class="tok-kw">MODULE<\/span>/);
   assert.match(html, /<span class="tok-op">==<\/span>/);
   // Lint/log diagnostic block with line severity + summary counts.
-  assert.match(html, /class="code log" data-lang="log"/);
+  assert.match(html, /class="code log[^"]*" data-lang="log"/);
   assert.match(html, /<span class="md-lint lint-err">1 err<\/span>/);
   assert.match(html, /<span class="md-lint lint-warn">1 warn<\/span>/);
   assert.match(html, /<span class="md-lint lint-ok">1 ok<\/span>/);
@@ -285,4 +285,18 @@ test('long prose is layered losslessly and short prose stays flat', () => {
   assert.match(singleHtml, /class="aui-prose-layered"/);
   assert.match(singleHtml, /class="aui-layer aui-layer-point"/);
   assert.ok(singleHtml.includes('第12句说明一个事实'));
+});
+
+test('auto-ui senses terminal outcomes and colours green/red at the end', () => {
+  assert.equal(detectTerminalOutcome('All checks passed.\n\n**VERDICT: PASS**')?.kind, 'ok');
+  assert.equal(detectTerminalOutcome('Unit tests: 40 passed, 0 failed.')?.kind, 'ok', 'zero failures is not red');
+  assert.equal(detectTerminalOutcome('结论：未通过，需回滚。')?.kind, 'err');
+  assert.equal(detectTerminalOutcome('Result: REVIEW（失败）')?.kind, 'err');
+  assert.equal(detectTerminalOutcome('This failed once in the middle of a long report.\n\nThen we continued analysis for several paragraphs and the report ends with open questions only.'), null);
+  const okHtml = fmtBody('## Result\n\nAll checks passed.\n\n**VERDICT: PASS**');
+  assert.match(okHtml, /class="aui-terminal-block" data-terminal="ok"/);
+  const errHtml = fmtBody('## Result\n\nSomething broke.\n\n**VERDICT: FAIL**');
+  assert.match(errHtml, /class="aui-terminal-block" data-terminal="err"/);
+  const logHtml = fmtBody('```log\n+1s INFO start\n+2s FAIL final check\n```');
+  assert.match(logHtml, /data-terminal="err"/);
 });

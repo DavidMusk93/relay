@@ -1,5 +1,5 @@
 import { esc } from './text.js?v=6600c36b';
-import { unwrapNestedReportJson } from './report.js?v=48bce44f';
+import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=3f22eb2b';
@@ -474,7 +474,10 @@ function autoLogFigure(code, id, label) {
     if (oks)
         pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
     const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
-    return `<figure class="code log" data-lang="log"><figcaption><span>${esc(label || 'log')}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+    const term = detectTerminalOutcome(code);
+    const termCls = term ? ` aui-terminal-${term.kind}` : '';
+    const termAttr = term ? ` data-terminal="${term.kind}" data-terminal-token="${esc(term.token)}"` : '';
+    return `<figure class="code log${termCls}" data-lang="log"${termAttr}><figcaption><span>${esc(label || 'log')}</span>${stats}<span class="code-lines">${code.split('\n').length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${cid}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
 }
 function autoNoiseFigure(code) {
     const lines = nonBlankLines(code);
@@ -716,6 +719,77 @@ function renderAutoUiStructured(code, label, id) {
             return null;
     }
 }
+const TERMINAL_OK_RE = /\b(?:ALL[_-]?PASSED|SUCCEEDED|SUCCESS(?:FUL)?|VERIFIED|HEALTHY|MERGED|LGTM|PASS(?:ED)?|GREEN|DONE|OK)\b|(?:已完成|已合并|已闭环|全部通过|完成验收|通过|成功|完成|正常|健康|就绪|无问题)/gi;
+const TERMINAL_ERR_RE = /\b(?:ROLLED[_-]?BACK|ROLLBACK|UNHEALTHY|BLOCKED|REJECTED|TIMEOUT|ABORTED|BROKEN|FAIL(?:ED|URE)?|ERROR|RED|NOT\s+(?:OK|PASS(?:ED)?|GREEN|READY|MERGED|DONE))\b|(?:未通过|不通过|未完成|不合格|失败|阻塞|回滚|错误|异常|超时|拒绝|阻断|掉线)/gi;
+const TERMINAL_ERR_UPPER_RE = /\bREVIEW\b/g;
+/**
+ * Sense the terminal state near the end of a block/output: the last few
+ * non-empty lines are scanned for a verdict/result token. Green (`ok`) and red
+ * (`err`) return only when the terminal actually appears near the end, so
+ * mid-body prose about past failures does not colour the ending.
+ */
+function terminalHitOnLine(line) {
+    const clean = line.replace(/^[-*+>]\s*/, '').replace(/\*\*|__|~~/g, '').trim();
+    if (!clean)
+        return null;
+    const scrubbed = clean
+        .replace(/\b(?:0|zero|no|without)\s+(?:fail(?:ed|ures?)?|errors?|blocks?|issues?|problems?)\b/gi, ' ')
+        .replace(/\b(?:fail(?:ed|ures?)?|errors?|blocks?|issues?|problems?)\s*[:=]\s*0\b/gi, ' ')
+        .replace(/(?:0|零|无|没有|无任何)\s*(?:个|项)?\s*(?:失败|错误|异常|阻塞|问题)/g, ' ')
+        .replace(/(?:失败|错误|异常|阻塞)\s*[:=：]\s*0\b/g, ' ');
+    const hits = [];
+    for (const m of scrubbed.matchAll(TERMINAL_OK_RE)) {
+        if (m.index !== undefined)
+            hits.push({ start: m.index, end: m.index + m[0].length, kind: 'ok', token: m[0] });
+    }
+    for (const m of scrubbed.matchAll(TERMINAL_ERR_RE)) {
+        if (m.index !== undefined)
+            hits.push({ start: m.index, end: m.index + m[0].length, kind: 'err', token: m[0] });
+    }
+    for (const m of scrubbed.matchAll(TERMINAL_ERR_UPPER_RE)) {
+        if (m.index !== undefined)
+            hits.push({ start: m.index, end: m.index + m[0].length, kind: 'err', token: m[0] });
+    }
+    if (!hits.length)
+        return null;
+    hits.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || (a.kind === 'err' ? -1 : 1));
+    const chosen = [];
+    for (const hit of hits) {
+        if (chosen.some(c => hit.start < c.end && hit.end > c.start))
+            continue;
+        chosen.push(hit);
+    }
+    if (!chosen.length)
+        return null;
+    const last = chosen[chosen.length - 1];
+    return { kind: last.kind, token: last.token, line: clean.slice(0, 180) };
+}
+/**
+ * Sense the terminal state at the very end of a block/output. Only the final
+ * content line is considered (or the line just before a short metadata closing
+ * line such as `successor_id: none`), so mid-body failures do not colour the
+ * ending. Returns green (`ok`) / red (`err`) only for a real terminal marker.
+ */
+export function detectTerminalOutcome(raw) {
+    const text = sanitizeAutoUiText(raw);
+    if (!text.trim())
+        return null;
+    const lines = text.split('\n').map(l => l.trim())
+        .filter(l => l && !/^`{3,}|^~{3,}/.test(l) && !/^\|?[\s:|-]+\|?$/.test(l));
+    if (!lines.length)
+        return null;
+    const last = lines[lines.length - 1];
+    const direct = terminalHitOnLine(last);
+    if (direct)
+        return direct;
+    const closingMeta = /^(?:successor_id|session|notes?|todo_gate|followup|contract|diff|tools?)\b|^[-—]{3,}$|^\*\*?(?:report|generated|报告|生成时间)/i.test(last);
+    if (closingMeta && lines.length >= 2)
+        return terminalHitOnLine(lines[lines.length - 2]);
+    return null;
+}
+function wrapTerminalBlock(html, terminal) {
+    return `<div class="aui-terminal-block" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}" tabindex="0" role="group" aria-label="Terminal outcome ${terminal.kind === 'ok' ? 'success' : 'failure'}: ${esc(terminal.token)}" title="Terminal outcome · ${esc(terminal.token)}">${html}</div>`;
+}
 function splitLongSentenceGroups(line, maxChars = 260, maxSentences = 3) {
     const trimmed = line.trim();
     if (trimmed.length <= maxChars)
@@ -787,6 +861,11 @@ function renderLayeredProse(text, headings) {
     }
     if (layers.length < 2)
         return '';
+    const terminal = detectTerminalOutcome(text);
+    if (terminal) {
+        const li = layers.length - 1;
+        layers[li] = layers[li].replace(/^<div class="([^"]*)"/, (_m, cls) => `<div class="${cls} aui-layer-terminal aui-terminal-${terminal.kind}" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}"`);
+    }
     return `<section class="aui-prose-layered" data-aui-layers="${layers.length}" aria-label="Layered prose">${layers.join('')}</section>`;
 }
 function renderProseSegment(seg, headings) {
@@ -798,6 +877,7 @@ function renderProseSegment(seg, headings) {
     const whole = classifyAutoUiBlock(text);
     const wholeMin = AUTO_UI_PROSE_MIN[whole.label];
     const longestChunk = chunks.reduce((m, c) => Math.max(m, c.length), 0);
+    const terminal = detectTerminalOutcome(text);
     const sentenceCount = (text.match(/[。！？!?]+|\.\s/g) || []).length;
     const longProse = text.length >= 300 || chunks.length >= 4 || longestChunk >= 240 ||
         (sentenceCount >= 5 && text.length >= 160) || lineCount >= 10;
@@ -821,10 +901,12 @@ function renderProseSegment(seg, headings) {
     if (wholeAllowed && AUTO_UI_STRUCTURAL.has(whole.label) && wholeMin !== undefined && whole.confidence >= wholeMin) {
         const auto = renderAutoUiStructured(text, whole.label);
         if (auto)
-            return auto;
+            return terminal ? wrapTerminalBlock(auto, terminal) : auto;
     }
-    if (chunks.length === 1)
-        return mdBlock(text, headings);
+    if (chunks.length === 1) {
+        const base = mdBlock(text, headings);
+        return terminal ? wrapTerminalBlock(base, terminal) : base;
+    }
     let out = '';
     let buf = [];
     const flush = () => {
@@ -833,19 +915,26 @@ function renderProseSegment(seg, headings) {
             buf = [];
         }
     };
-    for (const rawChunk of chunks) {
+    for (let ci = 0; ci < chunks.length; ci++) {
+        const rawChunk = chunks[ci];
         const chunk = rawChunk.trim();
         if (!chunk)
             continue;
+        const isLast = ci === chunks.length - 1;
         const pred = classifyAutoUiBlock(chunk);
         const minConf = AUTO_UI_PROSE_MIN[pred.label];
         if (AUTO_UI_STRUCTURAL.has(pred.label) && minConf !== undefined && pred.confidence >= minConf) {
             const auto = renderAutoUiStructured(chunk, pred.label);
             if (auto) {
                 flush();
-                out += auto;
+                out += (isLast && terminal) ? wrapTerminalBlock(auto, terminal) : auto;
                 continue;
             }
+        }
+        if (isLast && terminal) {
+            flush();
+            out += wrapTerminalBlock(mdBlock(chunk, headings), terminal);
+            continue;
         }
         buf.push(chunk);
     }
@@ -1744,7 +1833,10 @@ export function fmtBody(raw) {
                 pills.push(`<span class="md-lint lint-ok">${oks} ok</span>`);
             const stats = pills.length ? `<span class="code-stats">${pills.join('')}</span>` : '';
             const label = lang || 'lint';
-            html += `<figure class="code log" data-lang="log"><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
+            const term = detectTerminalOutcome(code);
+            const termCls = term ? ` aui-terminal-${term.kind}` : '';
+            const termAttr = term ? ` data-terminal="${term.kind}" data-terminal-token="${esc(term.token)}"` : '';
+            html += `<figure class="code log${termCls}" data-lang="log"${termAttr}><figcaption><span>${esc(label)}</span>${stats}<span class="code-lines">${lines.length}L</span><div class="spacer"></div><button type="button" class="copy-code" data-code="${id}">Copy</button><button type="button" class="code-wrap-btn" data-code-wrap title="Toggle line wrap" aria-pressed="false">Wrap</button></figcaption><div class="log-scroll">${logHtml}</div></figure>`;
         }
         else {
             const diagram = isAsciiDiagram(lang, code);

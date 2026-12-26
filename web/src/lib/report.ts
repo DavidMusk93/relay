@@ -35,6 +35,7 @@ export type ReportData = {
 
 export type ReportParts = {
   chip: string;
+  status: string;
   narrative: string;
   trace: string[];
   notes: string[];
@@ -161,6 +162,7 @@ export function reportParts(raw: unknown): ReportParts {
   if (r) {
     return {
       chip: r.chip || '',
+      status: r.status || '',
       narrative: r.narrative || '',
       trace: Array.isArray(r.trace) ? r.trace : [],
       notes: Array.isArray(r.notes) ? r.notes : [],
@@ -171,7 +173,7 @@ export function reportParts(raw: unknown): ReportParts {
     };
   }
   let s = String(raw ?? '');
-  const out: ReportParts = { chip: '', narrative: '', trace: [], notes: [], diff: null, docs: [] };
+  const out: ReportParts = { chip: '', status: '', narrative: '', trace: [], notes: [], diff: null, docs: [] };
   const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
   const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
   if (bracketed) { out.chip = bracketed[1]; s = s.slice(bracketed[0].length); }
