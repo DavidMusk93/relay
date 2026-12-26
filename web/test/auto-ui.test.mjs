@@ -310,3 +310,51 @@ test('checklist cards expose progress and a working done-filter control hook', (
   assert.match(html, /data-aui-check-toggle/);
   assert.match(html, /class="aui-checklist"/);
 });
+
+test('every Auto-UI label has its own lossless renderer surface', () => {
+  const cases = [
+    ['prose', 'The gateway keeps stale requests until the next snapshot completes.', /<p>/],
+    ['table', '| name | score |\n| --- | --- |\n| foo | 12 |\n| bar | 7 |', /class="md-table"/],
+    ['code', 'function parse(input) {\n  const rows = input.split("\\n");\n  return rows.filter(Boolean);\n}', /<figure class="code"/],
+    ['diff', '--- a/f.c\n+++ b/f.c\n@@ -1,2 +1,2 @@\n-old_call();\n+new_call();', /class="code diff"/],
+    ['log', '2026-12-25T10:00:00Z ERROR worker failed\n2026-12-25T10:00:01Z INFO retry ok', /class="code log"/],
+    ['diagram', '┌─────┐\n│ api │──▶ db\n└─────┘', /class="code diagram"/],
+    ['kv', 'HOST=db.local\nPORT=5432\nMODE=strict', /class="aui-kv"/],
+    ['checklist', '✓ wrote model\n○ add tests\n○ deploy', /class="aui-checklist-wrap"/],
+    ['callout', '> [!WARNING]\n> careful change\n> verify first', /class="aui-callout aui-callout-warning"/],
+    ['chart-data', '{"type":"bar","title":"Latency","unit":"ms","labels":["alpha","beta"],"series":[{"name":"p95","values":[10,20]}]}', /class="rc-card"/],
+    ['json', '{"ok":true,"n":3,"nested":{"items":[1,2]}}', /class="aui-json"/],
+    ['trace-noise', '[12:00:01] • step 1/4 waiting (3s)\n[12:00:04] • step 2/4 polling (2s)\n[12:00:07] • step 3/4 syncing (2s)', /class="md-details aui-noise"/],
+  ];
+  assert.equal(cases.length, AUTO_UI_LABELS.length);
+  assert.deepEqual(cases.map(c => c[0]).sort(), [...AUTO_UI_LABELS].sort());
+  for (const [label, text, selector] of cases) {
+    const pred = classifyAutoUiBlock(text);
+    assert.equal(pred.label, label, `classifier mismatch for ${label}: got ${pred.label} (${pred.confidence})`);
+    const html = fmtBody(text);
+    assert.match(html, selector, `${label} renderer missing expected surface`);
+    assert.deepEqual(lintRenderedMarkdown(html), [], `${label} renderer failed lint`);
+    const schemaKeys = new Set(['type','title','unit','labels','series','name','values','true','false','null']);
+    const wordsSrc = words(text).filter(w => w.length > 2 && !schemaKeys.has(w));
+    const visible = (label === 'chart-data' ? html : plainText(html)).toLowerCase();
+    for (const w of wordsSrc) assert.ok(visible.includes(w), `${label} renderer lost token: ${w}`);
+  }
+});
+
+test('dedicated callout and JSON renderers stay interactive and lossless', () => {
+  const callout = fmtBody('> [!TIP]\n> Prefer **relay-wait** for external builds.');
+  assert.match(callout, /class="aui-callout aui-callout-tip"/);
+  assert.match(callout, /class="aui-callout-title">Tip</);
+  assert.match(callout, /<strong>relay-wait<\/strong>/);
+
+  const json = fmtBody('{"status":"ok","count":42,"flags":{"safe":true}}');
+  assert.match(json, /class="aui-json"/);
+  assert.match(json, /class="aui-json-tag">JSON</);
+  assert.match(json, /data-json-toggle/);
+  assert.match(json, /class="jv-key">status</);
+  assert.match(json, /class="jv-val jv-str">"ok"/);
+  assert.match(json, /class="jv-val jv-num">42</);
+  assert.match(json, /class="jv-val jv-bool">true</);
+  assert.match(json, /data-code="c\d+"/);
+  assert.ok(json.includes('3 keys'));
+});

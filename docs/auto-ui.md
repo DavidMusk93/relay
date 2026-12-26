@@ -205,6 +205,18 @@ before classification:
 | composer           | Markdown toolbar (B/I/code/block/heading/list/checklist/quote) with ⌘B/I/K keys,  |
 |                    | byte counter, and live WYSIWYG preview rendered through the same pipeline         |
 
+## Apple HIG visual system and renderer completeness
+
+All Auto-UI and FE surfaces share one Apple HIG-aligned design layer in
+`web/style.css`: SF system font stack and SF Mono, system blue/green/orange/red
+semantic fills, 4pt spacing rhythm, 22/28px controls, capsule badges,
+`focus-visible` rings, reduced-motion support, and neutral inset-grouped cards.
+Every Auto-UI label has its own lossless surface: prose, table, code, diff,
+log, diagram, kv, checklist, **callout card**, **collapsible JSON tree**,
+chart-data, and folded trace-noise. Relay message kinds also render through
+dedicated bodies: task cards, message bubbles, review requests, review
+escalations, control/status strips, compact probes, and live progress panels.
+
 ## Intelligent UI charts
 
 Chart specs accept `type: bar | line | area | hbar | donut | stat` (plus aliases

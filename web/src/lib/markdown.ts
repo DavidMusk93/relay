@@ -327,13 +327,13 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
 
 /* ---------- auto-ui: model-routed lossless block renderers ---------- */
 
-const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'trace-noise']);
+const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'callout', 'trace-noise']);
 const AUTO_UI_FENCE_MIN: Record<string, number> = {
   diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.5, table: 0.55,
   'chart-data': 0.55, json: 0.58, code: 0.58, callout: 0.55, 'trace-noise': 0.5,
 };
 const AUTO_UI_PROSE_MIN: Record<string, number> = {
-  diff: 0.62, log: 0.62, diagram: 0.62, kv: 0.62, checklist: 0.5, json: 0.65,
+  diff: 0.62, log: 0.62, diagram: 0.62, kv: 0.62, checklist: 0.5, json: 0.65, callout: 0.55,
   'chart-data': 0.66, code: 0.72, 'trace-noise': 0.58,
 };
 
@@ -462,8 +462,10 @@ function autoLogFigure(code: string, id?: string, label?: string): string {
 }
 
 function autoNoiseFigure(code: string): string {
-  const n = nonBlankLines(code).length;
-  return `<details class="md-details aui-noise"><summary>${n} progress lines folded</summary><div class="md-details-body"><pre class="aui-noise-raw">${esc(code)}</pre></div></details>`;
+  const lines = nonBlankLines(code);
+  const n = lines.length;
+  const stamps = lines.filter(l => /^\s*(?:\+\d+(?:\.\d+)?s\b|\[?\d{1,2}:\d{2}(?::\d{2})?|\d{4}-\d{2}-\d{2}T)/.test(l)).length;
+  return `<details class="md-details aui-noise"><summary><span class="aui-noise-badge">trace</span><span>${n} progress line${n === 1 ? '' : 's'} folded</span><span class="aui-noise-meta">${stamps ? `${stamps} timestamped · ` : ''}click to inspect raw</span></summary><div class="md-details-body"><pre class="aui-noise-raw">${esc(code)}</pre></div></details>`;
 }
 
 function renderKvBlock(code: string): string | null {
@@ -545,6 +547,89 @@ function renderCsvTableBlock(code: string): string | null {
   return mdTableHtml(rows[0], rows.slice(1));
 }
 
+const AUTO_CALLOUTS: Record<string, { label: string; icon: string }> = {
+  note: { label: 'Note', icon: 'i' },
+  tip: { label: 'Tip', icon: '✓' },
+  important: { label: 'Important', icon: '!' },
+  warning: { label: 'Warning', icon: '!' },
+  caution: { label: 'Caution', icon: '✕' },
+};
+
+/** Dedicated callout card for blockquotes/alerts (never raw quote prose). */
+function renderCalloutCard(code: string): string | null {
+  const rawLines = nonBlankLines(code);
+  if (!rawLines.length || !rawLines.every(l => /^\s*>/.test(l))) return null;
+  const lines = rawLines.map(l => l.replace(/^\s*>\s?/, ''));
+  let kind = 'note';
+  let rest = lines.slice();
+  const first = lines[0] || '';
+  const alert = first.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i)
+    || first.match(/^(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\s*[:：—-]\s*(.*)$/i)
+    || first.match(/^(Note|Tip|Important|Warning|Caution)\s*[:：]\s*(.*)$/);
+  if (alert) {
+    kind = alert[1].toLowerCase();
+    rest = [alert[2], ...lines.slice(1)].filter((l, i) => i === 0 ? l.trim().length > 0 : true);
+    if (!alert[2].trim()) rest = lines.slice(1);
+  }
+  const meta = AUTO_CALLOUTS[kind] || AUTO_CALLOUTS.note;
+  const body = rest.join('\n').trim();
+  if (!body) return null;
+  return `<aside class="aui-callout aui-callout-${kind}" role="note">
+    <div class="aui-callout-hd"><span class="aui-callout-icon" aria-hidden="true">${meta.icon}</span><span class="aui-callout-title">${meta.label}</span></div>
+    <div class="aui-callout-body">${mdBlock(body)}</div>
+  </aside>`;
+}
+
+function jsonNodeCount(v: any, budget = 420): number {
+  if (budget <= 0) return 0;
+  if (v === null || typeof v !== 'object') return 1;
+  let n = 1;
+  const items = Array.isArray(v) ? v : Object.values(v);
+  for (const item of items) {
+    n += jsonNodeCount(item, budget - n);
+    if (n >= budget) return n;
+  }
+  return n;
+}
+
+function renderJsonValue(v: any): string {
+  if (v === null) return '<span class="jv-val jv-null">null</span>';
+  if (typeof v === 'string') return `<span class="jv-val jv-str">"${esc(v)}"</span>`;
+  if (typeof v === 'number' || typeof v === 'bigint') return `<span class="jv-val jv-num">${esc(String(v))}</span>`;
+  if (typeof v === 'boolean') return `<span class="jv-val jv-bool">${String(v)}</span>`;
+  return `<span class="jv-val">${esc(String(v))}</span>`;
+}
+
+function renderJsonTree(v: any, key: string, depth: number, isArray: boolean): string {
+  const keyHtml = key ? `<span class="jv-key">${esc(key)}</span><span class="jv-punct">:</span> ` : '';
+  if (v === null || typeof v !== 'object') {
+    return `<div class="jv-row">${keyHtml}${renderJsonValue(v)}</div>`;
+  }
+  const entries: [string, any][] = isArray
+    ? v.map((item: any, i: number) => [String(i), item])
+    : Object.keys(v).map(k => [k, v[k]]);
+  if (!entries.length) return `<div class="jv-row">${keyHtml}<span class="jv-punct">${isArray ? '[]' : '{}'}</span></div>`;
+  const openAttr = depth <= 1 ? ' open' : '';
+  const children = entries.map(([k, val]) => renderJsonTree(val, k, depth + 1, Array.isArray(val))).join('');
+  return `<details class="jv-node"${openAttr}><summary>${keyHtml}<span class="jv-brace">${isArray ? '[' : '{'}</span><span class="jv-count">${entries.length} ${isArray ? (entries.length === 1 ? 'item' : 'items') : (entries.length === 1 ? 'key' : 'keys')}</span><span class="jv-brace">${isArray ? ']' : '}'}</span></summary><div class="jv-children">${children}</div></details>`;
+}
+
+/** Dedicated interactive JSON viewer: collapsible tree + copy raw; lossless pretty fallback. */
+function renderJsonBlock(code: string, id?: string): string | null {
+  let value: any;
+  try { value = JSON.parse(String(code).trim()); } catch { return null; }
+  if (jsonNodeCount(value) >= 420) return autoCodeFigure(code, 'json', id, 'json');
+  const cid = id || ('c' + (++codeSeq));
+  codeStore.set(cid, code);
+  const isArr = Array.isArray(value);
+  const count = isArr ? value.length : (value && typeof value === 'object' ? Object.keys(value).length : 0);
+  const meta = value === null || typeof value !== 'object' ? typeof value : `${isArr ? 'array' : 'object'} · ${count} ${isArr ? (count === 1 ? 'item' : 'items') : (count === 1 ? 'key' : 'keys')}`;
+  return `<section class="aui-json" aria-label="JSON viewer">
+    <div class="aui-json-hd"><span class="aui-json-tag">JSON</span><span class="aui-json-meta">${esc(meta)}</span><div class="spacer"></div><button type="button" class="aui-json-toggle" data-json-toggle aria-pressed="false" title="Expand or collapse all JSON nodes">Collapse</button><button type="button" class="copy-code" data-code="${cid}">Copy</button></div>
+    <div class="aui-json-tree">${renderJsonTree(value, '', 0, isArr)}</div>
+  </section>`;
+}
+
 /**
  * Route a model-predicted label to a lossless renderer. Returns null whenever
  * the structural validator cannot guarantee the source survives intact, so
@@ -569,15 +654,10 @@ function renderAutoUiStructured(code: string, label: string, id?: string): strin
       if (chartHtml) return chartHtml;
       return renderCsvTableBlock(code);
     }
-    case 'json': {
-      try { JSON.parse(String(code).trim()); } catch { return null; }
-      return autoCodeFigure(code, 'json', id, 'json');
-    }
-    case 'callout': {
-      const lines = nonBlankLines(code);
-      if (!lines.length || !lines.every((l) => /^\s*>/.test(l))) return null;
-      return mdBlock(code);
-    }
+    case 'json':
+      return renderJsonBlock(code, id);
+    case 'callout':
+      return renderCalloutCard(code);
     case 'code':
       return looksLikeCodeBlock(code) ? autoCodeFigure(code, guessCodeLang(code), id) : null;
     case 'trace-noise':
@@ -596,17 +676,19 @@ function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
   const wholeMin = AUTO_UI_PROSE_MIN[whole.label];
   let wholeAllowed = true;
   if (chunks.length > 1) {
-    // Mixed prose + structured block: only render the whole segment as one
-    // structure when its leading chunk is itself part of that structure.
-    const lead = classifyAutoUiBlock(chunks[0]);
-    const leadMin = AUTO_UI_PROSE_MIN[lead.label];
-    wholeAllowed = AUTO_UI_STRUCTURAL.has(lead.label) && leadMin !== undefined && lead.confidence >= leadMin;
+    // Mixed blocks: only take the whole-segment shortcut when every chunk is
+    // the same structural type (e.g. loose checklist/table blocks). A callout
+    // next to a checklist must render as its own surface, never swallow siblings.
+    const wholeMinCheck = AUTO_UI_PROSE_MIN[whole.label];
+    wholeAllowed = AUTO_UI_STRUCTURAL.has(whole.label) && wholeMinCheck !== undefined &&
+      chunks.every(chunk => {
+        const p = classifyAutoUiBlock(chunk);
+        return p.label === whole.label && p.confidence >= wholeMinCheck;
+      });
   }
   if (wholeAllowed && AUTO_UI_STRUCTURAL.has(whole.label) && wholeMin !== undefined && whole.confidence >= wholeMin) {
-    if (lineCount >= 2 || whole.label === 'json') {
-      const auto = renderAutoUiStructured(text, whole.label);
-      if (auto) return auto;
-    }
+    const auto = renderAutoUiStructured(text, whole.label);
+    if (auto) return auto;
   }
   if (chunks.length === 1) return mdBlock(text, headings);
   let out = '';
@@ -620,11 +702,8 @@ function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
     const pred = classifyAutoUiBlock(chunk);
     const minConf = AUTO_UI_PROSE_MIN[pred.label];
     if (AUTO_UI_STRUCTURAL.has(pred.label) && minConf !== undefined && pred.confidence >= minConf) {
-      const chunkLines = nonBlankLines(chunk).length;
-      if (chunkLines >= 2 || pred.label === 'json') {
-        const auto = renderAutoUiStructured(chunk, pred.label);
-        if (auto) { flush(); out += auto; continue; }
-      }
+      const auto = renderAutoUiStructured(chunk, pred.label);
+      if (auto) { flush(); out += auto; continue; }
     }
     buf.push(chunk);
   }

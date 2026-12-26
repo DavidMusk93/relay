@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=40ff2402';
+import { fmtBody, mdBlock, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js?v=6f70076a';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=48bce44f';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=61574a75';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
@@ -606,6 +606,19 @@ document.addEventListener('click', (ev) => {
             codeWrapBtn.setAttribute('aria-pressed', String(on));
             codeWrapBtn.textContent = on ? 'No wrap' : 'Wrap';
             trackUx('code_wrap');
+        }
+        return;
+    }
+    const jsonToggle = t.closest('[data-json-toggle]');
+    if (jsonToggle) {
+        const host = jsonToggle.closest('.aui-json');
+        if (host) {
+            const details = Array.from(host.querySelectorAll('details.jv-node'));
+            const expand = jsonToggle.getAttribute('aria-pressed') !== 'true';
+            details.forEach(d => { d.open = expand; });
+            jsonToggle.setAttribute('aria-pressed', String(expand));
+            jsonToggle.textContent = expand ? 'Collapse' : 'Expand';
+            trackUx('json_tree_' + (expand ? 'expand' : 'collapse'));
         }
         return;
     }
@@ -1316,6 +1329,29 @@ function renderForwardCallbackStrip(raw, c) {
     }
     return null;
 }
+function renderKindBody(m, raw) {
+    const kind = String(m && m.kind || '');
+    const text = String(raw ?? '');
+    const sym = kind === 'shutdown' ? '⏻' : kind === 'control' ? '⌘' : kind === 'status' ? '●' : kind === 'review' ? '◐' : '!';
+    if (kind === 'control' || kind === 'shutdown') {
+        return `<div class="kind-body kb-system" data-kind="${esc(kind)}"><span class="kb-symbol" aria-hidden="true">${sym}</span><span class="kb-label">${esc(kind)}</span><code class="kb-code">${esc(text.trim())}</code></div>`;
+    }
+    if (kind === 'status') {
+        const st = text.trim();
+        return `<div class="kind-body kb-system" data-kind="status"><span class="kb-symbol" aria-hidden="true">${sym}</span><span class="kb-label">status</span><span class="status-chip ${esc(st)}">${esc(st)}</span></div>`;
+    }
+    if (kind === 'review_escalation') {
+        return `<section class="kind-body kb-escalation" data-kind="review_escalation"><div class="kb-escalation-hd"><span class="kb-symbol" aria-hidden="true">${sym}</span><span class="kb-label">Review escalation</span><span class="kb-chip">needs human decision</span></div><div class="kb-escalation-body">${fmtBody(text)}</div></section>`;
+    }
+    if (kind === 'review') {
+        return `<div class="kind-body kb-request" data-kind="review"><div class="kb-request-hd"><span class="kb-symbol" aria-hidden="true">${sym}</span><span class="kb-label">Review requested</span></div><div class="kb-request-body">${fmtBody(text)}</div></div>`;
+    }
+    if (kind === 'task')
+        return `<div class="kind-body kb-task" data-kind="task">${fmtBody(text)}</div>`;
+    if (kind === 'msg')
+        return `<div class="kind-body kb-msg" data-kind="msg">${fmtBody(text)}</div>`;
+    return `<div class="kind-body" data-kind="${esc(kind)}">${fmtBody(text)}</div>`;
+}
 /* A reply: reports always render their full final output without truncation
  * or duplicate intermediate process text. */
 const replyHtmlCache = new Map();
@@ -1330,7 +1366,7 @@ function replyHtml(c) {
         const fwdStrip = c.kind === 'msg' ? renderForwardCallbackStrip(raw, c) : null;
         html = fwdStrip
             ? `<div class="reply-body is-fwd-strip" id="body-${esc(c.id)}">${fwdStrip}</div>`
-            : `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(raw)}</div>`;
+            : `<div class="reply-body kind-wrap" id="body-${esc(c.id)}">${renderKindBody(c, raw)}</div>`;
     }
     else {
         const f = reportFields(raw);
@@ -1795,7 +1831,9 @@ if (previewToggle)
     previewToggle.onclick = () => {
         composerPreviewOn = !composerPreviewOn;
         previewToggle.setAttribute('aria-pressed', String(composerPreviewOn));
-        previewToggle.textContent = composerPreviewOn ? 'Edit' : 'Preview';
+        const plbl = previewToggle.querySelector('.composer-preview-label');
+        if (plbl)
+            plbl.textContent = composerPreviewOn ? 'Edit' : 'Preview';
         const prev = $('composerPreview');
         if (prev)
             prev.hidden = !composerPreviewOn;
@@ -3857,7 +3895,8 @@ function renderTimeline(force) {
         const timedOut = th.replies.some(x => x.kind === 'report' && isTimeout(x.body)) && !th.progress.size;
         const rootSubj = subjectOf(r).name;
         const fwdRoot = r.kind === 'msg' ? renderForwardCallbackStrip(r.body, r) : null;
-        const bodyInner = `${r.kind === 'report' ? fmtReport(r.body, r.id) : (fwdRoot || fmtBody(r.body))}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
+        const rootBody = r.kind === 'report' ? fmtReport(r.body, r.id) : (fwdRoot || renderKindBody(r, r.body));
+        const bodyInner = `${rootBody}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
         const bodyHtml = `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
         return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"
