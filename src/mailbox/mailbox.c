@@ -807,13 +807,11 @@ void mb_apply_cb(void *ctx, long long index, long long term, const void *data, s
 /* ---------------- snapshot / restore ---------------- */
 static void sb_message(sb *b, const message_t *msg);
 
-/* The message as the feed sees it: a preview when long, so one large prompt
- * does not multiply into every 1.5 s poll. /v1/log, /v1/messages/{id} and poll
- * deliver the full body. */
-#define STATE_BODY_PREVIEW 16384u
+/* The message as the feed sees it: a preview when long, so one large prompt or
+ * report cannot multiply into every 1.5 s poll. /v1/log, /v1/messages/{id} and
+ * poll deliver the full body; the feed expands a cut body on demand. */
+#define STATE_BODY_PREVIEW 8192u
 static void sb_message_preview(sb *b, const message_t *msg) {
-    /* Agent reports are never truncated: users always see the complete final output. */
-    if (!strcmp(msg->kind, "report")) { sb_message(b, msg); return; }
     size_t full = strlen(msg->body);
     size_t limit = STATE_BODY_PREVIEW;
     if (full <= limit) { sb_message(b, msg); return; }
@@ -1827,6 +1825,29 @@ static void handle_state(hctx *x) {
     sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
               RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     pthread_mutex_lock(&m->mu);
+    char ab[16] = {0};
+    int active_only = query_param(x->r->query, "active", ab, sizeof(ab)) &&
+                      strcmp(ab, "0") && strcmp(ab, "false");
+    if (active_only) {
+        /* Cross-thread continuation checks only need queued/running tasks with
+         * full bodies, not the entire feed: keep this response tiny. */
+        sb_puts(&out, ",\"messages\":[");
+        int a_first = 1;
+        for (int i = 0; i < m->n_msgs; i++) {
+            message_t *msg = m->msgs[i];
+            if (strcmp(msg->kind, "task")) continue;
+            const char *st = msg->state ? msg->state : "";
+            if (strcmp(st, "queued") && strcmp(st, "running")) continue;
+            if (!a_first) sb_putc(&out, ',');
+            a_first = 0;
+            sb_message(&out, msg);
+        }
+        sb_puts(&out, "]}");
+        pthread_mutex_unlock(&m->mu);
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_STATE, now_ms() - t0, 0);
+        return;
+    }
     long long now = now_ms();
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
@@ -1857,7 +1878,7 @@ static void handle_state(hctx *x) {
     const char *seen_from[300];
     int nseen = 0;
     size_t used = 0;
-    const size_t budget = 512 * 1024;
+    const size_t budget = 384 * 1024;
     for (int i = n - 1; i >= 0 && nwin < 300; i--) {
         message_t *msg = m->msgs[i];
         if (!strcmp(msg->kind, "progress")) {
@@ -1876,7 +1897,7 @@ static void handle_state(hctx *x) {
             }
         }
         size_t blen = strlen(msg->body);
-        size_t pcap = !strcmp(msg->kind, "report") ? 8192u : STATE_BODY_PREVIEW;
+        size_t pcap = STATE_BODY_PREVIEW;
         size_t sz = (blen > pcap ? pcap : blen) + 300;
         if (nwin >= 60 && used + sz > budget) break;
         used += sz;

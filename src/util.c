@@ -52,20 +52,34 @@ void sb_printf(sb *b, const char *fmt, ...) {
     b->len += (size_t)n;
 }
 void sb_json_str(sb *b, const char *s, size_t len) {
+    static const char hex[] = "0123456789abcdef";
     sb_putc(b, '"');
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c == '"' || c == '\\') break;
+            i++;
+        }
+        if (i > start) sb_putn(b, s + start, i - start);
+        if (i >= len) break;
+        unsigned char c = (unsigned char)s[i++];
         switch (c) {
-        case '"': sb_puts(b, "\\\""); break;
-        case '\\': sb_puts(b, "\\\\"); break;
-        case '\n': sb_puts(b, "\\n"); break;
-        case '\r': sb_puts(b, "\\r"); break;
-        case '\t': sb_puts(b, "\\t"); break;
-        case '\b': sb_puts(b, "\\b"); break;
-        case '\f': sb_puts(b, "\\f"); break;
-        default:
-            if (c < 0x20) sb_printf(b, "\\u%04x", c);
-            else sb_putc(b, (char)c);
+        case '"': sb_putn(b, "\\\"", 2); break;
+        case '\\': sb_putn(b, "\\\\", 2); break;
+        case '\n': sb_putn(b, "\\n", 2); break;
+        case '\r': sb_putn(b, "\\r", 2); break;
+        case '\t': sb_putn(b, "\\t", 2); break;
+        case '\b': sb_putn(b, "\\b", 2); break;
+        case '\f': sb_putn(b, "\\f", 2); break;
+        default: {
+            char esc[6] = { '\\', 'u', '0', '0', 0, 0 };
+            esc[4] = hex[c >> 4];
+            esc[5] = hex[c & 15];
+            sb_putn(b, esc, 6);
+            break;
+        }
         }
     }
     sb_putc(b, '"');
@@ -79,8 +93,8 @@ struct jval {
         long long i;
         double d;
         struct { char *s; size_t len; } str;
-        struct { jval **items; int n; } arr;
-        struct { char **keys; jval **vals; int n; } obj;
+        struct { jval **items; int n, cap; } arr;
+        struct { char **keys; jval **vals; int n, cap; } obj;
     } u;
 };
 
@@ -180,8 +194,11 @@ static jval *jp_value(jp *p) {
             p->p++;
             jval *val = jp_value(p);
             if (!val) { free(k); jval_free_inner(v); p->depth--; return NULL; }
-            v->u.obj.keys = xrealloc(v->u.obj.keys, sizeof(char *) * (v->u.obj.n + 1));
-            v->u.obj.vals = xrealloc(v->u.obj.vals, sizeof(jval *) * (v->u.obj.n + 1));
+            if (v->u.obj.n == v->u.obj.cap) {
+                v->u.obj.cap = v->u.obj.cap ? v->u.obj.cap * 2 : 8;
+                v->u.obj.keys = xrealloc(v->u.obj.keys, sizeof(char *) * (size_t)v->u.obj.cap);
+                v->u.obj.vals = xrealloc(v->u.obj.vals, sizeof(jval *) * (size_t)v->u.obj.cap);
+            }
             v->u.obj.keys[v->u.obj.n] = k; v->u.obj.vals[v->u.obj.n] = val; v->u.obj.n++;
             jp_ws(p);
             if (*p->p == ',') { p->p++; continue; }
@@ -197,7 +214,10 @@ static jval *jp_value(jp *p) {
         for (;;) {
             jval *item = jp_value(p);
             if (!item) { jval_free_inner(v); p->depth--; return NULL; }
-            v->u.arr.items = xrealloc(v->u.arr.items, sizeof(jval *) * (v->u.arr.n + 1));
+            if (v->u.arr.n == v->u.arr.cap) {
+                v->u.arr.cap = v->u.arr.cap ? v->u.arr.cap * 2 : 8;
+                v->u.arr.items = xrealloc(v->u.arr.items, sizeof(jval *) * (size_t)v->u.arr.cap);
+            }
             v->u.arr.items[v->u.arr.n++] = item;
             jp_ws(p);
             if (*p->p == ',') { p->p++; continue; }

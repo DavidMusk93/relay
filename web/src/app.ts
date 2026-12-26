@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver } from './lib/markdown.js';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, testSummaryChart } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
@@ -479,6 +479,27 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   document.addEventListener('click', (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t) return;
+    const loadFullBtn = t.closest('[data-load-full]') as HTMLElement | null;
+    if (loadFullBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const id = Number(loadFullBtn.getAttribute('data-load-full'));
+      if (id) void loadFullThread(id);
+      return;
+    }
+    const updBar = t.closest('[data-upd-id]') as HTMLElement | null;
+    if (updBar) {
+      ev.preventDefault();
+      const idx = Number(updBar.getAttribute('data-upd-idx'));
+      jumpToUpdate(Number(updBar.getAttribute('data-upd-id')), Number.isFinite(idx) ? idx : undefined);
+      return;
+    }
+    const updStep = t.closest('[data-upd-step]') as HTMLElement | null;
+    if (updStep) {
+      ev.preventDefault();
+      stepUpdate(Number(updStep.getAttribute('data-upd-step')) || 0);
+      return;
+    }
     const openTaskBtn = t.closest('[data-open]') as HTMLElement | null;
     if (openTaskBtn) {
       ev.preventDefault();
@@ -1192,12 +1213,17 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (!pending.pending) return '';
     return `<div class="pending-hint" title="${esc(pending.evidence)}"><span class="meta-pill pending-pill">↻ pending next step</span><span class="pending-ev">${esc(pending.evidence)}</span><button type="button" class="act" data-reply="${esc(id)}" title="Reply to continue this thread">Continue thread</button></div>`;
   }
+  function reportChartHtml(f: any): string {
+    const chart = testSummaryChart(f && f.narrative);
+    return chart ? `<div class="report-chart" aria-label="Test summary chart">${chart}</div>` : '';
+  }
   function fmtReport(raw, id) {
     const f = reportFields(raw);
     let html = reportChip(f.chip);
     html += outcomeBar(f.trace);
     html += diffCard(f.diff, id, '');
     html += docsStrip(f.docs, id, f.narrative);
+    html += reportChartHtml(f);
     if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id);
     html += reportPendingHint(f, raw, id);
@@ -1275,19 +1301,21 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     let html: string;
     if (c.kind !== 'report') {
       const fwdStrip = c.kind === 'msg' ? renderForwardCallbackStrip(raw, c) : null;
-      html = fwdStrip
+      html = (fwdStrip
         ? `<div class="reply-body is-fwd-strip" id="body-${esc(c.id)}">${fwdStrip}</div>`
-        : `<div class="reply-body kind-wrap" id="body-${esc(c.id)}">${renderKindBody(c, raw)}</div>`;
+        : `<div class="reply-body kind-wrap" id="body-${esc(c.id)}">${renderKindBody(c, raw)}</div>`) + cutNotice(c);
     } else {
       const f = reportFields(raw);
       html = reportChip(f.chip);
       html += outcomeBar(f.trace);
       html += diffCard(f.diff, c.id, c.from || '');
       html += docsStrip(f.docs, c.id, f.narrative);
+      html += reportChartHtml(f);
       if (f.narrative) html += `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
       html += reportTrace(f.trace, c.id);
       html += reportPendingHint(f, raw, c.id);
       html += reportNotes(f.notes, c.id, !!f.diff);
+      html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();
     replyHtmlCache.set(ck, html);
@@ -1979,7 +2007,42 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
      without a report means the task is still running. */
   let runningByAgent = new Map();
   let focusId = 0;
-  const pinned = new Map();   // messages fetched for a deep link outside the state window
+  const pinned = new Map();   // messages fetched for a deep link or full-body expansion outside the state window
+  const fullThreadInFlight = new Set<number>();
+  function cutNotice(c: any): string {
+    if (!c || !c.body_cut) return '';
+    const bytes = Number(c.body_bytes || 0);
+    const size = bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
+    return `<div class="cut-notice"><span>Preview · ${esc(size)}</span><button type="button" class="act" data-load-full="${esc(c.id)}" title="Fetch the complete body from the server">Load full</button></div>`;
+  }
+  async function loadFullThread(id: number): Promise<void> {
+    if (!id || fullThreadInFlight.has(id)) return;
+    fullThreadInFlight.add(id);
+    try {
+      const d = await api('/messages/' + id + '?limit=200');
+      const msgs = Array.isArray(d && d.messages) ? d.messages : [];
+      let merged = 0;
+      const byId = new Map<number, any>((state.messages || []).map((m: any) => [Number(m.id), m]));
+      for (const m of msgs) {
+        if (!m || !m.id) continue;
+        m.body_cut = false;
+        pinned.set(Number(m.id), m);
+        byId.set(Number(m.id), m);
+        merged++;
+      }
+      if (!merged) return;
+      browserCache.putMessages(msgs);
+      state.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+      replyHtmlCache.clear();
+      lastStructKey = '';
+      renderTimeline(false);
+      toast('Loaded full message');
+    } catch (e: any) {
+      toast(e && e.message ? e.message : 'Could not load full message');
+    } finally {
+      fullThreadInFlight.delete(id);
+    }
+  }
   const expandedReplies = new Set();
   const threadMore = new Map();   // rootId -> has_more from the thread endpoint
 
@@ -2137,6 +2200,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   function focusTask(id) {
     focusRoot = Number(id) || 0;
     focusId = focusRoot;
+    updateCursor = -1;
     scrolling = false;
     pendingRender = false;
     if (focusRoot) setMobileTab('chat');
@@ -2184,6 +2248,11 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       });
     }
     updateFocusBar();
+    if (focusRoot) {
+      const focusedTh = buildThreads().find(t => t.root.id === focusRoot);
+      const hasCut = focusedTh && (focusedTh.root.body_cut || focusedTh.replies.some(x => x.body_cut));
+      if (hasCut) void loadFullThread(focusRoot);
+    }
   }
   async function compactSession(agent, taskId) {
     if (!agent) { toast('No agent bound to this thread yet'); return; }
@@ -3275,6 +3344,79 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     document.querySelectorAll('.dep-graph').forEach(drawDepGraphEdges);
   }, { passive: true });
 
+  let updateCursor = -1;
+  function updateEntries(fullList: any[]) {
+    const th = fullList.find((t: any) => t.root && Number(t.root.id) === Number(focusRoot));
+    if (!th) return [];
+    const all = [th.root, ...(th.replies || [])].filter((m: any) => m && m.id);
+    const seen = new Set();
+    const ups: any[] = [];
+    for (const m of all.sort((a: any, b: any) => Number(a.id) - Number(b.id))) {
+      const id = Number(m.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const raw = String(m.body || '');
+      let st = 'info';
+      if (m.kind === 'report') {
+        const rp = parseReport(raw);
+        st = rp && rp.status === 'error' ? 'fail' : rp && rp.status === 'timeout' ? 'warn' : rp && rp.status === 'ok' ? 'ok' : 'info';
+      } else if (m.kind === 'review') st = 'review';
+      else if (m.kind === 'task') st = 'task';
+      else if (m.kind === 'msg') st = 'msg';
+      ups.push({ id, kind: m.kind || 'msg', from: m.from || 'lead', status: st, len: Math.max(1, raw.length), cut: !!m.body_cut });
+    }
+    return ups;
+  }
+  function renderUpdateNav(fullList: any[]): string {
+    const ups = updateEntries(fullList);
+    if (ups.length < 2) return '';
+    const maxLen = Math.max(...ups.map(u => u.len));
+    const bars = ups.map((u, i) => {
+      const h = Math.max(12, Math.round((Math.log2(u.len + 1) / Math.max(1, Math.log2(maxLen + 1))) * 100));
+      const active = i === (updateCursor < 0 ? ups.length - 1 : Math.min(updateCursor, ups.length - 1));
+      return `<button type="button" class="upd-bar st-${esc(u.status)}${active ? ' on' : ''}" data-upd-id="${u.id}" data-upd-idx="${i}" title="#${u.id} ${esc(u.kind)} · @${esc(u.from)} · ${u.len} B${u.cut ? ' (preview)' : ''}" aria-label="Update ${i + 1} of ${ups.length}: ${esc(u.kind)} #${u.id}"><span style="height:${h}%"></span></button>`;
+    }).join('');
+    return `<nav class="update-nav" id="updateNav" aria-label="Task updates">
+      <div class="upd-hd">
+        <span class="upd-title">Updates</span>
+        <span class="upd-count" id="updCount">${ups.length} updates</span>
+        <div class="spacer"></div>
+        <button type="button" class="upd-btn" data-upd-step="-1" title="Previous update">‹ Prev</button>
+        <button type="button" class="upd-btn" data-upd-step="1" title="Next update">Next ›</button>
+      </div>
+      <div class="upd-chart" role="group" aria-label="Update size and outcome chart">${bars}</div>
+    </nav>`;
+  }
+  function jumpToUpdate(id: number, idx?: number): void {
+    const el = document.querySelector(`[data-msg-id="${CSS.escape(String(id))}"]`) as HTMLElement | null;
+    if (!el) return;
+    const nav = document.getElementById('updateNav');
+    const bars = nav ? [...nav.querySelectorAll('.upd-bar')] as HTMLElement[] : [];
+    let cur = typeof idx === 'number' ? idx : bars.findIndex(b => Number(b.getAttribute('data-upd-id')) === id);
+    if (cur >= 0) updateCursor = cur;
+    bars.forEach((b, i) => b.classList.toggle('on', i === cur));
+    const cnt = document.getElementById('updCount');
+    if (cnt && cur >= 0) {
+      const kind = bars[cur].getAttribute('title') || '';
+      cnt.textContent = `${cur + 1}/${bars.length} · #${id}`;
+      bars[cur].setAttribute('aria-current', 'true');
+      bars.forEach((b, i) => { if (i !== cur) b.removeAttribute('aria-current'); });
+      bars[cur].title = kind;
+    }
+    el.scrollIntoView({ block: 'center', behavior: 'auto' });
+    el.classList.add('upd-target');
+    window.setTimeout(() => el.classList.remove('upd-target'), 1300);
+  }
+  function stepUpdate(delta: number): void {
+    const nav = document.getElementById('updateNav');
+    if (!nav) return;
+    const bars = [...nav.querySelectorAll('.upd-bar')] as HTMLElement[];
+    if (!bars.length) return;
+    const cur = updateCursor >= 0 ? updateCursor : bars.length - 1;
+    const next = Math.max(0, Math.min(bars.length - 1, cur + delta));
+    jumpToUpdate(Number(bars[next].getAttribute('data-upd-id')), next);
+  }
+
   function renderTimeline(force) {
     const rt0 = performance.now();
     const unreadNow = refreshUnread(collectThreads());
@@ -3303,7 +3445,8 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     const moreThreads = fullList.length > list.length
       ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
       : '';
-    $('timeline').innerHTML = filterBanner + moreThreads + list.map(th => {
+    const updateNavHtml = focusRoot ? renderUpdateNav(fullList) : '';
+    $('timeline').innerHTML = filterBanner + updateNavHtml + moreThreads + list.map(th => {
       const r = th.root;
       const isCol = collapsed.has(r.id);
       const renderRunsFor = (targetId) => {
@@ -3437,7 +3580,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const rootSubj = subjectOf(r).name;
       const fwdRoot = r.kind === 'msg' ? renderForwardCallbackStrip(r.body, r) : null;
       const rootBody = r.kind === 'report' ? fmtReport(r.body, r.id) : (fwdRoot || renderKindBody(r, r.body));
-      const bodyInner = `${rootBody}${r.body_cut ? `<div class="muted" style="font-size:11px">… preview of ${esc(r.body_bytes || '')} bytes — Open loads the full task</div>` : ''}`;
+      const bodyInner = `${rootBody}${cutNotice(r)}`;
       const bodyHtml = `<div class="body ${long ? 'clamp' : ''}" id="body-${esc(r.id)}">${bodyInner}</div>`;
       return `<article class="entry ${th.progress.size ? 'live' : ''} ${isUnread ? 'unread' : ''}" data-task="${esc(r.id)}" data-msg-id="${esc(r.id)}"
         data-status="${esc(status)}" data-agent="${esc(agent)}" data-has-report="${hasReport ? '1' : '0'}"

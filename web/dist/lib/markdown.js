@@ -1,6 +1,6 @@
 import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=48bce44f';
-import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=61574a75';
+import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=25f8648d';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=3f22eb2b';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
@@ -348,15 +348,29 @@ function looksLikeLogBlock(code) {
     const lines = nonBlankLines(code);
     if (!lines.length)
         return false;
-    let sev = 0, lvl = 0;
+    let logLines = 0, proseLines = 0, levelStarts = 0;
     for (const raw of lines) {
         const t = raw.trim();
-        if (/\b(?:ERROR|FATAL|PANIC|FAIL(?:ED|URE)?|BLOCKED|WARNING|WARN|SKIP(?:PED)?|FLAKY|PASS(?:ED)?|OK|SUCCESS)\b|error(?:\[[A-Z0-9]+\])?:|warning:|^\s*[✓✔✗✘✖]\s|Traceback|AssertionError/.test(t))
-            sev++;
-        if (/^\s*\[?(?:INFO|DEBUG|TRACE|NOTICE|WARN(?:ING)?|ERROR|FATAL)\]?[:\]\s]|^\s*error\[|\b[\w./-]+\.(?:rs|ts|tsx|js|mjs|py|c|cc|cpp|h|hpp|go|sql|tla|md|json|toml|ya?ml):\d+/.test(t))
-            lvl++;
+        const timestamped = /^(?:\+\d+(?:\.\d+)?s\b|\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\[?\d{1,2}:\d{2}:\d{2})/.test(t);
+        const leveled = /^\[?(?:INFO|DEBUG|TRACE|NOTICE|WARN(?:ING)?|ERROR|FATAL)\]?[:\]\s]|^(?:error|warning|fatal|panic|traceback|assertionerror)\b|^(?:PASS|PASSED|FAIL|FAILED|ERROR|ERR|OK|SUCCESS|SKIPPED|BLOCKED)[:\s]/.test(t);
+        const severity = /\b(?:ERROR|FATAL|PANIC|FAIL(?:ED|URE)?|BLOCKED|WARNING|WARN|SKIP(?:PED)?|FLAKY|PASS(?:ED)?|OK|SUCCESS)\b|^\s*[✓✔✗✘✖]\s|Traceback|AssertionError/.test(t);
+        if (timestamped || leveled) {
+            logLines++;
+            if (leveled || /\b(?:INFO|DEBUG|TRACE|NOTICE|WARN(?:ING)?|ERROR|FATAL)\b/.test(t))
+                levelStarts++;
+        }
+        else if (/[.!?。！？]\s*$/.test(t) || /^(?:[-*+]\s+|#{1,6}\s+|>)/.test(t)) {
+            proseLines++;
+        }
+        else if (severity && t.length <= 180) {
+            logLines += 0.5;
+        }
     }
-    return sev >= 1 || lvl >= 2;
+    // A technical prompt citing paths or severity words inside sentences is prose,
+    // not log output. Require log-shaped line starts to dominate.
+    if (proseLines > lines.length * 0.35)
+        return false;
+    return logLines >= Math.max(2, Math.ceil(lines.length * 0.5)) && (levelStarts >= 1 || logLines >= 4);
 }
 function looksLikeDiagramBlock(code) {
     const lines = nonBlankLines(code);
@@ -1671,6 +1685,60 @@ export function fmtBody(raw) {
             renderLintObserver(issues, String(raw ?? '').slice(0, 140));
     }
     return html;
+}
+/**
+ * Detect explicit test/check result counts in a report narrative and render a
+ * compact donut card (Pass / Fail / Skip) so readers judge outcomes at a glance
+ * instead of scanning prose. Returns '' when no unambiguous counts exist.
+ */
+export function testSummaryChart(narrativeRaw) {
+    const text = String(narrativeRaw ?? '');
+    if (!text.trim())
+        return '';
+    const context = /\b(?:tests?|test\s+suite|checks?|specs?|ctest|pytest|cargo\s+test|npm\s+test|go\s+test|junit|用例|测试|门禁|校验)\b|测试|用例|单元测试/i.test(text);
+    if (!context)
+        return '';
+    const clean = text.replace(/\*\*/g, '');
+    const fraction = /(\d{1,5})\s*\/\s*(\d{1,5})\s*(?:(?:tests?|checks?|cases?|specs?|用例|测试|项)\s*)?(?:passed|pass|通过|ok)\b/i.exec(clean);
+    const passedFail = /(\d{1,5})\s+(?:tests?\s+|checks?\s+|cases?\s+|用例\s*)?(?:passed|pass|通过)\b[\s\S]{0,40}?(\d{1,5})\s+(?:tests?\s+|checks?\s+|cases?\s+|用例\s*)?(?:failed|fail|失败|errors?)\b/i.exec(clean);
+    const failPass = /(\d{1,5})\s+(?:tests?\s+|checks?\s+)?(?:failed|fail|失败)\b[\s\S]{0,40}?(\d{1,5})\s+(?:tests?\s+|checks?\s+)?(?:passed|pass|通过)\b/i.exec(clean);
+    const zhPass = /(?:通过|passed)\s*[:：=]?\s*(\d{1,5})/i.exec(clean);
+    const zhFail = /(?:失败|failed|failures?)\s*[:：=]?\s*(\d{1,5})/i.exec(clean);
+    let passed = 0, failed = 0, total = 0, skipped = 0;
+    const skipM = /(?:skipped|skip|跳过)\s*[:：=]?\s*(\d{1,5})/i.exec(clean);
+    if (skipM)
+        skipped = Number(skipM[1]);
+    if (fraction) {
+        passed = Number(fraction[1]);
+        total = Number(fraction[2]);
+        failed = Math.max(0, total - passed);
+    }
+    else if (passedFail) {
+        passed = Number(passedFail[1]);
+        failed = Number(passedFail[2]);
+        total = passed + failed;
+    }
+    else if (failPass) {
+        failed = Number(failPass[1]);
+        passed = Number(failPass[2]);
+        total = passed + failed;
+    }
+    else if (zhPass || zhFail) {
+        passed = zhPass ? Number(zhPass[1]) : 0;
+        failed = zhFail ? Number(zhFail[1]) : 0;
+        total = passed + failed;
+    }
+    if (total < 1 || passed + failed < 1)
+        return '';
+    if (failed < 0)
+        failed = 0;
+    const spec = {
+        type: 'donut',
+        title: failed === 0 ? `Tests: ${passed} passed` : `Tests: ${passed} passed · ${failed} failed`,
+        labels: ['Passed', 'Failed', 'Skipped'],
+        series: [{ name: 'tests', values: [passed, failed, Math.max(0, skipped)] }],
+    };
+    return renderChartCard(JSON.stringify(spec)) || '';
 }
 /**
  * Shared structural validator for Auto-UI labels. Used by the renderer path

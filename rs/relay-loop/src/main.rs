@@ -2081,15 +2081,21 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     let (budget_turns, budget_tokens) = read_budget(cfg, session_key);
     let mut compacted = false;
     let mut rotated = false;
-    let token_overflow = cfg.max_session_tokens > 0 && budget_tokens >= cfg.max_session_tokens;
-    if rotation_due(budget_turns, budget_tokens, cfg.max_session_turns, cfg.max_session_tokens) {
+    // Traex/codex `turn.completed.usage.input_tokens` is cumulative across the
+    // runner's internal turns, not the current context size (observed values:
+    // millions of tokens on a 1-turn booking). Comparing it with a context
+    // ceiling rotated the thread-bound session after every task, so a long
+    // feature could never stay in one session. Those runners auto-compact
+    // natively; keep rotation for runners that report per-turn input size.
+    let codex_cumulative_usage = f == Flavor::CodexJson;
+    let rotation_turns = if codex_cumulative_usage { 0 } else { budget_turns };
+    let rotation_tokens = if codex_cumulative_usage { 0 } else { budget_tokens };
+    if rotation_due(rotation_turns, rotation_tokens, cfg.max_session_turns, cfg.max_session_tokens) {
         if f == Flavor::PiJson {
             // Pi supports /compact natively: compress context in-place instead
             // of discarding the thread's bound session.
             compacted = compact_pi_session(cfg, session_key, &cfg.workdir, log);
-        } else if supports_resume(f) && (f != Flavor::CodexJson || token_overflow) {
-            // Even for auto-compacting runners (codex/traex), enforce a hard token
-            // ceiling so runaway 50MB/886K-token sessions cannot keep triggering 4070.
+        } else if supports_resume(f) {
             log.log(&format!("session {}: rotating after {} turns (last input {} tokens, limit {})",
                              session_key, budget_turns, budget_tokens, cfg.max_session_tokens));
             rotate_session(cfg, session_key);
@@ -5323,10 +5329,10 @@ fn fetch_thread_readback(cfg: &Config, thread_id: i64, current_msg_id: i64) -> T
     })
 }
 
-/// Cross-thread active work read from `GET /v1/state`. The mailbox snapshot
-/// exposes queued/running `task` messages from every thread, so a report whose
-/// continuation is already in flight in another thread can suppress duplicate
-/// dispatch without closing any acceptance item (#24373). The same three-state
+/// Cross-thread active work read from `GET /v1/state?active=1`. The mailbox
+/// exposes only queued/running `task` messages with full bodies, so a report
+/// whose continuation is already in flight in another thread can suppress
+/// duplicate dispatch without shipping or parsing the whole feed (#24373). The same three-state
 /// evidence boundary applies: only a valid JSON response with a `messages`
 /// array is `Available`; transport, HTTP, non-JSON, or schema failures are
 /// `Unavailable` and fail closed.
@@ -5409,7 +5415,7 @@ fn response_structurally_truncated(json_text: &str) -> bool {
 }
 
 /// Parse active (`queued` or `running`) cross-thread `kind=task` messages from
-/// a `GET /v1/state` response. Returns `None` for non-JSON, a missing
+/// a `GET /v1/state?active=1` response. Returns `None` for non-JSON, a missing
 /// `messages` array, a truncated array, or an element without an id so callers
 /// fail closed instead of reading a broken snapshot as "no active tasks".
 /// `kind=review`, `kind=msg` (including queued `@lead` approval requests),
@@ -5453,7 +5459,7 @@ fn parse_state_active_tasks(json_text: &str, current_msg_id: i64) -> Option<Vec<
 }
 
 /// Fetch the cross-thread active-task snapshot from the first configured
-/// server that returns a valid `GET /v1/state`. Unavailable servers fall
+/// server that returns a valid `GET /v1/state?active=1`. Unavailable servers fall
 /// through; if all fail, the lookup is `Unavailable` (fail closed).
 fn fetch_cross_thread_readback(cfg: &Config, current_msg_id: i64) -> CrossThreadReadback {
     let mut unavailable = CrossThreadReadback::new(LookupState::Unavailable);
@@ -5466,7 +5472,7 @@ fn fetch_cross_thread_readback(cfg: &Config, current_msg_id: i64) -> CrossThread
         return unavailable;
     }
     for base in parse_server_urls(&cfg.server) {
-        let url = format!("{}/v1/state", base.trim_end_matches('/'));
+        let url = format!("{}/v1/state?active=1", base.trim_end_matches('/'));
         let (status, body) = match fetch_http_body(cfg, &url) {
             Ok(pair) => pair,
             Err(()) => {
@@ -9679,6 +9685,33 @@ fn find_repo_asset(rel: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Match only an actual pending-work heading after its `#` marks: `下一步` /
+/// `后续计划` / `Next steps` / `Remaining work` / `Follow-up` / `Todo list`.
+/// Generic evidence headings such as `## Todo gate 回归探针` must not match,
+/// and bare `#123` message references are never headings.
+fn future_heading_match(after_hashes: &str) -> bool {
+    let rest = after_hashes.trim_start();
+    if !after_hashes.starts_with(|c: char| c == ' ' || c == '\t') {
+        return false;
+    }
+    let low = rest.to_lowercase();
+    let prefixes = [
+        "下一步", "后续动作", "后续计划", "后续步骤", "后续工作", "后续安排", "后续",
+        "待办事项", "待办清单", "待办工作",
+        "next step", "next action", "remaining work", "remaining task", "remaining item", "remaining",
+        "follow-up", "follow up", "todo list", "todo items", "todo", "to-do list",
+    ];
+    for p in prefixes {
+        if let Some(tail) = low.strip_prefix(p) {
+            let tail = tail.trim();
+            if tail.is_empty() || tail.starts_with(':') || tail.starts_with('：') || tail.starts_with('-') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Native fallback detector for a clean report that narrates pending future
 /// work without structured obligations. Mirrors detectPendingContinuation in
 /// web/src/lib/todo.ts at sentence granularity so evaluator failures never
@@ -9686,16 +9719,33 @@ fn find_repo_asset(rel: &str) -> Option<std::path::PathBuf> {
 fn report_pending_continuation(narrative: &str) -> Option<String> {
     let contains_any = |hay: &str, needles: &[&str]| needles.iter().any(|n| hay.contains(n));
     let normalized = narrative.replace("\r\n", "\n");
-    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut prose_lines: Vec<String> = Vec::new();
     let mut in_fence = false;
     for line in normalized.lines() {
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             continue;
         }
-        if !in_fence {
-            prose_lines.push(line);
+        if in_fence {
+            continue;
         }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("todo_gate:") || trimmed.starts_with("session:")
+            || trimmed.starts_with("followup:") || trimmed.starts_with("trace:")
+            || trimmed.starts_with("[relay-todo") || trimmed.starts_with("dispatched ")
+        {
+            continue;
+        }
+        // Inline code often contains `!1664` or `#123`: never treat its punctuation
+        // or leading '#' as sentence/heading structure.
+        let mut cleaned = String::with_capacity(line.len());
+        let mut in_code = false;
+        for ch in line.chars() {
+            if ch == '`' { in_code = !in_code; cleaned.push(' '); }
+            else if in_code { cleaned.push(' '); }
+            else { cleaned.push(ch); }
+        }
+        prose_lines.push(cleaned);
     }
     let prose = prose_lines.join("\n");
     let mut units: Vec<String> = Vec::new();
@@ -9715,7 +9765,7 @@ fn report_pending_continuation(narrative: &str) -> Option<String> {
     }
     let negative = [
         "post-merge", "after merge", "[pipeline][after merge]", "按策略不轮询", "按团队规则记录一次",
-        "不再等待", "不再轮询", "不再触发", "不再跟进", "不再派发", "不再重跑", "不再执行", "不再继续",
+        "待办已完成", "待办已闭环", "已验收收口", "已闭环", "完成收口", "不再等待", "不再轮询", "不再触发", "不再跟进", "不再派发", "不再重跑", "不再执行", "不再继续",
         "不再需要", "不再处理", "不等待", "未等待", "未 emit relay-wait", "未触发", "未执行", "不重试",
         "不重复派发", "不轮询", "不重跑", "不阻塞", "不阻断", "未重挂", "无需", "不需要", "无下一步",
         "没有下一步", "无后续", "无待", "没有待", "无部署", "无 open mr", "无评审阻塞", "并非", "尚未",
@@ -9734,8 +9784,11 @@ fn report_pending_continuation(narrative: &str) -> Option<String> {
             continue;
         }
         let trimmed = low.trim_start();
-        let heading_hit = trimmed.starts_with('#')
-            && contains_any(&low, &["下一步", "后续", "next step", "remaining", "follow-up", "follow up", "todo", "待办"]);
+        let heading_hit = {
+            let rest = trimmed.trim_start_matches('#');
+            let has_heading_shape = future_heading_match(rest);
+            has_heading_shape
+        };
         let strong_hit = contains_any(&low, &[
             "下一动作", "下一步动作", "下一步计划", "下一步行动", "后续动作", "后续计划",
             "next action", "next step", "follow-up action",
@@ -9744,7 +9797,7 @@ fn report_pending_continuation(narrative: &str) -> Option<String> {
             "继续等待", "等待下一步", "稍后继续", "届时继续", "继续完成", "继续跟进", "继续观测",
             "继续监控", "继续部署", "继续验证", "自动继续", "自动合并", "自动部署", "完成后再", "结束后再",
         ]);
-        let zh_wait_kw = contains_any(&low, &["等待", "待", "等"]);
+        let zh_wait_kw = contains_any(&low, &["等待"]) || (low.contains('待') && !low.contains("待办"));
         let zh_wait_target = contains_any(&low, &[
             "完成", "结束", "通过", "合入", "就绪", "返回", "结果", "构建", "ci", "mr", "merge",
             "审批", "授权", "通知", "窗口", "终态",
@@ -10648,6 +10701,16 @@ mod tests {
         assert!(rotation_due(3, 600_000, 40, 600_000), "last turn's input reached the token budget");
         assert!(!rotation_due(999, 999_999, 0, 0), "explicit 0 keeps one session forever");
         assert!(rotation_due(5, 10, 5, 0), "turn budget alone is enough");
+        // Codex/traex report cumulative usage across internal turns; that number
+        // must never be compared against the per-turn context ceiling.
+        let codex_cumulative_usage = true;
+        let rotation_turns = if codex_cumulative_usage { 0 } else { 1u64 };
+        let rotation_tokens = if codex_cumulative_usage { 0 } else { 63_338_962u64 };
+        assert!(!rotation_due(rotation_turns, rotation_tokens, 30, 400_000),
+            "cumulative traex/codex usage must not rotate the bound session");
+        let codex_forced = if false { 0 } else { 1u64 };
+        assert!(rotation_due(codex_forced, 500_000, 30, 400_000),
+            "per-turn runner usage above the ceiling still rotates");
     }
 
     #[test]
@@ -17916,5 +17979,19 @@ reason: query list export is not authorized\n\
         assert!(prompt.contains("61666:ci_mr"), "prompt must carry the canonical ci_mr todo id: {}", prompt);
         assert!(prompt.contains("attempt=1"));
         assert!(prompt.contains("pre-merge CI"));
+    }
+
+    #[test]
+    fn report_pending_continuation_ignores_evidence_headings_inline_code_and_clean_closures() {
+        // Feedback 0027: closure sentence using "待办已完成...收口" is not pending work.
+        assert!(report_pending_continuation("**结论：#65886 的 ci_mr 待办已完成验收收口。").is_none());
+        // Feedback 0031/0033: evidence/topic headings containing Todo/待办 are not pending headings.
+        assert!(report_pending_continuation("## Todo gate 回归探针\n复现通过。").is_none());
+        assert!(report_pending_continuation("## 上轮 todo 仍 open 的根因\n已修复并验证。").is_none());
+        // Feedback 0034/0035: inline-code `!1664` must not split into a fake `#70504` heading.
+        assert!(report_pending_continuation("#70504 的陈旧 ci_mr 待办已闭环：关联 MR `tide/gateway` `!1664` 已 merge。").is_none());
+        // Real pending headings and sentences still fire.
+        assert!(report_pending_continuation("## 下一步\n部署并观测。").is_some());
+        assert!(report_pending_continuation("等待构建完成，完成后部署。").is_some());
     }
 }

@@ -309,3 +309,13 @@ test('donut view, stat sparkline, and table auto-type heuristics', () => {
   assert.equal(mixed.type, 'bar');
 });
 
+
+test('status tables turn into a stacked pass/fail chart spec', () => {
+  const spec = tableToChartSpec(['Check', 'Status'], [['unit', 'PASS'], ['mtls', 'FAIL'], ['lint', 'PASS']]);
+  assert.ok(spec, 'status table should produce a chart spec');
+  assert.equal(spec.stacked, true);
+  assert.deepEqual(spec.labels, ['unit', 'mtls', 'lint']);
+  assert.deepEqual(spec.series.map(s => [s.name, s.values]), [['Pass', [1, 0, 1]], ['Fail', [0, 1, 0]]]);
+  const card = renderChartCard(JSON.stringify(spec));
+  assert.match(card, /data-rc-kind="stacked"/);
+});

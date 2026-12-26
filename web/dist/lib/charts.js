@@ -840,6 +840,48 @@ function parseCellNumber(s) {
     return { value, unit: m[2] || '' };
 }
 /** Detect numeric Markdown comparison tables and derive a ChartSpec automatically. */
+function statusOutcome(cell) {
+    const c = stripMdCell(cell);
+    if (/^(?:PASS|PASSED|OK|VERIFIED|✓|✔|通过)$/i.test(c))
+        return 'pass';
+    if (/^(?:FAIL|FAILED|ERROR|BLOCKED|CRITICAL|✗|✘|失败|阻断)$/i.test(c))
+        return 'fail';
+    if (/^(?:WARN|WARNING|SKIP|SKIPPED|FLAKY|P1|警告)$/i.test(c))
+        return 'warn';
+    return null;
+}
+/** Turn a PASS/FAIL status-column table into a compact stacked results chart. */
+function statusTableToChartSpec(header, rows) {
+    const cols = [];
+    for (let col = 0; col < header.length; col++) {
+        const outcomes = rows.map(r => statusOutcome(r[col] || ''));
+        const hits = outcomes.filter(Boolean).length;
+        if (hits >= 2 && hits >= Math.ceil(rows.length * 0.6))
+            cols.push({ idx: col, outcomes });
+    }
+    if (!cols.length)
+        return null;
+    const statusCol = cols.find(c => c.idx > 0) || cols[0];
+    const labelCol = header.length > 1 && statusCol.idx > 0 ? 0 : -1;
+    const labels = rows.map((r, i) => {
+        const raw = labelCol >= 0 ? stripMdCell(r[labelCol] || '') : '';
+        return (raw || `#${i + 1}`).slice(0, 48);
+    });
+    const series = [];
+    const defs = [
+        { key: 'pass', name: 'Pass', color: '#34c759' },
+        { key: 'fail', name: 'Fail', color: '#ff3b30' },
+        { key: 'warn', name: 'Warn/Skip', color: '#ff9500' },
+    ];
+    for (const d of defs) {
+        const values = statusCol.outcomes.map(o => o === d.key ? 1 : 0);
+        if (values.some(v => v > 0))
+            series.push({ name: d.name, values, color: d.color });
+    }
+    if (!series.length)
+        return null;
+    return { type: 'bar', title: 'Results', labels, series, stacked: true };
+}
 export function tableToChartSpec(header, rows) {
     if (!header || header.length < 2 || !rows || rows.length < 2)
         return null;
@@ -860,8 +902,12 @@ export function tableToChartSpec(header, rows) {
             unit,
         });
     }
-    if (!series.length)
+    if (!series.length) {
+        const statusSpec = statusTableToChartSpec(header, rows);
+        if (statusSpec)
+            return statusSpec;
         return null;
+    }
     const distinctUnits = new Set(series.map(s => s.unit).filter(Boolean));
     const single = series.length === 1;
     const allPositive = series.every(s => s.values.every(v => v >= 0));

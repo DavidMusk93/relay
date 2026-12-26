@@ -307,3 +307,49 @@ test('clean pending-next-step report yields a continuation todo, structured obli
   const structuredTodos = extractAutoTodos([task, structuredReport], [], new Set());
   assert.ok(!structuredTodos.some(t => t.category === 'continuation'), 'structured relay-wait must not create duplicate continuation todo');
 });
+
+test('pending-continuation and todo extraction regressions from feedback 0027-0035', () => {
+  // 0027: a clean closure sentence using "待办已完成...收口" is not pending work.
+  assert.equal(detectPendingContinuation('**结论：#65886 的 ci_mr 待办已完成验收收口。').pending, false);
+  // 0031/0033: evidence headings that merely contain Todo/待办 are not pending headings.
+  assert.equal(detectPendingContinuation('## Todo gate 回归探针\n复现通过。').pending, false);
+  assert.equal(detectPendingContinuation('## 上轮 todo 仍 open 的根因\n已修复并验证。').pending, false);
+  // 0034/0035: `!` inside inline code must not split a sentence into a fake `#...` heading.
+  assert.equal(detectPendingContinuation('#70504 的陈旧 ci_mr 待办已闭环：关联 MR `tide/gateway` `!1664` 已 merge。').pending, false);
+  // Real pending sentence still detected.
+  assert.equal(detectPendingContinuation('等待构建完成，完成后部署。').pending, true);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 0029: `accounting.cc:403` and echoed todo_gate meta must not create permission todos.
+  const permMsgs = [
+    { id: 60001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: nowSec - 600, body: '@fd 修复 MR 测试' },
+    {
+      id: 60002, kind: 'report', from: 'fd', reply_to: 60001, ts: nowSec - 300,
+      body: JSON.stringify({
+        v: 1, status: 'ok', narrative: '已在 accounting.cc:403 复核。\ntodo_gate: open permission:60001:permission (open)',
+        notes: [],
+      }),
+    },
+  ];
+  assert.ok(!extractAutoTodos(permMsgs, [], new Set()).some(t => t.category === 'permission'),
+    'path :403 and echoed todo_gate meta must not infer a permission todo');
+
+  // 0030/0032: semantic closure phrases ("已合并", "status: merged", "pre-merge passed") close ci_mr.
+  for (const closure of ['MR !1664 已合并，pre-merge CI all_passed。', 'MR status: merged，pre-merge passed。']) {
+    const ciMsgs = [
+      { id: 61001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: nowSec - 600, body: '@fd 修复 MR' },
+      { id: 61002, kind: 'report', from: 'fd', reply_to: 61001, ts: nowSec - 300,
+        body: JSON.stringify({ v: 1, status: 'ok', narrative: closure, notes: [] }) },
+    ];
+    assert.ok(!extractAutoTodos(ciMsgs, [], new Set()).some(t => t.category === 'ci_mr'),
+      `ci_mr must stay closed for: ${closure}`);
+  }
+
+  // successor_id: none must never be read as an unfinished successor.
+  const noneMsgs = [
+    { id: 62001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: nowSec - 600, body: '@fd 修复' },
+    { id: 62002, kind: 'report', from: 'fd', reply_to: 62001, ts: nowSec - 300,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '完成。\nsuccessor_id: none', notes: [] }) },
+  ];
+  assert.ok(!extractAutoTodos(noneMsgs, [], new Set()).some(t => t.category === 'continuation'));
+});

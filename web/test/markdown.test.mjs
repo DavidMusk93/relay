@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtBody, mdBlock, codeStore, extractMdPaths, lintRenderedMarkdown } from '../dist/lib/markdown.js';
+import { fmtBody, mdBlock, codeStore, extractMdPaths, lintRenderedMarkdown, testSummaryChart } from '../dist/lib/markdown.js';
 
 test('paragraphs, headings, lists and quotes', () => {
   const html = mdBlock('## Title\n\npara one\nline two\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---');
@@ -18,7 +18,7 @@ test('a bold-only line is a heading', () => {
 
 test('pipe tables render as tables with inline markdown and alignment in cells', () => {
   const html = mdBlock('| case | result |\n| --- | :---: |\n| **model** | `pass` |\n| mTLS | fail |');
-  assert.match(html, /<div class="md-table"><div class="md-table-scroll"><table><thead><tr><th>case<\/th><th style="text-align:center">result<\/th><\/tr><\/thead>/);
+  assert.match(html, /<div class="md-table">(?:<div class="rc-auto-bar">[\s\S]*?<\/div>)?<div class="md-table-scroll"><table><thead><tr><th>case<\/th><th style="text-align:center">result<\/th><\/tr><\/thead>/);
   assert.match(html, /<td><strong>model<\/strong><\/td><td style="text-align:center"><code>pass<\/code><\/td>/);
   assert.match(html, /<td>mTLS<\/td><td style="text-align:center">fail<\/td>/);
 });
@@ -253,4 +253,18 @@ test('interactive markdown chrome: clickable task refs, table copy button, code 
   assert.match(html, /data-code-wrap/);
   // channel mention keeps the existing non-task class contract
   assert.match(mdBlock('ping #byte-devops'), /<span class="mention" data-m="#byte-devops">#byte-devops<\/span>/);
+});
+
+test('technical agent prompt with source-line citations stays prose instead of a log figure', () => {
+  const prompt = 'Fix concurrent payload Recharge overage in fringedb 76c0b764; it caused the 16GiB seed validation REVIEW (15460 rows discarded, 5 abort failures). Evidence: validation-20261226T001659Z-summary.json + compare-16g-8488.json in flowkit/.tmp/retained-ledger-progress/seed16g/. In accounting.cc:350-400 Recharge, over-budget kPayload rejects via WorkItemCanTakeTokenLocked when another work item owns the token.';
+  const html = fmtBody(prompt);
+  assert.ok(!html.includes('class="code log"'), 'a long prompt citing code paths must not render as a log card');
+  assert.match(html, /Recharge/);
+});
+
+test('test result counts render a compact chart card and ordinary prose renders none', () => {
+  const chart = testSummaryChart('cargo test: 148 tests, 148 passed, 0 failed.');
+  assert.match(chart, /class="rc-card"/);
+  assert.match(chart, /Tests: 148 passed/);
+  assert.equal(testSummaryChart('all good here'), '');
 });

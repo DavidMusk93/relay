@@ -101,15 +101,29 @@ function primaryAgentForThread(root, replies) {
  * Sentence-level so negated or policy-only lines ("不再轮询", post-merge check
  * notes, "无待修复 CI") never trigger a false continuation.
  */
+function stripTodoMeta(narrative) {
+    return String(narrative || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`[^`\n]+`/g, ' ')
+        .split('\n')
+        .filter((line) => !/^\s*(?:todo_gate|session|followup|trace|dispatched\s+\S+\s*\(depth|\[relay-todo)\b/i.test(line))
+        .join('\n');
+}
+function stripTodoMetaLines(narrative) {
+    return String(narrative || '')
+        .split('\n')
+        .filter((line) => !/^\s*(?:todo_gate|session|followup|trace|dispatched\s+\S+\s*\(depth|\[relay-todo)\b/i.test(line))
+        .join('\n');
+}
 export function detectPendingContinuation(narrative) {
     const text = String(narrative || '').replace(/\r\n/g, '\n');
     if (!text.trim())
         return { pending: false, evidence: '' };
-    const prose = text.replace(/```[\s\S]*?```/g, ' ');
-    const negative = /(post-merge|after\s+merge|\[Pipeline\]\[after merge\]|按策略不轮询|按团队规则记录一次|不再(?:等待|轮询|触发|跟进|派发|重跑|执行|继续|需要|为|处理)|不等待|未等待|未\s*emit\s*relay-wait|未触发|未执行|不重试|不重复派发|不轮询|不重跑|不阻塞|不阻断|未重挂|无需|不需要|无下一步|没有下一步|无后续|无待|没有待|无部署|无\s*open\s*MR|无评审阻塞|并非|尚未|仍未|也未|尚无|未达到|由触发方|本报告发布后|本会话|旧进程|旧二进制|旧\s*inode|自然切换|自然重启|自动切到新二进制|任务结束后自动|platform-owned|再只读读回|人工请求时|merged directly|per team policy|watcher|nothing\s+(?:pending|remaining)|no\s+(?:further|remaining|next)\s+(?:steps?|actions?|work)|without\s+waiting|will\s+not|won't)/i;
-    const headingRe = /^\s*#{1,6}\s*(?:下一步|后续(?:动作|计划|步骤)?|next\s+steps?|remaining|follow[- ]?ups?|todo|待办)\b/i;
+    const prose = stripTodoMeta(text);
+    const negative = /(post-merge|after\s+merge|\[Pipeline\]\[after merge\]|按策略不轮询|按团队规则记录一次|待办已完成|待办已闭环|已验收收口|已闭环|完成收口|不再(?:等待|轮询|触发|跟进|派发|重跑|执行|继续|需要|为|处理)|不等待|未等待|未\s*emit\s*relay-wait|未触发|未执行|不重试|不重复派发|不轮询|不重跑|不阻塞|不阻断|未重挂|无需|不需要|无下一步|没有下一步|无后续|无待|没有待|无部署|无\s*open\s*MR|无评审阻塞|并非|尚未|仍未|也未|尚无|未达到|由触发方|本报告发布后|本会话|旧进程|旧二进制|旧\s*inode|自然切换|自然重启|自动切到新二进制|任务结束后自动|platform-owned|再只读读回|人工请求时|merged directly|per team policy|watcher|nothing\s+(?:pending|remaining)|no\s+(?:further|remaining|next)\s+(?:steps?|actions?|work)|without\s+waiting|will\s+not|won't)/i;
+    const headingRe = /^\s*#{1,6}\s*(?:(?:下一步|后续)(?:动作|计划|步骤|工作|安排)?|next\s+(?:steps?|actions?)|remaining(?:\s+(?:work|items?|tasks?))?|follow[- ]?ups?|todo(?:\s+(?:list|items?))?|to[- ]?do\s+list|待办(?:事项|清单)?|待办工作)\s*(?:[:：].*)?$/i;
     const strongRe = /(?:下一动作|下一步动作|下一步计划|下一步行动|后续动作|后续计划|next\s+actions?|next\s+steps?|follow[- ]?up\s+actions?)\s*[:：]?/i;
-    const zhWaitRe = /(?:等待|待|等)\s*[^。；;\n]{0,50}?(?:完成|结束|通过|合入|就绪|返回|结果|构建|CI|ci|MR|merge|审批|授权|通知|窗口|终态)/;
+    const zhWaitRe = /(?:等待|待(?!办))\s*[^。；;\n]{0,50}?(?:完成|结束|通过|合入|就绪|返回|结果|构建|CI|ci|MR|merge|审批|授权|通知|窗口|终态)/;
     const zhAfterRe = /(?:完成后|结束后|通过后|构建完成后|部署后|就绪后|届时|随后|稍后|后续再|下一步再|待.{0,30}(?:完成|结束|通过|合入|就绪|返回|通知))/;
     const zhActionRe = /(?:再|就|会|将|立即|自动|继续|执行|部署|验证|合并|观测|重启|触发|拉取|更新|推送|检查|运行|收集|读取|回报|确认|修复|升级|安装|采样|抓取|同步|清理|重跑|收口|标记|发布)/;
     const zhContinueRe = /(?:继续等待|等待下一步|稍后继续|届时继续|继续完成|继续跟进|继续观测|继续监控|继续部署|继续验证|自动继续|自动合并|自动部署|完成后再|结束后再)/;
@@ -284,9 +298,9 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const parsed = parseReportPayload(latestRep.body);
         const rootText = parseReportPayload(root.body).narrative || String(root.body || '');
         const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
-        const reportNars = reports.map(r => parseReportPayload(r.body).narrative);
+        const reportNars = reports.map(r => stripTodoMetaLines(parseReportPayload(r.body).narrative));
         const allRepLow = reportNars.join('\n').toLowerCase();
-        const latestNar = parsed.narrative;
+        const latestNar = stripTodoMetaLines(parsed.narrative);
         const latestLow = latestNar.toLowerCase();
         const promptLow = allPromptText.toLowerCase();
         const notesJoined = parsed.notes.join(' | ');
@@ -337,15 +351,20 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             }
         }
         // 1. Permission blocker unresolved across thread reports (a child harness/preflight report like #12840/#12861 must NOT erase it)
-        const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission|无权限|权限申请|待批|403\b|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
+        const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission\s*(?:blocked|required|denied|pending|待)|permission:\s*\d|无权限|权限申请|待批|(?:http|status|code|error)\s*[:=]?\s*403\b|403\s+forbidden|permission denied|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
         if (permEv) {
             push(rootId, refId, 'permission', agent, `#${rootId} 权限阻塞待跟进 · ${rootTitle}`, permEv, `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`, ts);
         }
         // 2. CI / MR pending acceptance or unmerged
         const hasOpenContract = /contract:\s*\d+\/\d+\s+closed\s+\(open:\s*([^)]+)\)/i.exec(notesJoined);
-        const hasUnfinishedSuccessor = /successor_id:\s*(?!none\b|null\b|n\/a\b|-\b)(.+)/i.exec(latestNar);
-        if ((/(pre-merge|java_ut|ci\s*没过|ci\s*运行中|still running|待合入|mr\s*!\d+.*pending)/i.test(latestLow) &&
-            !/(已合入|merged into|all_passed.*merged)/i.test(latestLow)) ||
+        const successorM = /successor_id:[ \t]*([^\n]+)/i.exec(latestNar);
+        const successorVal = successorM ? successorM[1].trim() : '';
+        const hasUnfinishedSuccessor = successorVal && !/^(?:none|null|n\/a|-)\b/i.test(successorVal) ? [successorM[0], successorVal] : null;
+        const ciNoPost = latestLow.replace(/[^\n]*(?:post-merge|after merge|post merge|post_merge)[^\n]*/gi, '');
+        const ciPassed = /(?:pre-merge[^.\n]{0,30}(?:all[_ ])?passed|all[_ ]passed|全部通过|checks? (?:all )?passed|ci (?:all )?passed)/i.test(ciNoPost);
+        const ciMerged = /(已合入|已合并|merged into|status:\s*merged|\bmerged\b)/i.test(ciNoPost);
+        const ciPending = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:pending|running|still|仍在运行|运行中|failed|red|未通过|失败|待合入|待验收)|(?:仍在运行|still running)/i.test(ciNoPost);
+        if ((ciPending && !(ciPassed && ciMerged)) ||
             (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))) {
             push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
         }
@@ -463,7 +482,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
                 return closed && !stillBlocked;
             }
             case 'ci_mr':
-                return /(已合入|merged into|all_passed.*merged|mr\s*!\d+.*merged)/.test(nar);
+                return /(已合入|已合并|merged into|status:\s*merged|all[_ ]passed|pre-merge[^.\n]{0,30}(?:all[_ ])?passed|全部通过)/.test(nar);
             case 'e2e': {
                 const notRun = /(未跑\s*e2e|未执行\s*e2e|e2e\s*skipped|待补齐\s*e2e)/.test(nar);
                 const passed = /(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true|passed|ctest.*100%)/.test(nar);
