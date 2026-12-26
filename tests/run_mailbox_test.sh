@@ -115,13 +115,18 @@ assert st == 200, (st, rep)
 st, state = call('GET', '/api/state')
 rm = next((m for m in state['messages'] if m['id'] == rep['id']), None)
 assert rm and rm.get('body_cut') is True, rm
-assert len(rm.get('body') or '') == 8192 and rm.get('body_bytes') == 20000, (len(rm.get('body') or ''), rm.get('body_bytes'))
+assert len(rm.get('body') or '') == 4096 and rm.get('body_bytes') == 20000, (len(rm.get('body') or ''), rm.get('body_bytes'))
 st, active = call('GET', '/api/state?active=1')
 assert st == 200 and isinstance(active.get('messages'), list), active
 assert all(m.get('kind') == 'task' and m.get('state') in ('queued', 'running') for m in active['messages']), active['messages']
 assert all(not m.get('body_cut') for m in active['messages']), 'active tasks carry full bodies'
 assert rep['id'] not in [m['id'] for m in active['messages']], 'active view must exclude reports'
-print('state preview/active ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
+st, delta_state = call('GET', f"/api/state?since={rep['id']}")
+assert st == 200 and delta_state.get('delta') is True, delta_state
+delta_ids = [m['id'] for m in delta_state.get('messages', [])]
+assert rep['id'] not in delta_ids, 'incremental state must not resend unchanged reports'
+assert all(m.get('state') in ('queued', 'running') for m in delta_state.get('messages', []) if m.get('id') <= rep['id']), delta_state['messages']
+print('state preview/active/delta ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
 PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }

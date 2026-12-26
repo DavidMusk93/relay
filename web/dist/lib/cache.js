@@ -92,6 +92,46 @@ export function mergeMessagesWithCache(serverMsgs, cachedMsgs) {
     }
     return [...byId.values()].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
 }
+/**
+ * Merge an incremental `/state?since=` response into the previous state.
+ * Every delta carries all queued/running messages; an earlier active message
+ * absent from the delta has reached a terminal state and is marked done.
+ */
+export function mergeStateDelta(prev, delta) {
+    const base = prev || {};
+    const byId = new Map();
+    for (const m of (base.messages || []))
+        if (m && m.id)
+            byId.set(Number(m.id), m);
+    const activeSeen = new Set();
+    for (const m of (delta && delta.messages) || []) {
+        if (!m || !m.id)
+            continue;
+        byId.set(Number(m.id), m);
+        if (m.state === 'queued' || m.state === 'running')
+            activeSeen.add(Number(m.id));
+    }
+    for (const [id, m] of byId) {
+        if ((m.state === 'queued' || m.state === 'running') && !activeSeen.has(id)) {
+            byId.set(id, { ...m, state: 'done', lease_until_ms: 0 });
+        }
+    }
+    let messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+    if (messages.length > 900)
+        messages = messages.slice(-600);
+    const merged = {
+        ...base,
+        ...delta,
+        messages,
+        agents: (delta && delta.agents) || base.agents || [],
+        groups: (delta && delta.groups) || base.groups || [],
+        live_progress: Array.isArray(delta && delta.live_progress)
+            ? delta.live_progress
+            : (base.live_progress || []),
+    };
+    delete merged.delta;
+    return merged;
+}
 export class RelayBrowserCache {
     constructor() {
         this.dbPromise = null;

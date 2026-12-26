@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isCacheableMessage, mergeMessagesWithCache, compactTraceLines, RelayBrowserCache } from '../dist/lib/cache.js';
+import { isCacheableMessage, mergeMessagesWithCache, mergeStateDelta, compactTraceLines, RelayBrowserCache } from '../dist/lib/cache.js';
 import { merge } from '../dist/lib/trace.js';
 
 test('isCacheableMessage excludes ephemeral progress/control and body_cut previews', () => {
@@ -90,4 +90,37 @@ test('mergeMessagesWithCache reconciles stale cached running/queued tasks absent
   assert.equal(merged.find(m => m.id === 11283).state, 'done');
   assert.equal(merged.find(m => m.id === 11283).lease_until_ms, 0);
   assert.equal(merged.find(m => m.id === 11710).state, 'done');
+});
+
+test('mergeStateDelta keeps unchanged messages, appends new ones and closes transitioned active tasks', () => {
+  const prev = {
+    cluster: { term: 1 },
+    agents: [{ name: 'fd' }],
+    groups: [{ name: 'byte-devops' }],
+    messages: [
+      { id: 10, kind: 'task', state: 'done', body: 'old' },
+      { id: 11, kind: 'task', state: 'running', body: 'active' },
+    ],
+    live_progress: [],
+  };
+  const delta = {
+    delta: true,
+    cluster: { term: 2 },
+    agents: [{ name: 'fd' }, { name: 'se' }],
+    groups: [{ name: 'byte-devops' }],
+    messages: [
+      { id: 12, kind: 'report', state: 'done', body: 'new report' },
+    ],
+    live_progress: [{ task_id: 12 }],
+  };
+  const merged = mergeStateDelta(prev, delta);
+  assert.equal(merged.delta, undefined);
+  assert.equal(merged.cluster.term, 2);
+  assert.deepEqual(merged.messages.map(m => m.id), [10, 11, 12]);
+  assert.equal(merged.messages[1].state, 'done', 'previously active message missing from delta becomes terminal');
+  assert.equal(merged.messages[0].body, 'old', 'unchanged messages are preserved');
+  assert.deepEqual(merged.live_progress, [{ task_id: 12 }]);
+
+  const stillActive = mergeStateDelta(prev, { delta: true, messages: [{ id: 11, kind: 'task', state: 'running', body: 'active' }] });
+  assert.equal(stillActive.messages.find(m => m.id === 11).state, 'running');
 });

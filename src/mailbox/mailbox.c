@@ -810,7 +810,7 @@ static void sb_message(sb *b, const message_t *msg);
 /* The message as the feed sees it: a preview when long, so one large prompt or
  * report cannot multiply into every 1.5 s poll. /v1/log, /v1/messages/{id} and
  * poll deliver the full body; the feed expands a cut body on demand. */
-#define STATE_BODY_PREVIEW 8192u
+#define STATE_BODY_PREVIEW 4096u
 static void sb_message_preview(sb *b, const message_t *msg) {
     size_t full = strlen(msg->body);
     size_t limit = STATE_BODY_PREVIEW;
@@ -1849,6 +1849,21 @@ static void handle_state(hctx *x) {
         return;
     }
     long long now = now_ms();
+    char sbuf[32] = {0};
+    long long since = 0;
+    int delta = 0;
+    if (query_param(x->r->query, "since", sbuf, sizeof(sbuf))) {
+        since = strtoll(sbuf, NULL, 10);
+        if (since > 0) {
+            int new_count = 0;
+            for (int i = m->n_msgs - 1; i >= 0; i--) {
+                if (m->msgs[i]->id <= since) break;
+                if (++new_count > 120) break;
+            }
+            delta = new_count <= 120;
+        }
+    }
+    if (delta) sb_puts(&out, ",\"delta\":true");
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
     for (int i = 0; i < m->n_agents; i++) {
@@ -1878,9 +1893,11 @@ static void handle_state(hctx *x) {
     const char *seen_from[300];
     int nseen = 0;
     size_t used = 0;
-    const size_t budget = 384 * 1024;
+    const size_t budget = 256 * 1024;
     for (int i = n - 1; i >= 0 && nwin < 300; i--) {
         message_t *msg = m->msgs[i];
+        int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
+        if (delta && !is_active && msg->id <= since) continue;
         if (!strcmp(msg->kind, "progress")) {
             int dup = 0;
             for (int j = 0; j < nseen; j++) {
@@ -1908,7 +1925,7 @@ static void handle_state(hctx *x) {
     }
     int roots[300];
     int nroots = 0;
-    for (int k = 0; k < nwin; k++) {
+    for (int k = 0; k < nwin && !delta; k++) {
         message_t *msg = m->msgs[win[k]];
         if (msg->reply_to <= 0) continue;
         long long root_id = msg_root(m, msg->id);

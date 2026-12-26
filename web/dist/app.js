@@ -4,7 +4,7 @@ import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, 
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=25f8648d';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js?v=34a136fe';
-import { RelayBrowserCache, mergeMessagesWithCache } from './lib/cache.js?v=3e3fd084';
+import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from './lib/todo.js?v=b2b2be15';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
@@ -1417,6 +1417,7 @@ function replyHtml(c) {
 /* ---------- state ---------- */
 let authenticated = false, timer = null, busy = false, firstLoad = true;
 let state = { cluster: {}, agents: [], groups: [], messages: [], live_progress: [] };
+let stateSince = 0; // incremental /state cursor: max message id already loaded
 let activeRoom = '';
 let replyTo = null;
 let kind = 'task';
@@ -1546,6 +1547,7 @@ async function api(path, opts = {}) {
 }
 function showLogin(msg) {
     authenticated = false;
+    stateSince = 0;
     $('app').classList.add('hide');
     $('login').classList.add('show');
     if (timer) {
@@ -1560,6 +1562,7 @@ function showLogin(msg) {
 let pollDelay = 1500;
 function showApp() {
     authenticated = true;
+    stateSince = 0;
     firstLoad = true;
     lastStructKey = '';
     lastStripKey = '';
@@ -5306,6 +5309,8 @@ function updateClusterText() {
     $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
 }
 function renderState(s) {
+    if (s && s.delta)
+        s = mergeStateDelta(state, s);
     browserCache.putMessages(s.messages || []);
     const mergedMap = new Map(browserCache.msgMem);
     for (const [id, pm] of pinned.entries())
@@ -5353,10 +5358,13 @@ async function load() {
     }
     busy = true;
     try {
-        const s = await api('/state');
+        const s = await api(stateSince > 0 ? `/state?since=${stateSince}` : '/state');
         metrics.pollsOk++;
         metrics.pollsErr = 0;
         renderState(s);
+        const maxId = Math.max(0, ...((state.messages || []).map((m) => Number(m.id) || 0)));
+        if (maxId > stateSince)
+            stateSince = maxId;
     }
     catch (e) {
         metrics.pollsErr++;
