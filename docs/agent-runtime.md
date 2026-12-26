@@ -868,8 +868,9 @@ attention:
   explicit dismissal clears it.
 
 The formal contract is `web/spec/review_rounds.ts` (3-round cap, 10-minute
-window, fail never becomes passed); the review priority lane is covered by the
-mailbox model and integration tests.
+window, fail never becomes passed) and `web/spec/review_packet.ts` (packet
+completeness, no reviewer dispatch, no duplicate diff review); the review
+priority lane is covered by the mailbox model and integration tests.
 
 ### Structured verdict and human escalation
 
@@ -890,6 +891,47 @@ budget, records one `review_escalation` in the thread so it surfaces as a P0
 pass. Before round 3, a `fail` bounces silently back to the executor that
 requested the review (the last agent in the review task's chain) as a `task`
 with the findings and round counter; a failed verdict never wakes the human.
+
+### Self-contained review packet and applet receipts
+
+A review task starts in the reviewer's own session and worktree, which may be a
+different repository than the executor's. The loop therefore builds a review
+packet from the referenced report JSON instead of forwarding only the narrative:
+
+- `status` and `chip` of the report;
+- the changed file list with per-file `+/-` stats, the full-patch SHA-256
+  (`diff_hash`), and the bounded diff patch;
+- deterministic applet receipts (`notes`), including `md-lint`, `code-lint`, and
+  `mr-lint` results;
+- the executor's narrative and contract notes.
+
+- The review request carries `diff_hash=<sha256>`, forbids reviewer dispatch
+  (`Do NOT dispatch another agent`), and asks for one direct `VERDICT: PASS` or
+  `VERDICT: FAIL` with concrete `path:line` findings; the former `emit a crisp
+  relay-dispatch` instruction was buck-passing.
+- `post_lint` is on by default, so `run_post_lint` emits `md-lint`, `code-lint`,
+  and (on a named feature branch with `.tmp/mr-body.md` or `mr-body.md`)
+  `mr-lint check --file <body> --branch <branch>` receipts before a report is
+  posted.
+- Review prompts list the applet commands (`code-lint`, `md-lint`, `mr-lint`,
+  `nmem-lint`, `mr-deliver`) so reviewers run deterministic gates instead of
+  hand-rolled checks.
+- A failed verdict bounces straight to the requesting executor.
+- An unchanged diff is never re-reviewed: `parse_thread_page` already saw that
+  `diff_hash=` on the prior `review` message, and `review_diff_already_reviewed`
+  suppresses the duplicate review while recording a `review_escalation`
+  (`diff_hash` unchanged) for the human instead of spending another round.
+- The formal contract is `web/spec/review_packet.ts` in `make spec-check`.
+
+```text
+phase         queue review?                 reviewer action          outcome
++-----------+ --------------------------- +---------------------- +-------------------------+
+| idle      | diff_hash + receipts ready  | not dispatched       | queued                  |
+| queued    | packet carries diff+receipt | PASS or FAIL only    | passed / bounced        |
+| bounced   | same diff_hash -> no review | findings only        | human escalation        |
+| bounced   | fixed diff_hash -> new round| one direct verdict   | next queued or passed   |
++-----------+ --------------------------- +---------------------- +-------------------------+
+```
 
 ### Todo-module completion gate
 

@@ -52,6 +52,7 @@ and a mutation that breaks a guard trips a named invariant.
 | Model                            | Contract                                                                 |
 | -------------------------------- | ------------------------------------------------------------------------ |
 | `web/spec/review_rounds.ts`      | gate receipt required, diff hash dedupe, 3-round cap, 10-minute SLA      |
+| `web/spec/review_packet.ts`      | packet carries diff+receipts, no reviewer dispatch, no duplicate review  |
 | `web/spec/attention.ts`          | L0/L1/L2 gate, no unread for noise, at most 3 visible L2 items           |
 | `web/spec/dispatch_depth.ts`     | role lock: reviewer/self-iterator never dispatch, depth <= 5 (+1 review) |
 | `web/spec/agent_dispatch.ts`     | multi-target dispatch, self/cap/depth bounds                             |

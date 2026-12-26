@@ -676,6 +676,9 @@ pub struct DiffSummary {
     pub dels: u32,
     pub patch: String,
     pub truncated: bool,
+    /// SHA-256 of the full (untruncated) patch, used to dedupe review requests
+    /// for an unchanged diff.
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -856,6 +859,7 @@ pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> 
         return None;
     }
     let raw_patch = git_output(&wt.path, &["diff", "--no-color", "-U3", &anchor]).unwrap_or_default();
+    let hash = crate::sha256::hex(raw_patch.as_bytes());
     let (patch, truncated) = if raw_patch.len() > max_bytes {
         let mut end = max_bytes;
         while end > 0 && !raw_patch.is_char_boundary(end) { end -= 1; }
@@ -865,11 +869,12 @@ pub fn collect_diff(wt: &TaskWorktree, max_bytes: usize) -> Option<DiffSummary> 
     } else {
         (raw_patch, false)
     };
-    Some(DiffSummary { files, adds: total_adds, dels: total_dels, patch, truncated })
+    Some(DiffSummary { files, adds: total_adds, dels: total_dels, patch, truncated, hash })
 }
 
-/// Run mechanical lint gates (`code-lint`, `md-lint`) on files committed in a
-/// task worktree relative to `wt.base_oid`. Returns concise `lint: ...` notes
+/// Run deterministic applet gates (`code-lint`, `md-lint`, and `mr-lint` when
+/// the task carries an MR narrative on a feature branch) on files committed in
+/// a task worktree relative to `wt.base_oid`. Returns concise `lint: ...` notes
 /// for `report_json.notes`. Skips tools not present in PATH or when no matching
 /// files changed.
 pub fn run_post_lint(wt: &TaskWorktree) -> Vec<String> {
@@ -903,7 +908,29 @@ pub fn run_post_lint(wt: &TaskWorktree) -> Vec<String> {
             notes.push(note);
         }
     }
+    if let Some(note) = run_mr_lint(&wt.path) {
+        notes.push(note);
+    }
     notes
+}
+
+/// Run `mr-lint check --file <mr-body> --branch <branch>` when the task
+/// worktree carries an MR narrative (`.tmp/mr-body.md` or `mr-body.md`) and a
+/// feature branch. Detached HEAD or base-branch worktrees have no MR identity
+/// yet, so they skip instead of failing the branch-name gate on `HEAD`/`main`.
+fn run_mr_lint(dir: &str) -> Option<String> {
+    let branch = git_output(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?.trim().to_string();
+    if branch.is_empty() || matches!(branch.as_str(), "main" | "master") {
+        return None;
+    }
+    let body = [".tmp/mr-body.md", "mr-body.md"]
+        .into_iter()
+        .find(|rel| Path::new(dir).join(rel).is_file())?;
+    match lint_invocation(dir, "mr-lint", &["check", "--file", body, "--branch", branch.as_str()]) {
+        LintOutcome::Missing => None,
+        LintOutcome::Ok => Some("lint: mr-lint ok (1 file)".to_string()),
+        LintOutcome::Fail(brief) => Some(format!("lint: mr-lint fail ({})", brief)),
+    }
 }
 
 fn run_linter(dir: &str, bin: &str, files: &[String]) -> Option<String> {
@@ -1232,6 +1259,59 @@ mod tests {
             assert!(!note.contains("unexpected argument"), "arg style regressed: {}", note);
             assert!(note.contains("whitespace.trailing"), "real finding expected: {}", note);
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_diff_hashes_full_patch_and_changes_with_edits() {
+        let base = temp_dir("diffhash");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let wt = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 902).unwrap();
+        fs::write(Path::new(&wt.path).join("a.txt"), "one\n").unwrap();
+        git_output(&wt.path, &["add", "a.txt"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "add a"]).unwrap();
+        let d1 = collect_diff(&wt, 24 * 1024).unwrap();
+        assert_eq!(d1.hash.len(), 64);
+        assert!(d1.hash.chars().all(|c| c.is_ascii_hexdigit()));
+        fs::write(Path::new(&wt.path).join("a.txt"), "two\n").unwrap();
+        git_output(&wt.path, &["add", "a.txt"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "edit a"]).unwrap();
+        let d2 = collect_diff(&wt, 24 * 1024).unwrap();
+        assert_ne!(d1.hash, d2.hash);
+        let d2_short = collect_diff(&wt, 16).unwrap();
+        assert!(d2_short.truncated);
+        assert_eq!(d2.hash, d2_short.hash, "hash must cover the full patch even when the packet truncates");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_lint_runs_mr_lint_only_on_feature_branch_with_mr_body() {
+        if Command::new("mr-lint").arg("--version").output().is_err() {
+            return;
+        }
+        let base = temp_dir("mrlint");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let wt = prepare(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 903).unwrap();
+        fs::write(Path::new(&wt.path).join("tool.py"), "def f():\n    return 1\n").unwrap();
+        git_output(&wt.path, &["add", "tool.py"]).unwrap();
+        git_output(&wt.path, &["commit", "-m", "add tool"]).unwrap();
+        fs::create_dir_all(Path::new(&wt.path).join(".tmp")).unwrap();
+        fs::write(Path::new(&wt.path).join(".tmp/mr-body.md"), "# body\n").unwrap();
+        // Detached HEAD has no MR branch identity -> skip mr-lint.
+        assert!(!run_post_lint(&wt).iter().any(|n| n.starts_with("lint: mr-lint")));
+        git_output(&wt.path, &["checkout", "-b", "fix-review-packet"]).unwrap();
+        let notes = run_post_lint(&wt);
+        let note = notes
+            .iter()
+            .find(|n| n.starts_with("lint: mr-lint"))
+            .unwrap_or_else(|| panic!("mr-lint note missing: {:?}", notes));
+        assert!(note.contains(" fail "), "incomplete MR body must fail mr-lint: {}", note);
         let _ = fs::remove_dir_all(&base);
     }
 

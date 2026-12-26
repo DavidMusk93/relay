@@ -4,14 +4,17 @@ Use this checklist when reviewing Relay changes, especially from another agent. 
 
 ## 1. Gates
 
-| Gate             | Command            | Expected                                                            |
-| ---------------- | ------------------ | ------------------------------------------------------------------- |
-| Native build     | `make`             | Clean build, no warnings                                            |
-| Full test suite  | `make test`        | DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP test pass |
-| Fil-C validation | `make verify-filc` | Fil-C 0.686 build and tests pass                                    |
-| Release build    | `make release`     | `build/zig/MANIFEST.txt` written with tool and artifact hashes      |
-| Markdown layout  | `make docs-check`  | `md-lint check` and `format --check` pass                           |
-| All gates        | `./scripts/ci.sh`  | Exit 0                                                              |
+| Gate             | Command                                                         | Expected                                                            |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Native build     | `make`                                                          | Clean build, no warnings                                            |
+| Full test suite  | `make test`                                                     | DST 64 seeds, OTP vectors, mailbox model, 3-node mTLS/OTP test pass |
+| Fil-C validation | `make verify-filc`                                              | Fil-C 0.686 build and tests pass                                    |
+| Release build    | `make release`                                                  | `build/zig/MANIFEST.txt` written with tool and artifact hashes      |
+| Markdown layout  | `make docs-check`                                               | `md-lint check` and `format --check` pass                           |
+| Code taste       | `code-lint check --file <path>`                                 | No findings on every changed source file                            |
+| MR narrative     | `mr-lint check --file <body> --branch <branch>`                 | `valid: true` on feature-branch MRs                                 |
+| Memory draft     | `nmem-lint check --input <draft> --unit-type <t> --profile <p>` | `valid: true` before `memory_add`                                   |
+| All gates        | `./scripts/ci.sh`                                               | Exit 0                                                              |
 
 ## 2. Consensus core (`src/raft/raft_core.c`)
 
@@ -55,12 +58,12 @@ Use this checklist when reviewing Relay changes, especially from another agent. 
 
 ## 6. Loop and harness (`rs/relay-loop/src/main.rs`)
 
-| Area     | What to verify                                                                                                   |
-| -------- | ---------------------------------------------------------------------------------------------------------------- |
-| Identity | Uses the agent certificate and registers with CN name and harness name.                                          |
-| Polling  | Long poll, ack only after posting the report, retries bounded, exits on 410 or `shutdown`.                       |
-| Harness  | Manifest parsing with CLI overrides; environment variables; system preamble and nmem hint passed to the CLI.     |
-| Limits   | Reply truncated at 12 KB on valid UTF-8 boundaries; stdout read bounded; process timeout and max turns enforced. |
+| Area     | What to verify                                                                                                                                                                                                               |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity | Uses the agent certificate and registers with CN name and harness name.                                                                                                                                                      |
+| Polling  | Long poll, ack only after posting the report, retries bounded, exits on 410 or `shutdown`.                                                                                                                                   |
+| Harness  | Manifest parsing with CLI overrides; environment variables; system preamble and nmem hint passed to the CLI; review tasks get a self-contained packet (diff + receipts + narrative) and return one direct PASS/FAIL verdict. |
+| Limits   | Reply truncated at 12 KB on valid UTF-8 boundaries; stdout read bounded; process timeout and max turns enforced.                                                                                                             |
 
 ## 7. Documentation and security hygiene
 

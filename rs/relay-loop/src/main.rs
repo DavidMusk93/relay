@@ -127,7 +127,7 @@ impl Default for Config {
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             feedback_ledger: String::new(),
-            sync_repos: String::new(), tools_hint: String::new(), post_lint: false,
+            sync_repos: String::new(), tools_hint: String::new(), post_lint: true,
             session_dir: String::new(), preamble: String::new(),
             nmem_hint: String::from(
                 "Knowledge & search routing: \
@@ -135,7 +135,7 @@ impl Default for Config {
                  (2) code structure, symbol definitions, call graphs, module map -> codebase-memory-mcp first when available; \
                  (3) exact literal string/regex/line lookup before edits -> rg/grep (avoid blind grep exploration). \
                  Tooling & workspace rules: \
-                 (1) prefer existing scripts/applets (e.g. flowkit/scripts/, code-lint, mr-lint, md-lint, nmem-lint) over raw bash one-liners; \
+                 (1) prefer existing scripts/applets (e.g. flowkit/scripts/, code-lint, mr-lint, md-lint, nmem-lint, mr-deliver) over raw bash one-liners; run MR delivery through mr-deliver (branch/body/pre-merge CI/merge/readback) and memory drafts through nmem-lint before memory_add; deterministic applet receipts are attached to your report automatically; \
                  (2) install missing tools promptly; for Python use `uv` + managed Python (shared `.tmp/venvs` across worktrees — do not hardcode per-worktree venv paths); \
                  (3) keep scratch artifacts under `flowkit/.tmp/` and promote durable value to `flowkit/{docs,scripts,src}/`; \
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
@@ -987,8 +987,8 @@ fn report_json_with_diff(
     }
     out.push_str("]");
     if let Some(d) = diff {
-        out.push_str(&format!(",\"diff\":{{\"adds\":{},\"dels\":{},\"truncated\":{},\"files\":[",
-            d.adds, d.dels, if d.truncated { "true" } else { "false" }));
+        out.push_str(&format!(",\"diff\":{{\"sha256\":{},\"adds\":{},\"dels\":{},\"truncated\":{},\"files\":[",
+            json_string(&d.hash), d.adds, d.dels, if d.truncated { "true" } else { "false" }));
         for (i, f) in d.files.iter().enumerate() {
             if i > 0 { out.push(','); }
             out.push_str(&format!("{{\"path\":{},\"adds\":{},\"dels\":{}}}",
@@ -2934,6 +2934,44 @@ fn review_bounce_target(t: &Task, self_name: &str) -> Option<String> {
     Some(name)
 }
 
+/// True when the current diff (by full-patch SHA-256) was already reviewed in a
+/// complete thread readback. Re-opening a review for an unchanged diff wastes a
+/// round: the loop dedupes it and routes the decision to the human instead.
+fn review_diff_already_reviewed(
+    diff_hash: Option<&str>,
+    readback_complete: bool,
+    prior_review_hashes: &[String],
+) -> bool {
+    matches!(diff_hash, Some(h) if !h.is_empty() && readback_complete && prior_review_hashes.iter().any(|x| x == h))
+}
+
+/// Build the `review` request body. The packet is not duplicated inline: the
+/// reviewer resolves the referenced report through `preflight_forwarded_reports`,
+/// which renders the diff patch, file list, deterministic applet receipts and
+/// narrative. The request demands ONE direct PASS/FAIL verdict and forbids
+/// reviewer dispatch (no buck-passing), so a FAIL bounces straight back to the
+/// requesting executor.
+fn build_review_request_body(
+    review_tier_label: &str,
+    requester: &str,
+    tier: &str,
+    task_id: i64,
+    report_id: i64,
+    reason: &str,
+    diff_hash: Option<&str>,
+) -> String {
+    let diff_line = diff_hash
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| format!("\ndiff_hash={}", h))
+        .unwrap_or_default();
+    format!(
+        "{} requested by @{} (tier={}, task #{}, report #{}, reason: {}).\n\n\
+         The review packet (changed files, diff patch, deterministic applet receipts, narrative) is auto-attached from report #{}. Judge it directly in ONE round and end with `VERDICT: PASS` or `VERDICT: FAIL` plus concrete `path:line` findings (no redesign, no new scope). Do NOT dispatch another agent and do NOT ask for another review round; a FAIL bounces straight back to @{} with your findings. Use the applets (`code-lint`, `md-lint`, `mr-lint`, `nmem-lint`) for deterministic checks instead of hand-rolled ones.{}",
+        review_tier_label, requester, tier, task_id, report_id,
+        one_line(reason, 220), report_id, requester, diff_line
+    )
+}
+
 /// Compute downstream depth for a `relay-dispatch`. SOTA arbitrators (`agent_tier == "sota"`)
 /// reset the local delegation depth to `1` when opening a new remediation milestone, while
 /// `chain.len() < 16` and the per-agent visit guard still enforce strict finite termination.
@@ -4312,6 +4350,9 @@ struct ThreadPage {
     has_more: Option<bool>,
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
+    /// Diff hashes already reviewed in this thread (extracted from `review`
+    /// bodies). Used to avoid reopening a review for an unchanged diff.
+    review_diff_hashes: Vec<String>,
     oldest_reply_id: Option<i64>,
     lead_directives: Vec<(i64, String)>,
     queued_lead_msgs: Vec<QueuedLeadMsg>,
@@ -4594,9 +4635,24 @@ fn split_message_objects(rest: &str) -> Vec<&str> {
     out
 }
 
+/// Extract the `diff_hash=<hex>` token embedded in a `review` request body.
+/// A 16+ hex-digit token is required so `diff_hash=none` or prose never matches.
+fn extract_review_diff_hash(body: &str) -> Option<String> {
+    let mut rest = body;
+    while let Some(pos) = rest.find("diff_hash=") {
+        rest = &rest[pos + "diff_hash=".len()..];
+        let token: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if token.len() >= 16 {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut active_tasks: Vec<ActiveThreadTask> = Vec::new();
     let mut review_count: usize = 0;
+    let mut review_diff_hashes: Vec<String> = Vec::new();
     let mut oldest_reply_id: Option<i64> = None;
     let mut lead_directives: Vec<(i64, String)> = Vec::new();
     let mut queued_lead_msgs: Vec<QueuedLeadMsg> = Vec::new();
@@ -4607,7 +4663,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     let mut time_deferred_wait = false;
     let mut review_escalated = false;
     let Some(bracket) = find_messages_array(json_text) else {
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, review_diff_hashes, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
     };
     let root = json_i64_before(json_text, "root", bracket);
     let has_more = json_bool_before(json_text, "has_more", bracket);
@@ -4616,7 +4672,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
     if message_objects.is_empty() {
         // An empty `messages` array is a schema/availability failure, never an
         // authoritative empty thread (#25520 / #23941).
-        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
+        return ThreadPage { has_messages: false, root: None, has_more: None, active_tasks, review_count, review_diff_hashes, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated };
     }
     for (message_index, chunk) in message_objects.into_iter().enumerate() {
         let Some(id) = runner::json_number_field(chunk, "id") else { continue; };
@@ -4646,6 +4702,11 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         let body = runner::json_str_field(chunk, "body").unwrap_or_default();
         if kind == "review" {
             review_count += 1;
+            if let Some(hash) = extract_review_diff_hash(&body) {
+                if !review_diff_hashes.contains(&hash) {
+                    review_diff_hashes.push(hash);
+                }
+            }
             continue;
         }
         if kind == "review_escalation" {
@@ -4703,7 +4764,7 @@ fn parse_thread_page(json_text: &str, current_msg_id: i64) -> ThreadPage {
         if !matches!(state.as_str(), "queued" | "running") { continue; }
         active_tasks.push(ActiveThreadTask { id, state, body, owners: message_owner_names(chunk) });
     }
-    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated }
+    ThreadPage { has_messages: true, root, has_more, active_tasks, review_count, review_diff_hashes, oldest_reply_id, lead_directives, queued_lead_msgs, queued_receipts, done_task_ids, reports, reply_parents, time_deferred_wait, review_escalated }
 }
 
 fn parse_thread_active_work_and_reviews(json_text: &str, current_msg_id: i64) -> (Vec<ActiveThreadTask>, usize) {
@@ -4754,6 +4815,7 @@ struct ThreadReadback {
     lookup_state: LookupState,
     active_tasks: Vec<ActiveThreadTask>,
     review_count: usize,
+    review_diff_hashes: Vec<String>,
     pages_fetched: usize,
     lead_directives: Vec<(i64, String)>,
     detail: Option<String>,
@@ -4774,6 +4836,7 @@ impl ThreadReadback {
             lookup_state,
             active_tasks: Vec::new(),
             review_count: 0,
+            review_diff_hashes: Vec::new(),
             pages_fetched: 0,
             lead_directives: Vec::new(),
             detail: None,
@@ -5083,6 +5146,11 @@ fn merge_thread_page(readback: &mut ThreadReadback, page: &ThreadPage, first_pag
         }
     }
     readback.review_count += page.review_count;
+    for hash in &page.review_diff_hashes {
+        if !readback.review_diff_hashes.contains(hash) {
+            readback.review_diff_hashes.push(hash.clone());
+        }
+    }
     if page.time_deferred_wait {
         readback.time_deferred_wait = true;
     }
@@ -8454,9 +8522,179 @@ fn extract_forwarded_report_ids(body: &str) -> Vec<i64> {
     ids
 }
 
+/// Index of the first value byte after `"key" :` (whitespace tolerated),
+/// returning None when the key is absent. Used to read nested report JSON.
+fn json_value_index(text: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{}\"", key);
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(&pat) {
+        let key_end = offset + rel + pat.len();
+        let after_key = &text[key_end..];
+        let ws1 = after_key.len() - after_key.trim_start().len();
+        let trimmed1 = &after_key[ws1..];
+        if let Some(rest) = trimmed1.strip_prefix(':') {
+            let ws2 = rest.len() - rest.trim_start().len();
+            return Some(key_end + ws1 + 1 + ws2);
+        }
+        offset = key_end;
+    }
+    None
+}
+
+/// Slice a balanced JSON object value for `"key": {...}`, respecting strings.
+fn json_object_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let start = json_value_index(text, key)?;
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'{') { return None; }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == b'"' { in_str = false; }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 { return Some(&text[start..=i]); }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Slice the JSON objects directly inside `"key": [ ... ]`.
+fn json_object_array_field<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    let Some(start) = json_value_index(text, key) else { return Vec::new(); };
+    if text.as_bytes().get(start) != Some(&b'[') { return Vec::new(); }
+    split_message_objects(&text[start + 1..])
+}
+
+/// Parse a JSON array of strings for `"key": [ ... ]` with escape decoding.
+fn json_string_array_field(text: &str, key: &str) -> Vec<String> {
+    let Some(start) = json_value_index(text, key) else { return Vec::new(); };
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'[') { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b']' => break,
+            b'"' => {
+                i += 1;
+                let mut raw: Vec<u8> = Vec::new();
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() { break; }
+                        match bytes[i] {
+                            b'n' => raw.push(b'\n'),
+                            b'r' => raw.push(b'\r'),
+                            b't' => raw.push(b'\t'),
+                            b'"' => raw.push(b'"'),
+                            b'\\' => raw.push(b'\\'),
+                            other => raw.push(other),
+                        }
+                    } else if b == b'"' {
+                        break;
+                    } else {
+                        raw.push(b);
+                    }
+                    i += 1;
+                }
+                out.push(String::from_utf8_lossy(&raw).to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Render a forwarded report as a self-contained review packet: status, diff
+/// summary and patch, deterministic applet receipts (`notes`), and narrative.
+/// Built by the requesting loop so a reviewer on another repo/worktree can
+/// judge the change without rediscovering the diff or hand-rolling applet checks.
+fn render_forwarded_report_packet(rid: i64, raw_body: &str) -> Option<String> {
+    let body = raw_body.trim();
+    if body.is_empty() { return None; }
+    if !body.starts_with('{') {
+        return Some(format!("\n--- Auto-forwarded context from report #{} ---\n{}", rid, body));
+    }
+    let status = runner::json_str_field(body, "status").unwrap_or_default();
+    let chip = runner::json_str_field(body, "chip").unwrap_or_default();
+    let narrative = runner::json_str_field(body, "narrative").unwrap_or_default();
+    let notes = json_string_array_field(body, "notes");
+    let diff = json_object_field(body, "diff");
+    let mut out = format!("\n--- Auto-forwarded context from report #{} ---", rid);
+    let mut has_payload = false;
+    if !status.is_empty() {
+        has_payload = true;
+        out.push_str(&format!("\nstatus: {}", status));
+        if !chip.is_empty() { out.push_str(&format!(" ({})", chip)); }
+    }
+    if let Some(d) = diff {
+        let sha = runner::json_str_field(d, "sha256").unwrap_or_default();
+        let adds = runner::json_number_field(d, "adds").unwrap_or(0);
+        let dels = runner::json_number_field(d, "dels").unwrap_or(0);
+        let truncated = runner::json_bool_field(d, "truncated").unwrap_or(false);
+        let files = json_object_array_field(d, "files");
+        has_payload = true;
+        out.push_str(&format!(
+            "\ndiff: sha256={} files={} (+{} -{}){}",
+            if sha.is_empty() { "unknown" } else { sha.as_str() },
+            files.len(), adds, dels,
+            if truncated { " truncated" } else { "" }
+        ));
+        for f in files {
+            let path = runner::json_str_field(f, "path").unwrap_or_default();
+            let fa = runner::json_number_field(f, "adds").unwrap_or(0);
+            let fd = runner::json_number_field(f, "dels").unwrap_or(0);
+            if !path.is_empty() {
+                out.push_str(&format!("\n  - {} (+{} -{})", path, fa, fd));
+            }
+        }
+        if let Some(patch) = runner::json_str_field(d, "patch") {
+            if !patch.trim().is_empty() {
+                out.push_str("\ndiff patch:\n```diff\n");
+                out.push_str(patch.trim_end());
+                out.push_str("\n```");
+            }
+        }
+    }
+    if !notes.is_empty() {
+        has_payload = true;
+        out.push_str("\ndeterministic receipts / notes:");
+        for note in &notes {
+            out.push_str(&format!("\n  - {}", note));
+        }
+    }
+    if !narrative.trim().is_empty() {
+        has_payload = true;
+        out.push_str("\nnarrative:\n");
+        out.push_str(narrative.trim());
+    }
+    if !has_payload {
+        out.push('\n');
+        out.push_str(body);
+    }
+    out.push('\n');
+    Some(out)
+}
+
 /// Auto-resolve referenced `report #<id>` bodies from the mailbox over mTLS so
-/// lightweight reference callbacks carry 100% full context into the receiving agent's
-/// prompt without ever duplicating report text in Raft or the FE timeline.
+/// lightweight reference callbacks carry full context into the receiving
+/// agent's prompt without ever duplicating report text in Raft or the FE timeline.
 fn preflight_forwarded_reports(cfg: &Config, body: &str) -> String {
     let rids = extract_forwarded_report_ids(body);
     if rids.is_empty() || cfg.server.trim().is_empty() || cfg.ca.trim().is_empty() || cfg.cert.trim().is_empty() || cfg.key.trim().is_empty() {
@@ -8474,13 +8712,8 @@ fn preflight_forwarded_reports(cfg: &Config, body: &str) -> String {
             let slice = text.find(&id_marker).map(|p| &text[p..]).unwrap_or(&text);
             let raw_body = runner::json_str_field(slice, "body").unwrap_or_default();
             if raw_body.is_empty() { continue; }
-            let narrative = if raw_body.trim_start().starts_with('{') {
-                runner::json_str_field(&raw_body, "narrative").unwrap_or(raw_body)
-            } else {
-                raw_body
-            };
-            if !narrative.trim().is_empty() {
-                blocks.push(format!("\n--- Auto-forwarded context from report #{} ---\n{}", rid, narrative.trim()));
+            if let Some(packet) = render_forwarded_report_packet(rid, &raw_body) {
+                blocks.push(packet);
             }
             break;
         }
@@ -8602,12 +8835,12 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         String::new()
     };
     let code_notes_hint = if t.kind == "review" {
-        "\nCode review mode: inspect the diff/files directly for bugs, ownership/lifecycle issues, edge cases, and regressions. Cite concrete `path:line` findings and keep notes in a ```relay-notes block. End your reply with an explicit line `VERDICT: PASS` or `VERDICT: FAIL` (or a ```relay-verdict JSON block `{\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}`); a missing verdict is escalated to the human."
+        "\nCode review mode: the prompt carries the review packet (changed files, diff patch, deterministic applet receipts, report narrative). Judge it directly in ONE round; never dispatch another agent or ask for another review round (a FAIL bounces straight back to the requesting executor). Use the deterministic applets instead of hand-rolled checks: `code-lint check --file <f>`, `md-lint check <files>`, `mr-lint check --file <mr-body.md> --branch <branch>`, `nmem-lint check --input <draft.md> --unit-type <t> --profile <p>`; for MR delivery use `mr-deliver`. If the receipts are green and the diff has no correctness, ownership/lifecycle, edge-case, or regression defect, return `VERDICT: PASS`; otherwise return `VERDICT: FAIL` with concrete `path:line` findings and the exact minimal fix (no redesign, no new scope). Keep notes in a ```relay-notes block. End your reply with an explicit line `VERDICT: PASS` or `VERDICT: FAIL` (or a ```relay-verdict JSON block `{\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}`); a missing verdict is escalated to the human."
     } else {
         "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`). For benchmarks/comparisons, emit a fenced ```relay-chart JSON block (`{\"type\":\"bar\"|\"line\"|\"stat\",\"title\":\"...\",\"unit\":\"ms\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}`) for interactive visualization."
     };
     let role_hint = if cfg.role.trim() == "reviewer" {
-        "\nReviewer role: you are the dedicated reviewer. Read-only verdict only: do not edit code and do not dispatch other agents; report findings with concrete `path:line` evidence and state PASS or FAIL in your final summary."
+        "\nReviewer role: you are the dedicated reviewer. Read-only verdict only: do not edit code, do not dispatch other agents (no buck-passing) and do not ask the requester to re-review an unchanged diff; report findings with concrete `path:line` evidence and state PASS or FAIL in your final summary."
     } else if role_cannot_dispatch(cfg) {
         "\nSelf-iteration role: propose changes, run the repository gates, self-repair bounded failures, then report concrete evidence. Do not dispatch other agents; review of your diff goes through the dedicated reviewer."
     } else {
@@ -8839,6 +9072,7 @@ fn process_task(
         notes.push(format!("followup: incomplete (successor={})", one_line(succ, 120)));
     }
     let diff_summary = task_wt.as_ref().and_then(|wt| worktree::collect_diff(wt, 24 * 1024));
+    let diff_hash = diff_summary.as_ref().map(|d| d.hash.clone());
     if let Some(d) = diff_summary.as_ref() {
         notes.push(format!("diff: {} file(s) (+{} -{})", d.files.len(), d.adds, d.dels));
     }
@@ -8993,6 +9227,11 @@ fn process_task(
     }
     let mut pending_review: Option<(String, &'static str, String)> = None;
     let mut budget_human_escalation: Option<(i64, usize)> = None;
+    let mut dedup_human_escalation: Option<(i64, String)> = None;
+    let mut prior_review_diff_hashes: Vec<String> = Vec::new();
+    let mut prior_review_complete = false;
+    let mut prior_review_escalated = false;
+    let mut prior_review_root = thread_root;
     if cfg.allow_dispatch && !has_async_wait && billing_detail.is_none() {
         let human_auth_only = is_human_auth_blocked_only(
             incomplete_successor.as_deref(),
@@ -9030,6 +9269,10 @@ fn process_task(
             let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
+            prior_review_diff_hashes = readback.review_diff_hashes.clone();
+            prior_review_complete = readback.is_complete();
+            prior_review_escalated = readback.review_escalated;
+            prior_review_root = readback_root;
             let clean_incomplete = coverage_eligible_report(&result);
             successor_covered = clean_incomplete
                 && successor_resolves_to_readback_carrier(incomplete_successor.as_deref(), &readback);
@@ -9293,7 +9536,25 @@ fn process_task(
             }
         }
         if auto_review_permitted(defer_review_for_lookup_unavailable, thread_review_budget_exhausted) {
-            if let Some(reviewer) = escalation_target_tiered(
+            let duplicate_diff = review_diff_already_reviewed(
+                diff_hash.as_deref(),
+                prior_review_complete,
+                &prior_review_diff_hashes,
+            ).then_some(diff_hash.as_deref().unwrap_or_default());
+            if let Some(h) = duplicate_diff {
+                let short = &h[..h.len().min(12)];
+                notes.push(format!(
+                    "review deduped: diff_hash {} already reviewed in thread #{}; no duplicate review",
+                    short, prior_review_root
+                ));
+                log.log(&format!(
+                    "task #{}: review deduped — diff_hash {} already reviewed in thread #{}; retaining escalation route for a human decision",
+                    t.id, short, prior_review_root
+                ));
+                if !prior_review_escalated {
+                    dedup_human_escalation = Some((prior_review_root, short.to_string()));
+                }
+            } else if let Some(reviewer) = escalation_target_tiered(
                 &task_cfg,
                 t,
                 &next_chain,
@@ -9305,7 +9566,7 @@ fn process_task(
                 let esc_to = format!("@{}", reviewer);
                 let is_l1_review = !task_cfg.l1_review_agent.trim().is_empty()
                     && reviewer == task_cfg.l1_review_agent.trim().trim_start_matches('@');
-                let review_tier_label = if is_l1_review { "L1 fast review & dispatch" } else { "SOTA review & dynamic dispatch" };
+                let review_tier_label = if is_l1_review { "L1 fast review" } else { "SOTA review" };
                 let reason = escalation_review_reason(
                     incomplete_successor.as_deref(),
                     successor_covered,
@@ -9423,19 +9684,17 @@ fn process_task(
             if let Some((esc_to, review_tier_label, reason)) = pending_review {
                 // Structured reference review: reply directly to report `#rid` instead of
                 // duplicating the original prompt and full report body in Raft & FE (#21907).
-                // The reviewer's `relay-loop` automatically resolves `task #<tid>` and `report #<rid>`
-                // via `preflight_forwarded_reports()` into its prompt context.
-                let esc_body = format!(
-                    "{} requested by @{} (tier={}, task #{}, report #{}, reason: {}).\n\n\
-                     Review task #{} and report #{}, diagnose the root cause / missing gate, and emit a crisp `relay-dispatch` to the best execution agent.",
+                // The reviewer's `relay-loop` resolves `report #<rid>` into a self-contained
+                // review packet (diff + applet receipts + narrative) and returns one direct
+                // PASS/FAIL verdict; a FAIL bounces straight back to this executor.
+                let esc_body = build_review_request_body(
                     review_tier_label,
-                    cfg.name,
-                    task_cfg.agent_tier,
+                    &cfg.name,
+                    &task_cfg.agent_tier,
                     t.id,
                     rid,
-                    one_line(&reason, 220),
-                    t.id,
-                    rid,
+                    &reason,
+                    diff_hash.as_deref(),
                 );
                 if let Some(eid) = retry_send_ex(
                     c, &cfg.name, &esc_to, &esc_body, "review", rid,
@@ -9470,7 +9729,10 @@ fn process_task(
                 }
             }
             if let Some(reviewer) = todo_review_target.take() {
-                let body = todo_review_prompt(&cfg.name, t.id, rid, &todo_gate_items);
+                let mut body = todo_review_prompt(&cfg.name, t.id, rid, &todo_gate_items);
+                if let Some(h) = diff_hash.as_deref() {
+                    body.push_str(&format!("\ndiff_hash={}", h));
+                }
                 let to = format!("@{}", reviewer);
                 if let Some(eid) = retry_send_ex(
                     c, &cfg.name, &to, &body, "review", rid,
@@ -9515,6 +9777,15 @@ fn process_task(
                             }
                         }
                     }
+                }
+            }
+            if let Some((root, short)) = dedup_human_escalation {
+                let body = format!(
+                    "review deduped: diff_hash {} unchanged in thread #{}; human decision required (report #{}).",
+                    short, root, rid
+                );
+                if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
+                    log.log(&format!("review dedupe escalation #{} for thread #{} (diff_hash {})", eid, root, short));
                 }
             }
             if let Some((root, rounds)) = budget_human_escalation {
@@ -9973,13 +10244,14 @@ fn todo_review_prompt(
     }
     format!(
         "[todo-confirmation review] @{} Task #{} report #{} closed cleanly without structured open obligations, \n\
-         but the heuristic Todo scanner proposed the unconfirmed candidates below. Confirm them against the task, \n\
-         report, workspace and evidence. Do not invent new scope.\n\n{}\n\
+         but the heuristic Todo scanner proposed the unconfirmed candidates below. The review packet (diff, \n\
+         deterministic applet receipts, narrative) is auto-attached from report #{}. Confirm them against the task, \n\
+         report, packet and evidence. Do not invent new scope and do not dispatch another agent: decide directly in ONE round.\n\n{}\n\
          Return a structured verdict:\n\
          - `VERDICT: PASS` if every candidate is already closed / a false positive (brief evidence);\n\
-         - `VERDICT: FAIL` with concrete findings if any candidate is real open work; the review bounce will \n\
-           re-assign the findings to @{} as a task.",
-        executor, task_id, report_id, details, executor
+         - `VERDICT: FAIL` with concrete findings if any candidate is real open work; the harness bounces the findings \n\
+           straight back to @{} as a task.",
+        executor, task_id, report_id, report_id, details, executor
     )
 }
 
@@ -10785,6 +11057,83 @@ mod tests {
         let out = attach_review_verdict_json(report, ReviewVerdict::Fail, "line");
         assert!(out.contains("\"verdict\":{\"result\":\"fail\",\"source\":\"line\"}"), "{}", out);
         assert!(out.ends_with("}"));
+    }
+
+    #[test]
+    fn review_packet_renders_diff_receipts_and_narrative() {
+        let res = RunResult {
+            output: "Implemented the fix; tests pass.".into(),
+            succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+            error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let diff = worktree::DiffSummary {
+            files: vec![worktree::DiffFile { path: "src/a.rs".into(), adds: 3, dels: 1 }],
+            adds: 3, dels: 1,
+            patch: "diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\n".into(),
+            truncated: false,
+            hash: "abc123".into(),
+        };
+        let notes = vec!["lint: code-lint ok (1 file)".to_string(), "lint: md-lint ok (1 file)".to_string()];
+        let body = report_json_with_diff("opendesign", &res, &notes, Some(&diff), &[]);
+        let packet = render_forwarded_report_packet(42, &body).unwrap_or_default();
+        assert!(!packet.is_empty(), "packet must render");
+        assert!(packet.contains("report #42"), "{}", packet);
+        assert!(packet.contains("status: ok"), "{}", packet);
+        assert!(packet.contains("diff: sha256=abc123 files=1 (+3 -1)"), "{}", packet);
+        assert!(packet.contains("src/a.rs (+3 -1)"), "{}", packet);
+        assert!(packet.contains("+let x = 1;"), "{}", packet);
+        assert!(packet.contains("lint: code-lint ok (1 file)"), "{}", packet);
+        assert!(packet.contains("lint: md-lint ok (1 file)"), "{}", packet);
+        assert!(packet.contains("Implemented the fix; tests pass."), "{}", packet);
+        let plain = render_forwarded_report_packet(7, "raw narrative").unwrap_or_default();
+        assert!(!plain.is_empty(), "plain packet must render");
+        assert!(plain.contains("Auto-forwarded context from report #7"), "{}", plain);
+        assert!(plain.contains("raw narrative"), "{}", plain);
+    }
+
+    #[test]
+    fn review_request_body_forbids_dispatch_and_carries_diff_hash() {
+        let body = build_review_request_body(
+            "L1 fast review", "opendesign", "standard", 11, 22,
+            "uncovered relay-contract item(s) x with no relay-dispatch", Some("abcdef0123456789"),
+        );
+        assert!(body.contains("diff_hash=abcdef0123456789"), "{}", body);
+        assert!(body.contains("VERDICT: PASS") && body.contains("VERDICT: FAIL"), "{}", body);
+        assert!(body.contains("Do NOT dispatch another agent"), "{}", body);
+        assert!(!body.to_ascii_lowercase().contains("emit a crisp"), "{}", body);
+        let no_hash = build_review_request_body("SOTA review", "opendesign", "standard", 11, 22, "timeout", None);
+        assert!(!no_hash.contains("diff_hash="), "{}", no_hash);
+    }
+
+    #[test]
+    fn review_diff_dedupe_requires_complete_readback_and_matching_hash() {
+        let prior = vec!["0123456789abcdef0123".to_string()];
+        assert!(review_diff_already_reviewed(Some("0123456789abcdef0123"), true, &prior));
+        assert!(!review_diff_already_reviewed(Some("0123456789abcdef0123"), false, &prior));
+        assert!(!review_diff_already_reviewed(Some("ffffffffffffffffffff"), true, &prior));
+        assert!(!review_diff_already_reviewed(None, true, &prior));
+        assert!(!review_diff_already_reviewed(Some(""), true, &prior));
+    }
+
+    #[test]
+    fn thread_page_collects_review_diff_hashes() {
+        let page = r#"{"root":1,"has_more":false,"messages":[{"id":1,"from":"lead","kind":"task","state":"done","body":"go"},{"id":2,"from":"opendesign","kind":"report","state":"done","reply_to":1,"body":"{}"},{"id":3,"from":"opendesign","kind":"review","state":"done","reply_to":2,"body":"L1 fast review requested; diff_hash=0123456789abcdef0123"},{"id":4,"from":"opendesign","kind":"review","state":"done","reply_to":2,"body":"review without a diff hash"}]}"#;
+        let p = parse_thread_page(page, 0);
+        assert_eq!(p.review_count, 2);
+        assert_eq!(p.review_diff_hashes, vec!["0123456789abcdef0123".to_string()]);
+        assert_eq!(extract_review_diff_hash("diff_hash=none"), None);
+        assert_eq!(extract_review_diff_hash("diff_hash=0123456789abcdef0123\n"), Some("0123456789abcdef0123".into()));
+        let mut rb = ThreadReadback::new(1, LookupState::Available);
+        assert!(merge_thread_page(&mut rb, &p, true));
+        assert_eq!(rb.review_diff_hashes, vec!["0123456789abcdef0123".to_string()]);
+    }
+
+    #[test]
+    fn config_default_runs_deterministic_post_lint_and_lists_applets() {
+        let d = Config::default();
+        assert!(d.post_lint, "deterministic applet gate must be on by default");
+        assert!(d.nmem_hint.contains("mr-deliver"), "{}", d.nmem_hint);
+        assert!(d.nmem_hint.contains("nmem-lint"), "{}", d.nmem_hint);
     }
 
     #[test]
