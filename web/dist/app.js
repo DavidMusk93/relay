@@ -549,7 +549,7 @@ document.addEventListener('click', (ev) => {
         ev.stopPropagation();
         const id = Number(loadFullBtn.getAttribute('data-load-full'));
         if (id)
-            void loadFullThread(id);
+            void loadFullMessage(id, false);
         return;
     }
     const updBar = t.closest('[data-upd-id]');
@@ -2336,14 +2336,14 @@ function cutNotice(c) {
     const size = bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
     return `<div class="cut-notice"><span>Fetching full content · ${esc(size)}</span><button type="button" class="act" data-load-full="${esc(c.id)}" title="Fetch the complete body now">Load now</button></div>`;
 }
-async function loadFullThread(id) {
+async function loadFullMessage(id, quiet = true) {
     if (!id || fullThreadInFlight.has(id))
         return;
     fullThreadInFlight.add(id);
     try {
-        const d = await api('/messages/' + id + '?limit=200');
+        const d = await api('/messages/' + id + '?single=1');
         const msgs = Array.isArray(d && d.messages) ? d.messages : [];
-        let merged = 0;
+        let mergedCount = 0;
         const byId = new Map((state.messages || []).map((m) => [Number(m.id), m]));
         for (const m of msgs) {
             if (!m || !m.id)
@@ -2351,9 +2351,9 @@ async function loadFullThread(id) {
             m.body_cut = false;
             pinned.set(Number(m.id), m);
             byId.set(Number(m.id), m);
-            merged++;
+            mergedCount++;
         }
-        if (!merged)
+        if (!mergedCount)
             return;
         browserCache.putMessages(msgs);
         withAnchor(() => {
@@ -2362,10 +2362,12 @@ async function loadFullThread(id) {
             lastStructKey = '';
             renderTimeline(false);
         });
-        toast('Loaded full message');
+        if (!quiet)
+            toast('Loaded full message');
     }
     catch (e) {
-        toast(e && e.message ? e.message : 'Could not load full message');
+        if (!quiet)
+            toast(e && e.message ? e.message : 'Could not load full message');
     }
     finally {
         fullThreadInFlight.delete(id);
@@ -2380,7 +2382,7 @@ function pumpFullLoadQueue() {
         if (!id || fullThreadInFlight.has(id))
             continue;
         fullLoadActive++;
-        void loadFullThread(id).finally(() => { fullLoadActive--; pumpFullLoadQueue(); });
+        void loadFullMessage(id).finally(() => { fullLoadActive--; pumpFullLoadQueue(); });
     }
 }
 function queueFullLoad(id) {
@@ -2645,10 +2647,8 @@ function focusTask(id) {
     }
     updateFocusBar();
     if (focusRoot) {
-        const focusedTh = buildThreads().find(t => t.root.id === focusRoot);
-        const hasCut = focusedTh && (focusedTh.root.body_cut || focusedTh.replies.some(x => x.body_cut));
-        if (hasCut)
-            void loadFullThread(focusRoot);
+        // Visible cut bodies hydrate through the IntersectionObserver below; do not
+        // fetch the entire (possibly multi-MB) thread up front. 
     }
 }
 async function compactSession(agent, taskId) {

@@ -126,7 +126,11 @@ assert st == 200 and delta_state.get('delta') is True, delta_state
 delta_ids = [m['id'] for m in delta_state.get('messages', [])]
 assert rep['id'] not in delta_ids, 'incremental state must not resend unchanged reports'
 assert all(m.get('state') in ('queued', 'running') for m in delta_state.get('messages', []) if m.get('id') <= rep['id']), delta_state['messages']
-print('state preview/active/delta ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
+st, single = call('GET', f"/api/messages/{rep['id']}?single=1")
+assert st == 200 and len(single.get('messages', [])) == 1, single
+assert single['messages'][0]['id'] == rep['id'] and len(single['messages'][0].get('body') or '') == 20000, 'single fetch returns full body'
+assert not single['messages'][0].get('body_cut'), single['messages'][0]
+print('state preview/active/delta/single ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
 PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }

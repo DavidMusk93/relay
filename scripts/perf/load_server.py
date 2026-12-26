@@ -201,13 +201,16 @@ class Handler(BaseHTTPRequestHandler):
                                            "active_conns": 9, "feedback_open": 0, "feedback_total": 0}, "ops": {}})
         if url.startswith("/api/messages/"):
             mid = int(url.rsplit("/", 1)[-1])
+            single = "single=1" in self.path
             root = mid
             by_id = {m["id"]: m for m in self.state["messages"]}
             if mid in by_id and by_id[mid].get("reply_to"):
                 root = by_id[mid]["reply_to"]
             msgs = []
             for m in self.state["messages"]:
-                if m["id"] != root and m.get("reply_to") != root:
+                if single:
+                    if m["id"] != mid: continue
+                elif m["id"] != root and m.get("reply_to") != root:
                     continue
                 copy = dict(m)
                 full = self.state.get("_full_cut_report")

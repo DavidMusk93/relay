@@ -1993,7 +1993,8 @@ static void handle_message_thread(hctx *x, long long id) {
     mailbox *m = x->m;
     if (id <= 0) { send_err(x->c, 400, "invalid message id"); return; }
     long long before = 0, limit = 200;
-    char qb[32] = {0}, ql[32] = {0};
+    char qb[32] = {0}, ql[32] = {0}, qs[8] = {0};
+    int single = query_param(x->r->query, "single", qs, sizeof(qs)) && strcmp(qs, "0") && strcmp(qs, "false");
     if (query_param(x->r->query, "before", qb, sizeof(qb))) before = strtoll(qb, NULL, 10);
     if (query_param(x->r->query, "limit", ql, sizeof(ql))) limit = strtoll(ql, NULL, 10);
     if (limit < 1) limit = 1;
@@ -2002,6 +2003,15 @@ static void handle_message_thread(hctx *x, long long id) {
     message_t *any = find_msg(m, id);
     if (!any) { pthread_mutex_unlock(&m->mu); send_err(x->c, 404, "not found"); return; }
     long long root = msg_root(m, id);
+    if (single) {
+        sb one; sb_init(&one);
+        sb_printf(&one, "{\"root\":%lld,\"has_more\":false,\"messages\":[", root);
+        sb_message(&one, any);
+        sb_puts(&one, "]}");
+        pthread_mutex_unlock(&m->mu);
+        send_json(x->c, 200, one.s); sb_free(&one);
+        return;
+    }
     /* thread members in id order */
     int n_thread = 0;
     for (int i = 0; i < m->n_msgs; i++) {
