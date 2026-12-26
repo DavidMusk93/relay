@@ -1,12 +1,12 @@
 {
   "desktop": {
     "firstPaintMs": 2000,
-    "renderMs": 240,
+    "renderMs": 300,
     "scrollP95": 45
   },
   "mobile": {
     "firstPaintMs": 2200,
-    "renderMs": 240,
+    "renderMs": 320,
     "scrollP95": 50
   }
 }

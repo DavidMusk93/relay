@@ -420,11 +420,9 @@ export function extractAutoTodos(
     const successorVal = successorM ? successorM[1].trim() : '';
     const hasUnfinishedSuccessor = successorVal && !/^(?:none|null|n\/a|-)\b/i.test(successorVal) ? [successorM[0], successorVal] : null;
     const ciNoPost = latestLow.replace(/[^\n]*(?:post-merge|after merge|post merge|post_merge)[^\n]*/gi, '');
-    const ciPassed = /(?:pre-merge[^.\n]{0,30}(?:all[_ ])?passed|all[_ ]passed|全部通过|checks? (?:all )?passed|ci (?:all )?passed)/i.test(ciNoPost);
-    const ciMerged = /(已合入|已合并|merged into|status:\s*merged|\bmerged\b)/i.test(ciNoPost);
     const ciPending = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:pending|running|still|仍在运行|运行中|failed|red|未通过|失败|待合入|待验收)|(?:仍在运行|still running)/i.test(ciNoPost);
     if (
-      (ciPending && !(ciPassed && ciMerged)) ||
+      ciPending ||
       (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))
     ) {
       push(

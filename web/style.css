@@ -1174,6 +1174,7 @@
 
   .focus-bar {
     display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
+    order: -1;
     padding: 8px 18px; background: var(--bg);
     box-shadow: inset 0 -.5px 0 var(--line);
     min-width: 0;
@@ -2627,3 +2628,119 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
   .upd-chart { height: 30px; }
   .upd-bar { max-width: 22px; }
 }
+
+/* ==========================================================================
+   v2 UI feedback: full-width message flow, header event navigation,
+   layered long prose, dedicated notes/footer modules
+   ========================================================================== */
+/* Text fills the message column; no fixed 74ch right-side hole. */
+.body p, .reply-body p, .report-narrative p,
+.body li, .reply-body li, .report-narrative li,
+.body h1, .body h2, .body h3, .reply-body h1, .reply-body h2, .reply-body h3,
+.report-narrative h1, .report-narrative h2, .report-narrative h3 {
+  max-width: none;
+}
+
+/* Task completion events / messages navigation lives in the focus header. */
+.focus-updates { display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto; }
+.focus-updates .upd-inline {
+  display: inline-flex; align-items: center; gap: 4px; min-width: 0;
+  margin-left: 4px; padding-left: 9px; border-left: 1px solid var(--line);
+}
+.focus-updates .upd-chart {
+  display: flex; align-items: flex-end; gap: 2px;
+  width: clamp(54px, 12vw, 148px); height: 20px; margin: 0; padding: 0 1px 0 0;
+  border: 0; overflow: hidden;
+}
+.focus-updates .upd-bar { flex: 1 1 6px; min-width: 5px; max-width: 13px; height: 100%; padding: 0; border-radius: 3px 3px 0 0; background: transparent; }
+.focus-updates .upd-bar span { display: block; width: 100%; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); opacity: .5; }
+.focus-updates .upd-bar.st-ok span { background: var(--ok); }
+.focus-updates .upd-bar.st-fail span { background: var(--danger); }
+.focus-updates .upd-bar.st-warn span { background: var(--warn); }
+.focus-updates .upd-bar.st-msg span { background: var(--hig-teal, #30b0c7); }
+.focus-updates .upd-bar.on { background: var(--hig-fill, var(--surface-2)); }
+.focus-updates .upd-bar.on span { opacity: 1; }
+.focus-updates .upd-btn {
+  flex: 0 0 auto; min-height: 24px; height: 24px; width: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+  color: var(--ink-2); font-size: 14px; line-height: 1;
+}
+.focus-updates .upd-btn:hover { background: var(--surface-2); color: var(--ink); }
+.focus-updates .upd-count { font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; min-width: 8px; text-align: center; }
+
+/* Layered long prose (auto-ui): visible layers, never hidden or truncated. */
+.aui-prose-layered { display: flex; flex-direction: column; gap: 10px; width: 100%; min-width: 0; }
+.aui-layer { width: 100%; min-width: 0; }
+.aui-layer > :first-child { margin-top: 0; }
+.aui-layer > :last-child { margin-bottom: 0; }
+.aui-layer-lead {
+  padding: 9px 12px; border-left: 3px solid var(--accent);
+  border-radius: 0 10px 10px 0; background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+}
+.aui-layer-point { padding: 2px 0 2px 12px; border-left: 2px solid var(--line); }
+.aui-layer-section { padding-top: 9px; border-top: 1px solid var(--line); }
+.aui-layer-section:first-child { padding-top: 0; border-top: 0; }
+.aui-layer-lead + .aui-layer-section { border-top: 0; padding-top: 0; }
+
+/* Report notes: dedicated list / key-value module instead of raw bullets. */
+.report-notes {
+  margin-top: 10px; padding: 9px 12px 10px; border-top: 0;
+  border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line);
+  font-size: 12.5px; color: var(--ink-2);
+}
+.report-notes-hd {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 6px;
+  font-family: var(--mono); font-size: 10px; font-weight: 650; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--muted);
+}
+.report-notes-lbl { font-family: var(--sans); font-size: 10.5px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--faint); }
+.report-note-list { margin: 0; padding-left: 17px; display: flex; flex-direction: column; gap: 3px; }
+.report-note-list li { line-height: 1.5; overflow-wrap: anywhere; }
+.note-kv { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.note-kv-row { display: grid; grid-template-columns: minmax(86px, 22%) minmax(0, 1fr); gap: 8px; align-items: baseline; }
+.note-kv-row dt { font-family: var(--mono); font-size: 10.5px; color: var(--muted); text-transform: lowercase; }
+.note-kv-row dd { margin: 0; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+
+/* Structured task footer: count on the left, aligned action cluster on the right. */
+.foot {
+  display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 6px;
+  border-top: 1px solid var(--line); min-height: 32px;
+}
+.foot-meta { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.foot-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.foot .act {
+  flex: 0 0 auto; white-space: nowrap; min-height: 24px; padding: 3px 9px;
+  border-radius: 999px; background: var(--hig-fill, var(--surface-2)); color: var(--ink-2);
+  font-size: 11px; font-weight: 600;
+}
+.foot .act:hover { background: var(--hig-fill-2, var(--surface-3)); color: var(--ink); }
+.foot .act.foot-primary { background: var(--accent-soft); color: var(--accent); }
+.foot .act.foot-count { background: transparent; color: var(--muted); padding-left: 0; }
+.foot .act.doc-read-btn { color: var(--accent); }
+
+/* Cut notice: subtle loading strip; visible reports hydrate automatically. */
+.cut-notice {
+  margin-top: 7px; padding: 5px 9px 5px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 75%, transparent);
+  border: 1px dashed var(--line-2); color: var(--muted); font-size: 11px;
+}
+.cut-notice .act { min-height: 24px; padding: 2px 9px; }
+
+@media (max-width: 760px) {
+  .focus-bar .focus-updates { flex: 0 0 auto; }
+  .focus-updates .upd-chart { width: 72px; height: 18px; }
+  .focus-bar .focus-actions { margin-left: 0; }
+  .foot { overflow-x: auto; scrollbar-width: none; gap: 6px; padding-top: 7px; }
+  .foot::-webkit-scrollbar { display: none; }
+  .foot-actions { margin-left: 0; overflow: visible; flex: 0 0 auto; }
+  .foot .act, .reply-foot .act { min-height: 32px; padding: 6px 11px; font-size: 11.5px; }
+  .report-notes { padding: 8px 10px; }
+  .note-kv-row { grid-template-columns: minmax(76px, 32%) minmax(0, 1fr); }
+  .aui-layer-lead { padding: 8px 10px; }
+}
+
+/* Report charts align with the message content grid instead of leaving a right-side hole. */
+.report-chart .rc-card { width: 100%; max-width: 100%; }
+.report-chart .rc-body { width: 100%; }
+.report-chart .rc-donut-wrap { justify-content: flex-start; gap: 20px; }

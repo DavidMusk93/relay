@@ -54,8 +54,10 @@ def build_state():
                     "v": 1,
                     "status": "stopped",
                     "chip": "stopped by operator — partial output",
-                    "narrative": ("## Result 39\n\n- checked 42 cases\n- **all passed**\n"
-                                  "42 tests: 42 passed, 0 failed.\n\n"
+                    "narrative": ("## Result 39\n\n"
+                                  "Summary paragraph checks full-width message flow without right-side gaps or fixed measure columns.\n\n"
+                                  "- checked 42 cases\n- **all passed**\n"
+                                  "42 tests: 38 passed, 4 failed.\n\n"
                                   "MR tide/velox!255 and https://code.byted.org/tide/velox/-/pipelines/1; "
                                   "changed `scripts/relay_ops.py`.\n\n"
                                   "```bash\nmake test\n```\n\n"
@@ -73,6 +75,9 @@ def build_state():
                 })
             messages.append({"id": 5000 + t * 3 + 1, "from": agent, "to": ["#chatroom"], "kind": "report",
                              "ts": now - 3_400_000 + t * 1000, "reply_to": tid, "body": body})
+    messages.append({"id": 5119, "from": "pi-od", "to": ["#chatroom"], "kind": "msg",
+                     "ts": now - 3_300_000, "reply_to": 4039,
+                     "body": "follow-up message with additional evidence"})
     root = 5000_000
     messages.append({"id": root, "from": "lead", "to": ["#chatroom"], "kind": "task",
                      "ts": now - 600_000, "reply_to": 0,

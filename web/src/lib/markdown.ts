@@ -679,6 +679,72 @@ function renderAutoUiStructured(code: string, label: string, id?: string): strin
   }
 }
 
+function splitLongSentenceGroups(line: string, maxChars = 260, maxSentences = 3): string[] {
+  const trimmed = line.trim();
+  if (trimmed.length <= maxChars) return [line];
+  if (/^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||```|~~~|<\/?[a-z])/i.test(trimmed)) return [line];
+  const sentences: string[] = [];
+  let start = 0;
+  const re = /[。！？!?]+|\.(?=\s|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(trimmed)) !== null) {
+    const end = m.index + m[0].length;
+    sentences.push(trimmed.slice(start, end).trim());
+    start = end;
+  }
+  if (start < trimmed.length) sentences.push(trimmed.slice(start).trim());
+  if (sentences.length <= 1) return [line];
+  const groups: string[] = [];
+  let cur: string[] = [];
+  let curLen = 0;
+  for (const sent of sentences) {
+    if (cur.length && (cur.length >= maxSentences || curLen + sent.length > maxChars)) {
+      groups.push(cur.join(''));
+      cur = []; curLen = 0;
+    }
+    cur.push(sent);
+    curLen += sent.length;
+  }
+  if (cur.length) groups.push(cur.join(''));
+  return groups.map(g => g.trim()).filter(Boolean);
+}
+
+/**
+ * Long prose gets layered expression instead of one flat wall of text:
+ * a lead layer for the first idea, section layers for following paragraphs,
+ * and sentence-group paragraphs for very long single lines. All source text is
+ * preserved (no clamping or hidden detail).
+ */
+function renderLayeredProse(text: string, headings?: HeadingRef[]): string {
+  const chunks = text.split(/\n{2,}/).map(c => c.trim()).filter(Boolean);
+  const layers: string[] = [];
+  let leadUsed = false;
+  const pushChunk = (chunk: string) => {
+    const isHeading = /^\s*#{1,6}\s+\S/.test(chunk);
+    const cls = !leadUsed && !isHeading ? 'aui-layer aui-layer-lead' : 'aui-layer aui-layer-section';
+    if (!leadUsed && !isHeading) leadUsed = true;
+    layers.push(`<div class="${cls}">${mdBlock(chunk, headings)}</div>`);
+  };
+  for (const rawChunk of chunks) {
+    const lines = rawChunk.split('\n');
+    if (lines.length === 1) {
+      const groups = splitLongSentenceGroups(lines[0]);
+      if (groups.length > 2) {
+        const leadCls = !leadUsed ? 'aui-layer aui-layer-lead' : 'aui-layer aui-layer-section';
+        if (!leadUsed) leadUsed = true;
+        layers.push(`<div class="${leadCls}">${mdBlock(groups[0], headings)}</div>`);
+        for (const group of groups.slice(1)) {
+          layers.push(`<div class="aui-layer aui-layer-point">${mdBlock(group, headings)}</div>`);
+        }
+        continue;
+      }
+    }
+    pushChunk(rawChunk);
+  }
+  if (layers.length < 2) return '';
+  return `<section class="aui-prose-layered" data-aui-layers="${layers.length}" aria-label="Layered prose">${layers.join('')}</section>`;
+}
+
 function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
   const text = String(seg ?? '').trim();
   if (!text) return '';
@@ -686,6 +752,14 @@ function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
   const chunks = text.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
   const whole = classifyAutoUiBlock(text);
   const wholeMin = AUTO_UI_PROSE_MIN[whole.label];
+  const longestChunk = chunks.reduce((m, c) => Math.max(m, c.length), 0);
+  const sentenceCount = (text.match(/[。！？!?]+|\.\s/g) || []).length;
+  const longProse = text.length >= 300 || chunks.length >= 4 || longestChunk >= 240 ||
+    (sentenceCount >= 5 && text.length >= 160) || lineCount >= 10;
+  if (longProse && !AUTO_UI_STRUCTURAL.has(whole.label)) {
+    const layered = renderLayeredProse(text, headings);
+    if (layered) return layered;
+  }
   let wholeAllowed = true;
   if (chunks.length > 1) {
     // Mixed blocks: only take the whole-segment shortcut when every chunk is
@@ -1582,6 +1656,10 @@ export function testSummaryChart(narrativeRaw: unknown): string {
   }
   if (total < 1 || passed + failed < 1) return '';
   if (failed < 0) failed = 0;
+  // Intelligent UI is for comparison/trend. A single nonzero outcome (for
+  // example "42 passed, 0 failed") has nothing to compare, so no chart.
+  const positiveOutcomes = [passed, failed, Math.max(0, skipped)].filter(v => v > 0).length;
+  if (positiveOutcomes < 2) return '';
   const spec = {
     type: 'donut',
     title: failed === 0 ? `Tests: ${passed} passed` : `Tests: ${passed} passed · ${failed} failed`,

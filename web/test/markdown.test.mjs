@@ -262,9 +262,27 @@ test('technical agent prompt with source-line citations stays prose instead of a
   assert.match(html, /Recharge/);
 });
 
-test('test result counts render a compact chart card and ordinary prose renders none', () => {
-  const chart = testSummaryChart('cargo test: 148 tests, 148 passed, 0 failed.');
+test('test result counts chart only comparisons, never a single value', () => {
+  assert.equal(testSummaryChart('cargo test: 148 tests, 148 passed, 0 failed.'), '', 'single passed value has nothing to compare');
+  const chart = testSummaryChart('cargo test: 148 tests, 140 passed, 8 failed.');
   assert.match(chart, /class="rc-card"/);
-  assert.match(chart, /Tests: 148 passed/);
+  assert.match(chart, /Tests: 140 passed · 8 failed/);
   assert.equal(testSummaryChart('all good here'), '');
+});
+
+test('long prose is layered losslessly and short prose stays flat', () => {
+  const sentence = '这是第一层结论，用来快速给出判断。';
+  const long = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 段说明内容：${sentence}${'补充证据与边界说明'.repeat(8)}`).join('\n\n');
+  const html = fmtBody(long);
+  assert.match(html, /class="aui-prose-layered"/);
+  assert.match(html, /class="aui-layer aui-layer-lead"/);
+  assert.match(html, /class="aui-layer aui-layer-section"/);
+  assert.ok(html.includes('第 12 段说明内容'), 'layered output must preserve the full text');
+  assert.ok(!fmtBody('短句。').includes('aui-prose-layered'));
+  // One very long single line splits into sentence-group layers.
+  const single = Array.from({ length: 12 }, (_, i) => `第${i + 1}句说明一个事实，并给出可核对的证据与边界。`).join('');
+  const singleHtml = fmtBody(single);
+  assert.match(singleHtml, /class="aui-prose-layered"/);
+  assert.match(singleHtml, /class="aui-layer aui-layer-point"/);
+  assert.ok(singleHtml.includes('第12句说明一个事实'));
 });

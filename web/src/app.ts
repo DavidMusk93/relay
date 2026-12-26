@@ -44,9 +44,10 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   function reportChip(text) {
     return text ? `<div class="report-status">${esc(text)}</div>` : '';
   }
-  function reportNotes(notes, id = 0, hasDiff = false) {
+  function reportNotes(notes, id = 0, hasDiff = false, narrative = '') {
     const lines = Array.isArray(notes) ? notes.filter(Boolean) : [];
     if (!lines.length) return '';
+    const narNorm = String(narrative || '').replace(/\s+/g, ' ').trim();
     const primary = [];
     const secondary = [];
     const rest = [];
@@ -152,7 +153,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         else secondary.push(pill);
         continue;
       }
-      rest.push(s);
+      const flat = s.replace(/\s+/g, ' ').trim();
+      if (flat.length >= 16 && narNorm && narNorm.includes(flat)) continue;
+      if (!rest.includes(s)) rest.push(s);
     }
     let html = '';
     if (primary.length || secondary.length) {
@@ -161,7 +164,21 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         : '';
       html += `<div class="meta-pills">${primary.join('')}${diag}</div>`;
     }
-    if (rest.length) html += `<div class="report-notes">${fmtBody(rest.map(n => '- ' + n).join('\n'))}</div>`;
+    if (rest.length) {
+      const kv = rest.map(s => /^([A-Za-z_][A-Za-z0-9_.-]{0,40})\s*[:=]\s*(.+)$/.exec(s));
+      if (rest.length >= 2 && kv.filter(Boolean).length >= Math.ceil(rest.length * 0.7)) {
+        const rows = rest.map((s, i) => {
+          const m = kv[i];
+          return m
+            ? `<div class="note-kv-row"><dt>${esc(m[1].replace(/_/g, ' '))}</dt><dd>${mdInline(esc(m[2]))}</dd></div>`
+            : `<div class="note-kv-row"><dt>·</dt><dd>${mdInline(esc(s))}</dd></div>`;
+        }).join('');
+        html += `<section class="report-notes report-notes-kv" aria-label="Report notes"><div class="report-notes-hd"><span>Notes</span><span class="report-notes-lbl">${rest.length} fields</span></div><dl class="note-kv">${rows}</dl></section>`;
+      } else {
+        const items = rest.map(s => `<li>${mdInline(esc(s))}</li>`).join('');
+        html += `<section class="report-notes" aria-label="Report notes"><div class="report-notes-hd"><span>Notes</span><span class="report-notes-lbl">${rest.length} note${rest.length === 1 ? '' : 's'}</span></div><ul class="report-note-list">${items}</ul></section>`;
+      }
+    }
     return html;
   }
   function parsedEvents(tr) {
@@ -1227,7 +1244,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (f.narrative) html += `<div class="report-narrative">${fmtBody(f.narrative)}</div>`;
     html += reportTrace(f.trace, id);
     html += reportPendingHint(f, raw, id);
-    html += reportNotes(f.notes, id, !!f.diff);
+    html += reportNotes(f.notes, id, !!f.diff, f.narrative);
     return html;
   }
   /* Render structured delegation forward/wakeup callbacks (e.g. #15677 -> #15676,
@@ -1314,7 +1331,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (f.narrative) html += `<div class="reply-body" id="body-${esc(c.id)}">${fmtBody(f.narrative)}</div>`;
       html += reportTrace(f.trace, c.id);
       html += reportPendingHint(f, raw, c.id);
-      html += reportNotes(f.notes, c.id, !!f.diff);
+      html += reportNotes(f.notes, c.id, !!f.diff, f.narrative);
       html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();
@@ -2014,7 +2031,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (!c || !c.body_cut) return '';
     const bytes = Number(c.body_bytes || 0);
     const size = bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
-    return `<div class="cut-notice"><span>Preview · ${esc(size)}</span><button type="button" class="act" data-load-full="${esc(c.id)}" title="Fetch the complete body from the server">Load full</button></div>`;
+    return `<div class="cut-notice"><span>Fetching full content · ${esc(size)}</span><button type="button" class="act" data-load-full="${esc(c.id)}" title="Fetch the complete body now">Load now</button></div>`;
   }
   async function loadFullThread(id: number): Promise<void> {
     if (!id || fullThreadInFlight.has(id)) return;
@@ -2033,16 +2050,50 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       }
       if (!merged) return;
       browserCache.putMessages(msgs);
-      state.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
-      replyHtmlCache.clear();
-      lastStructKey = '';
-      renderTimeline(false);
+      withAnchor(() => {
+        state.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+        replyHtmlCache.clear();
+        lastStructKey = '';
+        renderTimeline(false);
+      });
       toast('Loaded full message');
     } catch (e: any) {
       toast(e && e.message ? e.message : 'Could not load full message');
     } finally {
       fullThreadInFlight.delete(id);
     }
+  }
+  const fullLoadQueue: number[] = [];
+  let fullLoadActive = 0;
+  let cutObserver: IntersectionObserver | null = null;
+  function pumpFullLoadQueue(): void {
+    while (fullLoadActive < 2 && fullLoadQueue.length) {
+      const id = fullLoadQueue.shift()!;
+      if (!id || fullThreadInFlight.has(id)) continue;
+      fullLoadActive++;
+      void loadFullThread(id).finally(() => { fullLoadActive--; pumpFullLoadQueue(); });
+    }
+  }
+  function queueFullLoad(id: number): void {
+    if (!id || fullThreadInFlight.has(id) || fullLoadQueue.includes(id)) return;
+    fullLoadQueue.push(id);
+    pumpFullLoadQueue();
+  }
+  function observeCutNotices(): void {
+    const host = $('feedScroll');
+    if (!host || typeof IntersectionObserver === 'undefined') return;
+    if (!cutObserver) {
+      cutObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target as HTMLElement;
+          cutObserver?.unobserve(el);
+          const id = Number(el.getAttribute('data-load-full') || 0);
+          if (id) queueFullLoad(id);
+        }
+      }, { root: host, rootMargin: '160px 0px' });
+    }
+    host.querySelectorAll('.cut-notice [data-load-full]').forEach((el) => cutObserver!.observe(el));
   }
   const expandedReplies = new Set();
   const threadMore = new Map();   // rootId -> has_more from the thread endpoint
@@ -2283,8 +2334,10 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     } catch (e) { toast(e.message); }
   }
   function updateFocusBar() {
-    if (!focusRoot) return;
+    const updatesEl = $('focusUpdates');
+    if (!focusRoot) { if (updatesEl) updatesEl.innerHTML = ''; return; }
     const th = buildThreads().find(t => t.root.id === focusRoot);
+    if (updatesEl) updatesEl.innerHTML = renderFocusUpdates(th);
     const agentEl = document.querySelector(`.entry[data-task="${CSS.escape(String(focusRoot))}"]`);
     const status = th ? statusOf(th) : (agentEl ? agentEl.getAttribute('data-status') : 'open');
     const agent = agentEl ? agentEl.getAttribute('data-agent') : '';
@@ -3104,7 +3157,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     } else if (queueTab === 'active') {
       html = activeJobs.length ? activeJobs.map(activeItem).join('') : '<div class="qr-empty">No active slots right now.</div>';
     } else if (queueTab === 'todos') {
-      html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No inferred todos — all tracked loops look closed.</div>';
+      html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No unconfirmed Todo candidates — structured contracts and live status are authoritative.</div>';
     }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
     listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {
@@ -3346,10 +3399,11 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }, { passive: true });
 
   let updateCursor = -1;
-  function updateEntries(fullList: any[]) {
-    const th = fullList.find((t: any) => t.root && Number(t.root.id) === Number(focusRoot));
+  function updateEntriesFromThread(th: any) {
     if (!th) return [];
-    const all = [th.root, ...(th.replies || [])].filter((m: any) => m && m.id);
+    // Updates are task completion events (reports) and messages — not session
+    // lifecycle/control/progress entries and not the task assignment itself.
+    const all = [th.root, ...(th.replies || [])].filter((m: any) => m && m.id && (m.kind === 'report' || m.kind === 'msg'));
     const seen = new Set();
     const ups: any[] = [];
     for (const m of all.sort((a: any, b: any) => Number(a.id) - Number(b.id))) {
@@ -3357,41 +3411,38 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (seen.has(id)) continue;
       seen.add(id);
       const raw = String(m.body || '');
-      let st = 'info';
+      let st = 'msg';
+      let semantic = 'message';
       if (m.kind === 'report') {
         const rp = parseReport(raw);
         st = rp && rp.status === 'error' ? 'fail' : rp && rp.status === 'timeout' ? 'warn' : rp && rp.status === 'ok' ? 'ok' : 'info';
-      } else if (m.kind === 'review') st = 'review';
-      else if (m.kind === 'task') st = 'task';
-      else if (m.kind === 'msg') st = 'msg';
-      ups.push({ id, kind: m.kind || 'msg', from: m.from || 'lead', status: st, len: Math.max(1, raw.length), cut: !!m.body_cut });
+        semantic = 'task completion';
+      }
+      ups.push({ id, kind: m.kind, from: m.from || 'lead', status: st, semantic, len: Math.max(1, raw.length), cut: !!m.body_cut });
     }
     return ups;
   }
-  function renderUpdateNav(fullList: any[]): string {
-    const ups = updateEntries(fullList);
+  function renderFocusUpdates(th: any): string {
+    const ups = updateEntriesFromThread(th);
     if (ups.length < 2) return '';
     const maxLen = Math.max(...ups.map(u => u.len));
     const bars = ups.map((u, i) => {
       const h = Math.max(12, Math.round((Math.log2(u.len + 1) / Math.max(1, Math.log2(maxLen + 1))) * 100));
       const active = i === (updateCursor < 0 ? ups.length - 1 : Math.min(updateCursor, ups.length - 1));
-      return `<button type="button" class="upd-bar st-${esc(u.status)}${active ? ' on' : ''}" data-upd-id="${u.id}" data-upd-idx="${i}" title="#${u.id} ${esc(u.kind)} · @${esc(u.from)} · ${u.len} B${u.cut ? ' (preview)' : ''}" aria-label="Update ${i + 1} of ${ups.length}: ${esc(u.kind)} #${u.id}"><span style="height:${h}%"></span></button>`;
+      const tip = `#${u.id} ${u.semantic} · @${u.from} · ${u.len} B${u.cut ? ' (preview)' : ''}`;
+      return `<button type="button" class="upd-bar st-${esc(u.status)}${active ? ' on' : ''}" data-upd-id="${u.id}" data-upd-idx="${i}" title="${esc(tip)}" aria-label="Event ${i + 1} of ${ups.length}: ${esc(u.semantic)} #${u.id}"><span style="height:${h}%"></span></button>`;
     }).join('');
-    return `<nav class="update-nav" id="updateNav" aria-label="Task updates">
-      <div class="upd-hd">
-        <span class="upd-title">Updates</span>
-        <span class="upd-count" id="updCount">${ups.length} updates</span>
-        <div class="spacer"></div>
-        <button type="button" class="upd-btn" data-upd-step="-1" title="Previous update">‹ Prev</button>
-        <button type="button" class="upd-btn" data-upd-step="1" title="Next update">Next ›</button>
-      </div>
-      <div class="upd-chart" role="group" aria-label="Update size and outcome chart">${bars}</div>
+    return `<nav class="upd-inline" aria-label="Task completion events and messages">
+      <div class="upd-chart" role="group" aria-label="Task events chart">${bars}</div>
+      <button type="button" class="upd-btn" data-upd-step="-1" title="Previous event" aria-label="Previous event">‹</button>
+      <button type="button" class="upd-btn" data-upd-step="1" title="Next event" aria-label="Next event">›</button>
+      <span class="upd-count" id="updCount">${ups.length}</span>
     </nav>`;
   }
   function jumpToUpdate(id: number, idx?: number): void {
     const el = document.querySelector(`[data-msg-id="${CSS.escape(String(id))}"]`) as HTMLElement | null;
     if (!el) return;
-    const nav = document.getElementById('updateNav');
+    const nav = document.getElementById('focusUpdates');
     const bars = nav ? [...nav.querySelectorAll('.upd-bar')] as HTMLElement[] : [];
     let cur = typeof idx === 'number' ? idx : bars.findIndex(b => Number(b.getAttribute('data-upd-id')) === id);
     if (cur >= 0) updateCursor = cur;
@@ -3409,7 +3460,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     window.setTimeout(() => el.classList.remove('upd-target'), 1300);
   }
   function stepUpdate(delta: number): void {
-    const nav = document.getElementById('updateNav');
+    const nav = document.getElementById('focusUpdates');
     if (!nav) return;
     const bars = [...nav.querySelectorAll('.upd-bar')] as HTMLElement[];
     if (!bars.length) return;
@@ -3446,8 +3497,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     const moreThreads = fullList.length > list.length
       ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
       : '';
-    const updateNavHtml = focusRoot ? renderUpdateNav(fullList) : '';
-    $('timeline').innerHTML = filterBanner + updateNavHtml + moreThreads + list.map(th => {
+    $('timeline').innerHTML = filterBanner + moreThreads + list.map(th => {
       const r = th.root;
       const isCol = collapsed.has(r.id);
       const renderRunsFor = (targetId) => {
@@ -3512,12 +3562,14 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
           ${replyHtml(c)}
           ${replyRuns}
           <div class="foot reply-foot">
-            ${canFocusJob ? `<button type="button" class="act focus-job-btn" data-open="${esc(c.id)}" title="Open #${esc(c.id)} in its own dedicated job view">Focus job</button>` : ''}
-            ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
-            <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
-            ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
-            <button type="button" class="act" data-copy="${esc(c.id)}" title="Copy message text">Copy</button>
-            ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
+            <div class="foot-actions">
+              ${canFocusJob ? `<button type="button" class="act focus-job-btn" data-open="${esc(c.id)}" title="Open #${esc(c.id)} in its own dedicated job view">Focus job</button>` : ''}
+              ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
+              <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
+              ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
+              <button type="button" class="act" data-copy="${esc(c.id)}" title="Copy message text">Copy</button>
+              ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
+            </div>
           </div>
         </div>`;
       }).join('')}</div>` : '';
@@ -3542,7 +3594,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const focusTodos = focusRoot === r.id ? latestAutoTodos.filter(t => t.rootId === r.id) : [];
       const focusTodosHtml = focusTodos.length
         ? `<div class="focus-todos" aria-label="Auto-discovered todos">
-            <div class="focus-todos-hd"><span>Auto-Todo &amp; Context Radar (${focusTodos.filter(t => t.lifecycle !== 'done').length}/${focusTodos.length})</span></div>
+            <div class="focus-todos-hd"><span>Todo candidates · heuristic / unconfirmed (${focusTodos.filter(t => t.lifecycle !== 'done').length}/${focusTodos.length})</span></div>
             ${focusTodos.map(t => {
               const lc = t.lifecycle || 'open';
               const stPill = lc === 'open' ? ''
@@ -3602,14 +3654,18 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
           ${subJobsBar}
           ${rootRuns}
           <div class="foot">
-            ${unique.length ? `<button type="button" class="act" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
-            <button type="button" class="act" data-open="${esc(r.id)}">Open</button>
-            ${(!focusRoot && hasReport && agent && !th.progress.size) ? `<button type="button" class="act ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}" data-timed-out="${timedOut ? '1' : '0'}" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${timedOut ? 'Resume' : 'Continue'}</button>` : ''}
-            ${(!focusRoot && hasReport) ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : ''}
-            <button type="button" class="act" data-reply="${esc(r.id)}" title="Reply to #${esc(r.id)}">Reply</button>
-            ${canReadDoc(r) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(r.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
-            <button type="button" class="act" data-copy="${esc(r.id)}" title="Copy message text">Copy</button>
-            ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
+            <div class="foot-meta">
+              ${unique.length ? `<button type="button" class="act foot-count" data-toggle="${esc(r.id)}">${isCol ? '▸' : '▾'} ${unique.length} ${unique.length === 1 ? 'reply' : 'replies'}${dupCount ? ` · ${dupCount} duplicate` : ''}</button>` : ''}
+            </div>
+            <div class="foot-actions">
+              ${focusRoot !== r.id ? `<button type="button" class="act" data-open="${esc(r.id)}">Open</button>` : ''}
+              ${(!focusRoot && hasReport && agent && !th.progress.size) ? `<button type="button" class="act foot-primary ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}" data-timed-out="${timedOut ? '1' : '0'}" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${timedOut ? 'Resume' : 'Continue'}</button>` : ''}
+              ${(!focusRoot && hasReport) ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : ''}
+              ${focusRoot !== r.id ? `<button type="button" class="act" data-reply="${esc(r.id)}" title="Reply to #${esc(r.id)}">Reply</button>` : ''}
+              ${canReadDoc(r) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(r.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
+              <button type="button" class="act" data-copy="${esc(r.id)}" title="Copy message text">Copy</button>
+              ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
+            </div>
           </div>
           ${replies}
         </div>
@@ -3692,6 +3748,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     updateFocusBar();
     perf.push(perf.renderMs, Math.round((performance.now() - rt0) * 10) / 10, 40);
     perf.nodes = document.getElementsByTagName('*').length;
+    observeCutNotices();
     if (firstLoad && hashTask()) setTimeout(() => focusTask(hashTask()), 60);
   }
 

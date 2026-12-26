@@ -545,7 +545,7 @@ def update_nav_charts_and_cut_body(browser):
         page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
         page.wait_for_timeout(500)
         info = page.evaluate("""() => {
-            const nav = document.getElementById('updateNav');
+            const nav = document.getElementById('focusUpdates');
             const chart = document.querySelector('.report-chart .rc-card');
             const card = chart ? chart.getBoundingClientRect() : null;
             return {
@@ -553,25 +553,49 @@ def update_nav_charts_and_cut_body(browser):
                 bars: nav ? nav.querySelectorAll('.upd-bar').length : 0,
                 prev: !!(nav && nav.querySelector('[data-upd-step="-1"]')),
                 next: !!(nav && nav.querySelector('[data-upd-step="1"]')),
+                eventTitles: nav ? [...nav.querySelectorAll('.upd-bar')].map(b => b.title) : [],
                 chart: !!chart,
                 chartFits: !!chart && chart.scrollWidth <= chart.clientWidth + 1 && (!card || card.right <= window.innerWidth + 1),
+                chartRightGap: (() => {
+                    const host = chart && chart.closest('.entry-main, .reply, .body');
+                    const cr = chart && chart.getBoundingClientRect();
+                    const hr = host && host.getBoundingClientRect();
+                    return cr && hr ? Math.max(0, Math.round(hr.right - cr.right)) : 999;
+                })(),
                 overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
                 autoBtn: document.querySelectorAll('.rc-auto-btn').length,
+                headerTop: Math.round(document.getElementById('focusBar').getBoundingClientRect().top),
+                feedTop: Math.round(document.getElementById('feedScroll').getBoundingClientRect().top),
+                rightGap: (() => {
+                    const p = document.querySelector('.reply-body p, .body p');
+                    const host = p && p.closest('.reply-body, .body');
+                    return p && host ? Math.max(0, Math.round(host.getBoundingClientRect().right - p.getBoundingClientRect().right)) : 0;
+                })(),
             };
         }""")
         if info["focusHidden"]:
             problems.append(f"{label}: deep-linked focus must show the focus bar")
         if info["bars"] < 2 or not info["prev"] or not info["next"]:
-            problems.append(f"{label}: update nav must chart >=2 updates with Prev/Next, saw {info}")
+            problems.append(f"{label}: header events nav must chart >=2 completion/message events with Prev/Next, saw {info}")
+        if any("completion" not in t and "message" not in t for t in info.get("eventTitles", [])):
+            problems.append(f"{label}: events nav must contain only task completion events and messages, saw {info.get('eventTitles')}")
+        if page.evaluate("() => !document.getElementById('focusUpdates').closest('#focusBar')"):
+            problems.append(f"{label}: events nav must live inside the focus header")
+        if info["headerTop"] >= info["feedTop"]:
+            problems.append(f"{label}: focus header must sit above the feed, saw headerTop={info['headerTop']} feedTop={info['feedTop']}")
+        if info["rightGap"] > 48:
+            problems.append(f"{label}: message paragraph leaves {info['rightGap']}px blank on the right")
         if not info["chart"] or not info["chartFits"]:
             problems.append(f"{label}: test summary chart must render inside the viewport, saw {info}")
+        if info.get("chartRightGap", 999) > 48:
+            problems.append(f"{label}: report chart leaves {info.get('chartRightGap')}px blank on the right")
         if info["autoBtn"] < 1:
             problems.append(f"{label}: PASS/FAIL status table must offer a chart toggle")
         if info["overflow"] > 1:
             problems.append(f"{label}: focused report overflows horizontally by {info['overflow']}px")
         # Prev/Next navigation changes the active update.
         if info["bars"] >= 2:
-            page.evaluate("() => document.querySelector('#updateNav [data-upd-step=\"-1\"]').click()")
+            page.evaluate("() => document.querySelector('#focusUpdates [data-upd-step=\"-1\"]').click()")
             page.wait_for_timeout(120)
             active = page.evaluate("() => document.querySelector('.upd-bar.on').getAttribute('data-upd-idx')")
             if active is None:
@@ -583,17 +607,18 @@ def update_nav_charts_and_cut_body(browser):
     page = context.new_page()
     page.goto("http://127.0.0.1:18792/", wait_until="load")
     page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    # A body_cut preview either auto-hydrates when visible (IntersectionObserver)
+    # or exposes a manual Load now control; both must end with the full body.
+    page.evaluate("() => document.querySelector('.entry[data-task=\"8100\"]')?.scrollIntoView({block:'center'})")
+    page.wait_for_timeout(250)
     btn = page.locator('[data-load-full="8101"]')
-    if btn.count() == 0:
-        problems.append("a body_cut preview must render a Load full control")
-    else:
-        btn.first.scroll_into_view_if_needed()
+    if btn.count() > 0:
         btn.first.click()
-        try:
-            page.wait_for_function("() => document.querySelector('.entry[data-task=\"8100\"]').textContent.includes('FULL_REPORT_MARKER')", timeout=8000)
-            page.wait_for_function("() => !document.querySelector('.entry[data-task=\"8100\"] .cut-notice')", timeout=4000)
-        except Exception:
-            problems.append("clicking Load full must replace the preview with the full body and remove the cut notice")
+    try:
+        page.wait_for_function("() => document.querySelector('.entry[data-task=\"8100\"]').textContent.includes('FULL_REPORT_MARKER')", timeout=8000)
+        page.wait_for_function("() => !document.querySelector('.entry[data-task=\"8100\"] .cut-notice')", timeout=4000)
+    except Exception:
+        problems.append("full-body hydration must replace the preview and remove the cut notice")
     context.close()
     return problems
 

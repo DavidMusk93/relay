@@ -361,10 +361,8 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const successorVal = successorM ? successorM[1].trim() : '';
         const hasUnfinishedSuccessor = successorVal && !/^(?:none|null|n\/a|-)\b/i.test(successorVal) ? [successorM[0], successorVal] : null;
         const ciNoPost = latestLow.replace(/[^\n]*(?:post-merge|after merge|post merge|post_merge)[^\n]*/gi, '');
-        const ciPassed = /(?:pre-merge[^.\n]{0,30}(?:all[_ ])?passed|all[_ ]passed|全部通过|checks? (?:all )?passed|ci (?:all )?passed)/i.test(ciNoPost);
-        const ciMerged = /(已合入|已合并|merged into|status:\s*merged|\bmerged\b)/i.test(ciNoPost);
         const ciPending = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:pending|running|still|仍在运行|运行中|failed|red|未通过|失败|待合入|待验收)|(?:仍在运行|still running)/i.test(ciNoPost);
-        if ((ciPending && !(ciPassed && ciMerged)) ||
+        if (ciPending ||
             (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))) {
             push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
         }

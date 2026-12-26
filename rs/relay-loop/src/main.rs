@@ -9343,7 +9343,7 @@ fn process_task(
     // the task prompt plus this provisional report; if it finds open work, the
     // loop schedules a continuation task instead of ending the lineage.
     let mut todo_gate_items: Vec<TodoGateItem> = Vec::new();
-    let mut todo_gate_attempt: usize = 0;
+    let mut todo_review_target: Option<String> = None;
     let clean_terminal_candidate = result.succeeded
         && t.kind != "review"
         && billing_detail.is_none()
@@ -9390,26 +9390,26 @@ fn process_task(
         }
         if !gate_items.is_empty() {
             todo_gate_items = gate_items;
-            todo_gate_attempt = todo_continuation_attempt(&t.body) + 1;
             let summary = todo_gate_items
                 .iter()
                 .map(|i| format!("{}:{} ({})", i.category, i.id, i.lifecycle))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
+            if let Some(reviewer) = todo_review_agent(&task_cfg, &cfg.name) {
                 notes.push(format!(
-                    "todo_gate: open {} — scheduling continuation {}/{}",
-                    summary, todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                    "todo_gate: unconfirmed candidates {} — routed for review confirmation (@{})",
+                    summary, reviewer
                 ));
+                todo_review_target = Some(reviewer);
             } else {
                 notes.push(format!(
-                    "todo_gate: open {} — continuation budget exhausted ({}/{}), escalating to human",
-                    summary, MAX_TODO_CONTINUATIONS, MAX_TODO_CONTINUATIONS
+                    "todo_gate: unconfirmed candidates {} — no reviewer configured; left unconfirmed",
+                    summary
                 ));
             }
             log.log(&format!(
-                "task #{}: todo gate open ({}) attempt {}/{}",
-                t.id, one_line(&summary, 160), todo_gate_attempt, MAX_TODO_CONTINUATIONS
+                "task #{}: heuristic todo candidates ({}) — review confirmation required",
+                t.id, one_line(&summary, 160)
             ));
         }
     }
@@ -9469,29 +9469,17 @@ fn process_task(
                     }
                 }
             }
-            if !todo_gate_items.is_empty() {
-                if todo_gate_attempt <= MAX_TODO_CONTINUATIONS {
-                    let body = todo_gate_prompt(&cfg.name, t.id, rid, todo_gate_attempt, &todo_gate_items);
-                    let to = format!("@{}", cfg.name);
-                    if let Some(cid) = retry_send_ex(c, &cfg.name, &to, &body, "task", rid, 0, "", log) {
-                        log.log(&format!(
-                            "todo gate continuation #{} -> {} for task #{} (report #{}, attempt {}/{})",
-                            cid, to, t.id, rid, todo_gate_attempt, MAX_TODO_CONTINUATIONS
-                        ));
-                    }
-                } else {
-                    let ids = todo_gate_items
-                        .iter()
-                        .map(|i| i.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let body = format!(
-                        "Relay Todo gate: task #{} report #{} still has open Todo item(s) [{}] after {} automatic continuation(s); human decision required.",
-                        t.id, rid, ids, MAX_TODO_CONTINUATIONS
-                    );
-                    if let Some(eid) = retry_send_ex(c, &cfg.name, &cfg.reply_to, &body, "review_escalation", t.id, 0, "", log) {
-                        log.log(&format!("todo gate escalation #{} for task #{} (report #{})", eid, t.id, rid));
-                    }
+            if let Some(reviewer) = todo_review_target.take() {
+                let body = todo_review_prompt(&cfg.name, t.id, rid, &todo_gate_items);
+                let to = format!("@{}", reviewer);
+                if let Some(eid) = retry_send_ex(
+                    c, &cfg.name, &to, &body, "review", rid,
+                    t.depth + 1, &chain_csv(&next_chain), log,
+                ) {
+                    log.log(&format!(
+                        "todo confirmation review #{} -> {} for task #{} (report #{})",
+                        eid, to, t.id, rid
+                    ));
                 }
             }
             finish_task(c, &cfg.name, t.id, true, log);
@@ -9623,7 +9611,21 @@ fn preflight_missing_tools(cfg: &Config) -> Vec<String> {
 
 /// Maximum automatic todo-gate continuations for one task lineage before the
 /// loop escalates to a human instead of re-dispatching forever.
-const MAX_TODO_CONTINUATIONS: usize = 3;
+/// Pick the configured reviewer for heuristic Todo confirmation: L1 first, then
+/// escalation reviewer; never the executor itself. Returns None when none exists.
+fn pick_todo_review_agent(l1: &str, escalation: &str, executor: &str) -> Option<String> {
+    for raw in [l1, escalation] {
+        let name = raw.trim().trim_start_matches('@');
+        if !name.is_empty() && name != executor {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn todo_review_agent(cfg: &Config, executor: &str) -> Option<String> {
+    pick_todo_review_agent(&cfg.l1_review_agent, &cfg.escalation_agent, executor)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TodoGateItem {
@@ -9947,38 +9949,22 @@ fn evaluate_todo_gate(cfg_name: &str, t: &Task, provisional_report: &str) -> Res
     Ok(parse_todo_gate_output(&out))
 }
 
-fn todo_continuation_attempt(body: &str) -> usize {
-    let Some(pos) = body.find("[relay-todo ") else { return 0; };
-    let rest = &body[pos..];
-    let Some(end) = rest.find(']') else { return 0; };
-    let head = &rest[..end];
-    let Some(apos) = head.find("attempt=") else { return 0; };
-    head[apos + "attempt=".len()..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .unwrap_or(0)
-}
-
-fn todo_gate_prompt(
-    cfg_name: &str,
+/// Review prompt for heuristic Todo candidates. The Todo scanner is advisory:
+/// the review framework confirms whether any candidate is real open work; a
+/// `VERDICT: FAIL` bounces back to the executor through the normal review path.
+fn todo_review_prompt(
+    executor: &str,
     task_id: i64,
     report_id: i64,
-    attempt: usize,
     items: &[TodoGateItem],
 ) -> String {
-    let ids = items
-        .iter()
-        .map(|i| i.id.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
     let mut details = String::new();
-    for item in items.iter().take(4) {
+    for item in items.iter().take(6) {
         details.push_str(&format!(
-            "- [{}] {} (priority={}, lifecycle={})\n  evidence: {}\n  next: {}\n",
+            "- [{}] {} (id={}, priority={}, lifecycle={})\n  evidence: {}\n  candidate action: {}\n",
             item.category,
             one_line(&item.title, 160),
+            item.id,
             item.priority,
             item.lifecycle,
             one_line(&item.evidence, 260),
@@ -9986,16 +9972,14 @@ fn todo_gate_prompt(
         ));
     }
     format!(
-        "[relay-todo {} attempt={}] @{} Relay's Todo module still finds open work after report #{} (task #{}):\n{}\n\
-         Continue the remaining work now and report concrete command results. If the work is waiting on an external build/condition, register a legal ```relay-wait block; for multi-step acceptance, track each item in a ```relay-contract block with evidence. Do not end with a clean status=ok while any item above remains open. (automatic continuation {}/{})",
-        ids,
-        attempt,
-        cfg_name,
-        report_id,
-        task_id,
-        details,
-        attempt,
-        MAX_TODO_CONTINUATIONS,
+        "[todo-confirmation review] @{} Task #{} report #{} closed cleanly without structured open obligations, \n\
+         but the heuristic Todo scanner proposed the unconfirmed candidates below. Confirm them against the task, \n\
+         report, workspace and evidence. Do not invent new scope.\n\n{}\n\
+         Return a structured verdict:\n\
+         - `VERDICT: PASS` if every candidate is already closed / a false positive (brief evidence);\n\
+         - `VERDICT: FAIL` with concrete findings if any candidate is real open work; the review bounce will \n\
+           re-assign the findings to @{} as a task.",
+        executor, task_id, report_id, details, executor
     )
 }
 
@@ -17920,11 +17904,12 @@ reason: query list export is not authorized\n\
     }
 
     #[test]
-    fn todo_continuation_attempt_reads_marker() {
-        assert_eq!(todo_continuation_attempt("ordinary task"), 0);
-        assert_eq!(todo_continuation_attempt("[relay-todo 61666:ci_mr attempt=2] continue"), 2);
-        assert_eq!(todo_continuation_attempt("prefix [relay-todo 1:x attempt=10] tail"), 10);
-        assert_eq!(todo_continuation_attempt("[relay-todo bad]"), 0);
+    fn todo_review_agent_selection_prefers_l1_and_never_self() {
+        assert_eq!(pick_todo_review_agent("opencode", "flowkit", "fd"), Some("opencode".into()));
+        assert_eq!(pick_todo_review_agent("", "flowkit", "fd"), Some("flowkit".into()));
+        assert_eq!(pick_todo_review_agent("fd", "flowkit", "fd"), Some("flowkit".into()));
+        assert_eq!(pick_todo_review_agent("", "", "fd"), None);
+        assert_eq!(pick_todo_review_agent("fd", "fd", "fd"), None);
     }
 
     #[test]
@@ -17974,11 +17959,12 @@ reason: query list export is not authorized\n\
             items.iter().any(|i| i.id == "61666:ci_mr" && i.category == "ci_mr" && i.lifecycle == "open"),
             "expected open ci_mr Todo from canonical module, got {:?}", items
         );
-        let prompt = todo_gate_prompt("fd", task.id, 64047, 1, &items);
-        assert!(prompt.starts_with("[relay-todo "));
-        assert!(prompt.contains("61666:ci_mr"), "prompt must carry the canonical ci_mr todo id: {}", prompt);
-        assert!(prompt.contains("attempt=1"));
+        let prompt = todo_review_prompt("fd", task.id, 64047, &items);
+        assert!(prompt.starts_with("[todo-confirmation review]"));
+        assert!(prompt.contains("61666:ci_mr"), "prompt must carry the heuristic todo id: {}", prompt);
+        assert!(prompt.contains("VERDICT: PASS") && prompt.contains("VERDICT: FAIL"));
         assert!(prompt.contains("pre-merge CI"));
+        assert!(!prompt.contains("automatic continuation"), "todo must be confirmed by review, not auto-continued: {}", prompt);
     }
 
     #[test]

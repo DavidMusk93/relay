@@ -862,6 +862,11 @@ function statusTableToChartSpec(header, rows) {
     if (!cols.length)
         return null;
     const statusCol = cols.find(c => c.idx > 0) || cols[0];
+    // Intelligent UI is for comparison/trend: a single outcome category (all PASS)
+    // is a single value, not a chart. Require at least two distinct outcome kinds.
+    const distinctOutcomes = new Set(statusCol.outcomes.filter(Boolean));
+    if (distinctOutcomes.size < 2)
+        return null;
     const labelCol = header.length > 1 && statusCol.idx > 0 ? 0 : -1;
     const labels = rows.map((r, i) => {
         const raw = labelCol >= 0 ? stripMdCell(r[labelCol] || '') : '';
