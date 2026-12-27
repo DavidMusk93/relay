@@ -1,7 +1,7 @@
 // Auto-UI runtime: text sanitization + quantized decision-tree inference.
 //
 // Two committed model artifacts are produced by web/auto-ui/train.mjs from the
-// shared 92-feature extractor in auto-ui-features.ts:
+// shared 113-feature extractor in auto-ui-features.ts:
 //   - auto-ui-model.ts      12-class block/UI router
 //   - auto-ui-lang-model.ts 11-class code-language detector
 // Inference is integer-only until the final softmax (plus a calibrated
@@ -41,6 +41,10 @@ const LANG_TREES: TreeNode[][] = LANG_MODEL.trees;
 export type AutoUiPrediction = {
   label: AutoUiLabel;
   confidence: number;
+  /** Top-1 minus top-2 calibrated softmax probability (decision margin). */
+  margin: number;
+  /** Normalized Shannon entropy in [0, 1] (0 = certain, 1 = uniform). */
+  entropy: number;
   /** Raw softmax probabilities for every label, rounded to 4 decimals. */
   scores: Record<string, number>;
   /** Quantized integer feature vector, exposed for diagnostics and tests. */
@@ -55,7 +59,7 @@ function walkTree(tree: TreeNode, x: number[]): number {
   return node[0] as number;
 }
 
-function predict(model: any, labels: readonly string[], text: string, maskWordHash = false): { label: string; confidence: number; scores: Record<string, number>; features: number[] } {
+function predict(model: any, labels: readonly string[], text: string, maskWordHash = false): { label: string; confidence: number; margin: number; entropy: number; scores: Record<string, number>; features: number[] } {
   const features = extractAutoUiFeatures(text);
   if (maskWordHash) {
     for (let i = AUTO_UI_WORD_HASH_START; i < features.length; i++) features[i] = 0;
@@ -76,12 +80,26 @@ function predict(model: any, labels: readonly string[], text: string, maskWordHa
   const exps = rawScores.map((v) => Math.exp((v - max) / denom));
   const total = exps.reduce((a, b) => a + b, 0) || 1;
   let best = 0;
-  for (let k = 1; k < exps.length; k++) if (exps[k] > exps[best]) best = k;
+  let secondProb = 0;
+  let h = 0;
+  const probs = new Array<number>(labels.length);
+  for (let k = 0; k < exps.length; k++) {
+    const p = exps[k] / total;
+    probs[k] = p;
+    if (p > 1e-12) h -= p * Math.log(p);
+    if (p > probs[best]) best = k;
+  }
+  for (let k = 0; k < probs.length; k++) {
+    if (k !== best && probs[k] > secondProb) secondProb = probs[k];
+  }
+  const maxH = Math.log(Math.max(2, labels.length));
   const scores: Record<string, number> = {};
-  for (let k = 0; k < labels.length; k++) scores[labels[k]] = Math.round((exps[k] / total) * 10000) / 10000;
+  for (let k = 0; k < labels.length; k++) scores[labels[k]] = Math.round(probs[k] * 10000) / 10000;
   return {
     label: labels[best],
-    confidence: Math.round((exps[best] / total) * 10000) / 10000,
+    confidence: Math.round(probs[best] * 10000) / 10000,
+    margin: Math.round(Math.max(0, probs[best] - secondProb) * 10000) / 10000,
+    entropy: Math.round(Math.min(1, Math.max(0, h / maxH)) * 10000) / 10000,
     scores,
     features,
   };
@@ -123,9 +141,9 @@ export function classifyAutoUiBlock(raw: unknown): AutoUiPrediction {
 }
 
 /** Classify the code language of a code-like block (11 languages). */
-export function classifyCodeLanguage(raw: unknown): { lang: AutoUiCodeLang; confidence: number; scores: Record<string, number> } {
+export function classifyCodeLanguage(raw: unknown): { lang: AutoUiCodeLang; confidence: number; margin: number; entropy: number; scores: Record<string, number>; features: number[] } {
   const result = predict(LANG_MODEL, LANG_LABELS, String(raw ?? ''), true);
-  return { lang: result.label as AutoUiCodeLang, confidence: result.confidence, scores: result.scores };
+  return { lang: result.label as AutoUiCodeLang, confidence: result.confidence, margin: result.margin, entropy: result.entropy, scores: result.scores, features: result.features };
 }
 
 export function autoUiModelInfo(): {

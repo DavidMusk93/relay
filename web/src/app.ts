@@ -1,11 +1,11 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, testSummaryChart } from './lib/markdown.js';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
-import { UxTelemetry } from './lib/telemetry.js';
+import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
 import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js';
@@ -1054,6 +1054,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (ev.key === 's' || ev.key === 'S') {
         ev.preventDefault();
         const next = currentMode === 'render' ? 'source' : 'render';
+        if (next === 'source') autoUiMetrics.recordOverride('doc_source_view');
         (overlay.querySelector(`[data-doc-mode="${next}"]`) as HTMLButtonElement | null)?.click();
       } else if (ev.key === 'c' || ev.key === 'C') {
         ev.preventDefault();
@@ -1548,6 +1549,13 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 
   /* ---------- panels & UX telemetry ---------- */
   const uxTelemetry = UxTelemetry.load();
+  const autoUiMetrics = AutoUiMetrics.load();
+  setAutoUiMetricsObserver((ev) => {
+    if (ev.kind === 'block') autoUiMetrics.recordBlock(ev.pred, !!ev.rejected);
+    else autoUiMetrics.recordLang(ev.pred);
+  });
+  (window as any).__relayAutoUiMetrics = () => autoUiMetrics.summary();
+  (window as any).__relayAutoUiExport = () => autoUiMetrics.exportJsonl();
   setRenderLintObserver((issues) => {
     uxTelemetry.track('render_lint_issue', { issue: issues[0]?.slice(0, 64) || 'unknown', count: issues.length });
   });

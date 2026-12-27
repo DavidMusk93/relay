@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText, autoUiModelInfo } from '../dist/lib/auto-ui-core.js';
 import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui-features.js';
-import { fmtBody, lintRenderedMarkdown, codeStore } from '../dist/lib/markdown.js';
+import { fmtBody, lintRenderedMarkdown, codeStore, setAutoUiMetricsObserver } from '../dist/lib/markdown.js';
+import { AutoUiMetrics } from '../dist/lib/telemetry.js';
 import { generateCorpus, generateLangCorpus } from '../auto-ui/corpus.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -357,4 +358,37 @@ test('dedicated callout and JSON renderers stay interactive and lossless', () =>
   assert.match(json, /class="jv-val jv-bool">true</);
   assert.match(json, /data-code="c\d+"/);
   assert.ok(json.includes('3 keys'));
+});
+
+test('predictions expose calibrated margin and normalized entropy, and AutoUiMetrics tracks retraining telemetry', () => {
+  const pred = classifyAutoUiBlock('{"status":"ok","count":42}');
+  assert.ok(pred.margin >= 0 && pred.margin <= 1, `margin out of range: ${pred.margin}`);
+  assert.ok(pred.entropy >= 0 && pred.entropy <= 1, `entropy out of range: ${pred.entropy}`);
+
+  const lpred = classifyCodeLanguage('import java.util.List;\npublic class Demo {\n  @Override\n  public String toString() { return "ok"; }\n}');
+  assert.equal(lpred.lang, 'java');
+  assert.ok(lpred.margin >= 0 && lpred.margin <= 1);
+
+  const metrics = new AutoUiMetrics();
+  setAutoUiMetricsObserver((ev) => {
+    if (ev.kind === 'block') metrics.recordBlock(ev.pred, !!ev.rejected);
+    else metrics.recordLang(ev.pred);
+  });
+  try {
+    fmtBody('{"status":"ok","count":42}');
+    metrics.recordBlock({ label: 'kv', confidence: 0.61, margin: 0.12, features: pred.features }, true);
+    metrics.recordOverride('doc_source_view');
+  } finally {
+    setAutoUiMetricsObserver(null);
+  }
+  const s = metrics.summary();
+  assert.ok(s.blockTotal >= 2);
+  assert.equal(s.rejectedByLabel.kv, 1);
+  assert.equal(s.overrides.doc_source_view, 1);
+  assert.ok(s.retrainCandidateCount >= 1);
+  const jsonl = metrics.exportJsonl();
+  const row = JSON.parse(jsonl.split('\n')[0]);
+  assert.equal(row.k, 'b');
+  assert.equal(row.reason, 'validator_reject');
+  assert.equal(Buffer.from(row.x, 'base64').length, AUTO_UI_FEATURES.length);
 });

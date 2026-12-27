@@ -1,7 +1,7 @@
 // Auto-UI runtime: text sanitization + quantized decision-tree inference.
 //
 // Two committed model artifacts are produced by web/auto-ui/train.mjs from the
-// shared 92-feature extractor in auto-ui-features.ts:
+// shared 113-feature extractor in auto-ui-features.ts:
 //   - auto-ui-model.ts      12-class block/UI router
 //   - auto-ui-lang-model.ts 11-class code-language detector
 // Inference is integer-only until the final softmax (plus a calibrated
@@ -10,11 +10,11 @@
 // am I, and which code language does it look like?" — callers must still
 // validate structure and fall back losslessly when a renderer cannot preserve
 // the source.
-import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS, AUTO_UI_WORD_HASH_START, } from './auto-ui-features.js?v=9df9b309';
+import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS, AUTO_UI_WORD_HASH_START, } from './auto-ui-features.js?v=e54984f7';
 // @ts-ignore - generated TS module without literal tuple narrowing
-import { AUTO_UI_MODEL } from './auto-ui-model.js?v=26d6000f';
+import { AUTO_UI_MODEL } from './auto-ui-model.js?v=ac26708b';
 // @ts-ignore - generated TS module without literal tuple narrowing
-import { AUTO_UI_LANG_MODEL } from './auto-ui-lang-model.js?v=b19c5d77';
+import { AUTO_UI_LANG_MODEL } from './auto-ui-lang-model.js?v=095bf937';
 const MODEL = AUTO_UI_MODEL;
 const LANG_MODEL = AUTO_UI_LANG_MODEL;
 const LABELS = AUTO_UI_LABELS;
@@ -57,15 +57,30 @@ function predict(model, labels, text, maskWordHash = false) {
     const exps = rawScores.map((v) => Math.exp((v - max) / denom));
     const total = exps.reduce((a, b) => a + b, 0) || 1;
     let best = 0;
-    for (let k = 1; k < exps.length; k++)
-        if (exps[k] > exps[best])
+    let secondProb = 0;
+    let h = 0;
+    const probs = new Array(labels.length);
+    for (let k = 0; k < exps.length; k++) {
+        const p = exps[k] / total;
+        probs[k] = p;
+        if (p > 1e-12)
+            h -= p * Math.log(p);
+        if (p > probs[best])
             best = k;
+    }
+    for (let k = 0; k < probs.length; k++) {
+        if (k !== best && probs[k] > secondProb)
+            secondProb = probs[k];
+    }
+    const maxH = Math.log(Math.max(2, labels.length));
     const scores = {};
     for (let k = 0; k < labels.length; k++)
-        scores[labels[k]] = Math.round((exps[k] / total) * 10000) / 10000;
+        scores[labels[k]] = Math.round(probs[k] * 10000) / 10000;
     return {
         label: labels[best],
-        confidence: Math.round((exps[best] / total) * 10000) / 10000,
+        confidence: Math.round(probs[best] * 10000) / 10000,
+        margin: Math.round(Math.max(0, probs[best] - secondProb) * 10000) / 10000,
+        entropy: Math.round(Math.min(1, Math.max(0, h / maxH)) * 10000) / 10000,
         scores,
         features,
     };
@@ -107,7 +122,7 @@ export function classifyAutoUiBlock(raw) {
 /** Classify the code language of a code-like block (11 languages). */
 export function classifyCodeLanguage(raw) {
     const result = predict(LANG_MODEL, LANG_LABELS, String(raw ?? ''), true);
-    return { lang: result.label, confidence: result.confidence, scores: result.scores };
+    return { lang: result.label, confidence: result.confidence, margin: result.margin, entropy: result.entropy, scores: result.scores, features: result.features };
 }
 export function autoUiModelInfo() {
     return {

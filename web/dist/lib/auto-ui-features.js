@@ -317,9 +317,9 @@ export function extractAutoUiFeatures(raw) {
             codeKw++;
         if (/\b(?:fn |let (?:mut )?|pub (?:fn|struct|enum|use|mod|type)|impl |use [a-z_]+::|match |trait |struct |enum )/.test(t) || /\.unwrap\(|\b(?:Some|None|Ok|Err)\(|&mut |&str\b|::|->\s*(?:Self|Result|Option|u\d+|String)/.test(t))
             kwRust++;
-        if (/\b(?:const |let |var |function |export |=>|require\(|console\.|new [A-Z])/.test(t) || /:\s*(?:string|number|boolean)\b/.test(t))
+        if (/\b(?:const |let |var |function |export |async |await |interface |type |readonly |=>|require\(|console\.|document\.|window\.|Promise<|new [A-Z])/.test(t) || /:\s*(?:string|number|boolean)\b|import\s+\{[^}]+\}\s+from\s+['"]/.test(t))
             kwJs++;
-        if (/^\s*(?:def |class |import |from .* import |async def |@\w+)/.test(line) || /\b(?:self|None|True|False|print\(|len\()/.test(t))
+        if ((/^\s*(?:def |class |import |from .* import |async def |@\w+)/.test(line) && !/;\s*$/.test(t) && !/^@(?:Override|Deprecated|SuppressWarnings|FunctionalInterface|Nullable|NotNull)\b/.test(t)) || /\b(?:self|None|True|False|print\(|len\()/.test(t))
             kwPy++;
         if (/^#include|^#define|^#pragma|\b(?:uint\d+_t|int\d+_t|size_t|malloc|printf|struct |typedef|NULL)\b/.test(t))
             kwC++;
@@ -333,7 +333,7 @@ export function extractAutoUiFeatures(raw) {
             kwTla++;
         if (/<\/?(?:div|span|section|main|html|head|body|link|meta|button|input|ul|li|a|p|h[1-6]|table|tr|td|th|script|style|svg|form|label|img|header|footer|nav|article|title)\b[^>]*>|<!DOCTYPE|\bclass=["']/.test(t))
             kwHtml++;
-        if (/\b(?:public|private|protected)\s+(?:final\s+)?(?:class|interface|void|static|int|String)|\bSystem\.out\b|\b(?:extends|implements)\s+[A-Z]|\bString\[\]/.test(t))
+        if (/\b(?:public|private|protected)\s+(?:final\s+)?(?:class|interface|record|enum|void|static|int|long|boolean|double|String|[A-Z]\w*)|\bSystem\.out\b|\bimport\s+java\.|\bpackage\s+[a-z][a-z0-9_.]*;|@Override\b|\bthrows\s+[A-Z]|\b(?:extends|implements)\s+[A-Z]|\bString\[\]|\b(?:List|Map|Set|Optional|ArrayList|HashMap)</.test(t))
             kwJava++;
         const nonSpace = t.replace(/\s/g, '');
         digits += (t.match(DIGIT_RE) || []).length;

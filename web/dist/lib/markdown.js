@@ -2,7 +2,7 @@ import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
-import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=3f22eb2b';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=7eebcf6f';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;
@@ -310,6 +310,26 @@ export function mdBlock(raw, headings) {
     return renderTokens(tokens);
 }
 /* ---------- auto-ui: model-routed lossless block renderers ---------- */
+let autoUiObserver = null;
+export function setAutoUiMetricsObserver(fn) {
+    autoUiObserver = fn;
+}
+function reportAutoUiBlock(pred, rejected = false) {
+    if (autoUiObserver) {
+        try {
+            autoUiObserver({ kind: 'block', pred, rejected });
+        }
+        catch { }
+    }
+}
+function reportAutoUiLang(pred) {
+    if (autoUiObserver) {
+        try {
+            autoUiObserver({ kind: 'lang', pred });
+        }
+        catch { }
+    }
+}
 const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'callout', 'trace-noise']);
 const AUTO_UI_FENCE_MIN = {
     diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.5, table: 0.55,
@@ -436,6 +456,7 @@ function guessCodeLang(code) {
     // Secondary model: 11-class code-language detector, then existing highlighter
     // normalizes aliases (js/ts, c/cpp, etc.). Low-confidence results stay plain.
     const pred = classifyCodeLanguage(code);
+    reportAutoUiLang(pred);
     return pred.confidence >= 0.3 ? pred.lang : '';
 }
 function autoStoreCode(code, id) {
@@ -900,8 +921,12 @@ function renderProseSegment(seg, headings) {
     }
     if (wholeAllowed && AUTO_UI_STRUCTURAL.has(whole.label) && wholeMin !== undefined && whole.confidence >= wholeMin) {
         const auto = renderAutoUiStructured(text, whole.label);
+        reportAutoUiBlock(whole, !auto);
         if (auto)
             return terminal ? wrapTerminalBlock(auto, terminal) : auto;
+    }
+    else {
+        reportAutoUiBlock(whole, false);
     }
     if (chunks.length === 1) {
         const base = mdBlock(text, headings);
@@ -925,11 +950,15 @@ function renderProseSegment(seg, headings) {
         const minConf = AUTO_UI_PROSE_MIN[pred.label];
         if (AUTO_UI_STRUCTURAL.has(pred.label) && minConf !== undefined && pred.confidence >= minConf) {
             const auto = renderAutoUiStructured(chunk, pred.label);
+            reportAutoUiBlock(pred, !auto);
             if (auto) {
                 flush();
                 out += (isLast && terminal) ? wrapTerminalBlock(auto, terminal) : auto;
                 continue;
             }
+        }
+        else {
+            reportAutoUiBlock(pred, false);
         }
         if (isLast && terminal) {
             flush();

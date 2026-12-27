@@ -327,6 +327,21 @@ export function mdBlock(raw: unknown, headings?: HeadingRef[]): string {
 
 /* ---------- auto-ui: model-routed lossless block renderers ---------- */
 
+let autoUiObserver: ((ev: { kind: 'block' | 'lang'; pred: any; rejected?: boolean }) => void) | null = null;
+export function setAutoUiMetricsObserver(fn: ((ev: { kind: 'block' | 'lang'; pred: any; rejected?: boolean }) => void) | null): void {
+  autoUiObserver = fn;
+}
+function reportAutoUiBlock(pred: any, rejected = false) {
+  if (autoUiObserver) {
+    try { autoUiObserver({ kind: 'block', pred, rejected }); } catch {}
+  }
+}
+function reportAutoUiLang(pred: any) {
+  if (autoUiObserver) {
+    try { autoUiObserver({ kind: 'lang', pred }); } catch {}
+  }
+}
+
 const AUTO_UI_STRUCTURAL = new Set(['diff', 'log', 'diagram', 'kv', 'checklist', 'json', 'chart-data', 'code', 'callout', 'trace-noise']);
 const AUTO_UI_FENCE_MIN: Record<string, number> = {
   diff: 0.55, log: 0.55, diagram: 0.55, kv: 0.55, checklist: 0.5, table: 0.55,
@@ -430,6 +445,7 @@ function guessCodeLang(code: string): string {
   // Secondary model: 11-class code-language detector, then existing highlighter
   // normalizes aliases (js/ts, c/cpp, etc.). Low-confidence results stay plain.
   const pred = classifyCodeLanguage(code);
+  reportAutoUiLang(pred);
   return pred.confidence >= 0.3 ? pred.lang : '';
 }
 
@@ -851,7 +867,10 @@ function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
   }
   if (wholeAllowed && AUTO_UI_STRUCTURAL.has(whole.label) && wholeMin !== undefined && whole.confidence >= wholeMin) {
     const auto = renderAutoUiStructured(text, whole.label);
+    reportAutoUiBlock(whole, !auto);
     if (auto) return terminal ? wrapTerminalBlock(auto, terminal) : auto;
+  } else {
+    reportAutoUiBlock(whole, false);
   }
   if (chunks.length === 1) {
     const base = mdBlock(text, headings);
@@ -871,11 +890,14 @@ function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
     const minConf = AUTO_UI_PROSE_MIN[pred.label];
     if (AUTO_UI_STRUCTURAL.has(pred.label) && minConf !== undefined && pred.confidence >= minConf) {
       const auto = renderAutoUiStructured(chunk, pred.label);
+      reportAutoUiBlock(pred, !auto);
       if (auto) {
         flush();
         out += (isLast && terminal) ? wrapTerminalBlock(auto, terminal) : auto;
         continue;
       }
+    } else {
+      reportAutoUiBlock(pred, false);
     }
     if (isLast && terminal) {
       flush();

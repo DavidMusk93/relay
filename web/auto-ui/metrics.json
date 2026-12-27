@@ -49,23 +49,23 @@
     "realFeaturesSha": "ed3593fb38340a68"
   },
   "block": {
-    "nodes": 6390,
-    "modelBytes": 41636,
-    "modelHash": "206ad0e1cbb975ff",
+    "nodes": 6362,
+    "modelBytes": 41430,
+    "modelHash": "8eac23694f5a34d9",
     "temperature": 0.8,
-    "trainMs": 1870,
+    "trainMs": 6366,
     "train": {
-      "accuracy": 0.999,
-      "macroPrecision": 0.9992,
-      "macroRecall": 0.9995,
-      "macroF1": 0.9993,
+      "accuracy": 0.9995,
+      "macroPrecision": 0.9995,
+      "macroRecall": 0.9997,
+      "macroF1": 0.9996,
       "logLoss": 0.006,
       "ece": 0.0046,
       "perClass": {
         "prose": {
-          "precision": 0.9973,
-          "recall": 0.9973,
-          "f1": 0.9973,
+          "precision": 0.9986,
+          "recall": 0.9986,
+          "f1": 0.9986,
           "support": 732
         },
         "table": {
@@ -75,9 +75,9 @@
           "support": 602
         },
         "code": {
-          "precision": 0.9981,
-          "recall": 0.9963,
-          "f1": 0.9972,
+          "precision": 1,
+          "recall": 0.9981,
+          "f1": 0.9991,
           "support": 538
         },
         "diff": {
@@ -223,8 +223,8 @@
       "macroPrecision": 0.9618,
       "macroRecall": 0.9416,
       "macroF1": 0.9499,
-      "logLoss": 0.0952,
-      "ece": 0.0113,
+      "logLoss": 0.0957,
+      "ece": 0.0156,
       "perClass": {
         "prose": {
           "precision": 0.9934,
@@ -305,8 +305,8 @@
       "macroPrecision": 0.9934,
       "macroRecall": 0.9929,
       "macroF1": 0.9931,
-      "logLoss": 0.0337,
-      "ece": 0.0043,
+      "logLoss": 0.0339,
+      "ece": 0.0058,
       "perClass": {
         "prose": {
           "precision": 0.9954,
@@ -384,18 +384,18 @@
     }
   },
   "lang": {
-    "nodes": 3924,
-    "modelBytes": 26379,
-    "modelHash": "9c670e4706e6c60b",
-    "temperature": 1.25,
-    "trainMs": 836,
+    "nodes": 3886,
+    "modelBytes": 26148,
+    "modelHash": "77d33f94abfd9eda",
+    "temperature": 0.95,
+    "trainMs": 2935,
     "train": {
       "accuracy": 1,
       "macroPrecision": 1,
       "macroRecall": 1,
       "macroF1": 1,
-      "logLoss": 0.0216,
-      "ece": 0.0203,
+      "logLoss": 0.0062,
+      "ece": 0.0058,
       "perClass": {
         "rust": {
           "precision": 1,
@@ -466,12 +466,12 @@
       }
     },
     "holdoutSynth": {
-      "accuracy": 0.902,
-      "macroPrecision": 0.9148,
-      "macroRecall": 0.902,
-      "macroF1": 0.8956,
-      "logLoss": 0.3132,
-      "ece": 0.0536,
+      "accuracy": 0.9332,
+      "macroPrecision": 0.9412,
+      "macroRecall": 0.9332,
+      "macroF1": 0.9328,
+      "logLoss": 0.1929,
+      "ece": 0.035,
       "perClass": {
         "rust": {
           "precision": 0.8649,
@@ -480,9 +480,9 @@
           "support": 64
         },
         "js": {
-          "precision": 0.7714,
+          "precision": 0.9153,
           "recall": 0.8438,
-          "f1": 0.806,
+          "f1": 0.878,
           "support": 64
         },
         "py": {
@@ -498,9 +498,9 @@
           "support": 64
         },
         "go": {
-          "precision": 0.8533,
+          "precision": 1,
           "recall": 1,
-          "f1": 0.9209,
+          "f1": 1,
           "support": 64
         },
         "sh": {
@@ -535,8 +535,8 @@
         },
         "java": {
           "precision": 1,
-          "recall": 0.4688,
-          "f1": 0.6383,
+          "recall": 0.8125,
+          "f1": 0.8966,
           "support": 64
         }
       }
@@ -546,8 +546,8 @@
       "macroPrecision": 0.9,
       "macroRecall": 0.887,
       "macroF1": 0.8934,
-      "logLoss": 0.1712,
-      "ece": 0.0555,
+      "logLoss": 0.1405,
+      "ece": 0.0324,
       "perClass": {
         "rust": {
           "precision": 1,
@@ -618,12 +618,12 @@
       }
     },
     "holdoutAll": {
-      "accuracy": 0.9066,
-      "macroPrecision": 0.9193,
-      "macroRecall": 0.8978,
-      "macroF1": 0.8964,
-      "logLoss": 0.299,
-      "ece": 0.0501,
+      "accuracy": 0.9348,
+      "macroPrecision": 0.9453,
+      "macroRecall": 0.9291,
+      "macroF1": 0.9334,
+      "logLoss": 0.1876,
+      "ece": 0.0318,
       "perClass": {
         "rust": {
           "precision": 0.9153,
@@ -632,9 +632,9 @@
           "support": 109
         },
         "js": {
-          "precision": 0.7714,
+          "precision": 0.9153,
           "recall": 0.8438,
-          "f1": 0.806,
+          "f1": 0.878,
           "support": 64
         },
         "py": {
@@ -650,9 +650,9 @@
           "support": 74
         },
         "go": {
-          "precision": 0.8571,
+          "precision": 1,
           "recall": 1,
-          "f1": 0.9231,
+          "f1": 1,
           "support": 66
         },
         "sh": {
@@ -687,15 +687,15 @@
         },
         "java": {
           "precision": 1,
-          "recall": 0.4688,
-          "f1": 0.6383,
+          "recall": 0.8125,
+          "f1": 0.8966,
           "support": 64
         }
       }
     }
   },
-  "timing": "2026-12-25T15:30:43.732Z",
-  "trainMsTotal": 2944,
+  "timing": "2026-12-27T13:44:24.870Z",
+  "trainMsTotal": 11638,
   "gates": {
     "blockSynthAccuracy": 0.92,
     "blockSynthMacroF1": 0.88,
