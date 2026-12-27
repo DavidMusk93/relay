@@ -21,6 +21,7 @@ mod prompt;
 mod runner;
 mod scheduler;
 mod sha256;
+mod tier;
 mod worktree;
 
 use budget::{
@@ -84,6 +85,9 @@ struct Config {
     preamble_mode: String,
     preamble_profile: String,
     model: String,
+    tier_fast_model: String,
+    tier_strong_model: String,
+    tier_auto_escalate: bool,
     thinking: String,
     caps: String,
     groups: String,
@@ -137,7 +141,9 @@ impl Default for Config {
             runner_args: String::new(), claude_permission_mode: "acceptEdits".into(),
             claude_tools: "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch".into(),
             add_dirs: String::new(),
-            preamble_mode: "first".into(), preamble_profile: "full".into(), model: String::new(), thinking: String::new(),
+            preamble_mode: "first".into(), preamble_profile: "full".into(), model: String::new(),
+            tier_fast_model: String::new(), tier_strong_model: String::new(), tier_auto_escalate: true,
+            thinking: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             feedback_ledger: String::new(),
@@ -231,6 +237,9 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
             if matches!(p.as_str(), "full" | "compact") { cfg.preamble_profile = p; }
         }
         "model" => cfg.model = v,
+        "tier_fast_model" | "tier-fast-model" => cfg.tier_fast_model = v,
+        "tier_strong_model" | "tier-strong-model" => cfg.tier_strong_model = v,
+        "tier_auto_escalate" | "tier-auto-escalate" => cfg.tier_auto_escalate = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
         "thinking" | "reasoning_effort" | "reasoning-effort" => cfg.thinking = v.trim().to_ascii_lowercase(),
         "caps" => cfg.caps = v,
         "groups" => cfg.groups = v,
@@ -8993,6 +9002,11 @@ fn process_task(
     let mut gate_notes: Vec<String> = Vec::new();
     let mut primary_output = String::new();
     let mut active_prompt = prompt.clone();
+    let (mut active_tier, initial_model) = tier::select_initial_tier(&task_cfg, &t.kind, &t.body);
+    if !initial_model.is_empty() && task_cfg.model != initial_model {
+        log.log(&format!("task #{}: tier routing selected {} ({})", t.id, active_tier.label(), initial_model));
+        task_cfg.model = initial_model;
+    }
     let mut result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
         let shared_rem = remaining_rate_limit_cooldown_secs();
@@ -9042,9 +9056,18 @@ fn process_task(
             if !verdict.passed {
                 if gate_repair_retry_allowed(&res, gate_retries, task_cfg.max_gate_retries) {
                     gate_retries += 1;
+                    let receipt = verdict.failures.join("; ");
+                    if let Some((next_tier, strong_model)) = tier::escalate_on_receipt(active_tier, &receipt, &task_cfg) {
+                        log.log(&format!(
+                            "task #{}: escalating {} -> {} ({}) on deterministic failure receipt",
+                            t.id, active_tier.label(), next_tier.label(), strong_model
+                        ));
+                        active_tier = next_tier;
+                        task_cfg.model = strong_model;
+                    }
                     log.log(&format!(
                         "task #{} failed execution gate (retry {}/{}): {}",
-                        t.id, gate_retries, task_cfg.max_gate_retries, verdict.failures.join("; ")
+                        t.id, gate_retries, task_cfg.max_gate_retries, receipt
                     ));
                     if task_cfg.progress_secs > 0 {
                         let pnote = format!("#{} · gate repair {}/{}: {}", t.id, gate_retries, task_cfg.max_gate_retries, one_line(&verdict.failures[0], 100));
