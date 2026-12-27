@@ -6,8 +6,11 @@
  * unnecessary", and the fix rests on five promises that are easy to break while
  * editing the planner, so each one is a checked invariant here:
  *
- *   1. a visible tab never raises a desktop alert, and it still consumes the
- *      backlog so nothing resurrects when the tab goes background;
+ *   1. a tab the operator is actually watching (`operatorPresent`: visible AND
+ *      focused) never raises a desktop alert, and it still consumes the
+ *      backlog so nothing resurrects when the tab goes background; a visible
+ *      but unfocused window is "away" and is covered by
+ *      `web/spec/notify_delivery_gate.ts`;
  *   2. deliveries are strictly ascending by Raft message id;
  *   3. one report id and one content identity notify at most once, across
  *      polls, BroadcastChannel sibling tabs and a page reload;

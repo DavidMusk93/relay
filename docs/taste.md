@@ -49,18 +49,19 @@ Behavioural claims are modelled before they are implemented. The model is the
 spec: invariants live in TypeScript, TLC searches the reachable state space,
 and a mutation that breaks a guard trips a named invariant.
 
-| Model                            | Contract                                                                 |
-| -------------------------------- | ------------------------------------------------------------------------ |
-| `web/spec/review_rounds.ts`      | gate receipt required, diff hash dedupe, 3-round cap, 10-minute SLA      |
-| `web/spec/review_packet.ts`      | packet carries diff+receipts, no reviewer dispatch, no duplicate review  |
-| `web/spec/attention.ts`          | L0/L1/L2 gate, no unread for noise, at most 3 visible L2 items           |
-| `web/spec/dispatch_depth.ts`     | role lock: reviewer/self-iterator never dispatch, depth <= 5 (+1 review) |
-| `web/spec/agent_dispatch.ts`     | multi-target dispatch, self/cap/depth bounds                             |
-| `web/spec/dispatch_scheduler.ts` | capacity, work-conserving fan-out, no same-thread hotspot                |
-| `web/spec/execution_gate.ts`     | execution-path gate retries and bounded escalation                       |
-| `web/spec/fanout_join.ts`        | fan-out/fan-in join barrier wake semantics                               |
-| `web/spec/notify_planner.ts`     | desktop notification dedupe, cooldown and visibility                     |
-| `web/spec/session_budget.ts`     | session token budget and hard rotation                                   |
+| Model                              | Contract                                                                 |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `web/spec/review_rounds.ts`        | gate receipt required, diff hash dedupe, 3-round cap, 10-minute SLA      |
+| `web/spec/review_packet.ts`        | packet carries diff+receipts, no reviewer dispatch, no duplicate review  |
+| `web/spec/attention.ts`            | L0/L1/L2 gate, no unread for noise, at most 3 visible L2 items           |
+| `web/spec/dispatch_depth.ts`       | role lock: reviewer/self-iterator never dispatch, depth <= 5 (+1 review) |
+| `web/spec/agent_dispatch.ts`       | multi-target dispatch, self/cap/depth bounds                             |
+| `web/spec/dispatch_scheduler.ts`   | capacity, work-conserving fan-out, no same-thread hotspot                |
+| `web/spec/execution_gate.ts`       | execution-path gate retries and bounded escalation                       |
+| `web/spec/fanout_join.ts`          | fan-out/fan-in join barrier wake semantics                               |
+| `web/spec/notify_planner.ts`       | desktop notification dedupe, cooldown and visibility                     |
+| `web/spec/notify_delivery_gate.ts` | presence (visible + focused), sleep/suspension delivery, cold start      |
+| `web/spec/session_budget.ts`       | session token budget and hard rotation                                   |
 
 Run every spec with `make tla-check` (needs the `tla` CLI; on the d2 host it
 lives at `/usr/local/bin/tla`). Each run must report 0 errors and print the

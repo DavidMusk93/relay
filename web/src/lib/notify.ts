@@ -12,9 +12,29 @@ export type NotifyCandidate = {
   tag: string;
 };
 
+export type NotifySuppressionReason =
+  | 'cold-start'
+  | 'visible'
+  | 'duplicate'
+  | 'routing'
+  | 'status'
+  | 'stale'
+  | 'content'
+  | 'cooldown'
+  | 'superseded'
+  | 'burst';
+
+export type NotifySuppression = {
+  id: number;
+  from: string;
+  targetId: number;
+  reason: NotifySuppressionReason;
+};
+
 export type NotifyPlanResult = {
   toDeliver: NotifyCandidate[];
   nextHighWater: number;
+  suppressed: NotifySuppression[];
 };
 
 /**
@@ -31,8 +51,11 @@ export type NotifyPlanResult = {
  *    so a re-published report with a fresh message ID is still one event. A
  *    content claim expires after `contentClaimTtlMs` (>= 2 x cooldown), so a
  *    genuine later repeat of the same headline is not suppressed forever.
- * 5. Recency cutoff (`maxAgeMs`, default 5 min) so cached or historical
- *    reports hydrated from browser storage never fire.
+ * 5. No recency cutoff on an established watermark: a report above the
+ *    browser's watermark was never seen, so sleeping or suspending the tab
+ *    must not expire it (the old 5-minute cutoff silently dropped deliveries
+ *    that arrived while the machine was asleep, #85876). Cold start already
+ *    consumes history without notifying.
  * 6. Value gate (`reportSignal`): a wake-up must carry a delta or a failure.
  *    A report that only restates state ("no new code change", "0/2 subtasks
  *    settled, nothing to compose") and an agent-to-agent routing line never
@@ -105,6 +128,18 @@ export function notificationTag(targetId: number): string {
   return 'relay-job-' + targetId;
 }
 
+/**
+ * Whether the operator is actually in front of Relay right now.
+ * `document.hidden` alone is not presence: a desktop browser window that sits
+ * behind another application or on a second monitor still reports the tab as
+ * visible, so treating it as "operator is watching" swallowed every background
+ * report (#85876). Presence requires a visible tab that also owns keyboard
+ * focus; hidden or unfocused tabs are the "away" case and notify.
+ */
+export function operatorPresent(hidden: boolean, hasFocus: boolean): boolean {
+  return !hidden && !!hasFocus;
+}
+
 /** FNV-1a 32-bit; only used to keep the persisted dedup map small. */
 function shortHash(s: string): string {
   let h = 0x811c9dc5;
@@ -130,7 +165,9 @@ export function planOrderedNotifications(
   opts: {
     highWater: number;
     now: number;
-    maxAgeMs: number;
+    /** Optional explicit cutoff; omitted/0 means an established watermark
+     *  never expires an unseen report (sleep/suspension safe). */
+    maxAgeMs?: number;
     jobCooldownMs?: number;
     maxBurst?: number;
     notifiedIds: Set<number>;
@@ -150,22 +187,36 @@ export function planOrderedNotifications(
     .filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead' && Number(m.id || 0) > 0)
     .sort((a, b) => Number(a.id) - Number(b.id));
 
+  const suppressed: NotifySuppression[] = [];
+  const note = (rep: any, reason: NotifySuppressionReason) => {
+    suppressed.push({
+      id: Number(rep.id || 0),
+      from: String(rep.from || ''),
+      targetId: Number(rep.reply_to || rep.id || 0),
+      reason,
+    });
+  };
+
   if (!reports.length) {
-    return { toDeliver: [], nextHighWater: opts.highWater };
+    return { toDeliver: [], nextHighWater: opts.highWater, suppressed };
   }
 
   const maxSeen = Number(reports[reports.length - 1].id || 0);
   if (opts.highWater < 0) {
-    return { toDeliver: [], nextHighWater: maxSeen };
+    for (const rep of reports) note(rep, 'cold-start');
+    return { toDeliver: [], nextHighWater: maxSeen, suppressed };
   }
 
   const nextHighWater = Math.max(opts.highWater, maxSeen);
-  // A visible tab consumes the backlog too: the feed already shows it, and the
-  // next hidden poll must not resurrect those reports as fresh push events.
+  // Only a tab the operator is actually looking at consumes silently. The
+  // caller decides presence with `operatorPresent(hidden, hasFocus)`: a visible
+  // but unfocused window is still "away" and must notify.
   if (opts.isVisible) {
-    return { toDeliver: [], nextHighWater };
+    for (const rep of reports) if (Number(rep.id || 0) > opts.highWater) note(rep, 'visible');
+    return { toDeliver: [], nextHighWater, suppressed };
   }
 
+  const maxAgeMs = Number(opts.maxAgeMs) > 0 ? Number(opts.maxAgeMs) : 0;
   const seenInBatch = new Set<number>();
   const seenContent = new Set<string>();
   const eligible: NotifyCandidate[] = [];
@@ -174,27 +225,28 @@ export function planOrderedNotifications(
     const id = Number(rep.id || 0);
     if (id <= opts.highWater || seenInBatch.has(id)) continue;
     seenInBatch.add(id);
-    if (opts.notifiedIds.has(id) || opts.persisted[String(id)]) continue;
+    if (opts.notifiedIds.has(id) || opts.persisted[String(id)]) { note(rep, 'duplicate'); continue; }
+    if (isRoutingLine(rep)) { note(rep, 'routing'); continue; }
     // Value gate: a routing line or a status-only report is consumed here,
     // before any claim is taken, so it can neither wake the operator nor spend
     // the thread's cooldown window on something with nothing to say.
-    if (isRoutingLine(rep) || reportSignal(rep.body) === 'status') continue;
+    if (reportSignal(rep.body) === 'status') { note(rep, 'status'); continue; }
     const ts = Number(rep.ts || 0);
-    if (!(ts > 0 && opts.now - ts <= opts.maxAgeMs)) continue;
+    if (!(ts > 0) || (maxAgeMs > 0 && opts.now - ts > maxAgeMs)) { note(rep, 'stale'); continue; }
     const targetId = Number(rep.reply_to || id);
     const contentKey = notificationContentKey(String(rep.from), targetId, String(rep.body ?? ''));
     if (
       seenContent.has(contentKey) ||
       contentClaimLive(notifiedContent.get(contentKey) || 0, opts.now, jobCooldownMs) ||
       contentClaimLive(opts.persisted['c:' + contentKey], opts.now, jobCooldownMs)
-    ) continue;
+    ) { note(rep, 'content'); continue; }
     seenContent.add(contentKey);
     const jobKey = `${rep.from}:${targetId}`;
     const lastJobTs = Math.max(
       opts.notifiedJobs.get(jobKey) || 0,
       Number(opts.persisted['job:' + jobKey] || 0),
     );
-    if (lastJobTs > 0 && opts.now - lastJobTs < jobCooldownMs) continue;
+    if (lastJobTs > 0 && opts.now - lastJobTs < jobCooldownMs) { note(rep, 'cooldown'); continue; }
     eligible.push({
       id,
       targetId,
@@ -213,9 +265,13 @@ export function planOrderedNotifications(
   for (const item of eligible) {
     latestByJob.set(item.jobKey, item.id);
   }
+  const superseded = eligible.filter(item => latestByJob.get(item.jobKey) !== item.id);
+  for (const item of superseded) note(item, 'superseded');
   const deduped = eligible.filter(item => latestByJob.get(item.jobKey) === item.id);
-  const toDeliver = deduped.length > maxBurst ? deduped.slice(deduped.length - maxBurst) : deduped;
-  return { toDeliver, nextHighWater };
+  const cut = deduped.length > maxBurst ? deduped.length - maxBurst : 0;
+  for (const item of deduped.slice(0, cut)) note(item, 'burst');
+  const toDeliver = cut ? deduped.slice(cut) : deduped;
+  return { toDeliver, nextHighWater, suppressed };
 }
 
 /** Why a report is or is not worth waking the operator with. */
