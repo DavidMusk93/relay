@@ -907,6 +907,81 @@ fn provider_billing_narrative(name: &str, detail: &str, partial: bool) -> String
     )
 }
 
+const MAX_REPORT_TRACE_BYTES: usize = 8 * 1024;
+const MAX_REPORT_DOC_BYTES: usize = 4 * 1024;
+const MAX_REPORT_DOCS_TOTAL_BYTES: usize = 8 * 1024;
+
+/// Bound the trace array committed to Raft while preserving warning (`!!`) lines
+/// and the newest execution tail so one verbose turn cannot bloat Raft snapshots.
+fn bound_report_trace(lines: Vec<String>, max_bytes: usize) -> Vec<String> {
+    let total: usize = lines.iter().map(|l| l.len() + 4).sum();
+    if total <= max_bytes { return lines; }
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let cost = line.len() + 4;
+        if used + cost > max_bytes && !kept_rev.is_empty() { break; }
+        kept_rev.push(line.clone());
+        used += cost;
+    }
+    kept_rev.reverse();
+    let dropped = lines.len().saturating_sub(kept_rev.len());
+    if dropped > 0 {
+        kept_rev.insert(0, format!("+0s :: trace trimmed ({} older lines omitted to bound Raft payload)", dropped));
+    }
+    kept_rev
+}
+
+/// Pre-emit chart lint: flag any `relay-chart` block that mixes memory units
+/// (GiB/MiB/RSS) with CPU/ratio/latency units in the same chart.
+fn lint_report_charts(narrative: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut in_chart = false;
+    let mut buf = String::new();
+    for line in narrative.lines() {
+        let t = line.trim();
+        if !in_chart && t.starts_with("```relay-chart") {
+            in_chart = true;
+            buf.clear();
+            continue;
+        }
+        if in_chart && t.starts_with("```") {
+            in_chart = false;
+            let low = buf.to_ascii_lowercase();
+            let has_mem = low.contains("gib") || low.contains("mib") || low.contains("rss") || low.contains("\"mb\"");
+            let has_cpu_or_ratio = low.contains("cpu") || low.contains("\"ratio\"") || low.contains("\"%\"");
+            if has_mem && has_cpu_or_ratio {
+                warnings.push("pre-emit chart-lint: mixed physical units in relay-chart; split CPU and memory into separate charts".to_string());
+            }
+            buf.clear();
+            continue;
+        }
+        if in_chart {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    warnings
+}
+
+/// Detect cross-domain contamination between a root thread and a child dispatch
+/// (for example, CDN 1h jitter work injected into a TLB query-cache root).
+fn detect_cross_domain_drift(root_body: &str, child_body: &str) -> Option<String> {
+    let r = root_body.to_ascii_lowercase();
+    let c = child_body.to_ascii_lowercase();
+    let r_tlb = r.contains("tlb") || r.contains("query-selection-cache") || r.contains("query-cache") || r.contains("rowcache");
+    let r_cdn = r.contains("cdn") && (r.contains("抖动") || r.contains("hourly") || r.contains("1h") || r.contains("1小时"));
+    let c_tlb = c.contains("tlb") || c.contains("query-selection-cache") || c.contains("query-cache") || c.contains("rowcache");
+    let c_cdn = c.contains("cdn") && (c.contains("抖动") || c.contains("hourly") || c.contains("1h") || c.contains("1小时") || c.contains("cdn seed"));
+    if r_tlb && !r_cdn && c_cdn && !c_tlb {
+        return Some("domain-drift: CDN hourly/seed work dispatched under a TLB query-cache root; open an independent root task".into());
+    }
+    if r_cdn && !r_tlb && c_tlb && !c_cdn {
+        return Some("domain-drift: TLB query-cache work dispatched under a CDN root; open an independent root task".into());
+    }
+    None
+}
+
 fn report_json_with_diff(
     name: &str,
     result: &RunResult,
@@ -974,6 +1049,13 @@ fn report_json_with_diff(
             trace.push(format!("+0s !! provider billing error: {}", one_line(detail, 300)));
         }
     }
+    let trace = bound_report_trace(trace, MAX_REPORT_TRACE_BYTES);
+    let mut merged_notes: Vec<String> = notes.to_vec();
+    for w in lint_report_charts(&narrative) {
+        if !merged_notes.iter().any(|n| n == &w) {
+            merged_notes.push(w);
+        }
+    }
     let mut out = String::from("{\"v\":1,\"status\":");
     out.push_str(&json_string(status));
     if !chip.is_empty() { out.push_str(",\"chip\":"); out.push_str(&json_string(&chip)); }
@@ -981,7 +1063,7 @@ fn report_json_with_diff(
     out.push_str(",\"trace\":[");
     for (i, line) in trace.iter().enumerate() { if i > 0 { out.push(','); } out.push_str(&json_string(line)); }
     out.push_str("],\"notes\":[");
-    for (i, note) in notes.iter().enumerate() {
+    for (i, note) in merged_notes.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&json_string(truncate_reply(note.trim(), 300).as_str()));
     }
@@ -1000,12 +1082,18 @@ fn report_json_with_diff(
     }
     if !docs.is_empty() {
         out.push_str(",\"docs\":[");
+        let mut docs_used = 0usize;
         for (i, doc) in docs.iter().enumerate() {
             if i > 0 { out.push(','); }
+            let rem = MAX_REPORT_DOCS_TOTAL_BYTES.saturating_sub(docs_used);
+            let cap = rem.min(MAX_REPORT_DOC_BYTES);
+            let trimmed = doc.content.len() > cap;
+            let body = if trimmed { truncate_reply(&doc.content, cap) } else { doc.content.clone() };
+            docs_used += body.len();
             out.push_str(&format!("{{\"path\":{},\"content\":{},\"truncated\":{}}}",
                 json_string(&doc.path),
-                json_string(&doc.content),
-                if doc.truncated { "true" } else { "false" }));
+                json_string(&body),
+                if doc.truncated || trimmed { "true" } else { "false" }));
         }
         out.push(']');
     }
@@ -18328,5 +18416,39 @@ reason: query list export is not authorized\n\
         // Real pending headings and sentences still fire.
         assert!(report_pending_continuation("## 下一步\n部署并观测。").is_some());
         assert!(report_pending_continuation("等待构建完成，完成后部署。").is_some());
+    }
+
+    #[test]
+    fn report_payload_bounds_trace_and_docs_and_lints_mixed_unit_charts() {
+        let big_trace = (0..120).map(|i| format!("+{}s -> bash · step {} {}", i, i, "x".repeat(200))).collect::<Vec<_>>().join("\n");
+        let big_doc = worktree::DocAttachment {
+            path: "docs/report.md".into(),
+            content: "A".repeat(40_000),
+            truncated: false,
+        };
+        let r = RunResult {
+            output: "Done.\n```relay-chart\n{\"type\":\"bar\",\"title\":\"CPU vs 16GiB RSS\",\"unit\":\"ratio\"}\n```".into(),
+            trace_tail: big_trace,
+            stderr_tail: String::new(),
+            error_detail: String::new(),
+            succeeded: true,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: None,
+        };
+        let js = report_json_with_diff("flowkit", &r, &[], None, &[big_doc]);
+        assert!(js.len() < 20_000, "bounded report must stay compact, got {} bytes", js.len());
+        assert!(js.contains("trace trimmed"), "oversized trace must record trim marker");
+        assert!(js.contains("\"truncated\":true"), "oversized doc must be marked truncated");
+        assert!(js.contains("pre-emit chart-lint"), "mixed CPU/GiB chart must trigger pre-emit lint note");
+    }
+
+    #[test]
+    fn cross_domain_drift_detects_cdn_tlb_contamination() {
+        let tlb_root = "@fd tlb 集群3个区域升级完成，验证 query-selection-cache";
+        let cdn_child = "Root-cause and fix the CDN seed 16GiB validation regression";
+        assert!(detect_cross_domain_drift(tlb_root, cdn_child).is_some());
+        let tlb_child = "Verify TLB rowCache proof-budget accounting";
+        assert!(detect_cross_domain_drift(tlb_root, tlb_child).is_none());
     }
 }
