@@ -11,7 +11,7 @@ pub(crate) const COMPACT_CORE_PREAMBLE: &str = "\
 Core rules: \
 (1) Search order: nmem -> codebase-memory-mcp -> rg/grep. \
 (2) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`. \
-(3) Never run bare `sleep N` (N>=30); use condition waits or `relay-wait`. \
+(3) Wait policy: for waits <=5m, stay in-turn with condition waits (preserve hot KV cache); use `relay-wait` only for long external waits (>5m) with `interval>=60` and a self-contained `checkpoint:` so cold-context resume never re-explores. \
 (4) Use `git clone --depth 1 --single-branch` or existing worktrees; clean heavy scratch before finishing.";
 
 const EXECUTOR_ADDENDUM: &str = "\

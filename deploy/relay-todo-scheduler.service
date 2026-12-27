@@ -1,0 +1,11 @@
+[Unit]
+Description=Relay Todo idle-drain scheduler
+After=network-online.target relayd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/relay
+Environment=RELAY_REPO_ROOT=/root/relay
+ExecStart=/usr/bin/python3 /root/relay/deploy/relay-todo-scheduler.py
+Nice=10

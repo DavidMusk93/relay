@@ -127,6 +127,9 @@ struct Config {
     turn_timeout_secs: u64,
     turn_silence_kill_secs: u64,
     turn_cap_secs: u64,
+    wait_min_yield_secs: u64,
+    wait_kv_ttl_secs: u64,
+    max_consecutive_waits: u32,
     rate_limit_retries: u32,
     rate_limit_max_wait_secs: u64,
     progress_secs: u64,
@@ -162,7 +165,7 @@ impl Default for Config {
                  (4) use `tla-ts` (`tla <spec.ts>`) for formal verification and store all `tla-ts` specs uniformly in the harness layer (`flowkit`), never scattered in product repos; use LayerFS Workspace on repos that adopt it; \
                  (5) spill tool outputs >10 KB (logs, big JSON, diffs) to `flowkit/.tmp/` and read summaries/grep instead of flooding context; \
                  (6) disk & clone hygiene: ALWAYS use `git clone --depth 1 --single-branch` (or reuse existing repo / `git worktree`) — NEVER full-clone repos into worktrees or workdir; place heavy build/unpack/test scratch under `/data00/.tmp/` when available and delete temporary build/unpack dirs before finishing. \
-                 Waiting & reporting: do NOT run bare `sleep N` (N>=30) to pace status updates or blindly wait for jobs — relay-loop reports 1-minute progress pulses automatically; prefer condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) or emit a `relay-wait` fenced block (`check:`, `interval:`, `timeout:`, `after:`, `resume:`) to release your concurrency slot while relay-loop polls externally and resumes your bound session on completion. \
+                 Waiting & reporting: design waits to preserve hot context and avoid frequent yield & resume thrashing — (a) for short waits (<=5m: local build/test, quick CI, short rollout), stay in-turn with condition waits (`wait $pid`, `while kill -0`, `tail -f | grep -m1`) so your KV/prompt cache stays warm (never run bare `sleep N` >=30 just to pace status updates; relay-loop emits progress pulses automatically); (b) only emit a `relay-wait` fenced block (`check:`, `interval:` >=60, `timeout:`, `after:` >=300, `checkpoint:`, `resume:`) for genuine long external waits (>5m), and ALWAYS include a compact self-contained `checkpoint:` (branch/commit/MR, key findings, exact next command) so if the session context expires during the wait, resumption does not re-explore from scratch; avoid chaining repeated yield-resume cycles. \
                  Long-horizon completion & ownership: (1) never declare done (`successor_id: none`) while any requested acceptance item lacks concrete verification evidence; (2) enforce environment-scope closure: local CI/build pass NEVER closes remote/daily/scheduled CI, permission approval, E2E, or prod/seed rollout — track each item explicitly in a ```relay-contract block (`- [ ] item-example (contract_id=contract-example environment=local scope=item-example) — summary` / `- [x] item-example — evidence`; these example values are placeholders, replace them with the real item and contract ids and never copy them), where a covering ```relay-dispatch body carries `contract_id=contract-example environment=local scope=item-example covers=item-example reference_valid=true`; omit `reference=` on an item or dispatch body unless the real sibling/task id is already known (when present it must equal that task's own id, never another task's id and never your own message id); (3) on cross-repo blockers or missing capabilities (missing config switch, hardcoded budget/limit, missing test hook, unmerged MR), immediately `relay-dispatch` an ACTIONABLE IMPLEMENTATION task (code + test + MR) to the owning specialist — NEVER waste a turn sending a passive read-only confirmation ping — and continue parallelizable work; (4) once pre-merge CI is `all_passed`, ignore `review_not_passed` and merge directly — never wait for or poll post-merge CI; (5) drain/stop background probes before emitting the final report so no stale wakeup overwrites it; (6) minimal-approval & action-first principle: your isolated task worktree (`slot-*` / `task-*`) ALREADY has full write/test/commit/MR authority — NEVER claim missing worktree authorization or return a read-only check when assigned an implementation/fix task; implement the code + tests + MR directly. NEVER ask human approval for routine engineering work (isolated worktrees, code edits, local/CI unit tests, `tla-ts`, offline E2E, MR creation/merge after pre-merge green, read-only probes, tmp cleanup); emit a ```relay-approve block (`item:`, `target:`, `scope:`, `risks:`, `constraints:`) ONLY for the 3 irreversible/high-blast-radius gates: (a) mutating/restarting shared online production services or prod metadata/load-bearing hosts, (b) lifting an explicit operator-issued `stopped by operator` halt, or (c) external org/owner access/quota grants; when every remaining open obligation (incomplete `successor_id` and each open `relay-contract` item) is blocked ONLY on human authorization, emit one ```relay-blocker block per obligation (`kind: human-authorization`, `target: successor` or `target: item:<contract-id>`, `owner:`, `reason:`); prose wording and an unbound relay-approve card are not blockers; (7) Relay framework boundary: business agents MUST NOT edit `/root/relay` or wait for Relay worktree write authorization — when you discover any Relay framework defect (scheduler, escalation, rendering, permissions, worktree), emit a ```relay-feedback block (`category:`, `severity:`, `title:`, `body:` with repro/evidence/TLA+ path) so Relay maintainers handle it centrally, and close your own side (`successor_id: none`); (8) lean single-owner execution: one specialist owns a fix/E2E end-to-end — minimize handoffs, NEVER invent offline side-quests or meta-verification tasks when the primary goal is blocked, and NEVER dispatch another agent to re-audit work already merged and passing on `origin/main`."),
             trigger_kinds: "task,msg,review".into(),
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
@@ -171,6 +174,7 @@ impl Default for Config {
             task_token_cap: 0, thread_token_cap: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
+            wait_min_yield_secs: 300, wait_kv_ttl_secs: 300, max_consecutive_waits: 3,
             rate_limit_retries: 6, rate_limit_max_wait_secs: 300,
             progress_secs: 15, log_file: None,
         }
@@ -293,6 +297,9 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "turn_timeout" | "turn-timeout" => cfg.turn_timeout_secs = v.parse().unwrap_or(cfg.turn_timeout_secs),
         "turn_silence_kill" | "turn-silence-kill" => cfg.turn_silence_kill_secs = v.parse().unwrap_or(cfg.turn_silence_kill_secs),
         "turn_cap" | "turn-cap" => cfg.turn_cap_secs = v.parse().unwrap_or(cfg.turn_cap_secs),
+        "wait_min_yield_secs" | "wait-min-yield-secs" => cfg.wait_min_yield_secs = v.parse().unwrap_or(cfg.wait_min_yield_secs).clamp(10, 3600),
+        "wait_kv_ttl_secs" | "wait-kv-ttl-secs" => cfg.wait_kv_ttl_secs = v.parse().unwrap_or(cfg.wait_kv_ttl_secs).clamp(30, 3600),
+        "max_consecutive_waits" | "max-consecutive-waits" => cfg.max_consecutive_waits = v.parse().unwrap_or(cfg.max_consecutive_waits).min(20),
         "rate_limit_retries" | "rate-limit-retries" => cfg.rate_limit_retries = v.parse().unwrap_or(cfg.rate_limit_retries).min(20),
         "rate_limit_max_wait" | "rate-limit-max-wait" => cfg.rate_limit_max_wait_secs = v.parse().unwrap_or(cfg.rate_limit_max_wait_secs).clamp(5, 1800),
         "progress_secs" | "progress-secs" => cfg.progress_secs = v.parse().unwrap_or(cfg.progress_secs),
@@ -2549,12 +2556,13 @@ struct WaitSpec {
     timeout_secs: u64,
     after_secs: u64,
     resume: String,
+    checkpoint: String,
 }
 
 fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
     let mut in_block = false;
-    let (mut check, mut resume) = (String::new(), String::new());
-    let (mut interval_secs, mut timeout_secs, mut after_secs) = (30u64, 1800u64, 0u64);
+    let (mut check, mut resume, mut checkpoint) = (String::new(), String::new(), String::new());
+    let (mut interval_secs, mut timeout_secs, mut after_secs) = (60u64, 1800u64, 0u64);
     let mut found = false;
     for line in output.lines() {
         let t = line.trim();
@@ -2573,10 +2581,11 @@ fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
             let val = v.trim();
             match key.as_str() {
                 "check" | "cmd" => check = val.to_string(),
-                "interval" | "interval_secs" => interval_secs = val.parse::<u64>().unwrap_or(30).clamp(10, 300),
+                "interval" | "interval_secs" => interval_secs = val.parse::<u64>().unwrap_or(60).clamp(10, 300),
                 "timeout" | "timeout_secs" => timeout_secs = val.parse::<u64>().unwrap_or(1800).clamp(30, 7200),
                 "after" | "after_secs" | "delay" => after_secs = val.parse::<u64>().unwrap_or(0).clamp(10, 7200),
                 "resume" | "prompt" | "message" => resume = val.to_string(),
+                "checkpoint" | "state" | "context" => checkpoint = val.to_string(),
                 _ => {}
             }
         }
@@ -2587,7 +2596,64 @@ fn parse_wait_spec(output: &str) -> Option<WaitSpec> {
     if resume.is_empty() {
         resume = "External wait condition settled; continue task.".into();
     }
-    Some(WaitSpec { check, interval_secs, timeout_secs, after_secs, resume })
+    Some(WaitSpec { check, interval_secs, timeout_secs, after_secs, resume, checkpoint })
+}
+
+/// Extract how many consecutive `relay-wait` yield-resume cycles have occurred
+/// from a task body produced by `format_wait_settle_body`.
+fn extract_wait_yield_count(body: &str) -> u32 {
+    let Some(pos) = body.find("[relay-wait settled for #") else {
+        return 0;
+    };
+    let tail = &body[pos..];
+    if let Some(y_pos) = tail.find("(yield #") {
+        let digits: String = tail[y_pos + 8..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            return n.max(1);
+        }
+    }
+    1
+}
+
+/// Build the wake-up message posted when a `relay-wait` watcher settles.
+/// Carries the consecutive yield counter, KV/prompt-cache warmth hint, and any
+/// self-contained checkpoint so cold-context resumption avoids re-exploring.
+fn format_wait_settle_body(
+    agent_name: &str,
+    task_id: i64,
+    outcome: &str,
+    spec: &WaitSpec,
+    elapsed_secs: u64,
+    yield_num: u32,
+    kv_ttl_secs: u64,
+    max_consecutive_waits: u32,
+) -> String {
+    let cache_hint = if elapsed_secs >= kv_ttl_secs {
+        format!(
+            "context_cache: cold after {}s (>= {}s TTL) — rely on Checkpoint below instead of re-exploring from scratch",
+            elapsed_secs, kv_ttl_secs
+        )
+    } else {
+        format!("context_cache: warm ({}s < {}s TTL)", elapsed_secs, kv_ttl_secs)
+    };
+    let mut body = format!(
+        "@{} [relay-wait settled for #{} (yield #{})] {}\n[{}]",
+        agent_name, task_id, yield_num, outcome, cache_hint
+    );
+    if max_consecutive_waits > 0 && yield_num >= max_consecutive_waits {
+        body.push_str(&format!(
+            "\n[wait_policy: final yield ({}/{}) — do NOT emit another relay-wait; finish, dispatch, or escalate]",
+            yield_num, max_consecutive_waits
+        ));
+    }
+    if !spec.checkpoint.trim().is_empty() {
+        body.push_str(&format!("\n\nCheckpoint:\n{}", spec.checkpoint.trim()));
+    }
+    body.push_str(&format!("\n\nResume instructions:\n{}", spec.resume));
+    body
 }
 
 /// `mbp_claim` returns `1` when the lease is ours, `0` when held elsewhere/terminal,
@@ -2702,6 +2768,7 @@ fn spawn_wait_watcher(
     task_id: i64,
     thread_root: i64,
     depth: i32,
+    yield_num: u32,
     chain_csv_str: String,
     workdir: String,
     active_watchers: Arc<AtomicUsize>,
@@ -2761,9 +2828,15 @@ fn spawn_wait_watcher(
                 let urls = parse_server_urls(&cfg.server);
                 let idx = active_server_idx.load(Ordering::SeqCst) % urls.len().max(1);
                 let (cca, ccert, ckey, ccn) = (cstr(&cfg.ca), cstr(&cfg.cert), cstr(&cfg.key), cstr(&cfg.server_cn));
-                let body = format!(
-                    "@{} [relay-wait settled for #{}] {}\n\nResume instructions:\n{}",
-                    cfg.name, task_id, outcome, spec.resume
+                let body = format_wait_settle_body(
+                    &cfg.name,
+                    task_id,
+                    &outcome,
+                    &spec,
+                    started.elapsed().as_secs(),
+                    yield_num,
+                    cfg.wait_kv_ttl_secs,
+                    cfg.max_consecutive_waits,
                 );
                 let to = format!("@{}", cfg.name);
                 let mut delivered = false;
@@ -2812,16 +2885,72 @@ fn schedule_relay_wait(
     log: &mut Logger,
     notes: &mut Vec<String>,
 ) -> bool {
+    schedule_relay_wait_with_yields(
+        output,
+        cancelled,
+        cfg,
+        task_id,
+        thread_root,
+        depth,
+        0,
+        chain_csv_str,
+        workdir,
+        active_watchers,
+        cancels,
+        active_server_idx,
+        log,
+        notes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_relay_wait_with_yields(
+    output: &str,
+    cancelled: bool,
+    cfg: &Config,
+    task_id: i64,
+    thread_root: i64,
+    depth: i32,
+    prior_yields: u32,
+    chain_csv_str: String,
+    workdir: String,
+    active_watchers: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+    active_server_idx: &Arc<AtomicUsize>,
+    log: &mut Logger,
+    notes: &mut Vec<String>,
+) -> bool {
     if cancelled || output.trim().is_empty() {
         return false;
     }
     let Some(wspec) = parse_wait_spec(output) else {
         return false;
     };
+    if cfg.max_consecutive_waits > 0 && prior_yields >= cfg.max_consecutive_waits {
+        let msg = format!(
+            "wait_policy: consecutive yield limit ({}/{}) reached; refusing another yield-resume cycle",
+            prior_yields, cfg.max_consecutive_waits
+        );
+        log.log(&format!("task #{}: {}", task_id, msg));
+        notes.push(msg);
+        return false;
+    }
+    let expected_wait = if wspec.check.is_empty() { wspec.after_secs } else { wspec.timeout_secs };
+    if expected_wait < cfg.wait_min_yield_secs {
+        notes.push(format!(
+            "wait_policy: short yield ({}s < {}s min_yield); prefer in-turn condition wait to keep hot context",
+            expected_wait, cfg.wait_min_yield_secs
+        ));
+    } else if wspec.checkpoint.trim().is_empty() && expected_wait >= cfg.wait_kv_ttl_secs {
+        notes.push(
+            "wait_policy: long yield without checkpoint; include `checkpoint:` in relay-wait for cold-context resume".to_string()
+        );
+    }
+    let next_yield = prior_yields.saturating_add(1);
     let label = if wspec.check.is_empty() {
-        format!("timer {}s", wspec.after_secs)
+        format!("timer {}s, yield #{}", wspec.after_secs, next_yield)
     } else {
-        format!("check every {}s (timeout {}s)", wspec.interval_secs, wspec.timeout_secs)
+        format!("check every {}s (timeout {}s, yield #{})", wspec.interval_secs, wspec.timeout_secs, next_yield)
     };
     log.log(&format!("task #{}: spawning async relay-wait watcher ({}) and releasing slot", task_id, label));
     notes.push(format!("async wait scheduled ({}) — slot releases at turn end", label));
@@ -2831,6 +2960,7 @@ fn schedule_relay_wait(
         task_id,
         thread_root,
         depth.max(1),
+        next_yield,
         chain_csv_str,
         workdir,
         Arc::clone(active_watchers),
@@ -9271,16 +9401,18 @@ fn process_task(
         );
         notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
     }
+    let prior_yields = extract_wait_yield_count(&t.body);
     let has_async_wait = if billing_detail.is_some() {
         false
     } else {
-        schedule_relay_wait(
+        schedule_relay_wait_with_yields(
             &result.output,
             result.cancelled,
             cfg,
             t.id,
             thread_root,
             t.depth,
+            prior_yields,
             chain_csv(&next_chain),
             task_cfg.workdir.clone(),
             active_watchers,

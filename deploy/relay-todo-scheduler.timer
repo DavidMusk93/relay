@@ -1,0 +1,11 @@
+[Unit]
+Description=Drain open Relay Todos onto idle agents every 30 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=relay-todo-scheduler.service
+
+[Install]
+WantedBy=timers.target

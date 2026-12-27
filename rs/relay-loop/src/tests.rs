@@ -7526,3 +7526,75 @@ fn cross_domain_drift_detects_cdn_tlb_contamination() {
     let tlb_child = "Verify TLB rowCache proof-budget accounting";
     assert!(detect_cross_domain_drift(tlb_root, tlb_child).is_none());
 }
+
+#[test]
+fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
+    let out = "Waiting on hourly boundary.\n```relay-wait\ncheck: test -f /tmp/done\ntimeout: 3600\ncheckpoint: branch=fix-cache commit=abc123 next=run bench\nresume: Collect final numbers\n```\n";
+    let w = parse_wait_spec(out).expect("parse relay-wait with checkpoint");
+    assert_eq!(w.interval_secs, 60, "default interval should be 60s");
+    assert_eq!(w.checkpoint, "branch=fix-cache commit=abc123 next=run bench");
+
+    assert_eq!(extract_wait_yield_count("normal task body"), 0);
+    assert_eq!(extract_wait_yield_count("@se [relay-wait settled for #90184] ok"), 1);
+    assert_eq!(extract_wait_yield_count("@se [relay-wait settled for #90331 (yield #3)] ok"), 3);
+
+    let cold_msg = format_wait_settle_body("se", 90331, "timer elapsed (600s)", &w, 600, 3, 300, 3);
+    assert!(cold_msg.contains("(yield #3)"), "{}", cold_msg);
+    assert!(cold_msg.contains("context_cache: cold after 600s"), "{}", cold_msg);
+    assert!(cold_msg.contains("final yield (3/3)"), "{}", cold_msg);
+    assert!(cold_msg.contains("Checkpoint:\nbranch=fix-cache"), "{}", cold_msg);
+
+    let warm_msg = format_wait_settle_body("se", 90331, "check succeeded in 45s", &w, 45, 1, 300, 3);
+    assert!(warm_msg.contains("context_cache: warm (45s"), "{}", warm_msg);
+    assert!(!warm_msg.contains("final yield"), "{}", warm_msg);
+
+    // Consecutive yield cap refuses to spawn a 4th watcher when max_consecutive_waits=3.
+    let (cfg, mut log, log_path) = wait_test_cfg("yield-cap");
+    let watchers = Arc::new(AtomicUsize::new(0));
+    let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let server_idx = Arc::new(AtomicUsize::new(0));
+    let mut notes = Vec::new();
+    let refused = schedule_relay_wait_with_yields(
+        out,
+        false,
+        &cfg,
+        7099,
+        7099,
+        1,
+        3,
+        "se".into(),
+        std::env::temp_dir().to_string_lossy().into_owned(),
+        &watchers,
+        &cancels,
+        &server_idx,
+        &mut log,
+        &mut notes,
+    );
+    assert!(!refused, "must refuse yield once consecutive yield cap is reached");
+    assert_eq!(watchers.load(Ordering::SeqCst), 0);
+    assert!(notes.iter().any(|n| n.contains("consecutive yield limit (3/3)")), "{:?}", notes);
+
+    // Short yield (<300s) emits a wait_policy note advising in-turn wait.
+    let mut short_notes = Vec::new();
+    let short_out = "```relay-wait\nafter: 45\nresume: check\n```";
+    let ok = schedule_relay_wait_with_yields(
+        short_out,
+        false,
+        &cfg,
+        7100,
+        7100,
+        1,
+        0,
+        "se".into(),
+        std::env::temp_dir().to_string_lossy().into_owned(),
+        &watchers,
+        &cancels,
+        &server_idx,
+        &mut log,
+        &mut short_notes,
+    );
+    assert!(ok);
+    assert!(short_notes.iter().any(|n| n.contains("short yield (45s < 300s min_yield)")), "{:?}", short_notes);
+    stop_wait_watcher(&watchers, &cancels, 7100);
+    let _ = fs::remove_file(&log_path);
+}
