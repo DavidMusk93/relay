@@ -1,10 +1,56 @@
-//! Preamble assembly, revision seeding, and prompt construction for `relay-loop`.
+//! Preamble assembly, progressive rule scoping, context compilation, and
+//! revision seeding for `relay-loop`.
 
 use std::fs;
 
 use crate::{Config, sha256};
 
+/// Stable, cache-pinned core charter (~550 bytes) shared across all task kinds.
+/// Keeping this prefix invariant maximizes provider prompt-cache hit rates.
+pub(crate) const COMPACT_CORE_PREAMBLE: &str = "\
+Core rules: \
+(1) Search order: nmem -> codebase-memory-mcp -> rg/grep. \
+(2) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`. \
+(3) Never run bare `sleep N` (N>=30); use condition waits or `relay-wait`. \
+(4) Use `git clone --depth 1 --single-branch` or existing worktrees; clean heavy scratch before finishing.";
+
+const EXECUTOR_ADDENDUM: &str = "\
+Execution rules: single-owner end-to-end (code + tests + MR in isolated worktree); \
+track external/remote acceptance in `relay-contract`; emit `relay-approve` only for prod mutations, operator halts, or external access grants; \
+bind human-only gates with `relay-blocker`; report Relay framework bugs via `relay-feedback`.";
+
+const REVIEWER_ADDENDUM: &str = "\
+Review rules: read-only verdict in one round from the provided diff and deterministic receipts; \
+never emit `relay-dispatch`; conclude with explicit `VERDICT: PASS` or `VERDICT: FAIL` plus concrete blockers.";
+
+const EXPLORE_ADDENDUM: &str = "\
+Explore rules: stay strictly within the branch micro-budget; test one clear hypothesis (prototype or `tla-ts` model); \
+report measurable metrics, trade-offs, and verification receipts so the oracle can compare branches.";
+
+/// Build a progressive preamble: stable cache-pinned core + kind/role-scoped addendum.
+pub(crate) fn progressive_preamble(cfg: &Config, task_kind: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let custom = cfg.preamble.trim();
+    if !custom.is_empty() {
+        parts.push(custom);
+    }
+    parts.push(COMPACT_CORE_PREAMBLE);
+    let kind_low = task_kind.trim().to_ascii_lowercase();
+    let role_low = cfg.role.trim().to_ascii_lowercase();
+    if role_low == "reviewer" || kind_low == "review" {
+        parts.push(REVIEWER_ADDENDUM);
+    } else if kind_low == "explore" {
+        parts.push(EXPLORE_ADDENDUM);
+    } else {
+        parts.push(EXECUTOR_ADDENDUM);
+    }
+    parts.join("\n")
+}
+
 pub(crate) fn full_preamble(cfg: &Config) -> String {
+    if cfg.preamble_profile == "compact" {
+        return progressive_preamble(cfg, "task");
+    }
     let p = cfg.preamble.trim();
     let h = cfg.nmem_hint.trim();
     match (p.is_empty(), h.is_empty()) {
@@ -18,6 +64,62 @@ pub(crate) fn full_preamble(cfg: &Config) -> String {
 pub(crate) fn build_agy_prompt(cfg: &Config, prompt: &str) -> String {
     let pre = full_preamble(cfg);
     if pre.is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
+}
+
+/// Deterministic context compiler: packs high-signal headers (`diff_hash`,
+/// deterministic receipts) first and budgets remaining bytes for narrative body.
+pub(crate) fn compile_context_packet(
+    title: &str,
+    diff_hash: Option<&str>,
+    receipts: &[String],
+    body: &str,
+    max_bytes: usize,
+) -> String {
+    let mut header = String::new();
+    if !title.trim().is_empty() {
+        header.push_str(title.trim());
+        header.push('\n');
+    }
+    if let Some(h) = diff_hash.filter(|s| !s.trim().is_empty()) {
+        header.push_str("diff_hash=");
+        header.push_str(h.trim());
+        header.push('\n');
+    }
+    if !receipts.is_empty() {
+        header.push_str("receipts:\n");
+        for r in receipts {
+            let line = r.trim();
+            if !line.is_empty() {
+                header.push_str("- ");
+                header.push_str(line);
+                header.push('\n');
+            }
+        }
+    }
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() {
+        return header.trim_end().to_string();
+    }
+    if max_bytes == 0 || header.len() + 1 + body_trimmed.len() <= max_bytes {
+        if header.is_empty() {
+            return body_trimmed.to_string();
+        }
+        return format!("{}\n{}", header.trim_end(), body_trimmed);
+    }
+    let marker = "\n...[context trimmed to budget]";
+    let avail = max_bytes.saturating_sub(header.len() + 1 + marker.len());
+    if avail == 0 {
+        return header.trim_end().to_string();
+    }
+    let mut end = avail.min(body_trimmed.len());
+    while end > 0 && !body_trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if header.is_empty() {
+        format!("{}{}", &body_trimmed[..end], marker)
+    } else {
+        format!("{}\n{}{}", header.trim_end(), &body_trimmed[..end], marker)
+    }
 }
 
 /// Marker proving which team-preamble *revision* already entered this
@@ -65,4 +167,65 @@ pub(crate) fn short_revision(revision: &str) -> String {
 pub(crate) fn mark_seeded(cfg: &Config, key: &str, revision: &str) {
     let _ = fs::create_dir_all(&cfg.session_dir);
     let _ = fs::write(seed_path(cfg, key), format!("{}\n", revision));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_profile_cuts_default_preamble_by_over_60_percent() {
+        let full_cfg = Config::default();
+        let mut compact_cfg = Config::default();
+        compact_cfg.preamble_profile = "compact".into();
+
+        let full_len = full_preamble(&full_cfg).len();
+        let compact = full_preamble(&compact_cfg);
+        assert!(
+            compact.len() * 100 <= full_len * 40,
+            "expected >=60% reduction: full={} compact={}",
+            full_len,
+            compact.len()
+        );
+        assert!(compact.contains("nmem"));
+        assert!(compact.contains("tla-ts"));
+        assert!(compact.contains("mr-deliver"));
+        assert!(compact.contains("nmem-lint"));
+    }
+
+    #[test]
+    fn progressive_preamble_scopes_addenda_by_kind_and_role() {
+        let cfg = Config::default();
+        let rev = progressive_preamble(&cfg, "review");
+        assert!(rev.contains("VERDICT: PASS"));
+        assert!(!rev.contains("relay-contract"));
+
+        let exp = progressive_preamble(&cfg, "explore");
+        assert!(exp.contains("micro-budget"));
+        assert!(!exp.contains("VERDICT: PASS"));
+
+        let task = progressive_preamble(&cfg, "task");
+        assert!(task.contains("relay-contract"));
+        assert!(!task.contains("micro-budget"));
+    }
+
+    #[test]
+    fn context_compiler_preserves_diff_hash_and_receipts_under_tight_budget() {
+        let receipts = vec![
+            "tla-ts: 494 distinct states, 0 errors".to_string(),
+            "cargo test: 205 passed".to_string(),
+        ];
+        let big_body = "x".repeat(4000);
+        let out = compile_context_packet(
+            "Task #42",
+            Some("abc123def456"),
+            &receipts,
+            &big_body,
+            300,
+        );
+        assert!(out.len() <= 300, "len={}", out.len());
+        assert!(out.contains("diff_hash=abc123def456"));
+        assert!(out.contains("tla-ts: 494 distinct states, 0 errors"));
+        assert!(out.contains("...[context trimmed to budget]"));
+    }
 }

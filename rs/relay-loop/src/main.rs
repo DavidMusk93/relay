@@ -82,6 +82,7 @@ struct Config {
     claude_tools: String,
     add_dirs: String,
     preamble_mode: String,
+    preamble_profile: String,
     model: String,
     thinking: String,
     caps: String,
@@ -136,7 +137,7 @@ impl Default for Config {
             runner_args: String::new(), claude_permission_mode: "acceptEdits".into(),
             claude_tools: "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch".into(),
             add_dirs: String::new(),
-            preamble_mode: "first".into(), model: String::new(), thinking: String::new(),
+            preamble_mode: "first".into(), preamble_profile: "full".into(), model: String::new(), thinking: String::new(),
             caps: String::new(), groups: String::new(), topics: String::new(), reply_to: String::new(),
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             feedback_ledger: String::new(),
@@ -225,6 +226,10 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "claude_tools" | "claude-tools" => cfg.claude_tools = v,
         "add_dirs" | "add-dirs" | "codex_add_dirs" | "codex-add-dirs" => cfg.add_dirs = v,
         "preamble_mode" | "preamble-mode" => cfg.preamble_mode = v,
+        "preamble_profile" | "preamble-profile" => {
+            let p = v.trim().to_ascii_lowercase();
+            if matches!(p.as_str(), "full" | "compact") { cfg.preamble_profile = p; }
+        }
         "model" => cfg.model = v,
         "thinking" | "reasoning_effort" | "reasoning-effort" => cfg.thinking = v.trim().to_ascii_lowercase(),
         "caps" => cfg.caps = v,
