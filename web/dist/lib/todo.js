@@ -59,6 +59,7 @@ function parseReportPayload(body) {
                 notes: Array.isArray(j.notes) ? j.notes.map((x) => String(x)) : [],
                 chip: String(j.chip || ''),
             };
+            // code-lint: allow(taste.swallowed-failure) - truncated or non-JSON report body falls back to plain narrative
         }
         catch { }
     }
@@ -391,7 +392,17 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         // 6. Knowledge sedimentation (nmem=0 across multi-turn thread OR repeated gate failures -> harness improvement)
         let nmemHits = 0;
         let gateFails = 0;
+        let nmemComplete = true;
         for (const rep of reports) {
+            // `/v1/state` truncates long report bodies to a 4 KiB preview (`body_cut:true`),
+            // which drops the JSON envelope's trailing `notes` (where `tools: nmem=N` lives).
+            // Parsing that cut preview as `notes:[]` fabricates `nmem=0`; treat the thread's
+            // nmem evidence as incomplete until every report body is uncut (cache hydration
+            // clears `body_cut` when the full body is available).
+            if (rep.body_cut) {
+                nmemComplete = false;
+                continue;
+            }
             const rp = parseReportPayload(rep.body);
             const nj = rp.notes.join(' ');
             const nm = /nmem=(\d+)/.exec(nj);
@@ -400,7 +411,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             if (/execution gate failed|code-lint fail|md-lint fail/i.test(rp.chip + ' ' + nj))
                 gateFails++;
         }
-        if ((reports.length >= 2 && nmemHits === 0) || gateFails >= 2) {
+        if ((nmemComplete && reports.length >= 2 && nmemHits === 0) || gateFails >= 2) {
             const reason = gateFails >= 2
                 ? `累计触发 ${gateFails} 次门禁失败，值得反哺 harness / applet`
                 : `完成 ${reports.length} 轮 loop 但 nmem=0，经验尚未沉淀`;
@@ -521,6 +532,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         const queue = [startTaskId];
         const childrenOf = new Map();
         while (queue.length) {
+            // code-lint: allow(taste.inefficient-data-structure) - bounded thread DAG traversal queue
             const tid = queue.shift();
             const kids = new Set();
             for (const ct of (childTasksByReply.get(tid) || [])) {

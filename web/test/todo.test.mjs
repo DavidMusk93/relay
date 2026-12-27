@@ -353,3 +353,53 @@ test('pending-continuation and todo extraction regressions from feedback 0027-00
   ];
   assert.ok(!extractAutoTodos(noneMsgs, [], new Set()).some(t => t.category === 'continuation'));
 });
+
+test('truncated /v1/state report previews never fabricate nmem=0 knowledge Todo (#88078 regression)', () => {
+  const fullReport = (id, replyTo, ts, narrative, notes) => ({
+    id, kind: 'report', from: 'opencode', to: ['#byte-devops'], reply_to: replyTo, ts,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative, notes }),
+  });
+  const cutPreview = (msg, limit = 4096) => {
+    const buf = Buffer.from(msg.body, 'utf8');
+    if (buf.length <= limit) return msg;
+    let cut = limit;
+    while (cut > 0 && (buf[cut] & 0xC0) === 0x80) cut--;
+    return { ...msg, body: buf.subarray(0, cut).toString('utf8'), body_bytes: buf.length, body_cut: true };
+  };
+  const task = {
+    id: 88078, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, ts: 900,
+    body: '@e2e 收敛任务',
+  };
+  const pad = 'seed rollout evidence line '.repeat(220);
+  const full = [
+    fullReport(88602, 88078, 1000, pad, ['tools: nmem=3 cbm=0 grep=5 total=20']),
+    fullReport(90659, 88078, 2000, pad, ['tools: nmem=2 cbm=0 grep=6 total=21']),
+  ];
+  const previews = full.map(m => cutPreview(m));
+  assert.ok(previews.every(m => m.body_cut === true), 'fixture report bodies exceed the 4 KiB state preview');
+  assert.ok(!previews.some(m => m.body.includes('nmem=')), 'trailing notes are cut from the preview');
+
+  const fromPreview = extractAutoTodos([task, ...previews], [], new Set());
+  assert.equal(
+    fromPreview.some(t => t.id === '88078:knowledge'),
+    false,
+    'body_cut previews must not fabricate an nmem=0 knowledge Todo',
+  );
+
+  // Hydrated full bodies (body_cut cleared) with nmem>0 also produce no knowledge Todo.
+  const fromHydrated = extractAutoTodos([task, ...full.map(m => ({ ...m }))], [], new Set());
+  assert.equal(fromHydrated.some(t => t.id === '88078:knowledge'), false);
+
+  // Complete uncut reports with genuinely nmem=0 still trigger the knowledge Todo.
+  const zero = [
+    fullReport(91001, 88078, 1000, 'round 1', ['tools: nmem=0 cbm=0 grep=1 total=2']),
+    fullReport(91002, 88078, 2000, 'round 2', ['tools: nmem=0 cbm=0 grep=1 total=2']),
+  ];
+  const zeroTodos = extractAutoTodos([task, ...zero], [], new Set());
+  assert.ok(zeroTodos.some(t => t.id === '88078:knowledge'), 'uncut nmem=0 reports must still trigger knowledge Todo');
+
+  // Any body_cut report leaves thread nmem evidence incomplete, even beside uncut nmem=0 reports.
+  const mixed = [zero[0], cutPreview(full[1])];
+  const mixedTodos = extractAutoTodos([task, ...mixed], [], new Set());
+  assert.equal(mixedTodos.some(t => t.id === '88078:knowledge'), false);
+});
