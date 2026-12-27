@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=d711fb0c">
+<link rel="stylesheet" href="style.css?v=f6034a80">
 </head>
 <body data-mtab="chat">
 
@@ -58,6 +58,10 @@
       <span class="status-pill" id="runPill" style="display:none"><span class="dot busy"></span><span id="runPillTxt">0 running</span></span>
       <button class="status-pill probe-toggle" id="probeToggle" type="button" title="Show or hide probe/self-check runs">Probes</button>
       <button class="status-pill unread-pill" id="unreadPill" type="button" hidden title="Unread agent reports — open the newest">0 new</button>
+      <div class="nav-hist" id="navHist" role="group" aria-label="Message navigation">
+        <button type="button" class="nav-hist-btn" id="navPrevBtn" disabled title="Previous visited message (Alt+[)" aria-label="Previous visited message">‹</button>
+        <button type="button" class="nav-hist-btn" id="navNextBtn" disabled title="Next visited or unread message (Alt+])" aria-label="Next visited or unread message">›</button>
+      </div>
       <div class="view-toggle" id="viewToggle" role="group" aria-label="View">
         <button type="button" data-view="feed" class="on">Feed</button>
         <button type="button" data-view="board">Board</button>
@@ -99,7 +103,6 @@
       <header class="focus-bar" id="focusBar" hidden>
         <button type="button" class="ghost sm" id="focusBack">← Back</button>
         <span class="mono" id="focusTitle">Task</span>
-        <div class="focus-updates" id="focusUpdates" aria-label="Task completion events and messages"></div>
         <div class="spacer"></div>
         <div class="focus-actions" id="focusActions"></div>
       </header>
@@ -107,6 +110,12 @@
       <div class="composer-wrap">
         <div class="composer">
           <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
+          <div class="session-bar" id="sessionBar" aria-live="polite">
+            <span class="session-ctx" id="sessionCtx">New thread · #chatroom</span>
+            <div class="spacer"></div>
+            <button type="button" class="session-bar-btn" id="sessionLocateBtn" hidden title="Jump to bound session message">Locate</button>
+            <button type="button" class="session-bar-btn" id="sessionClearBtn" hidden title="Exit session binding and compose in channel">×</button>
+          </div>
           <div class="reply-bar" id="replyBar"><span id="replyTxt"></span><button type="button" class="quiet" id="clearReply">Cancel</button></div>
           <div class="composer-tools" id="composerTools" role="toolbar" aria-label="Markdown formatting and preview">
             <div class="md-toolbar" role="group" aria-label="Format selection">
@@ -198,6 +207,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=c501d59f"></script>
+<script type="module" src="app.js?v=f88a3c8c"></script>
 </body>
 </html>

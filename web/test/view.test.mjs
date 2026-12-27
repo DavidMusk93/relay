@@ -20,6 +20,7 @@ import {
   newsReplies,
   latestNewsId,
   selectAttentionItems,
+  NavHistory,
 } from '../dist/lib/view.js';
 import { UxTelemetry } from '../dist/lib/telemetry.js';
 
@@ -330,4 +331,40 @@ test('selectAttentionItems keeps at most 3 unresolved items, P0 first then newes
   assert.deepEqual(top.map(t => t.id), ['d', 'b', 'c']);
   assert.equal(selectAttentionItems(todos, 0).length, 0);
   assert.deepEqual(selectAttentionItems([], 3), []);
+});
+
+test('NavHistory supports back/forward across visited tasks, dedupes consecutive entries, and truncates forward branch', () => {
+  const h = new NavHistory(4);
+  assert.equal(h.canBack(), false);
+  assert.equal(h.canForward(), false);
+  assert.equal(h.back(), null);
+
+  h.push({ taskId: 101, label: 'first' });
+  h.push({ taskId: 101, msgId: 105 });
+  assert.equal(h.size(), 1);
+  assert.equal(h.current()?.msgId, 105);
+
+  h.push({ taskId: 202 });
+  h.push({ taskId: 303 });
+  assert.equal(h.canBack(), true);
+  assert.equal(h.canForward(), false);
+  assert.equal(h.peekBack()?.taskId, 202);
+
+  assert.equal(h.back()?.taskId, 202);
+  assert.equal(h.canForward(), true);
+  assert.equal(h.peekForward()?.taskId, 303);
+  assert.equal(h.back()?.taskId, 101);
+  assert.equal(h.canBack(), false);
+  assert.equal(h.forward()?.taskId, 202);
+
+  // Pushing a new branch drops forward entry 303
+  h.push({ taskId: 404 });
+  assert.equal(h.canForward(), false);
+  assert.equal(h.peekBack()?.taskId, 202);
+
+  // Bounded capacity
+  h.push({ taskId: 505 });
+  h.push({ taskId: 606 });
+  assert.equal(h.size(), 4);
+  assert.equal(h.current()?.taskId, 606);
 });

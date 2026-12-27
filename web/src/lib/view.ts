@@ -694,3 +694,83 @@ export function selectAttentionItems<T extends { priority?: string; ts?: number;
     .sort((a, b) => (rank(a.priority) - rank(b.priority)) || (Number(b.ts || 0) - Number(a.ts || 0)))
     .slice(0, Math.max(0, max));
 }
+
+export interface NavEntry {
+  taskId: number;
+  msgId?: number;
+  label?: string;
+}
+
+/**
+ * Bounded browser-like navigation history stack for jumping across tasks and
+ * messages (supports going back to previously read items even after they are
+ * marked read and removed from the unread queue).
+ */
+export class NavHistory {
+  private stack: NavEntry[] = [];
+  private cursor = -1;
+  private readonly max: number;
+
+  constructor(max = 50) {
+    this.max = Math.max(2, max);
+  }
+
+  push(entry: NavEntry): void {
+    const taskId = Number(entry && entry.taskId) || 0;
+    if (!taskId) return;
+    const normalized: NavEntry = {
+      taskId,
+      ...(entry.msgId ? { msgId: Number(entry.msgId) } : {}),
+      ...(entry.label ? { label: String(entry.label) } : {}),
+    };
+    const cur = this.current();
+    if (cur && cur.taskId === taskId) {
+      this.stack[this.cursor] = { ...cur, ...normalized };
+      return;
+    }
+    if (this.cursor < this.stack.length - 1) {
+      this.stack.splice(this.cursor + 1);
+    }
+    this.stack.push(normalized);
+    if (this.stack.length > this.max) {
+      this.stack.splice(0, this.stack.length - this.max);
+    }
+    this.cursor = this.stack.length - 1;
+  }
+
+  current(): NavEntry | null {
+    return this.cursor >= 0 && this.cursor < this.stack.length ? this.stack[this.cursor] : null;
+  }
+
+  peekBack(): NavEntry | null {
+    return this.cursor > 0 ? this.stack[this.cursor - 1] : null;
+  }
+
+  peekForward(): NavEntry | null {
+    return this.cursor >= 0 && this.cursor < this.stack.length - 1 ? this.stack[this.cursor + 1] : null;
+  }
+
+  canBack(): boolean {
+    return this.cursor > 0;
+  }
+
+  canForward(): boolean {
+    return this.cursor >= 0 && this.cursor < this.stack.length - 1;
+  }
+
+  back(): NavEntry | null {
+    if (!this.canBack()) return null;
+    this.cursor -= 1;
+    return this.stack[this.cursor];
+  }
+
+  forward(): NavEntry | null {
+    if (!this.canForward()) return null;
+    this.cursor += 1;
+    return this.stack[this.cursor];
+  }
+
+  size(): number {
+    return this.stack.length;
+  }
+}

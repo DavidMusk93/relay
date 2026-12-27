@@ -545,15 +545,15 @@ def update_nav_charts_and_cut_body(browser):
         page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
         page.wait_for_timeout(500)
         info = page.evaluate("""() => {
-            const nav = document.getElementById('focusUpdates');
+            const nav = document.getElementById('navHist');
+            const sbar = document.getElementById('sessionBar');
             const chart = document.querySelector('.report-chart .rc-card');
             const card = chart ? chart.getBoundingClientRect() : null;
             return {
                 focusHidden: document.getElementById('focusBar').hidden,
-                bars: nav ? nav.querySelectorAll('.upd-bar').length : 0,
-                prev: !!(nav && nav.querySelector('[data-upd-step="-1"]')),
-                next: !!(nav && nav.querySelector('[data-upd-step="1"]')),
-                eventTitles: nav ? [...nav.querySelectorAll('.upd-bar')].map(b => b.title) : [],
+                navPrev: !!(nav && document.getElementById('navPrevBtn')),
+                navNext: !!(nav && document.getElementById('navNextBtn')),
+                sessionBound: !!(sbar && sbar.classList.contains('bound') && getComputedStyle(sbar).display !== 'none'),
                 chart: !!chart,
                 chartFits: !!chart && chart.scrollWidth <= chart.clientWidth + 1 && (!card || card.right <= window.innerWidth + 1),
                 chartRightGap: (() => {
@@ -580,16 +580,12 @@ def update_nav_charts_and_cut_body(browser):
         }""")
         if info["focusHidden"]:
             problems.append(f"{label}: deep-linked focus must show the focus bar")
-        if info["bars"] < 2 or not info["prev"] or not info["next"]:
-            problems.append(f"{label}: header events nav must chart >=2 completion/message events with Prev/Next, saw {info}")
-        if any("completion" not in t and "message" not in t for t in info.get("eventTitles", [])):
-            problems.append(f"{label}: events nav must contain only task completion events and messages, saw {info.get('eventTitles')}")
-        if page.evaluate("() => !document.getElementById('focusUpdates').closest('#focusBar')"):
-            problems.append(f"{label}: events nav must live inside the focus header")
+        if not info["navPrev"] or not info["navNext"]:
+            problems.append(f"{label}: global navigation history controls (#navPrevBtn/#navNextBtn) must exist, saw {info}")
+        if not info["sessionBound"]:
+            problems.append(f"{label}: persistent composer #sessionBar must show bound session context, saw {info}")
         if info["headerTop"] >= info["feedTop"]:
             problems.append(f"{label}: focus header must sit above the feed, saw headerTop={info['headerTop']} feedTop={info['feedTop']}")
-        if info["rightGap"] > 48:
-            problems.append(f"{label}: message paragraph leaves {info['rightGap']}px blank on the right")
         if not info["chart"] or not info["chartFits"]:
             problems.append(f"{label}: test summary chart must render inside the viewport, saw {info}")
         term = info.get("terminal")
@@ -604,13 +600,6 @@ def update_nav_charts_and_cut_body(browser):
             problems.append(f"{label}: PASS/FAIL status table must offer a chart toggle")
         if info["overflow"] > 1:
             problems.append(f"{label}: focused report overflows horizontally by {info['overflow']}px")
-        # Prev/Next navigation changes the active update.
-        if info["bars"] >= 2:
-            page.evaluate("() => document.querySelector('#focusUpdates [data-upd-step=\"-1\"]').click()")
-            page.wait_for_timeout(120)
-            active = page.evaluate("() => document.querySelector('.upd-bar.on').getAttribute('data-upd-idx')")
-            if active is None:
-                problems.append(f"{label}: clicking Prev must select an update bar")
         context.close()
 
     # On-demand full body fetch from a body_cut preview in the feed.

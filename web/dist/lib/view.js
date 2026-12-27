@@ -619,3 +619,68 @@ export function selectAttentionItems(todos, max = 3) {
         .sort((a, b) => (rank(a.priority) - rank(b.priority)) || (Number(b.ts || 0) - Number(a.ts || 0)))
         .slice(0, Math.max(0, max));
 }
+/**
+ * Bounded browser-like navigation history stack for jumping across tasks and
+ * messages (supports going back to previously read items even after they are
+ * marked read and removed from the unread queue).
+ */
+export class NavHistory {
+    constructor(max = 50) {
+        this.stack = [];
+        this.cursor = -1;
+        this.max = Math.max(2, max);
+    }
+    push(entry) {
+        const taskId = Number(entry && entry.taskId) || 0;
+        if (!taskId)
+            return;
+        const normalized = {
+            taskId,
+            ...(entry.msgId ? { msgId: Number(entry.msgId) } : {}),
+            ...(entry.label ? { label: String(entry.label) } : {}),
+        };
+        const cur = this.current();
+        if (cur && cur.taskId === taskId) {
+            this.stack[this.cursor] = { ...cur, ...normalized };
+            return;
+        }
+        if (this.cursor < this.stack.length - 1) {
+            this.stack.splice(this.cursor + 1);
+        }
+        this.stack.push(normalized);
+        if (this.stack.length > this.max) {
+            this.stack.splice(0, this.stack.length - this.max);
+        }
+        this.cursor = this.stack.length - 1;
+    }
+    current() {
+        return this.cursor >= 0 && this.cursor < this.stack.length ? this.stack[this.cursor] : null;
+    }
+    peekBack() {
+        return this.cursor > 0 ? this.stack[this.cursor - 1] : null;
+    }
+    peekForward() {
+        return this.cursor >= 0 && this.cursor < this.stack.length - 1 ? this.stack[this.cursor + 1] : null;
+    }
+    canBack() {
+        return this.cursor > 0;
+    }
+    canForward() {
+        return this.cursor >= 0 && this.cursor < this.stack.length - 1;
+    }
+    back() {
+        if (!this.canBack())
+            return null;
+        this.cursor -= 1;
+        return this.stack[this.cursor];
+    }
+    forward() {
+        if (!this.canForward())
+            return null;
+        this.cursor += 1;
+        return this.stack[this.cursor];
+    }
+    size() {
+        return this.stack.length;
+    }
+}

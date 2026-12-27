@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
@@ -530,6 +530,20 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       ev.preventDefault();
       ev.stopPropagation();
       openTask(Number(openTaskBtn.getAttribute('data-open')));
+      return;
+    }
+    const sessInputBtn = t.closest('[data-session-input]') as HTMLElement | null;
+    if (sessInputBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const targetRoot = Number(sessInputBtn.getAttribute('data-session-input')) || 0;
+      if (targetRoot) {
+        if (focusRoot !== targetRoot) openTask(targetRoot);
+        setReply(null, false);
+        updateHint();
+        bodyEl.focus();
+        trackUx('session_input_jump');
+      }
       return;
     }
     const openBtn = t.closest('[data-open-diff]') as HTMLElement | null;
@@ -1611,19 +1625,45 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
   function updateHint() {
     const ct = composerTarget();
+    const sBar = $('sessionBar');
+    const sCtx = $('sessionCtx');
+    const sLoc = $('sessionLocateBtn');
+    const sClr = $('sessionClearBtn');
     if (focusRoot) {
       $('targetHint').textContent = `→ ${ct.label} · #${focusRoot} · session bound${ct.isLive ? ' · running' : ''}`;
       $('c-body').placeholder = ct.isLive
         ? `Enter queues for ${ct.label} after this turn · /steer interrupts now`
         : `Continue #${focusRoot} with ${ct.label} in bound session…`;
+      if (sBar && sCtx) {
+        sBar.classList.add('bound');
+        sCtx.textContent = replyTo && replyTo.id !== focusRoot
+          ? `↳ Session #${focusRoot} · reply #${replyTo.id} · ${ct.label}`
+          : `↳ Session #${focusRoot} · ${ct.label}${ct.isLive ? ' · running' : ' · bound'}`;
+      }
+      if (sLoc) sLoc.hidden = false;
+      if (sClr) { sClr.hidden = false; sClr.title = 'Exit session binding and compose in channel'; }
     } else if (replyTo && ct.threadRootId) {
       $('targetHint').textContent = `→ ${ct.label} · reply #${replyTo.id}`;
       $('c-body').placeholder = `Reply to #${replyTo.id} (${ct.label})…`;
+      if (sBar && sCtx) {
+        sBar.classList.add('bound');
+        sCtx.textContent = `↳ Reply #${replyTo.id} in Session #${ct.threadRootId} · ${ct.label}`;
+      }
+      if (sLoc) sLoc.hidden = false;
+      if (sClr) { sClr.hidden = false; sClr.title = 'Cancel reply and compose in channel'; }
     } else {
       $('targetHint').textContent = activeRoom.startsWith('@') ? `→ ${ct.label} (direct)` : `→ ${ct.label} (new thread)`;
       $('c-body').placeholder = activeRoom.startsWith('@')
         ? `Direct task to ${ct.label}…`
         : `Broadcast to ${ct.label}…  @ to address one agent`;
+      if (sBar && sCtx) {
+        sBar.classList.remove('bound');
+        sCtx.textContent = activeRoom.startsWith('@')
+          ? `Direct · ${ct.label}`
+          : `New thread · ${ct.label}`;
+      }
+      if (sLoc) sLoc.hidden = true;
+      if (sClr) sClr.hidden = true;
     }
   }
   /* An agent belongs to a channel when the channel lists it as a member (or the
@@ -1815,6 +1855,33 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (focus) bodyEl.focus();
   }
   $('clearReply').onclick = () => setReply(null);
+  if ($('sessionLocateBtn')) {
+    $('sessionLocateBtn').onclick = () => {
+      const targetId = replyTo ? Number(replyTo.id) : focusRoot;
+      if (!targetId) return;
+      const el = document.querySelector(`[data-msg-id="${CSS.escape(String(targetId))}"]`) as HTMLElement | null;
+      if (el) {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el.classList.add('upd-target');
+        window.setTimeout(() => el.classList.remove('upd-target'), 1300);
+      } else if (replyTo) {
+        const th = threadOfMessage(replyTo.id);
+        if (th) openTask(th.root.id);
+      }
+      trackUx('session_locate');
+    };
+  }
+  if ($('sessionClearBtn')) {
+    $('sessionClearBtn').onclick = () => {
+      if (replyTo) {
+        setReply(null, false);
+      } else if (focusRoot) {
+        closeFocus();
+      }
+      bodyEl.focus();
+      trackUx('session_unbind');
+    };
+  }
   function insertMention(name) {
     const v = bodyEl.value;
     bodyEl.value = v + (v && !v.endsWith(' ') ? ' ' : '') + '@' + name + ' ';
@@ -2168,6 +2235,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       lastStructKey = '';
       await load();
       updateFocusBar();
+    syncNavButtons();
     } catch (e) { toast(e.message); }
   }
 
@@ -2222,6 +2290,58 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     catch {}
   };
   let focusRoot = 0;
+  const navHistory = new NavHistory(50);
+  let navFromHistory = false;
+  function newestUnreadEntry(): any {
+    let best: any = null;
+    for (const v of unreadByTask.values()) {
+      if (!best || (v && v.lastId > best.lastId)) best = v;
+    }
+    return best;
+  }
+  function syncNavButtons() {
+    const prevBtn = $('navPrevBtn') as HTMLButtonElement | null;
+    const nextBtn = $('navNextBtn') as HTMLButtonElement | null;
+    if (prevBtn) {
+      const prev = navHistory.peekBack();
+      prevBtn.disabled = !prev;
+      prevBtn.title = prev ? `Previous visited (#${prev.taskId}) · Alt+[` : 'No previous message (Alt+[)';
+    }
+    if (nextBtn) {
+      const fwd = navHistory.peekForward();
+      const nextUnread = !fwd ? newestUnreadEntry() : null;
+      nextBtn.disabled = !fwd && !nextUnread;
+      nextBtn.title = fwd
+        ? `Next visited (#${fwd.taskId}) · Alt+]`
+        : nextUnread
+          ? `Next unread (#${nextUnread.rootId}) · Alt+]`
+          : 'No next or unread message (Alt+])';
+    }
+  }
+  function navBack() {
+    const entry = navHistory.back();
+    if (!entry) return;
+    navFromHistory = true;
+    try { openTask(entry.taskId); } finally { navFromHistory = false; }
+    syncNavButtons();
+    trackUx('nav_hist_back');
+  }
+  function navForwardOrUnread() {
+    const entry = navHistory.forward();
+    if (entry) {
+      navFromHistory = true;
+      try { openTask(entry.taskId); } finally { navFromHistory = false; }
+      syncNavButtons();
+      trackUx('nav_hist_forward');
+      return;
+    }
+    const best = newestUnreadEntry();
+    if (best) {
+      markTaskRead(best.rootId);
+      openTask(best.targetJobId || best.rootId);
+      trackUx('nav_next_unread');
+    }
+  }
   const THREAD_WINDOW = 25;
   const TRACE_ROWS = 60;
   let threadWindow = THREAD_WINDOW;
@@ -2267,6 +2387,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     document.body.classList.toggle('focused', !!focusRoot);
     $('focusBar').hidden = !focusRoot;
     if (focusRoot) {
+      if (!navFromHistory) navHistory.push({ taskId: focusRoot });
       location.hash = `task-${focusRoot}`;
       const sub = extractSubJobThread(state.messages || [], state.live_progress || [], focusRoot);
       if (sub && sub.parentRootId) {
@@ -2308,6 +2429,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       });
     }
     updateFocusBar();
+    syncNavButtons();
     if (focusRoot) {
       // Visible cut bodies hydrate through the IntersectionObserver below; do not
       // fetch the entire (possibly multi-MB) thread up front. 
@@ -2342,9 +2464,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
   function updateFocusBar() {
     const updatesEl = $('focusUpdates');
-    if (!focusRoot) { if (updatesEl) updatesEl.innerHTML = ''; return; }
+    if (updatesEl) updatesEl.innerHTML = '';
+    if (!focusRoot) return;
     const th = buildThreads().find(t => t.root.id === focusRoot);
-    if (updatesEl) updatesEl.innerHTML = renderFocusUpdates(th);
     const agentEl = document.querySelector(`.entry[data-task="${CSS.escape(String(focusRoot))}"]`);
     const status = th ? statusOf(th) : (agentEl ? agentEl.getAttribute('data-status') : 'open');
     const agent = agentEl ? agentEl.getAttribute('data-agent') : '';
@@ -2717,6 +2839,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     unreadByTask = unread;
     const pill = $('unreadPill');
     if (pill) { pill.hidden = unread.size === 0; pill.textContent = `${unread.size} new`; }
+    syncNavButtons();
     if (document.title !== (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal') {
       document.title = (unread.size ? `(${unread.size}) ` : '') + 'Relay — signal';
     }
@@ -3610,6 +3733,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
           <div class="foot reply-foot">
             <div class="foot-actions">
               ${canFocusJob ? `<button type="button" class="act focus-job-btn" data-open="${esc(c.id)}" title="Open #${esc(c.id)} in its own dedicated job view">Focus job</button>` : ''}
+              ${focusRoot !== r.id ? `<button type="button" class="act" data-session-input="${esc(r.id)}" title="Compose directly in session #${esc(r.id)}">Session input</button>` : ''}
               ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
               <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
               ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
@@ -3792,6 +3916,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (settling) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
     updateJump();
     updateFocusBar();
+    syncNavButtons();
     perf.push(perf.renderMs, Math.round((performance.now() - rt0) * 10) / 10, 40);
     perf.nodes = document.getElementsByTagName('*').length;
     observeCutNotices();
@@ -4706,21 +4831,22 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   };
   paintAlerts();
   $('unreadPill').onclick = () => {
-    if (!unreadByTask.size) return;
-    let best: any = null;
-    for (const v of unreadByTask.values()) {
-      if (!best || (v && v.lastId > best.lastId)) best = v;
-    }
+    const best = newestUnreadEntry();
     if (!best) return;
     markTaskRead(best.rootId);
     openTask(best.targetJobId || best.rootId);
   };
+  if ($('navPrevBtn')) $('navPrevBtn').onclick = () => navBack();
+  if ($('navNextBtn')) $('navNextBtn').onclick = () => navForwardOrUnread();
+  syncNavButtons();
 
   /* ---------- keyboard ---------- */
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault(); openPalette(); return;
     }
+    if (e.altKey && e.key === '[') { e.preventDefault(); navBack(); return; }
+    if (e.altKey && e.key === ']') { e.preventDefault(); navForwardOrUnread(); return; }
     if ((e.target as Element).matches('input, textarea, select')) return;
     if (e.key === 'e') {
       const keys = [...document.querySelectorAll('[data-run]')].map(x => x.getAttribute('data-run'));

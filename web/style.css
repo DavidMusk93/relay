@@ -2838,6 +2838,83 @@ figure.code.log[data-terminal]:hover { filter: saturate(1.12); }
 .md-lint:hover { transform: translateY(-1px); filter: saturate(1.22); }
 .aui-terminal-block .md-lint, figure.code.log[data-terminal] .md-lint { box-shadow: inset 0 0 0 1px currentColor; }
 
+/* Global message history stepper & persistent session composer bar */
+.nav-hist {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.nav-hist-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1;
+  font-weight: 600;
+}
+.nav-hist-btn:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+.nav-hist-btn:disabled {
+  opacity: .3;
+  cursor: default;
+}
+
+.session-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+  min-width: 0;
+}
+.session-bar.bound {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--ink);
+}
+.session-ctx {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.session-bar-btn {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 11px;
+  font-weight: 600;
+}
+.session-bar-btn:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .aui-terminal-block, .aui-layer-terminal, .report-status, .md-lint, figure.code.log[data-terminal] { transition: none; }
   .aui-terminal-block:active { transform: none; }
