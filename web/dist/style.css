@@ -826,7 +826,7 @@
   .md-table td.td-ok   { background: var(--ok-soft); color: var(--ok); font-weight: 600; }
   .md-table td.td-err  { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
   .md-table td.td-warn { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
-  .body h2, .reply-body h2 { border-left: 3px solid var(--accent); padding-left: 9px; }
+  .body h2, .reply-body h2 { border-left: 0; padding-left: 0; }
   .view-note {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     margin-bottom: 10px; padding: 7px 12px; border-radius: 9px;
@@ -2412,7 +2412,7 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
    - Data tables/charts/code stay inside the viewport and scroll locally
    ========================================================================== */
 :root {
-  --measure: 74ch;
+  --measure: 68ch;
   --fs-prose: clamp(14.5px, 0.35vw + 13.6px, 16.5px);
   --fs-prose-lead: clamp(15px, 0.4vw + 14px, 17px);
   --lh-prose: 1.64;
@@ -2434,11 +2434,13 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
 .body h1, .body h2, .body h3, .body h4,
 .reply-body h1, .reply-body h2, .reply-body h3, .reply-body h4 {
   text-wrap: balance;
-  line-height: 1.26;
-  letter-spacing: -.012em;
-  margin-top: 1.05em;
-  margin-bottom: 0.45em;
+  line-height: 1.22;
+  letter-spacing: -.018em;
+  margin-top: 1.5em;
+  margin-bottom: 0.38em;
 }
+.body h3, .reply-body h3 { margin-top: 1.3em; letter-spacing: -.012em; }
+.body h4, .reply-body h4 { margin-top: 1.15em; letter-spacing: -.005em; }
 .body h1:first-child, .body h2:first-child, .reply-body h1:first-child, .reply-body h2:first-child { margin-top: 0.25em; }
 .body code, .reply-body code, .report-narrative code { font-variant-ligatures: none; }
 
@@ -2633,12 +2635,22 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
    v2 UI feedback: full-width message flow, header event navigation,
    layered long prose, dedicated notes/footer modules
    ========================================================================== */
-/* Text fills the message column; no fixed 74ch right-side hole. */
+/* Prose keeps a comfortable reading measure (68ch) on desktop while tables,
+   code, diffs, charts, and cards remain full-bleed across the message column. */
 .body p, .reply-body p, .report-narrative p,
-.body li, .reply-body li, .report-narrative li,
+.body li, .reply-body li, .report-narrative li {
+  max-width: var(--measure);
+}
 .body h1, .body h2, .body h3, .reply-body h1, .reply-body h2, .reply-body h3,
 .report-narrative h1, .report-narrative h2, .report-narrative h3 {
-  max-width: none;
+  max-width: var(--measure);
+}
+@media (max-width: 860px) {
+  .body p, .reply-body p, .report-narrative p,
+  .body li, .reply-body li, .report-narrative li,
+  .body h1, .body h2, .body h3, .reply-body h1, .reply-body h2, .reply-body h3 {
+    max-width: none;
+  }
 }
 
 /* Task completion events / messages navigation lives in the focus header. */
@@ -2953,6 +2965,24 @@ button.btn-primary-soft:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+/* Topbar & button semantic consistency: read-only status indicators stay flat,
+   while interactive controls carry clear affordance and danger tones stay distinct. */
+span.status-pill {
+  background: transparent;
+  box-shadow: none;
+  padding-inline: 4px;
+  color: var(--muted);
+  cursor: default;
+}
+button.ghost.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 28%, transparent);
+}
+button.ghost.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger-soft) 72%, var(--danger) 28%);
 }
 
 /* Mobile-first shell: reclaim vertical space, hide bottom nav in focus/keyboard,

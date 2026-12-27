@@ -117,3 +117,9 @@ test('mobile shell hides bottom nav in focus/keyboard, collapses composer tools,
   assert.match(html, /id="navPrevBtn"/, 'index.html must include global prev navigation button');
   assert.match(html, /id="navNextBtn"/, 'index.html must include global next navigation button');
 });
+
+test('typography follows cuvii rhythm: 68ch prose measure, heading proximity, and flat read-only status pills', () => {
+  assert.match(css, /--measure:\s*68ch/, 'prose measure should sit in the 45-70ch comfort band');
+  assert.match(css, /margin-top:\s*1\.5em;\s*\n\s*margin-bottom:\s*0\.38em/, 'headings should bind tightly to following text via proximity');
+  assert.match(css, /span\.status-pill\s*\{[^}]*background:\s*transparent/, 'read-only status indicators must visually separate from interactive buttons');
+});
