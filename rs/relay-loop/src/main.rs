@@ -23,7 +23,10 @@ mod scheduler;
 mod sha256;
 mod worktree;
 
-use budget::{read_budget, rotate_session, rotation_due, write_budget};
+use budget::{
+    BudgetState, can_dispatch, evaluate_budget, read_budget, read_thread_usage,
+    record_thread_usage, rotate_session, rotation_due, usage_telemetry_note, write_budget,
+};
 use prompt::{
     build_agy_prompt, full_preamble, mark_seeded, preamble_due, preamble_hash, seed_path,
     seeded_revision, short_revision,
@@ -110,6 +113,8 @@ struct Config {
     max_turns: i64,
     max_session_turns: u64,
     max_session_tokens: u64,
+    task_token_cap: u64,
+    thread_token_cap: u64,
     idle_exit_secs: u64,
     wait_kickoff_secs: u64,
     wait_ms: i64,
@@ -155,6 +160,7 @@ impl Default for Config {
             concurrency: 1, allow_dispatch: true, max_dispatch_depth: 5, max_dispatch_per_turn: 6,
             agent_tier: "standard".into(), role: "executor".into(), max_gate_retries: 1, l1_review_agent: String::new(), escalation_agent: String::new(), join_timeout_secs: 1800,
             max_turns: 6, max_session_turns: 0, max_session_tokens: 0,
+            task_token_cap: 0, thread_token_cap: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
             rate_limit_retries: 6, rate_limit_max_wait_secs: 300,
@@ -264,6 +270,8 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         "max_turns" | "max-turns" => cfg.max_turns = v.parse().unwrap_or(cfg.max_turns),
         "max_session_turns" | "max-session-turns" => cfg.max_session_turns = v.parse().unwrap_or(cfg.max_session_turns),
         "max_session_tokens" | "max-session-tokens" => cfg.max_session_tokens = v.parse().unwrap_or(cfg.max_session_tokens),
+        "task_token_cap" | "task-token-cap" => cfg.task_token_cap = v.parse().unwrap_or(cfg.task_token_cap),
+        "thread_token_cap" | "thread-token-cap" => cfg.thread_token_cap = v.parse().unwrap_or(cfg.thread_token_cap),
         "idle_exit" | "idle-exit" => cfg.idle_exit_secs = v.parse().unwrap_or(cfg.idle_exit_secs),
         "wait_kickoff" | "wait-kickoff" => cfg.wait_kickoff_secs = v.parse().unwrap_or(cfg.wait_kickoff_secs),
         "wait_ms" | "wait-ms" => cfg.wait_ms = v.parse().unwrap_or(cfg.wait_ms),
@@ -2085,6 +2093,27 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
             trace_tail: String::new(),
         };
     }
+    let thread_usage_before = read_thread_usage(cfg, session_key);
+    if evaluate_budget(thread_usage_before.input_tokens, 0, cfg.thread_token_cap, cfg.task_token_cap)
+        == BudgetState::Exhausted
+    {
+        let detail = format!(
+            "thread token budget exhausted ({} >= {} cap); refusing new turn",
+            human_tokens(thread_usage_before.input_tokens),
+            human_tokens(cfg.thread_token_cap)
+        );
+        log.log(&format!("session {}: {}", session_key, detail));
+        return RunResult {
+            output: String::new(),
+            succeeded: false,
+            timed_out: false,
+            cancelled: false,
+            spawn_error: Some(detail.clone()),
+            error_detail: detail,
+            stderr_tail: String::new(),
+            trace_tail: String::new(),
+        };
+    }
     let (budget_turns, budget_tokens) = read_budget(cfg, session_key);
     let mut compacted = false;
     let mut rotated = false;
@@ -2384,6 +2413,11 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
         if let Some(sid) = session_seen.as_deref() { write_session_id(cfg, session_key, sid); }
     }
     if let Some(revision) = injected_revision.as_deref() { mark_seeded(cfg, session_key, revision); }
+    if let Ok(g) = state.lock() {
+        if g.usage_in > 0 || g.usage_out > 0 || g.cost_usd > 0.0 {
+            let _ = record_thread_usage(cfg, session_key, g.usage_in, g.usage_cached_in, g.usage_out, g.cost_usd);
+        }
+    }
     if supports_resume(f) || f == Flavor::PiJson {
         let (turns, _last) = read_budget(cfg, session_key);
         let last_tokens = state.lock().map(|g| g.usage_in).unwrap_or(0);
@@ -9121,8 +9155,28 @@ fn process_task(
     let mut dispatched_ids: Vec<i64> = Vec::new();
     let mut next_chain = t.chain.clone();
     if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
+    let thread_usage_after = read_thread_usage(cfg, &session_key);
+    if let Some(telem) = usage_telemetry_note(&thread_usage_after, cfg.thread_token_cap) {
+        notes.push(telem);
+    }
+    let dispatch_budget_ok = can_dispatch(thread_usage_after.input_tokens, cfg.thread_token_cap);
     if cfg.allow_dispatch && output_side_effects_allowed(&result) {
-        let parsed_dispatches = parse_dispatches(&result.output);
+        let parsed_dispatches = if dispatch_budget_ok {
+            parse_dispatches(&result.output)
+        } else {
+            let suppressed = parse_dispatches(&result.output);
+            if !suppressed.is_empty() {
+                let msg = format!(
+                    "budget: thread wrap-up reached ({} / {}), suppressed {} dispatch(es)",
+                    human_tokens(thread_usage_after.input_tokens),
+                    human_tokens(cfg.thread_token_cap),
+                    suppressed.len()
+                );
+                log.log(&msg);
+                notes.push(msg);
+            }
+            Vec::new()
+        };
         let batch_pairs: Vec<(String, String)> = parsed_dispatches.iter()
             .map(|d| (d.to.clone(), d.body.clone()))
             .collect();

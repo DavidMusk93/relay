@@ -779,8 +779,12 @@ fn pi_line(line: &str, st: &mut StreamState) {
             st.tool_started = None;
         }
         "message_update" => {
-            let usage = read_usage(line, "usage");
-            if usage.0 > 0 || usage.1 > 0 { st.usage_in = usage.0; st.usage_out = usage.1; }
+            let (inp, cached, out) = read_usage(line, "usage");
+            if inp > 0 || out > 0 {
+                st.usage_in = inp;
+                st.usage_cached_in = cached;
+                st.usage_out = out;
+            }
             let cost = read_cost(line, "cost");
             if cost > 0.0 { st.cost_usd = cost; }
             if line.contains("\"text_start\"") {
@@ -909,8 +913,12 @@ fn claude_line(line: &str, st: &mut StreamState) {
         }
         "result" => {
             flush_pending_text(st);
-            let usage = read_usage(line, "usage");
-            if usage.0 > 0 || usage.1 > 0 { st.usage_in = usage.0; st.usage_out = usage.1; }
+            let (inp, cached, out) = read_usage(line, "usage");
+            if inp > 0 || out > 0 {
+                st.usage_in = inp;
+                st.usage_cached_in = cached;
+                st.usage_out = out;
+            }
             if let Some(c) = json_float_field(line, "total_cost_usd") { st.cost_usd = c; }
             if st.text.trim().is_empty() {
                 if let Some(r) = json_str_field(line, "result") { st.text = r; }
@@ -1233,14 +1241,27 @@ fn note_session(st: &mut StreamState, id: Option<String>, version: Option<String
     push_raw_trace(st, "::", &note);
 }
 
-fn read_usage(line: &str, key: &str) -> (u64, u64) {
-    let Some(at) = find_key(line, key) else { return (0, 0) };
+pub fn cache_hit_pct(usage_in: u64, usage_cached_in: u64) -> u64 {
+    if usage_in == 0 || usage_cached_in == 0 { return 0; }
+    (usage_cached_in.min(usage_in) * 100) / usage_in
+}
+
+fn read_usage(line: &str, key: &str) -> (u64, u64, u64) {
+    let Some(at) = find_key(line, key) else { return (0, 0, 0) };
     let sub = &line[at..];
-    let inp = json_number_field(sub, "input").unwrap_or(0).max(0) as u64
-        + json_number_field(sub, "cache_read_input_tokens").unwrap_or(0).max(0) as u64;
-    let out = json_number_field(sub, "output").unwrap_or(0).max(0) as u64;
+    let base_in = json_number_field(sub, "input")
+        .or_else(|| json_number_field(sub, "input_tokens"))
+        .unwrap_or(0).max(0) as u64;
+    let cached = json_number_field(sub, "cache_read_input_tokens")
+        .or_else(|| json_number_field(sub, "cache_read_tokens"))
+        .or_else(|| json_number_field(sub, "cached_input_tokens"))
+        .unwrap_or(0).max(0) as u64;
+    let inp = base_in + cached;
+    let out = json_number_field(sub, "output")
+        .or_else(|| json_number_field(sub, "output_tokens"))
+        .unwrap_or(0).max(0) as u64;
     let total = json_number_field(sub, "totalTokens").unwrap_or(0).max(0) as u64;
-    if total > 0 && inp == 0 && out == 0 { (total, 0) } else { (inp, out) }
+    if total > 0 && inp == 0 && out == 0 { (total, 0, 0) } else { (inp, cached, out) }
 }
 
 fn read_cost(line: &str, key: &str) -> f64 {
