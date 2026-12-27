@@ -98,6 +98,11 @@ pub fn infer_agent_domains(name: &str, role_hint: &str) -> (Vec<String>, String)
             push("sota_review");
             return (domains, "SOTA architecture review & parallel fan-out dispatch".into());
         }
+        "opendesign" => {
+            push("relay");
+            push("relay_self_iter");
+            return (domains, "Relay BE/FE, Raft, relay-loop, self-iteration & regression".into());
+        }
         _ => {}
     }
     if low.contains("gateway") || low.contains("gw") { push("gateway"); }
@@ -106,6 +111,7 @@ pub fn infer_agent_domains(name: &str, role_hint: &str) -> (Vec<String>, String)
     if low.contains("tiview") || low.contains("cube") || low.contains("obs") { push("tiview_obs"); }
     if low.contains("e2e") || low.contains("baton") { push("e2e"); }
     if low.contains("harness") || low.contains("nmem") { push("harness_nmem"); }
+    if low.contains("relay") || low.contains("self-iteration") { push("relay"); }
     drop(push);
     if domains.is_empty() { domains.push("generalist".to_string()); }
     (domains, role_hint.trim().to_string())
@@ -154,6 +160,14 @@ pub fn detect_task_domains(body: &str) -> Vec<&'static str> {
         || low.contains("巡检") || low.contains("只读") || low.contains("verify")
     {
         push("audit_verify");
+    }
+    if low.contains("relayd") || low.contains("relay-loop") || low.contains("relay fe")
+        || low.contains("relay be") || low.contains("mailbox.c") || low.contains("raft_core")
+        || low.contains("raft_runtime") || low.contains("notify.ts") || low.contains("auto-ui")
+        || low.contains("completion event") || low.contains("self-iteration")
+        || low.contains("/v1/metrics") || low.contains("opendesign")
+    {
+        push("relay");
     }
     out
 }
@@ -244,6 +258,10 @@ pub fn score_candidate(
 
     let mut score: i32 = if is_requested && domain_match {
         125
+    } else if is_requested && cand.domains.iter().any(|cd| cd == "relay_self_iter") && !domains.is_empty() && !domain_match {
+        // Protect dedicated Relay self-iteration agents from domain-mismatched hijacking
+        // when a real specialist exists for the task domain.
+        40
     } else if is_requested {
         100
     } else if domain_match {
@@ -512,5 +530,50 @@ mod tests {
         );
         assert_eq!(plan[0].assigned_to, "@opencode", "draining @gw must spill over to idle peer");
         assert!(plan[0].rerouted);
+    }
+
+    #[test]
+    fn opendesign_is_isolated_to_relay_domain_and_rejects_hijacking() {
+        let (domains, _) = infer_agent_domains("opendesign", "relay,be,fe,self-iteration");
+        assert!(domains.iter().any(|d| d == "relay"));
+        assert!(!domains.iter().any(|d| d == "generalist"));
+
+        let mut sq = sample_squad();
+        sq.agents.push(AgentProfile {
+            name: "fd".into(), concurrency: 2, running: 0, queued: 0, draining: false,
+            tier: "standard".into(), domains: vec!["fringedb".into(), "java".into()],
+            summary: "fringedb".into(),
+        });
+        sq.agents.push(AgentProfile {
+            name: "opendesign".into(), concurrency: 2, running: 0, queued: 0, draining: false,
+            tier: "standard".into(), domains: vec!["relay".into(), "relay_self_iter".into()],
+            summary: "relay self-iteration".into(),
+        });
+
+        // 1) Busy flowkit task must NOT spill onto idle opendesign.
+        let plan_spill = plan_dispatch_batch(
+            &[("@flowkit".into(), "Update FringeDB rowCache admission metrics".into())],
+            "se",
+            &sq,
+        );
+        assert_eq!(plan_spill[0].assigned_to, "@fd");
+
+        // 2) Even if mistakenly targeted at @opendesign, a FringeDB seed regression reroutes to @fd.
+        let plan_hijack = plan_dispatch_batch(
+            &[("@opendesign".into(), "Root-cause FringeDB rowCache seed regression".into())],
+            "se",
+            &sq,
+        );
+        assert_eq!(plan_hijack[0].assigned_to, "@fd");
+        assert!(plan_hijack[0].rerouted);
+
+        // 3) Relay BE/FE work routes directly to @opendesign.
+        let plan_relay = plan_dispatch_batch(
+            &[("@flowkit".into(), "Fix relayd /v1/metrics and notify.ts completion event loss".into())],
+            "gpt",
+            &sq,
+        );
+        assert_eq!(plan_relay[0].assigned_to, "@opendesign");
+        assert!(plan_relay[0].rerouted);
     }
 }
