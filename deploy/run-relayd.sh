@@ -10,4 +10,4 @@ exec /opt/relay/bin/relayd --id "$RELAY_ID" $RELAY_NODES \
   --store "$RELAY_STORE_KIND" --data-dir "${RELAY_DATA_DIR:-/var/lib/relay}" \
   --ostore-url "${RELAY_OSTORE_URL:-}" --ostore-token "${RELAY_OSTORE_TOKEN:-}" --ostore-prefix "${RELAY_OSTORE_PREFIX:-relay/raft}" \
   --raft-bind 0.0.0.0:9790 --web-bind 127.0.0.1:8790 --api-bind 0.0.0.0:8791 \
-  --base-path /team --web-root /opt/relay/web --snapshot-entries 256
+  --base-path /team --web-root /opt/relay/web --snapshot-entries "${RELAY_SNAPSHOT_ENTRIES:-2048}"

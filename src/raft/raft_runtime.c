@@ -309,7 +309,7 @@ raft_runtime *raft_rt_start(const raft_rt_config *cfg) {
 
     raft_ops ops = { .ctx = rt, .send = rt_send, .store_put = rt_store_put, .store_get = rt_store_get,
                      .store_del = rt_store_del, .apply = rt_apply, .snapshot = rt_snapshot, .restore = rt_restore };
-    raft_config rcfg = { .election_min_ms = 800, .election_max_ms = 1600, .heartbeat_ms = 150, .rpc_timeout_ms = 500,
+    raft_config rcfg = { .election_min_ms = 1800, .election_max_ms = 3600, .heartbeat_ms = 300, .rpc_timeout_ms = 1000,
                          .snapshot_entries = cfg->snapshot_entries, .seed = (uint64_t)now_mono_ms() ^ ((uint64_t)getpid() << 32) ^ (uint64_t)cfg->self_id,
                          .verbose = cfg->verbose };
     rt->core = raft_new(cfg->self_id, nodes, cfg->n_nodes, &ops, &rcfg);

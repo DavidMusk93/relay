@@ -715,12 +715,38 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         if (*name && !(existing && existing->closed)) {
             agent_t *a = existing ? existing : ensure_agent(m, name);
             a->closed = 1;
+            /* Drain stale pending work so a closed agent never holds zombie queued tasks.
+             * Any message no longer referenced by any open agent becomes terminal ("failed")
+             * so snapshot/restore reconciliation stays byte-identical. */
+            long long *old_q = a->q;
+            int old_qn = a->qn;
+            a->q = NULL; a->qn = 0; a->qcap = 0;
+            for (int qi = 0; qi < old_qn; qi++) {
+                message_t *pm = find_msg(m, old_q[qi]);
+                if (!pm || !pm->state) continue;
+                if (strcmp(pm->state, "queued") && strcmp(pm->state, "running")) continue;
+                int other_ref = 0;
+                for (int ai = 0; ai < m->n_agents && !other_ref; ai++) {
+                    if (&m->agents[ai] == a || m->agents[ai].closed) continue;
+                    for (int k = 0; k < m->agents[ai].qn; k++) {
+                        if (m->agents[ai].q[k] == pm->id) { other_ref = 1; break; }
+                    }
+                }
+                if (!other_ref) {
+                    free(pm->state); pm->state = xstrdup("failed");
+                    free(pm->owner); pm->owner = xstrdup("");
+                    pm->lease_until_ms = 0;
+                }
+            }
+            free(old_q);
             /* queue a synthetic shutdown message (id = log index) */
             message_t *msg = xcalloc(1, sizeof(*msg));
             msg->id = index;
             msg->from = xstrdup("system");
             msg->kind = xstrdup("shutdown");
             msg->body = xstrdup("agent closed via control plane");
+            msg->state = xstrdup("queued");
+            msg->owner = xstrdup("");
             msg->ts = j_int(j_get(cmd, "ts"), 0);
             sl_push(&msg->to, name);
             sl_push(&msg->recipients, name);
@@ -990,7 +1016,7 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         if (strcmp(msg->state, "queued")) continue;
         for (int k = 0; k < msg->recipients.n; k++) {
             agent_t *a = find_agent(m, msg->recipients.v[k]);
-            if (!a) continue;
+            if (!a || a->closed) continue;
             int present = 0;
             for (int q = 0; q < a->qn && !present; q++) present = a->q[q] == msg->id;
             if (!present) agent_queue_push(a, msg->id);
@@ -2073,7 +2099,7 @@ static void handle_metrics(hctx *x) {
 
     metric_slot copy[M_COUNT];
     int n_agents = 0, n_online = 0, n_closed = 0, n_groups = 0, n_msgs = 0, n_fb = 0, n_fb_open = 0, active_conns = 0;
-    long long queued_total = 0;
+    long long queued_total = 0, queued_closed = 0;
     size_t msg_body_bytes = 0;
 
     pthread_mutex_lock(&m->mu);
@@ -2084,9 +2110,11 @@ static void handle_metrics(hctx *x) {
         agent_t *a = &m->agents[i];
         if (is_human_identity(a->name)) continue;
         n_agents++;
-        if (a->closed) n_closed++;
-        else if (a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS) n_online++;
-        queued_total += a->qn;
+        if (a->closed) { n_closed++; queued_closed += a->qn; }
+        else {
+            if (a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS) n_online++;
+            queued_total += a->qn;
+        }
     }
     n_groups = m->n_groups;
     n_msgs = m->n_msgs;
@@ -2099,8 +2127,8 @@ static void handle_metrics(hctx *x) {
     sb out; sb_init(&out);
     sb_printf(&out, "{\"version\":\"%s\",\"cluster\":{\"node\":%d,\"role\":\"%s\",\"leader\":%d,\"term\":%lld,\"commit\":%lld,\"last_index\":%lld,\"snapshot\":%lld,\"uptime_s\":%lld}",
               RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
-    sb_printf(&out, ",\"mailbox\":{\"agents_total\":%d,\"agents_online\":%d,\"agents_closed\":%d,\"groups_total\":%d,\"messages_total\":%d,\"message_body_bytes\":%zu,\"queued_total\":%lld,\"feedback_total\":%d,\"feedback_open\":%d,\"active_conns\":%d}",
-              n_agents, n_online, n_closed, n_groups, n_msgs, msg_body_bytes, queued_total, n_fb, n_fb_open, active_conns);
+    sb_printf(&out, ",\"mailbox\":{\"agents_total\":%d,\"agents_online\":%d,\"agents_closed\":%d,\"groups_total\":%d,\"messages_total\":%d,\"message_body_bytes\":%zu,\"queued_total\":%lld,\"queued_closed\":%lld,\"feedback_total\":%d,\"feedback_open\":%d,\"active_conns\":%d}",
+              n_agents, n_online, n_closed, n_groups, n_msgs, msg_body_bytes, queued_total, queued_closed, n_fb, n_fb_open, active_conns);
     sb_puts(&out, ",\"ops\":{");
     for (int i = 0; i < M_COUNT; i++) {
         metric_slot *s = &copy[i];

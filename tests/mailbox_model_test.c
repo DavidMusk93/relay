@@ -79,6 +79,8 @@ int main(void) {
     CHECK(strstr(sa, "\"body\":\"dropped after close\"") != NULL && strstr(sa, "\"recipients\":[]") != NULL, "closed bob should be skipped");
     CHECK(strstr(sa, "\"kind\":\"shutdown\"") != NULL, "close must queue shutdown message");
     CHECK(strstr(sa, "\"closed\":1") != NULL, "bob closed flag missing");
+    CHECK(strstr(sa, "\"name\":\"bob\"") != NULL && strstr(sa, "\"q\":[16]") != NULL,
+          "closing bob must drain stale queued messages and leave only shutdown id 16");
     CHECK(strstr(sa, "\"slots\":3") != NULL, "agent slots missing from snapshot");
     CHECK(strstr(sa, "\"depth\":1") != NULL && strstr(sa, "\"chain\":[\"carol\"]") != NULL, "handoff depth/chain missing from snapshot");
     /* exactly-once lifecycle: one owner, one terminal state, and the log is the
