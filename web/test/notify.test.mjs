@@ -10,6 +10,7 @@ import {
   contentClaimLive,
   prunePersistedClaims,
   reportSignal,
+  operatorPresent,
 } from '../dist/lib/notify.js';
 
 const NOW = 1_798_100_000_000;
@@ -318,4 +319,87 @@ test('reportSignal: an incidental "unknown" deep in the body does not suppress a
       '**派发与结果**\n\n| item | state |\n| --- | --- |\n| ' + 'x'.repeat(200) + ' | unknown |\n',
   });
   assert.equal(reportSignal(body), 'delivery');
+});
+
+// ---------------------------------------------------------------------------
+// Delivery gate regression for mailbox #85876: a real delivery report was lost
+// with no trace. Two silent-drop gates were responsible in the old policy.
+// ---------------------------------------------------------------------------
+
+test('operator presence requires a visible AND focused tab; a visible window behind another app is away', () => {
+  assert.equal(operatorPresent(false, true), true, 'visible + focused is presence');
+  assert.equal(operatorPresent(false, false), false, 'visible but unfocused window is away');
+  assert.equal(operatorPresent(true, true), false, 'hidden tab is away even if focus state says true');
+  assert.equal(operatorPresent(true, false), false, 'hidden + unfocused is away');
+});
+
+test('a report above an established watermark is delivered after sleep/suspension, not expired at 5 minutes', () => {
+  // Same conclusion shape as #85876 (flowkit sharded Kache index report):
+  // the value gate must classify it as delivery, and 3h of suspension must not
+  // swallow it once the operator returns to a hidden/unfocused tab.
+  const body = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative:
+      '分区分表考虑过，但**单库分表不解除写锁**。\n\n## 结果\n\n' +
+      'Fork 分支 `sharded-index` @ `9d207477c55dc28280e17d34958ac921f4001635`，' +
+      'draft PR：<https://github.com/DavidMusk93/kache/pull/1>（base `4009b112`）。\n\n' +
+      '32 线程 durable put 提升 2.89x；64 线程提升 3.37x。',
+  });
+  assert.equal(reportSignal(body), 'delivery');
+  const ts = NOW - 3 * 60 * MIN;
+  const plan = planOrderedNotifications(
+    [{ id: 85876, kind: 'report', from: 'flowkit', reply_to: 84625, ts, body }],
+    {
+      highWater: 85875,
+      now: NOW,
+      // no maxAgeMs: an established watermark never expires an unseen report
+      jobCooldownMs: 10 * MIN,
+      notifiedIds: new Set(),
+      notifiedJobs: new Map(),
+      notifiedContent: new Map(),
+      persisted: {},
+      isVisible: false,
+    },
+  );
+  assert.deepEqual(plan.toDeliver.map(x => x.id), [85876], 'suspended report must still deliver on wake');
+  assert.deepEqual(plan.suppressed, []);
+  // Cold start still consumes the same backlog silently.
+  const cold = planOrderedNotifications(
+    [{ id: 85876, kind: 'report', from: 'flowkit', reply_to: 84625, ts, body }],
+    {
+      highWater: -1,
+      now: NOW,
+      notifiedIds: new Set(),
+      notifiedJobs: new Map(),
+      notifiedContent: new Map(),
+      persisted: {},
+      isVisible: false,
+    },
+  );
+  assert.deepEqual(cold.toDeliver, []);
+  assert.equal(cold.nextHighWater, 85876);
+  assert.ok(cold.suppressed.some(s => s.id === 85876 && s.reason === 'cold-start'));
+  // An explicit maxAgeMs option still filters when a caller asks for it.
+  const explicit = planOrderedNotifications(
+    [{ id: 85876, kind: 'report', from: 'flowkit', reply_to: 84625, ts, body }],
+    baseOpts({ highWater: 85875, now: NOW, maxAgeMs: 5 * MIN }),
+  );
+  assert.deepEqual(explicit.toDeliver, []);
+  assert.ok(explicit.suppressed.some(s => s.id === 85876 && s.reason === 'stale'));
+});
+
+test('planner reports why a report was suppressed and why the operator-present tab stayed silent', () => {
+  const status = '{"v":1,"status":"ok","narrative":"本轮无产品仓库改动，未产生新提交。"}';
+  const delivery = '{"v":1,"status":"ok","narrative":"pushed 9a8b7c6d on origin/master"}';
+  const msgs = [
+    { id: 910, kind: 'report', from: 'flowkit', reply_to: 40, ts: NOW - 1000, body: status },
+    { id: 911, kind: 'report', from: 'flowkit', reply_to: 41, ts: NOW - 900, body: delivery },
+  ];
+  const away = planOrderedNotifications(msgs, baseOpts({ highWater: 909 }));
+  assert.deepEqual(away.toDeliver.map(x => x.id), [911]);
+  assert.ok(away.suppressed.some(s => s.id === 910 && s.reason === 'status'));
+  const present = planOrderedNotifications(msgs, baseOpts({ highWater: 909, isVisible: true }));
+  assert.deepEqual(present.toDeliver, []);
+  assert.ok(present.suppressed.some(s => s.id === 911 && s.reason === 'visible'));
 });

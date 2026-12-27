@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry } from './lib/telemetry.js?v=c6e1c856';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from './lib/todo.js?v=b0ac4227';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
-import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal } from './lib/notify.js?v=57c02143';
+import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js?v=63440b95';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -36,6 +36,7 @@ function copyText(text, done) {
             document.execCommand('copy');
             ta.remove();
             after();
+            // code-lint: allow(taste.swallowed-failure) - clipboard API fallback is best-effort
         }
         catch { /* clipboard unavailable */ }
     };
@@ -3091,7 +3092,6 @@ function latestReplyId(th) {
 /* "New" means an agent wrote something in a thread after you last opened it.
  * A fresh browser starts from "everything read" so first visit is calm. */
 const UNREAD_MAX_AGE_MS = 12 * 3600 * 1000;
-const NOTIFY_MAX_AGE_MS = 5 * 60 * 1000;
 function refreshUnread(threads) {
     if (!readMark) {
         readMark = {};
@@ -3203,49 +3203,76 @@ let notifyQueue = Promise.resolve();
 /* One live OS notification per thread: a newer report for the same thread
  * replaces the previous bubble instead of stacking a second one. */
 const liveNotifications = new Map();
+const savedNotifyDebug = store.get('notifyDebug', []);
+const notifyDebugLog = Array.isArray(savedNotifyDebug) ? savedNotifyDebug.slice(-120) : [];
+function recordNotifyDebug(entries) {
+    if (!entries.length)
+        return;
+    notifyDebugLog.push(...entries);
+    if (notifyDebugLog.length > 120)
+        notifyDebugLog.splice(0, notifyDebugLog.length - 120);
+    store.set('notifyDebug', notifyDebugLog);
+}
 function runNotifyCriticalSection(msgs) {
     const savedHigh = Number(store.get('lastNotifiedReportId', -1));
     const effectiveHigh = Math.max(lastNotifiedReportId, Number.isFinite(savedHigh) ? savedHigh : -1);
     const persisted = loadPersistedNotified();
     const now = Date.now();
+    // Only a visible AND focused tab counts as presence: a visible window on a
+    // second monitor or behind another app is still "away" (#85876).
+    const present = operatorPresent(document.hidden, document.hasFocus());
     const plan = planOrderedNotifications(msgs, {
         highWater: effectiveHigh,
         now,
-        maxAgeMs: NOTIFY_MAX_AGE_MS,
         jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS,
         notifiedIds,
         notifiedJobs,
         notifiedContent,
         persisted,
-        // Notifications are the "you were away" signal: while the tab is in the
-        // foreground the feed already shows the report, so pushing a popup for it
-        // is pure noise.
-        isVisible: !document.hidden,
+        isVisible: present,
     });
+    recordNotifyDebug(plan.suppressed.map(s => ({
+        ts: now, id: s.id, from: s.from, targetId: s.targetId,
+        action: 'suppressed', reason: s.reason, present,
+    })));
     if (plan.nextHighWater > lastNotifiedReportId) {
         lastNotifiedReportId = plan.nextHighWater;
         store.set('lastNotifiedReportId', lastNotifiedReportId);
     }
     if (!plan.toDeliver.length)
         return;
-    if (!alertsOn || typeof Notification === 'undefined' || Notification.permission !== 'granted')
+    const blocked = !alertsOn
+        ? 'alerts-off'
+        : (typeof Notification === 'undefined'
+            ? 'notifications-unsupported'
+            : (Notification.permission !== 'granted' ? 'permission-' + Notification.permission : ''));
+    if (blocked) {
+        recordNotifyDebug(plan.toDeliver.map(item => ({
+            ts: now, id: item.id, from: item.from, targetId: item.targetId,
+            action: 'blocked', reason: blocked, present,
+        })));
         return;
+    }
     // Claim all planned items atomically inside the lock before staggered OS delivery
     // so sibling tabs immediately see them as claimed and never duplicate.
     const claimed = plan.toDeliver.filter(item => claimNotificationOnce(item.id, item.jobKey, item.contentKey, now));
     if (!claimed.length)
         return;
+    recordNotifyDebug(claimed.map(item => ({
+        ts: now, id: item.id, from: item.from, targetId: item.targetId,
+        action: 'delivered', reason: present ? 'present' : 'away', present,
+    })));
     // Deliver strictly in ascending Raft ID order with 120ms spacing so the OS
     // notification center never reorders simultaneous notifications.
     claimed.forEach((item, idx) => {
         const fire = () => {
-            const f = reportParts(item.body);
-            const parsed = parseReport(item.body);
-            const failed = isTimeout(item.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
-            const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
-            const summary = plainTitle(f.narrative || f.chip || item.body, 140);
-            const body = oneLine(summary, 140) || `Report #${item.id} ready`;
             try {
+                const f = reportParts(item.body);
+                const parsed = parseReport(item.body);
+                const failed = isTimeout(item.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
+                const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
+                const summary = plainTitle(f.narrative || f.chip || item.body, 140);
+                const body = oneLine(summary, 140) || `Report #${item.id} ready`;
                 const prev = liveNotifications.get(item.tag);
                 if (prev) {
                     try {
@@ -3264,8 +3291,13 @@ function runNotifyCriticalSection(msgs) {
                     n.close();
                 };
             }
-            // code-lint: allow(taste.swallowed-failure) - Notification denial leaves the in-page toast path
-            catch (e) { }
+            // code-lint: allow(taste.swallowed-failure) - a Notification failure is recorded for the support hook
+            catch (e) {
+                recordNotifyDebug([{
+                        ts: Date.now(), id: item.id, from: item.from, targetId: item.targetId,
+                        action: 'error', reason: String((e && e.message) || e).slice(0, 120), present,
+                    }]);
+            }
         };
         if (idx === 0)
             fire();
@@ -5493,6 +5525,7 @@ window.__relay = {
     } },
     render: () => { const t0 = performance.now(); renderTimeline(true); return performance.now() - t0; },
     unread: () => ({ count: unreadByTask.size, ids: [...unreadByTask.keys()], title: document.title }),
+    notifyDebug: () => notifyDebugLog.slice(-60),
     markAllRead,
     openPalette, closePalette, paletteRows,
     telemetry: () => metricsSnapshot(),

@@ -178,6 +178,7 @@ spec-check:
 	@command -v $(TLA) >/dev/null 2>&1 || { echo "tla-ts not found (Flowkit tla required for the spec gate)" >&2; exit 2; }
 	$(TLA) web/spec/notify_planner.ts
 	$(TLA) web/spec/notify_value_gate.ts
+	$(TLA) web/spec/notify_delivery_gate.ts
 	$(TLA) web/spec/relay_loop_resilience.ts
 	$(TLA) web/spec/review_rounds.ts
 	$(TLA) web/spec/review_packet.ts
@@ -189,6 +190,7 @@ spec-check:
 # not vacuous). Slower than spec-check, so it stays off the default CI path.
 spec-mutate:
 	python3 web/spec/mutate_notify_planner.py
+	python3 web/spec/mutate_notify_delivery.py
 	python3 web/spec/mutate_relay_loop_resilience.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
