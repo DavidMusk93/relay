@@ -195,7 +195,8 @@ spec-mutate:
 	TLA="$$TLA_BIN" python3 web/spec/mutate_notify_delivery.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_relay_loop_resilience.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_budget_tree.py && \
-	TLA="$$TLA_BIN" python3 web/spec/mutate_tier_escalation.py
+	TLA="$$TLA_BIN" python3 web/spec/mutate_tier_escalation.py && \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_branch_race.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:

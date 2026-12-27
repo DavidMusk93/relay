@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod budget;
+mod explore;
 mod preflight;
 mod prompt;
 mod runner;
@@ -9183,6 +9184,15 @@ fn process_task(
     let mut dispatched_ids: Vec<i64> = Vec::new();
     let mut next_chain = t.chain.clone();
     if !next_chain.iter().any(|n| n == &cfg.name) { next_chain.push(cfg.name.clone()); }
+    let explore_specs = explore::parse_explore_specs(&result.output);
+    for spec in &explore_specs {
+        notes.push(format!(
+            "explore: {} branches (cap {} tok, oracle: {})",
+            spec.hypotheses.len(),
+            human_tokens(spec.branch_token_cap),
+            if spec.oracle.is_empty() { "manual" } else { spec.oracle.as_str() }
+        ));
+    }
     let thread_usage_after = read_thread_usage(cfg, &session_key);
     if let Some(telem) = usage_telemetry_note(&thread_usage_after, cfg.thread_token_cap) {
         notes.push(telem);
