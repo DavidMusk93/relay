@@ -114,6 +114,31 @@ typedef struct {
 typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
 
 #define MAX_LIVE_PROG 128
+#define MAX_COMPLETION_EVENTS 512
+typedef struct {
+    long long seq;
+    long long msg_id;
+    long long reply_to;
+    char *from;
+    char *kind;
+    char *status;
+    char *summary;
+    long long ts;
+} completion_event_t;
+
+typedef struct {
+    long long reports;
+    long long updated_ms;
+    uint32_t render_p95_ms;
+    uint32_t poll_p95_ms;
+    uint64_t notify_delivered;
+    uint64_t notify_suppressed;
+    uint64_t notify_blocked;
+    uint64_t notify_errors;
+    uint32_t long_tasks;
+    uint32_t state_bytes;
+} fe_metrics_t;
+
 typedef struct {
     int used;
     long long task_id;
@@ -137,6 +162,9 @@ struct mailbox {
     group_t *groups; int n_groups;
     message_t **msgs; int n_msgs, cap_msgs;
     feedback_t **feedbacks; int n_feedbacks, cap_feedbacks;
+    completion_event_t **events; int n_events, cap_events;
+    long long event_ack_seq;
+    fe_metrics_t fe;
     metric_slot metrics[M_COUNT];
     live_prog_t live_prog[MAX_LIVE_PROG];
     long long live_prog_seq;
@@ -339,6 +367,67 @@ static void message_free(message_t *msg) {
     sl_free(&msg->chain);
     free(msg);
 }
+static void completion_event_free(completion_event_t *ev) {
+    if (!ev) return;
+    free(ev->from); free(ev->kind); free(ev->status); free(ev->summary);
+    free(ev);
+}
+static void record_completion_event_locked(mailbox *m, const message_t *msg) {
+    if (!msg || !msg->from || is_human_identity(msg->from)) return;
+    completion_event_t *ev = xcalloc(1, sizeof(*ev));
+    ev->seq = msg->id;
+    ev->msg_id = msg->id;
+    ev->reply_to = msg->reply_to > 0 ? msg->reply_to : msg->id;
+    ev->from = xstrdup(msg->from);
+    ev->kind = xstrdup(msg->kind ? msg->kind : "report");
+    ev->ts = msg->ts;
+    const char *body = msg->body ? msg->body : "";
+    /* Fast bounded scan of JSON report head for status & narrative preview. */
+    char status_buf[32] = "ok";
+    const char *sp = strstr(body, "\"status\":\"");
+    if (sp && (size_t)(sp - body) < 512) {
+        sp += 10;
+        size_t si = 0;
+        while (sp[si] && sp[si] != '"' && si + 1 < sizeof(status_buf)) { status_buf[si] = sp[si]; si++; }
+        status_buf[si] = 0;
+    }
+    ev->status = xstrdup(status_buf);
+    const char *src = body;
+    const char *np = strstr(body, "\"narrative\":\"");
+    if (np && (size_t)(np - body) < 1024) src = np + 13;
+    char sum[241];
+    size_t si = 0;
+    for (size_t i = 0; src[i] && si + 1 < sizeof(sum); i++) {
+        if (src != body && src[i] == '"') break;
+        if (src != body && src[i] == '\\' && src[i + 1]) {
+            char nxt = src[++i];
+            if (nxt == 'n' || nxt == 'r' || nxt == 't') sum[si++] = ' ';
+            else sum[si++] = nxt;
+        } else if (src[i] == '\n' || src[i] == '\r') {
+            sum[si++] = ' ';
+        } else {
+            sum[si++] = src[i];
+        }
+    }
+    while (si > 0 && ((unsigned char)sum[si - 1] & 0xC0) == 0x80) si--;
+    if (si > 0 && ((unsigned char)sum[si - 1] & 0x80) != 0) {
+        /* Trim incomplete trailing UTF-8 lead byte if any. */
+        unsigned char c = (unsigned char)sum[si - 1];
+        if ((c & 0xE0) == 0xC0 || (c & 0xF0) == 0xE0 || (c & 0xF8) == 0xF0) si--;
+    }
+    sum[si] = 0;
+    ev->summary = xstrdup(sum);
+    if (m->n_events >= MAX_COMPLETION_EVENTS) {
+        completion_event_free(m->events[0]);
+        memmove(m->events, m->events + 1, sizeof(completion_event_t *) * (size_t)(m->n_events - 1));
+        m->n_events--;
+    }
+    if (m->n_events == m->cap_events) {
+        m->cap_events = m->cap_events ? m->cap_events * 2 : 64;
+        m->events = xrealloc(m->events, sizeof(completion_event_t *) * (size_t)m->cap_events);
+    }
+    m->events[m->n_events++] = ev;
+}
 static void clear_state(mailbox *m) {
     for (int i = 0; i < m->n_agents; i++) {
         free(m->agents[i].name); free(m->agents[i].harness);
@@ -353,6 +442,9 @@ static void clear_state(mailbox *m) {
     for (int i = 0; i < MAX_LIVE_PROG; i++) { free(m->live_prog[i].body); m->live_prog[i].body = NULL; m->live_prog[i].used = 0; }
     for (int i = 0; i < m->n_feedbacks; i++) feedback_free(m->feedbacks[i]);
     free(m->feedbacks); m->feedbacks = NULL; m->n_feedbacks = 0; m->cap_feedbacks = 0;
+    for (int i = 0; i < m->n_events; i++) completion_event_free(m->events[i]);
+    free(m->events); m->events = NULL; m->n_events = 0; m->cap_events = 0;
+    m->event_ack_seq = 0;
 }
 
 /* Ephemeral in-memory progress table (never enters Raft log or snapshots). */
@@ -643,6 +735,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         if (!strcmp(msg->kind, "report") && msg->reply_to > 0) {
             live_prog_clear_locked(m, msg->reply_to, msg->from);
         }
+        if (!strcmp(msg->kind, "report")) {
+            record_completion_event_locked(m, msg);
+        }
         if (!is_record) {
             for (int i = 0; i < msg->recipients.n; i++) {
                 agent_t *a = ensure_agent(m, msg->recipients.v[i]);
@@ -817,6 +912,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             if (note) { free(fb->note); fb->note = xstrdup(note); }
             fb->updated_ts = j_int(j_get(cmd, "ts"), fb->updated_ts);
         }
+    } else if (!strcmp(op, "events_ack")) {
+        long long seq = j_int(j_get(cmd, "seq"), 0);
+        if (seq > m->event_ack_seq) m->event_ack_seq = seq;
     }
     json_free(cmd);
     pthread_cond_broadcast(&m->cv);
@@ -886,6 +984,14 @@ static void sb_group(sb *b, const group_t *g) {
     sb_puts(b, ",\"members\":"); sb_strlist(b, &g->members);
     sb_printf(b, ",\"idx\":%lld}", g->idx);
 }
+static void sb_completion_event(sb *b, const completion_event_t *ev) {
+    sb_printf(b, "{\"seq\":%lld,\"msg_id\":%lld,\"reply_to\":%lld,\"from\":", ev->seq, ev->msg_id, ev->reply_to);
+    sb_json_str(b, ev->from ? ev->from : "", strlen(ev->from ? ev->from : ""));
+    sb_puts(b, ",\"kind\":"); sb_json_str(b, ev->kind ? ev->kind : "", strlen(ev->kind ? ev->kind : ""));
+    sb_puts(b, ",\"status\":"); sb_json_str(b, ev->status ? ev->status : "ok", strlen(ev->status ? ev->status : "ok"));
+    sb_puts(b, ",\"summary\":"); sb_json_str(b, ev->summary ? ev->summary : "", strlen(ev->summary ? ev->summary : ""));
+    sb_printf(b, ",\"ts\":%lld}", ev->ts);
+}
 static void sb_feedback(sb *b, const feedback_t *fb) {
     sb_printf(b, "{\"id\":%lld,\"from\":", fb->id);
     sb_json_str(b, fb->from, strlen(fb->from));
@@ -916,6 +1022,8 @@ int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     }
     sb_puts(&b, "],\"feedback\":[");
     for (int i = 0; i < m->n_feedbacks; i++) { if (i) sb_putc(&b, ','); sb_feedback(&b, m->feedbacks[i]); }
+    sb_printf(&b, "],\"event_ack_seq\":%lld,\"completion_events\":[", m->event_ack_seq);
+    for (int i = 0; i < m->n_events; i++) { if (i) sb_putc(&b, ','); sb_completion_event(&b, m->events[i]); }
     sb_puts(&b, "]}");
     pthread_mutex_unlock(&m->mu);
     *out = b.s; *out_len = b.len;
@@ -1048,6 +1156,25 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
             m->feedbacks = xrealloc(m->feedbacks, sizeof(feedback_t *) * (size_t)m->cap_feedbacks);
         }
         m->feedbacks[m->n_feedbacks++] = fb;
+    }
+    m->event_ack_seq = j_int(j_get(root, "event_ack_seq"), 0);
+    const jval *evs = j_get(root, "completion_events");
+    for (int i = 0; i < j_len(evs); i++) {
+        const jval *je = j_at(evs, i);
+        completion_event_t *ev = xcalloc(1, sizeof(*ev));
+        ev->seq = j_int(j_get(je, "seq"), 0);
+        ev->msg_id = j_int(j_get(je, "msg_id"), 0);
+        ev->reply_to = j_int(j_get(je, "reply_to"), 0);
+        ev->from = xstrdup(j_str(j_get(je, "from"), ""));
+        ev->kind = xstrdup(j_str(j_get(je, "kind"), "report"));
+        ev->status = xstrdup(j_str(j_get(je, "status"), "ok"));
+        ev->summary = xstrdup(j_str(j_get(je, "summary"), ""));
+        ev->ts = j_int(j_get(je, "ts"), 0);
+        if (m->n_events == m->cap_events) {
+            m->cap_events = m->cap_events ? m->cap_events * 2 : 64;
+            m->events = xrealloc(m->events, sizeof(completion_event_t *) * (size_t)m->cap_events);
+        }
+        m->events[m->n_events++] = ev;
     }
     pthread_mutex_unlock(&m->mu);
     json_free(root);
@@ -1999,7 +2126,9 @@ static void handle_state(hctx *x) {
         sb_puts(&out, ",\"body\":"); sb_json_str(&out, lp->body, lp->body_len);
         sb_putc(&out, '}');
     }
-    sb_puts(&out, "]}");
+    long long ev_ack = m->event_ack_seq;
+    long long ev_latest = m->n_events > 0 ? m->events[m->n_events - 1]->seq : 0;
+    sb_printf(&out, "],\"event_ack_seq\":%lld,\"event_latest_seq\":%lld}", ev_ack, ev_latest);
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);
     metric_record(m, M_STATE, now_ms() - t0, 0);
@@ -2100,10 +2229,18 @@ static void handle_metrics(hctx *x) {
     metric_slot copy[M_COUNT];
     int n_agents = 0, n_online = 0, n_closed = 0, n_groups = 0, n_msgs = 0, n_fb = 0, n_fb_open = 0, active_conns = 0;
     long long queued_total = 0, queued_closed = 0;
+    long long ev_ack = 0, ev_latest = 0;
+    int n_events = 0, ev_unacked = 0;
+    fe_metrics_t fe_copy;
     size_t msg_body_bytes = 0;
 
     pthread_mutex_lock(&m->mu);
     memcpy(copy, m->metrics, sizeof(copy));
+    fe_copy = m->fe;
+    ev_ack = m->event_ack_seq;
+    n_events = m->n_events;
+    ev_latest = n_events > 0 ? m->events[n_events - 1]->seq : 0;
+    for (int i = 0; i < n_events; i++) if (m->events[i]->seq > ev_ack) ev_unacked++;
     long long now = now_ms();
     n_agents = 0;
     for (int i = 0; i < m->n_agents; i++) {
@@ -2129,6 +2266,13 @@ static void handle_metrics(hctx *x) {
               RELAY_VERSION, m->node_id, raft_role_name(role), lid, term, commit, last, snap, uptime_s);
     sb_printf(&out, ",\"mailbox\":{\"agents_total\":%d,\"agents_online\":%d,\"agents_closed\":%d,\"groups_total\":%d,\"messages_total\":%d,\"message_body_bytes\":%zu,\"queued_total\":%lld,\"queued_closed\":%lld,\"feedback_total\":%d,\"feedback_open\":%d,\"active_conns\":%d}",
               n_agents, n_online, n_closed, n_groups, n_msgs, msg_body_bytes, queued_total, queued_closed, n_fb, n_fb_open, active_conns);
+    sb_printf(&out, ",\"completion_events\":{\"retained\":%d,\"latest_seq\":%lld,\"ack_seq\":%lld,\"unacked\":%d}",
+              n_events, ev_latest, ev_ack, ev_unacked);
+    sb_printf(&out, ",\"fe\":{\"reports\":%lld,\"updated_ms\":%lld,\"render_p95_ms\":%u,\"poll_p95_ms\":%u,\"notify_delivered\":%llu,\"notify_suppressed\":%llu,\"notify_blocked\":%llu,\"notify_errors\":%llu,\"long_tasks\":%u,\"state_bytes\":%u}",
+              fe_copy.reports, fe_copy.updated_ms, fe_copy.render_p95_ms, fe_copy.poll_p95_ms,
+              (unsigned long long)fe_copy.notify_delivered, (unsigned long long)fe_copy.notify_suppressed,
+              (unsigned long long)fe_copy.notify_blocked, (unsigned long long)fe_copy.notify_errors,
+              fe_copy.long_tasks, fe_copy.state_bytes);
     sb_puts(&out, ",\"ops\":{");
     for (int i = 0; i < M_COUNT; i++) {
         metric_slot *s = &copy[i];
@@ -2151,6 +2295,73 @@ static void handle_metrics(hctx *x) {
     sb_puts(&out, "}}");
     send_json(x->c, 200, out.s); sb_free(&out);
 }
+static void handle_events(hctx *x) {
+    mailbox *m = x->m;
+    char qa[32] = {0}, ql[32] = {0};
+    long long after = -1;
+    int limit = 64;
+    if (query_param(x->r->query, "after", qa, sizeof(qa))) after = strtoll(qa, NULL, 10);
+    if (query_param(x->r->query, "limit", ql, sizeof(ql))) {
+        int lv = atoi(ql);
+        if (lv > 0 && lv <= 256) limit = lv;
+    }
+    sb out; sb_init(&out);
+    pthread_mutex_lock(&m->mu);
+    long long ack_seq = m->event_ack_seq;
+    long long latest_seq = m->n_events > 0 ? m->events[m->n_events - 1]->seq : 0;
+    long long cursor = after >= 0 ? after : ack_seq;
+    int unacked = 0;
+    for (int i = 0; i < m->n_events; i++) if (m->events[i]->seq > ack_seq) unacked++;
+    sb_printf(&out, "{\"ack_seq\":%lld,\"latest_seq\":%lld,\"unacked\":%d,\"events\":[", ack_seq, latest_seq, unacked);
+    int emitted = 0;
+    for (int i = 0; i < m->n_events && emitted < limit; i++) {
+        if (m->events[i]->seq <= cursor) continue;
+        if (emitted++) sb_putc(&out, ',');
+        sb_completion_event(&out, m->events[i]);
+    }
+    sb_puts(&out, "]}");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+}
+
+static void handle_events_ack(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    long long seq = j_int(j_get(b, "seq"), 0);
+    if (seq <= 0) { send_err(x->c, 400, "seq must be > 0"); return; }
+    sb cmd; sb_init(&cmd);
+    sb_printf(&cmd, "{\"op\":\"events_ack\",\"seq\":%lld}", seq);
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    if (rc == 0) {
+        pthread_mutex_lock(&m->mu);
+        long long ack_seq = m->event_ack_seq;
+        pthread_mutex_unlock(&m->mu);
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"ack_seq\":%lld}", ack_seq);
+        send_json(x->c, 200, resp);
+    } else if (rc == -1) send_err(x->c, 503, "not leader");
+    else send_err(x->c, 500, "propose failed");
+}
+
+static void handle_fe_metrics(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    pthread_mutex_lock(&m->mu);
+    m->fe.reports++;
+    m->fe.updated_ms = wall_ms();
+    long long v;
+    v = j_int(j_get(b, "render_p95_ms"), -1); if (v >= 0) m->fe.render_p95_ms = (uint32_t)v;
+    v = j_int(j_get(b, "poll_p95_ms"), -1); if (v >= 0) m->fe.poll_p95_ms = (uint32_t)v;
+    v = j_int(j_get(b, "notify_delivered"), -1); if (v >= 0) m->fe.notify_delivered = (uint64_t)v;
+    v = j_int(j_get(b, "notify_suppressed"), -1); if (v >= 0) m->fe.notify_suppressed = (uint64_t)v;
+    v = j_int(j_get(b, "notify_blocked"), -1); if (v >= 0) m->fe.notify_blocked = (uint64_t)v;
+    v = j_int(j_get(b, "notify_errors"), -1); if (v >= 0) m->fe.notify_errors = (uint64_t)v;
+    v = j_int(j_get(b, "long_tasks"), -1); if (v >= 0) m->fe.long_tasks = (uint32_t)v;
+    v = j_int(j_get(b, "state_bytes"), -1); if (v >= 0) m->fe.state_bytes = (uint32_t)v;
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, "{\"ok\":true}");
+}
+
 static void handle_agents(hctx *x) {
     mailbox *m = x->m;
     sb out; sb_init(&out); sb_puts(&out, "{\"agents\":[");
@@ -2562,6 +2773,26 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
     if (!strcmp(rest, "/v1/metrics")) {
         if (!strcmp(method, "GET")) { handle_metrics(&x); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/fe-metrics")) {
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_fe_metrics(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "POST", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/events")) {
+        if (!strcmp(method, "GET")) { handle_events(&x); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
+    if (!strcmp(rest, "/v1/events/ack")) {
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_events_ack(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "POST", "method not allowed"); return;
     }
     if (!strcmp(rest, "/v1/agents")) {
         if (!strcmp(method, "GET")) { handle_agents(&x); return; }

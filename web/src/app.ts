@@ -4789,6 +4789,86 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     renderTimeline(false);
     firstLoad = false;
   }
+  let lastRaftEventAck = 0;
+  let raftEventSyncInFlight = false;
+  async function syncRaftCompletionEvents(s: any) {
+    const latestSeq = Number(s && s.event_latest_seq) || 0;
+    const ackSeq = Number(s && s.event_ack_seq) || 0;
+    if (ackSeq > lastRaftEventAck) lastRaftEventAck = ackSeq;
+    if (latestSeq <= lastRaftEventAck || raftEventSyncInFlight) return;
+    raftEventSyncInFlight = true;
+    try {
+      const data = await api(`/events?after=${lastRaftEventAck}&limit=64`);
+      const events = Array.isArray(data && data.events) ? data.events : [];
+      const serverAck = Number(data && data.ack_seq) || 0;
+      if (serverAck > lastRaftEventAck) lastRaftEventAck = serverAck;
+      const present = operatorPresent(document.hidden, document.hasFocus());
+      const now = Date.now();
+      let maxHandled = lastRaftEventAck;
+      for (const ev of events) {
+        const seq = Number(ev && ev.seq) || 0;
+        if (seq <= lastRaftEventAck) continue;
+        maxHandled = Math.max(maxHandled, seq);
+        if (present) {
+          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'suppressed', reason: 'visible', present }]);
+          continue;
+        }
+        if (alertsOn && typeof Notification !== 'undefined' && Notification.permission === 'granted' && !notifiedIds.has(ev.msg_id)) {
+          notifiedIds.add(ev.msg_id);
+          try {
+            const failed = ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped';
+            const title = `${failed ? '✗' : '✓'} @${ev.from} · #${ev.reply_to || ev.msg_id}`;
+            const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
+            const tag = `relay-job-${ev.reply_to || ev.msg_id}`;
+            const n = new Notification(title, { body, tag, renotify: true } as NotificationOptions);
+            liveNotifications.set(tag, n);
+            n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
+            n.onclick = () => { window.focus(); openTask(ev.reply_to || ev.msg_id); n.close(); };
+            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'delivered', reason: 'raft-event', present }]);
+          }
+          // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug
+          catch (e) {
+            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
+          }
+        }
+      }
+      if (maxHandled > lastRaftEventAck) {
+        await api('/events/ack', { method: 'POST', body: JSON.stringify({ seq: maxHandled }) });
+        lastRaftEventAck = maxHandled;
+      }
+    }
+    // code-lint: allow(taste.swallowed-failure) - retry on next poll if Raft leader is transitioning
+    catch (_) {}
+    finally { raftEventSyncInFlight = false; }
+  }
+
+  let lastFeMetricsPush = 0;
+  function maybePushFeMetrics() {
+    const now = Date.now();
+    if (!authenticated || now - lastFeMetricsPush < 60000) return;
+    lastFeMetricsPush = now;
+    let delivered = 0, suppressed = 0, blocked = 0, errors = 0;
+    for (const e of notifyDebugLog) {
+      if (e.action === 'delivered') delivered++;
+      else if (e.action === 'suppressed') suppressed++;
+      else if (e.action === 'blocked') blocked++;
+      else if (e.action === 'error') errors++;
+    }
+    const payload = {
+      render_p95_ms: Math.round(perf.p(perf.renderMs, 0.95) || 0),
+      poll_p95_ms: Math.round(perf.p(metrics.rtts, 0.95) || 0),
+      notify_delivered: delivered,
+      notify_suppressed: suppressed,
+      notify_blocked: blocked,
+      notify_errors: errors,
+      long_tasks: perf.longTasks.length,
+      state_bytes: JSON.stringify(state || {}).length,
+    };
+    api('/fe-metrics', { method: 'POST', body: JSON.stringify(payload) })
+      // code-lint: allow(taste.swallowed-failure) - telemetry push is best-effort
+      .catch(() => {});
+  }
+
   let pendingReload = false;
   async function load() {
     if (!authenticated) return;
@@ -4798,6 +4878,8 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const s = await api(stateSince > 0 ? `/state?since=${stateSince}` : '/state');
       metrics.pollsOk++; metrics.pollsErr = 0;
       renderState(s);
+      void syncRaftCompletionEvents(s);
+      maybePushFeMetrics();
       const maxId = Math.max(0, ...((state.messages || []).map((m: any) => Number(m.id) || 0)));
       if (maxId > stateSince) stateSince = maxId;
     }

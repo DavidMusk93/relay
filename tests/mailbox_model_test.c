@@ -56,6 +56,9 @@ int main(void) {
         /* human identities are not runnable agents: no queue and no agent stub */
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"@lead\"],\"kind\":\"task\",\"body\":\"@lead notify\",\"ts\":30}",
         "{\"op\":\"send\",\"from\":\"lead\",\"to\":[\"#chatroom\"],\"kind\":\"task\",\"body\":\"@alice @lead check\",\"ts\":31}",
+        "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"#chatroom\"],\"kind\":\"report\",\"body\":\"{\\\"v\\\":1,\\\"status\\\":\\\"ok\\\",\\\"narrative\\\":\\\"kache sharded index shipped\\\"}\",\"ts\":32,\"reply_to\":9}",
+        "{\"op\":\"events_ack\",\"seq\":26}",
+        "{\"op\":\"events_ack\",\"seq\":10}",
         ext1, ext2, ext3,
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
@@ -115,6 +118,10 @@ int main(void) {
     CHECK(esc_count == 1, "review escalation must be recorded exactly once (dedupe by reply_to), got %d", esc_count);
     CHECK(strstr(sa, "exceeded the 10m SLA") != NULL, "review escalation body missing");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
+    CHECK(strstr(sa, "\"completion_events\":[") != NULL && strstr(sa, "kache sharded index shipped") != NULL,
+          "report must emit Raft-backed completion event");
+    CHECK(strstr(sa, "\"event_ack_seq\":26") != NULL,
+          "events_ack must advance monotonically and ignore stale ack seq 10");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
     char *sb = stmt_snapshot(b);

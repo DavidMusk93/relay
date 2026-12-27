@@ -179,6 +179,7 @@ spec-check:
 	$(TLA) web/spec/notify_planner.ts
 	$(TLA) web/spec/notify_value_gate.ts
 	$(TLA) web/spec/notify_delivery_gate.ts
+	$(TLA) web/spec/completion_events.ts
 	$(TLA) web/spec/relay_loop_resilience.ts
 	$(TLA) web/spec/review_rounds.ts
 	$(TLA) web/spec/review_packet.ts
