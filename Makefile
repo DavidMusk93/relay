@@ -173,26 +173,27 @@ auto-ui-check:
 	cd web && node auto-ui/train.mjs --check
 
 # ---- formal model gate (tla-ts) ----
-TLA ?= tla
+TLA ?=
 spec-check:
-	@command -v $(TLA) >/dev/null 2>&1 || { echo "tla-ts not found (Flowkit tla required for the spec gate)" >&2; exit 2; }
-	$(TLA) web/spec/notify_planner.ts
-	$(TLA) web/spec/notify_value_gate.ts
-	$(TLA) web/spec/notify_delivery_gate.ts
-	$(TLA) web/spec/completion_events.ts
-	$(TLA) web/spec/relay_loop_resilience.ts
-	$(TLA) web/spec/review_rounds.ts
-	$(TLA) web/spec/review_packet.ts
-	$(TLA) web/spec/attention.ts
-	$(TLA) web/spec/dispatch_depth.ts
+	@TLA_BIN="$(TLA)"; \
+	if [ -z "$$TLA_BIN" ]; then TLA_BIN="$$(./scripts/toolchain.sh tla-fetch)"; fi; \
+	count=0; \
+	for spec in web/spec/*.ts; do \
+	  echo "=== tla-ts: $$spec ==="; \
+	  "$$TLA_BIN" "$$spec" || exit 1; \
+	  count=$$((count + 1)); \
+	done; \
+	echo "spec-check passed: $$count tla-ts models, 0 errors"
 
-# Mutation harness: re-introduce each defect the notify planner fix removed and
-# require the spec to report the matching invariant violation (proves the spec is
-# not vacuous). Slower than spec-check, so it stays off the default CI path.
+# Mutation harness: re-introduce each defect the fix removed and require the
+# spec to report the matching invariant violation (proves specs are not vacuous).
+# Slower than spec-check, so it stays off the default CI path.
 spec-mutate:
-	python3 web/spec/mutate_notify_planner.py
-	python3 web/spec/mutate_notify_delivery.py
-	python3 web/spec/mutate_relay_loop_resilience.py
+	@TLA_BIN="$(TLA)"; \
+	if [ -z "$$TLA_BIN" ]; then TLA_BIN="$$(./scripts/toolchain.sh tla-fetch)"; fi; \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_notify_planner.py && \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_notify_delivery.py && \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_relay_loop_resilience.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:

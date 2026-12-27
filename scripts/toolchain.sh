@@ -17,6 +17,9 @@ ZIG_URL="https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz"
 ZIG_SHA="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
 FILC_URL="https://github.com/pizlonator/fil-c/releases/download/v0.686/filc-0.686-linux-x86_64.tar.xz"
 FILC_SHA="60bfbe8ee63d7e462394aa8d5e44fee675de892bcf800d9cc80d86378cad6b07"
+TLA_VERSION="0.0.30"
+TLA_DIR="$DIR/tla-ts"
+TLA_BIN="$TLA_DIR/node_modules/.bin/tla"
 
 # Print (and export) the egress curl must use. Environment first, git config
 # second, direct last. Never invents a proxy that is not configured, and an
@@ -79,6 +82,23 @@ fetch() { # url sha tarball dir
   if [ ! -d "$DIR/$dir" ]; then tar -xf "$DIR/$tar" -C "$DIR"; fi
 }
 
+tla_fetch() {
+  if [ -x "$TLA_BIN" ]; then
+    echo "$TLA_BIN"
+    return 0
+  fi
+  if command -v tla >/dev/null 2>&1; then
+    command -v tla
+    return 0
+  fi
+  command -v npm >/dev/null 2>&1 || { echo "tla-ts: npm is required to install tla-ts@$TLA_VERSION" >&2; return 2; }
+  mkdir -p "$TLA_DIR"
+  resolve_proxy >&2
+  npm --prefix "$TLA_DIR" install --no-save --no-audit --no-fund "tla-ts@$TLA_VERSION" >&2
+  [ -x "$TLA_BIN" ] || { echo "tla-ts: install finished without $TLA_BIN" >&2; return 2; }
+  echo "$TLA_BIN"
+}
+
 case "${1:-fetch}" in
   fetch)
     mkdir -p "$DIR"
@@ -99,8 +119,11 @@ case "${1:-fetch}" in
   filc-check)
     filc_check
     ;;
+  tla-fetch)
+    tla_fetch
+    ;;
   proxy)
     resolve_proxy
     ;;
-  *) echo "usage: scripts/toolchain.sh [fetch|filc-check|proxy]" >&2; exit 2 ;;
+  *) echo "usage: scripts/toolchain.sh [fetch|filc-check|tla-fetch|proxy]" >&2; exit 2 ;;
 esac

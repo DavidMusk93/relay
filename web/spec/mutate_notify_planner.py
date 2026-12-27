@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mutation harness: each mutation re-introduces one defect the fix removed and
 must make `tla web/spec/notify_planner.ts` report an invariant violation."""
+import os
 import pathlib
 import re
 import subprocess
@@ -9,7 +10,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SPEC = ROOT / 'web/spec/notify_planner.ts'
 OUT = ROOT / '.tmp/spec-mut'
-TLA = 'tla'
+LOCAL_TLA = ROOT / '.tmp/toolchain/tla-ts/node_modules/.bin/tla'
+TLA = os.environ.get('TLA') or (str(LOCAL_TLA) if LOCAL_TLA.exists() else 'tla')
 SRC = SPEC.read_text()
 
 MUTATIONS = {

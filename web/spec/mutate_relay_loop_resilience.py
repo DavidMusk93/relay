@@ -6,6 +6,7 @@ must make `tla web/spec/relay_loop_resilience.ts` report an invariant violation.
 A spec that catches nothing is decorative: this proves the warning-vs-failure
 partitioning invariants are reachable and non-vacuous (#46658).
 """
+import os
 import pathlib
 import re
 import subprocess
@@ -14,7 +15,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SPEC = ROOT / 'web/spec/relay_loop_resilience.ts'
 OUT = ROOT / '.tmp/spec-mut'
-TLA = 'tla'
+LOCAL_TLA = ROOT / '.tmp/toolchain/tla-ts/node_modules/.bin/tla'
+TLA = os.environ.get('TLA') or (str(LOCAL_TLA) if LOCAL_TLA.exists() else 'tla')
 SRC = SPEC.read_text()
 
 MUTATIONS = {
