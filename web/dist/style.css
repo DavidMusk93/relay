@@ -2915,6 +2915,61 @@ figure.code.log[data-terminal]:hover { filter: saturate(1.12); }
   color: var(--ink);
 }
 
+/* Focus bar primary soft button & overflow action sheet */
+button.btn-primary-soft {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+button.btn-primary-soft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-soft) 75%, var(--accent) 25%);
+}
+.focus-more-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.focus-more-list > button {
+  width: 100%;
+  padding: 11px 14px;
+  text-align: left;
+  border-radius: 10px;
+}
+.fmt-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12px;
+  font-weight: 700;
+}
+.fmt-toggle[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+/* Mobile-first shell: reclaim vertical space, hide bottom nav in focus/keyboard,
+   collapse markdown toolbar by default, keep session target visible & touch-sized. */
+:root { --tap-min: 40px; }
+@media (max-width: 860px) {
+  body.focused .mobile-nav,
+  body.kbd-open .mobile-nav { display: none !important; }
+  body.kbd-open .rooms { display: none !important; }
+  .composer:not(.tools-open) .composer-tools { display: none; }
+  .nav-hist-btn { min-width: 34px; height: 32px; font-size: 16px; }
+  .session-bar { padding: 6px 10px; margin-bottom: 5px; }
+  .session-bar-btn { min-height: 30px; padding: 4px 10px; }
+  .focus-bar { padding: 6px 10px; gap: 6px; }
+  .focus-bar .ghost.sm { min-height: 34px; padding: 5px 11px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .aui-terminal-block, .aui-layer-terminal, .report-status, .md-lint, figure.code.log[data-terminal] { transition: none; }
   .aui-terminal-block:active { transform: none; }

@@ -513,11 +513,18 @@ def mobile_layout_and_features(browser):
         foc = page.evaluate("""() => {
             const bar = document.getElementById('focusBar');
             const comp = document.querySelector('.composer-wrap');
+            const sbar = document.getElementById('sessionBar');
+            const mnav = document.querySelector('.mobile-nav');
+            const feed = document.getElementById('feedScroll');
             const br = bar.getBoundingClientRect();
             const cr = comp.getBoundingClientRect();
+            const fr = feed.getBoundingClientRect();
             return {mtab: document.body.getAttribute('data-mtab'),
                     barHidden: bar.hidden, barTop: Math.round(br.top),
                     compVis: getComputedStyle(comp).display !== 'none' && cr.height > 20,
+                    sessionVis: !!(sbar && getComputedStyle(sbar).display !== 'none' && sbar.classList.contains('bound')),
+                    navHidden: !!(mnav && getComputedStyle(mnav).display === 'none'),
+                    feedHeight: Math.round(fr.height),
                     docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
         }""")
         if foc["mtab"] != "chat" or foc["barHidden"]:
@@ -526,10 +533,26 @@ def mobile_layout_and_features(browser):
             problems.append(f"mobile focusBar should sit at top of chat column, saw top={foc['barTop']}")
         if not foc["compVis"]:
             problems.append(f"mobile focused view must keep composer visible: {foc}")
+        if not foc["sessionVis"]:
+            problems.append(f"mobile focused view must keep persistent #sessionBar visible and bound: {foc}")
+        if not foc["navHidden"]:
+            problems.append(f"mobile focused view should hide bottom .mobile-nav to reclaim reading space: {foc}")
+        if foc["feedHeight"] < 400:
+            problems.append(f"mobile focused reading area too small ({foc['feedHeight']}px < 400px): {foc}")
         if foc["docOverflow"] > 1:
             problems.append(f"mobile focused view overflows horizontally by {foc['docOverflow']}px")
 
     ctx.close()
+    # Compact Android viewport (360x800) zero horizontal overflow check
+    ctx_sm = browser.new_context(viewport={"width": 360, "height": 800})
+    page_sm = ctx_sm.new_page()
+    page_sm.goto("http://127.0.0.1:18792/", wait_until="load")
+    page_sm.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page_sm.wait_for_timeout(200)
+    ov_sm = page_sm.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    if ov_sm > 1:
+        problems.append(f"compact mobile (360x800) overflows horizontally by {ov_sm}px")
+    ctx_sm.close()
     return problems
 
 

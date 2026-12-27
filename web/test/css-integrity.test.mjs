@@ -107,3 +107,13 @@ test('todo cards enforce uniform 1-row meta + 2-line header + 2-line content wit
   assert.match(css, /\.todo-card:hover\s*\{[^}]*translateY\(/, '.todo-card:hover should provide lively tactile lift');
   assert.doesNotMatch(css, /\.todo-hover-pop\b/, 'retired awkward .todo-hover-pop should stay removed');
 });
+
+test('mobile shell hides bottom nav in focus/keyboard, collapses composer tools, and defines touch target token', () => {
+  assert.match(css, /--tap-min:\s*\d+px/, 'must define --tap-min touch target token');
+  assert.match(css, /body\.focused \.mobile-nav[\s\S]*display:\s*none/, 'mobile focus view must hide bottom nav to reclaim reading height');
+  assert.match(css, /\.composer:not\(\.tools-open\)\s+\.composer-tools\s*\{\s*display:\s*none/, 'mobile composer must collapse markdown toolbar by default');
+  assert.match(html, /id="fmtToggleBtn"/, 'index.html must include mobile formatting toolbar toggle');
+  assert.match(html, /id="sessionBar"/, 'index.html must include persistent session context bar');
+  assert.match(html, /id="navPrevBtn"/, 'index.html must include global prev navigation button');
+  assert.match(html, /id="navNextBtn"/, 'index.html must include global next navigation button');
+});

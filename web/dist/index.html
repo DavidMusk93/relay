@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=f6034a80">
+<link rel="stylesheet" href="style.css?v=b25e245a">
 </head>
 <body data-mtab="chat">
 
@@ -139,6 +139,7 @@
             <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>
             <div class="input-foot">
               <button type="button" class="at" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <button type="button" class="fmt-toggle only-sm" id="fmtToggleBtn" aria-pressed="false" title="Toggle formatting toolbar" aria-label="Formatting toolbar">Aa</button>
               <div class="seg" id="kindSeg" role="group" aria-label="Message kind">
                 <button type="button" class="on" data-kind="task">task</button>
                 <button type="button" data-kind="msg">msg</button>
@@ -205,8 +206,15 @@
   </div>
 </div>
 
+<div class="sheet-bg" id="focusMoreSheet" role="dialog" aria-modal="true" aria-label="Task actions">
+  <div class="sheet" style="max-width:400px">
+    <div class="sheet-head"><h3 id="focusMoreTitle">Task actions</h3><div class="spacer"></div><button type="button" class="quiet" id="closeFocusMore">Done</button></div>
+    <div class="focus-more-list" id="focusMoreList"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=f88a3c8c"></script>
+<script type="module" src="app.js?v=8744071e"></script>
 </body>
 </html>

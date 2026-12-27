@@ -2865,70 +2865,113 @@ function updateFocusBar() {
     const agent = agentEl ? agentEl.getAttribute('data-agent') : '';
     const hasReport = th && th.replies.some(x => x.kind === 'report');
     const older = threadMore.get(focusRoot)
-        ? `<button type="button" class="ghost sm" data-load-earlier="1">Load earlier</button>` : '';
-    const rerun = hasReport ? `<button type="button" class="ghost sm" data-rerun-focus="1" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : '';
+        ? `<button type="button" class="ghost" data-load-earlier="1">Load earlier messages</button>` : '';
+    const rerun = hasReport ? `<button type="button" class="ghost" data-rerun-focus="1" title="Start a new task with the previous report and trace tail attached">Rerun task</button>` : '';
     const isLive = th && th.progress.size > 0;
     const timedOut = th && th.replies.some(x => x.kind === 'report' && isTimeout(x.body));
-    const steer = isLive ? `<button type="button" class="ghost sm" data-steer-focus="1" title="Stop current run and redirect in the same bound session">Steer</button>` : '';
+    const steer = isLive ? `<button type="button" class="ghost sm btn-primary-soft" data-steer-focus="1" title="Stop current run and redirect in the same bound session">Steer</button>` : '';
     const contLabel = timedOut ? 'Resume' : 'Continue';
-    const cont = (!isLive && agent) ? `<button type="button" class="ghost sm ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${contLabel}</button>` : '';
-    const compact = agent ? `<button type="button" class="ghost sm" data-compact-focus="1" title="Compress @${esc(agent)}'s bound session context">Compact</button>` : '';
-    const actions = status === 'done'
-        ? `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
-         <button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
-        : `<button type="button" class="ghost sm" data-set-status="review">Request review</button>
-         <button type="button" class="ghost sm" data-set-status="done">Mark done</button>`;
+    const cont = (!isLive && agent) ? `<button type="button" class="ghost sm btn-primary-soft ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${contLabel}</button>` : '';
+    const compact = agent ? `<button type="button" class="ghost" data-compact-focus="1" title="Compress @${esc(agent)}'s bound session context">Compact session</button>` : '';
+    const primaryStatus = status === 'done'
+        ? `<button type="button" class="ghost sm" data-set-status="open">Reopen</button>`
+        : `<button type="button" class="ghost sm" data-set-status="done">Mark done</button>`;
+    const reviewOpt = `<button type="button" class="ghost" data-set-status="review">Request review</button>`;
     // A task nobody should run any more (worker died, lease held): clear it.
     const rootMsg = (state.messages || []).find(m => m.id === focusRoot);
     const stale = rootMsg && (rootMsg.state === 'queued' || rootMsg.state === 'running');
-    const abandon = stale ? `<button type="button" class="ghost sm" data-abandon="${esc(focusRoot)}">Abandon</button>` : '';
-    $('focusActions').innerHTML = older + steer + cont + compact + rerun + actions + abandon;
-    $('focusActions').querySelectorAll('[data-set-status]').forEach(b => b.onclick = () => postStatus(focusRoot, b.getAttribute('data-set-status'), agent));
-    const stBtn = $('focusActions').querySelector('[data-steer-focus]');
-    if (stBtn)
-        stBtn.onclick = () => {
-            bodyEl.value = '/steer ';
-            bodyEl.focus();
-            syncInput();
+    const abandon = stale ? `<button type="button" class="ghost danger" data-abandon="${esc(focusRoot)}">Abandon task</button>` : '';
+    const overflowItems = older + compact + rerun + reviewOpt + abandon;
+    const moreBtn = overflowItems ? `<button type="button" class="ghost sm" id="focusMoreBtn" aria-haspopup="dialog" title="More task actions" aria-label="More task actions">⋯</button>` : '';
+    $('focusActions').innerHTML = steer + cont + primaryStatus + moreBtn;
+    const moreList = $('focusMoreList');
+    if (moreList)
+        moreList.innerHTML = overflowItems;
+    const bindActionRoot = (root) => {
+        if (!root)
+            return;
+        root.querySelectorAll('[data-set-status]').forEach((b) => b.onclick = () => {
+            $('focusMoreSheet')?.classList.remove('show');
+            postStatus(focusRoot, b.getAttribute('data-set-status'), agent);
+        });
+        const stBtn = root.querySelector('[data-steer-focus]');
+        if (stBtn)
+            stBtn.onclick = () => {
+                bodyEl.value = '/steer ';
+                bodyEl.focus();
+                syncInput();
+            };
+        const contBtn = root.querySelector('[data-continue-focus]');
+        if (contBtn)
+            contBtn.onclick = () => {
+                const lastRep = th && [...th.replies].reverse().find(x => x.kind === 'report');
+                const refId = lastRep ? lastRep.id : focusRoot;
+                bodyEl.value = continuePrompt(agent, refId, !!timedOut);
+                bodyEl.focus();
+                bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
+                syncInput();
+            };
+        const cp = root.querySelector('[data-compact-focus]');
+        if (cp)
+            cp.onclick = () => { $('focusMoreSheet')?.classList.remove('show'); compactSession(agent, focusRoot); };
+        const ab = root.querySelector('[data-abandon]');
+        if (ab)
+            ab.onclick = async () => {
+                $('focusMoreSheet')?.classList.remove('show');
+                if (!confirm(`Abandon task #${focusRoot}? It leaves every queue and never runs.`))
+                    return;
+                try {
+                    await api('/messages/' + ab.getAttribute('data-abandon') + '/abandon', { method: 'POST', body: '{}' });
+                    toast(`Abandoned #${focusRoot}`);
+                    load();
+                }
+                catch (e) {
+                    toast(e.message);
+                }
+            };
+        const le = root.querySelector('[data-load-earlier]');
+        if (le)
+            le.onclick = () => { $('focusMoreSheet')?.classList.remove('show'); loadEarlier(focusRoot); };
+        const rr = root.querySelector('[data-rerun-focus]');
+        if (rr)
+            rr.onclick = () => { $('focusMoreSheet')?.classList.remove('show'); rerunTask(focusRoot, agent); };
+    };
+    bindActionRoot($('focusActions'));
+    bindActionRoot(moreList);
+    const fmBtn = $('focusMoreBtn');
+    if (fmBtn)
+        fmBtn.onclick = () => {
+            if ($('focusMoreTitle'))
+                $('focusMoreTitle').textContent = `Task #${focusRoot} actions`;
+            $('focusMoreSheet')?.classList.add('show');
         };
-    const contBtn = $('focusActions').querySelector('[data-continue-focus]');
-    if (contBtn)
-        contBtn.onclick = () => {
-            const lastRep = th && [...th.replies].reverse().find(x => x.kind === 'report');
-            const refId = lastRep ? lastRep.id : focusRoot;
-            bodyEl.value = continuePrompt(agent, refId, !!timedOut);
-            bodyEl.focus();
-            bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
-            syncInput();
-        };
-    const cp = $('focusActions').querySelector('[data-compact-focus]');
-    if (cp)
-        cp.onclick = () => compactSession(agent, focusRoot);
-    const ab = $('focusActions').querySelector('[data-abandon]');
-    if (ab)
-        ab.onclick = async () => {
-            if (!confirm(`Abandon task #${focusRoot}? It leaves every queue and never runs.`))
-                return;
-            try {
-                await api('/messages/' + ab.getAttribute('data-abandon') + '/abandon', { method: 'POST', body: '{}' });
-                toast(`Abandoned #${focusRoot}`);
-                load();
-            }
-            catch (e) {
-                toast(e.message);
-            }
-        };
-    const le = $('focusActions').querySelector('[data-load-earlier]');
-    if (le)
-        le.onclick = () => loadEarlier(focusRoot);
-    const rr = $('focusActions').querySelector('[data-rerun-focus]');
-    if (rr)
-        rr.onclick = () => rerunTask(focusRoot, agent);
 }
 function closeFocus() {
     if (!focusRoot)
         return;
     focusTask(0);
+}
+if ($('closeFocusMore'))
+    $('closeFocusMore').onclick = () => $('focusMoreSheet')?.classList.remove('show');
+if ($('focusMoreSheet'))
+    $('focusMoreSheet').onclick = (e) => { if (e.target === $('focusMoreSheet'))
+        $('focusMoreSheet').classList.remove('show'); };
+const fmtToggleBtn = $('fmtToggleBtn');
+if (fmtToggleBtn)
+    fmtToggleBtn.onclick = () => {
+        const comp = bodyEl.closest('.composer');
+        if (!comp)
+            return;
+        const open = comp.classList.toggle('tools-open');
+        fmtToggleBtn.setAttribute('aria-pressed', String(open));
+        trackUx('mobile_fmt_tools_' + (open ? 'open' : 'close'));
+    };
+if (typeof window !== 'undefined' && window.visualViewport) {
+    const syncKbd = () => {
+        const shrink = window.innerHeight - (window.visualViewport?.height || window.innerHeight);
+        document.body.classList.toggle('kbd-open', window.innerWidth <= 860 && shrink > 140);
+    };
+    window.visualViewport.addEventListener('resize', syncKbd);
 }
 $('focusBack').onclick = closeFocus;
 function computeRunning(list) {
@@ -5562,6 +5605,7 @@ document.addEventListener('keydown', e => {
         hideMention();
         $('groupSheet').classList.remove('show');
         $('moreSheet').classList.remove('show');
+        $('focusMoreSheet')?.classList.remove('show');
     }
 });
 /* ---------- loop ---------- */

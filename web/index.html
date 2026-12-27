@@ -139,6 +139,7 @@
             <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>
             <div class="input-foot">
               <button type="button" class="at" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <button type="button" class="fmt-toggle only-sm" id="fmtToggleBtn" aria-pressed="false" title="Toggle formatting toolbar" aria-label="Formatting toolbar">Aa</button>
               <div class="seg" id="kindSeg" role="group" aria-label="Message kind">
                 <button type="button" class="on" data-kind="task">task</button>
                 <button type="button" data-kind="msg">msg</button>
@@ -202,6 +203,13 @@
     <button type="button" class="ghost" id="moreProbes" style="padding:11px">Probes: Off</button>
     <button type="button" class="ghost" id="moreAlerts" style="padding:11px">Desktop alerts: Off</button>
     <button type="button" class="ghost" id="moreSignOut" style="padding:11px;color:var(--danger)">Sign out</button>
+  </div>
+</div>
+
+<div class="sheet-bg" id="focusMoreSheet" role="dialog" aria-modal="true" aria-label="Task actions">
+  <div class="sheet" style="max-width:400px">
+    <div class="sheet-head"><h3 id="focusMoreTitle">Task actions</h3><div class="spacer"></div><button type="button" class="quiet" id="closeFocusMore">Done</button></div>
+    <div class="focus-more-list" id="focusMoreList"></div>
   </div>
 </div>
 
