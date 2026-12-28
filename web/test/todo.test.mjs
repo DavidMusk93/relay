@@ -464,3 +464,85 @@ test('active relay-wait suppresses redundant seed_rollout todo and review replie
   assert.ok(seedTodo, 'seed_rollout todo should still be extracted when no relay-wait is parked');
   assert.equal(seedTodo.agent, 'e2e', 'reviewer @opencode must not hijack primary executor @e2e');
 });
+
+test('todo-value small model suppresses merged MR, sedimented nmem, and readonly scheduler loops', () => {
+  // 1. #95398: MR !1695 already merged -> must not fabricate ci_mr todo
+  const mrRoot = {
+    id: 91089,
+    kind: 'task',
+    from: 'lead',
+    to: ['@gw'],
+    reply_to: 0,
+    ts: 1000,
+    body: '@gw 跟进 MR !1695 pre-merge CI 与合入',
+  };
+  const mrRep = {
+    id: 95398,
+    kind: 'report',
+    from: 'gw',
+    to: ['#byte-devops'],
+    reply_to: 91089,
+    ts: 2000,
+    body: JSON.stringify({
+      v: 1,
+      status: 'ok',
+      narrative: 'MR !1695 已合并，pre-merge CI 之前 running 的检查已全部通过，待办已闭环。',
+      notes: [],
+    }),
+  };
+  const mrTodos = extractAutoTodos([mrRoot, mrRep], [], new Set());
+  assert.equal(mrTodos.some(t => t.id === '91089:ci_mr'), false);
+
+  // 2. #93861: narrative already cites nmem memory id -> must not fabricate knowledge todo
+  const knRoot = {
+    id: 93861,
+    kind: 'task',
+    from: 'ops',
+    to: ['@flowkit'],
+    reply_to: 0,
+    ts: 1000,
+    body: '@flowkit 复盘 #93861',
+  };
+  const knRep1 = {
+    id: 93862,
+    kind: 'report',
+    from: 'flowkit',
+    to: ['#byte-devops'],
+    reply_to: 93861,
+    ts: 2000,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '已完成复盘，经验已写入 nmem（memory `17c6197e-b76c`），已闭环。', notes: ['tools: nmem=0'] }),
+  };
+  const knRep2 = {
+    id: 93863,
+    kind: 'report',
+    from: 'flowkit',
+    to: ['#byte-devops'],
+    reply_to: 93861,
+    ts: 3000,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '复盘已完成，已写入 nmem（memory `17c6197e-b76c`），已闭环。', notes: ['tools: nmem=0'] }),
+  };
+  const knTodos = extractAutoTodos([knRoot, knRep1, knRep2], [], new Set());
+  assert.equal(knTodos.some(t => t.id === '93861:knowledge'), false);
+
+  // 3. Read-only scheduler loop (>=4 reports + >=2 scheduler dispatches + 只读复核) -> suppressed
+  const loopRoot = {
+    id: 88078,
+    kind: 'task',
+    from: 'ctl',
+    to: ['@e2e'],
+    reply_to: 0,
+    ts: 1000,
+    body: '@e2e 跟进种子节点部署与观测',
+  };
+  const loopMsgs = [
+    loopRoot,
+    { id: 95001, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 88078, ts: 1100, body: '@e2e 跟进 [relay-todo-scheduler id=88078:seed_rollout]' },
+    { id: 95002, kind: 'report', from: 'e2e', to: ['#byte-devops'], reply_to: 95001, ts: 1200, body: JSON.stringify({ v: 1, status: 'ok', narrative: '只读复核确认 seed 持续运行，待观测。', notes: [] }) },
+    { id: 95003, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 95002, ts: 1300, body: '@e2e 跟进 [relay-todo-scheduler id=88078:seed_rollout]' },
+    { id: 95004, kind: 'report', from: 'e2e', to: ['#byte-devops'], reply_to: 95003, ts: 1400, body: JSON.stringify({ v: 1, status: 'ok', narrative: '只读复核确认 seed 持续运行，待观测。', notes: [] }) },
+    { id: 95005, kind: 'report', from: 'e2e', to: ['#byte-devops'], reply_to: 95003, ts: 1500, body: JSON.stringify({ v: 1, status: 'ok', narrative: '只读复核确认 seed 持续运行，待观测。', notes: [] }) },
+    { id: 95006, kind: 'report', from: 'e2e', to: ['#byte-devops'], reply_to: 95003, ts: 1600, body: JSON.stringify({ v: 1, status: 'ok', narrative: '只读复核确认 seed 持续运行，待观测。', notes: [] }) },
+  ];
+  const loopTodos = extractAutoTodos(loopMsgs, [], new Set());
+  assert.equal(loopTodos.some(t => t.id === '88078:seed_rollout'), false);
+});

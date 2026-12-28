@@ -1,7 +1,9 @@
 // Auto-Todo & Context Regression Discovery Engine.
 // Deterministically infers unclosed operational todos (permissions, CI/MR waits,
 // E2E verification, seed-node rollout, nmem/harness sedimentation, and Lark/chat
-// context drift) directly from Relay loop history.
+// context drift) directly from Relay loop history, gated by the lightweight
+// `todo-value` small model (`todo-model.ts`).
+import { scoreTodoValue } from './todo-model.js';
 
 export type TodoCategory =
   | 'permission'
@@ -299,10 +301,28 @@ export function extractAutoTodos(
     evidence: string,
     suggestedPrompt: string,
     ts: number,
+    modelCtx?: {
+      latestNarrative: string;
+      reportCount: number;
+      hasActiveRelayWait: boolean;
+      hasSchedulerLoop: boolean;
+    },
   ) => {
     const id = `${rootId}:${category}`;
     if (dismissed.has(id)) return;
     const meta = CAT_META[category];
+    if (modelCtx) {
+      const verdict = scoreTodoValue({
+        category,
+        priority: meta.priority,
+        evidence,
+        latestNarrative: modelCtx.latestNarrative,
+        reportCount: modelCtx.reportCount,
+        hasActiveRelayWait: modelCtx.hasActiveRelayWait,
+        hasSchedulerLoop: modelCtx.hasSchedulerLoop,
+      });
+      if (!verdict.actionable) return;
+    }
     todos.push({
       id,
       rootId,
@@ -363,6 +383,15 @@ export function extractAutoTodos(
     const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
     const latestRawBodyForWait = String(latestRep.body || '');
     const hasActiveRelayWait = /```relay-wait\b/i.test(latestRawBodyForWait) || /已(?:重)?注册\s*`?relay-wait`?/i.test(latestNar);
+    const schedulerTaskCount = replies.filter(
+      m => m.kind === 'task' && String(m.body || '').includes('[relay-todo-scheduler'),
+    ).length;
+    const threadModelCtx = {
+      latestNarrative: latestNar,
+      reportCount: reports.length,
+      hasActiveRelayWait,
+      hasSchedulerLoop: schedulerTaskCount >= 2,
+    };
 
     // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
     const hasUnresolvedAcrossReports = (triggerRe: RegExp, closeRe: RegExp): string | null => {
@@ -417,6 +446,7 @@ export function extractAutoTodos(
         permEv,
         `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -438,6 +468,7 @@ export function extractAutoTodos(
         hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar,
         `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -455,6 +486,7 @@ export function extractAutoTodos(
         latestNar,
         `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -475,6 +507,7 @@ export function extractAutoTodos(
         hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar),
         `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -489,6 +522,7 @@ export function extractAutoTodos(
         `经过 ${reports.length} 轮 loop，由 @opencode 对照原始需求逐条核验并拆解并行派发`,
         `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -519,6 +553,7 @@ export function extractAutoTodos(
         reason,
         `@flowkit 复盘 #${rootId}（${reason}）：将关键根因、设计与避坑规则沉淀到 nmem（带 ASCII 图），并评估是否补充对应 lint / preflight 脚本到 flowkit harness。`,
         ts,
+        threadModelCtx,
       );
     }
 
@@ -536,6 +571,7 @@ export function extractAutoTodos(
           pending.evidence,
           `@${agent} 继续 #${rootId} 下一步：${pending.evidence}。若确实等待外部条件，请注册合法 relay-wait 块（check/after/interval/timeout/resume）；多步验收用 relay-contract 显式跟踪，不要以 prose 等待结束。`,
           ts,
+          threadModelCtx,
         );
       }
     }

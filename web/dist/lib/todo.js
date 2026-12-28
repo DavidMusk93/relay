@@ -1,7 +1,9 @@
 // Auto-Todo & Context Regression Discovery Engine.
 // Deterministically infers unclosed operational todos (permissions, CI/MR waits,
 // E2E verification, seed-node rollout, nmem/harness sedimentation, and Lark/chat
-// context drift) directly from Relay loop history.
+// context drift) directly from Relay loop history, gated by the lightweight
+// `todo-value` small model (`todo-model.ts`).
+import { scoreTodoValue } from './todo-model.js?v=2a44a50e';
 const CAT_META = {
     permission: { label: '权限卡点', priority: 'P0' },
     ci_mr: { label: 'CI/MR验收', priority: 'P0' },
@@ -250,11 +252,24 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             liveRootTasks.add(tid);
     }
     const todos = [];
-    const push = (rootId, refMsgId, category, agent, title, evidence, suggestedPrompt, ts) => {
+    const push = (rootId, refMsgId, category, agent, title, evidence, suggestedPrompt, ts, modelCtx) => {
         const id = `${rootId}:${category}`;
         if (dismissed.has(id))
             return;
         const meta = CAT_META[category];
+        if (modelCtx) {
+            const verdict = scoreTodoValue({
+                category,
+                priority: meta.priority,
+                evidence,
+                latestNarrative: modelCtx.latestNarrative,
+                reportCount: modelCtx.reportCount,
+                hasActiveRelayWait: modelCtx.hasActiveRelayWait,
+                hasSchedulerLoop: modelCtx.hasSchedulerLoop,
+            });
+            if (!verdict.actionable)
+                return;
+        }
         todos.push({
             id,
             rootId,
@@ -315,6 +330,13 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
         const latestRawBodyForWait = String(latestRep.body || '');
         const hasActiveRelayWait = /```relay-wait\b/i.test(latestRawBodyForWait) || /已(?:重)?注册\s*`?relay-wait`?/i.test(latestNar);
+        const schedulerTaskCount = replies.filter(m => m.kind === 'task' && String(m.body || '').includes('[relay-todo-scheduler')).length;
+        const threadModelCtx = {
+            latestNarrative: latestNar,
+            reportCount: reports.length,
+            hasActiveRelayWait,
+            hasSchedulerLoop: schedulerTaskCount >= 2,
+        };
         // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
         const hasUnresolvedAcrossReports = (triggerRe, closeRe) => {
             let trigIdx = -1;
@@ -360,7 +382,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         // 1. Permission blocker unresolved across thread reports (a child harness/preflight report like #12840/#12861 must NOT erase it)
         const permEv = hasUnresolvedAcrossReports(/(authority_owner|permission\s*(?:blocked|required|denied|pending|待)|permission:\s*\d|无权限|权限申请|待批|(?:http|status|code|error)\s*[:=]?\s*403\b|403\s+forbidden|permission denied|缺失权限|blocked=[1-9])/, /(权限已通过|已获批|permission ok|权限.*已解决|build_ok.*(?:已合入|merged|通过))/);
         if (permEv) {
-            push(rootId, refId, 'permission', agent, `#${rootId} 权限阻塞待跟进 · ${rootTitle}`, permEv, `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`, ts);
+            push(rootId, refId, 'permission', agent, `#${rootId} 权限阻塞待跟进 · ${rootTitle}`, permEv, `@${agent} 检查 #${rootId} 的权限阻塞（参考 #${refId}）是否已审批通过；若已获批立即触发重建/验证，若仍未批给出催办对象与替代路径。`, ts, threadModelCtx);
         }
         // 2. CI / MR pending acceptance or unmerged
         const hasOpenContract = /contract:\s*\d+\/\d+\s+closed\s+\(open:\s*([^)]+)\)/i.exec(notesJoined);
@@ -372,7 +394,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         if (!hasActiveRelayWait &&
             (ciPending ||
                 (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1])))) {
-            push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
+            push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts, threadModelCtx);
         }
         // 3. E2E verification requested in prompt/thread but not closed with E2E pass in any report
         //    (skip if already tracked inside this thread's open relay-contract ledger to avoid duplicate cards)
@@ -380,7 +402,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         if (!contractCoversE2e &&
             /(baton-e2e|本地\s*e2e|跑\s*e2e|e2e\s*测试|本地重放)/.test(promptLow) &&
             !/(e2e.*pass|e2e.*通过|4\/4\s*gates|8\/8\s*phases|full_local_query_e2e_pass\s+true)/i.test(allRepLow)) {
-            push(rootId, refId, 'e2e', agent, `#${rootId} 待补齐 E2E / 本地回放验证 · ${rootTitle}`, latestNar, `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`, ts);
+            push(rootId, refId, 'e2e', agent, `#${rootId} 待补齐 E2E / 本地回放验证 · ${rootTitle}`, latestNar, `@${agent} 针对 #${rootId} 当前最新代码补跑本地 E2E / 回放验证，并附实测通过回执。`, ts, threadModelCtx);
         }
         // 4. Seed node / full rollout requested or pending across thread reports
         const seedEv = hasUnresolvedAcrossReports(/(暂缓|未部署|待观测|未验证|pending)/i, /(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/);
@@ -388,14 +410,14 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             /(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
             !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/.test(allRepLow) &&
             (hasUnfinishedSuccessor || hasOpenContract || !!seedEv)) {
-            push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar), `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts);
+            push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar), `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts, threadModelCtx);
         }
         // 5. Context regression check for Lark / chat / multi-requirement prompts
         //    (skip when thread already has an active relay-contract ledger — contract IS the regression tracker!)
         const hasLarkOrChatCtx = /(lark|feishu|docx\/|群`|群里|聊天|文档https?:\/\/)/i.test(allPromptText);
         const reqCount = countBulletRequirements(rootText);
         if (!hasOpenContractLedger && (hasLarkOrChatCtx || reqCount >= 3) && reports.length >= 2) {
-            push(rootId, refId, 'context_drift', 'opencode', `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`, `经过 ${reports.length} 轮 loop，由 @opencode 对照原始需求逐条核验并拆解并行派发`, `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`, ts);
+            push(rootId, refId, 'context_drift', 'opencode', `#${rootId} 原始上下文回归对比（${hasLarkOrChatCtx ? 'Lark/群上下文' : `${reqCount}项需求`}）`, `经过 ${reports.length} 轮 loop，由 @opencode 对照原始需求逐条核验并拆解并行派发`, `@opencode 对照 #${rootId} 原始需求（含关联 Lark 群/文档上下文）与 @${agent} 最新交付报告 #${refId} 做逐条回归对比，输出 \`relay-contract\` 清单；对所有未闭合项按仓库/职责拆分为多个独立子任务，通过 \`relay-dispatch\` 并行派发给空闲 specialist（@gw/@velox/@fd/@se/@e2e/@flowkit），禁止全部堆给单一忙碌 agent。`, ts, threadModelCtx);
         }
         // 6. Knowledge sedimentation (nmem=0 across multi-turn thread OR repeated gate failures -> harness improvement)
         let nmemHits = 0;
@@ -423,7 +445,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             const reason = gateFails >= 2
                 ? `累计触发 ${gateFails} 次门禁失败，值得反哺 harness / applet`
                 : `完成 ${reports.length} 轮 loop 但 nmem=0，经验尚未沉淀`;
-            push(rootId, refId, 'knowledge', 'flowkit', `#${rootId} 经验沉淀 / Harness 改进 · ${rootTitle}`, reason, `@flowkit 复盘 #${rootId}（${reason}）：将关键根因、设计与避坑规则沉淀到 nmem（带 ASCII 图），并评估是否补充对应 lint / preflight 脚本到 flowkit harness。`, ts);
+            push(rootId, refId, 'knowledge', 'flowkit', `#${rootId} 经验沉淀 / Harness 改进 · ${rootTitle}`, reason, `@flowkit 复盘 #${rootId}（${reason}）：将关键根因、设计与避坑规则沉淀到 nmem（带 ASCII 图），并评估是否补充对应 lint / preflight 脚本到 flowkit harness。`, ts, threadModelCtx);
         }
         // 7. Generic continuation handoff: a clean report that narrates pending /
         //    future work ("等待 build，完成后合并部署") without any structured
@@ -433,7 +455,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         if (!hasStructuredObligation) {
             const pending = detectPendingContinuation(latestNar);
             if (pending.pending) {
-                push(rootId, refId, 'continuation', agent, `#${rootId} 接力待续 · ${rootTitle}`, pending.evidence, `@${agent} 继续 #${rootId} 下一步：${pending.evidence}。若确实等待外部条件，请注册合法 relay-wait 块（check/after/interval/timeout/resume）；多步验收用 relay-contract 显式跟踪，不要以 prose 等待结束。`, ts);
+                push(rootId, refId, 'continuation', agent, `#${rootId} 接力待续 · ${rootTitle}`, pending.evidence, `@${agent} 继续 #${rootId} 下一步：${pending.evidence}。若确实等待外部条件，请注册合法 relay-wait 块（check/after/interval/timeout/resume）；多步验收用 relay-contract 显式跟踪，不要以 prose 等待结束。`, ts, threadModelCtx);
             }
         }
     });
