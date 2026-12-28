@@ -17,6 +17,9 @@ import {
   computeRunWindowStart,
   resolveDispatchDuplex,
   isRoutingLine,
+  isInternalNoiseMessage,
+  filterSignalThreads,
+  summarizeTaskBoardCard,
   newsReplies,
   latestNewsId,
   selectAttentionItems,
@@ -367,4 +370,41 @@ test('NavHistory supports back/forward across visited tasks, dedupes consecutive
   h.push({ taskId: 606 });
   assert.equal(h.size(), 4);
   assert.equal(h.current()?.taskId, 606);
+});
+
+test('isInternalNoiseMessage and filterSignalThreads suppress scheduler/L1 noise without dropping real tasks', () => {
+  const realRoot = { id: 100, kind: 'task', from: 'lead', body: '@gw verify cube routing' };
+  const schedRoot = { id: 101, kind: 'task', from: 'ops', body: '@e2e follow up [relay-todo-scheduler id=100:seed_rollout]' };
+  const l1Rep = { id: 102, kind: 'report', from: 'flowkit', body: JSON.stringify({ v: 1, status: 'ok', narrative: 'L1 review of report #100: clean.' }) };
+  const realRep = { id: 103, kind: 'report', from: 'gw', body: JSON.stringify({ v: 1, status: 'ok', narrative: 'Cube routing verified on seed node.' }) };
+
+  assert.equal(isInternalNoiseMessage(realRoot), false);
+  assert.equal(isInternalNoiseMessage(schedRoot), true);
+  assert.equal(isInternalNoiseMessage(l1Rep), true);
+  assert.equal(isInternalNoiseMessage(realRep), false);
+
+  const filtered = filterSignalThreads([{ root: realRoot, replies: [realRep] }, { root: schedRoot, replies: [] }], true);
+  assert.equal(filtered.hiddenCount, 1);
+  assert.deepEqual(filtered.visible.map(t => t.root.id), [100]);
+});
+
+test('summarizeTaskBoardCard builds subtask status chips and latest verdict/blocker', () => {
+  const th = {
+    root: { id: 500, kind: 'task', from: 'lead', body: '@gw frontier cube routing' },
+    replies: [
+      { id: 501, kind: 'task', from: 'gw', to: ['@se'], reply_to: 500, state: 'done', body: '@se check 43 lagging nodes' },
+      { id: 502, kind: 'report', from: 'se', reply_to: 501, body: JSON.stringify({ v: 1, status: 'ok', narrative: 'Lag reduced from 120s to 0s.' }) },
+      { id: 503, kind: 'task', from: 'gw', to: ['@e2e'], reply_to: 500, state: 'running', body: '@e2e run seed verification' },
+      { id: 504, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 500, state: 'done', body: '@e2e [relay-todo-scheduler id=500:seed_rollout]' },
+    ],
+  };
+  const sum = summarizeTaskBoardCard(th, [{ task_id: 503, from: 'e2e' }]);
+  assert.equal(sum.totalSubtasks, 2, 'scheduler noise task must be excluded from subtask chips');
+  assert.equal(sum.doneCount, 1);
+  assert.deepEqual(sum.subtasks.map(s => [s.id, s.agent, s.status]), [
+    [501, 'se', 'done'],
+    [503, 'e2e', 'running'],
+  ]);
+  assert.match(sum.latestVerdict, /Lag reduced/);
+  assert.equal(sum.hasBlocker, false);
 });

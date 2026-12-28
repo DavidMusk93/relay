@@ -1275,6 +1275,17 @@
   .board-card .bc-top .id { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
   .board-card .bc-age { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--faint); }
   .board-card .bc-title { font-size: var(--fs-ui); line-height: 1.42; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .board-card .bc-verdict { font-size: 11.5px; line-height: 1.38; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; border-left: 2px solid var(--line); padding-left: 6px; margin-top: 2px; }
+  .board-card .bc-verdict.is-blocker { color: var(--err, #c62828); border-left-color: var(--err, #c62828); }
+  .board-card .bc-subs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+  .board-card .bc-sub-chip { display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
+  .board-card .bc-sub-chip:hover { border-color: var(--accent); color: var(--ink); }
+  .board-card .bc-sub-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); display: inline-block; }
+  .board-card .bc-sub-chip.st-running .bc-sub-dot { background: var(--accent); }
+  .board-card .bc-sub-chip.st-done .bc-sub-dot { background: var(--ok, #1a7f37); }
+  .board-card .bc-sub-chip.st-failed .bc-sub-dot { background: var(--err, #c62828); }
+  .board-card .bc-sub-more { font-family: var(--mono); font-size: 10px; color: var(--faint); padding: 1px 4px; }
+  .board-card .bc-ratio { font-family: var(--mono); font-size: 10px; color: var(--muted); background: var(--surface-2); padding: 1px 5px; border-radius: 6px; }
   .board-card .bc-foot { display: flex; align-items: center; gap: 6px; }
   .board-card .bc-foot .mono { font-size: 11px; color: var(--muted); }
   .board-empty { color: var(--faint); font-size: 11px; padding: 4px 6px; }

@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
@@ -1368,6 +1368,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   let runOpen = new Set();
   let probeOpen = new Set();
   let showProbes = true;
+  let signalOnly = true;
   let evOpen = new Set();
   let reportTraceOpen = new Set();
   // Read state per task, persisted: a task is "new" when an agent reply arrived
@@ -1577,6 +1578,16 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
   };
   $('probeToggle').classList.toggle('off', !showProbes);
+  if ($('signalToggle')) {
+    $('signalToggle').onclick = () => {
+      signalOnly = !signalOnly; store.set('signal_only', signalOnly);
+      $('signalToggle').classList.toggle('off', !signalOnly);
+      $('signalToggle').classList.toggle('on', signalOnly);
+      withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
+    };
+    $('signalToggle').classList.toggle('off', !signalOnly);
+    $('signalToggle').classList.toggle('on', signalOnly);
+  }
   $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
     const v = b.getAttribute('data-view');
     trackUx('view_switch', { view: v || '' });
@@ -2132,6 +2143,11 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       th.progressByTarget.set(tid, new Map([[ag, synthetic]]));
     });
     return [...threads.values()].filter(th => !['progress', 'control', 'shutdown'].includes(th.root.kind))
+      .map(th => {
+        // Keep replies strictly ordered by ascending Raft message ID.
+        if (th.replies.length > 1) th.replies.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+        return th;
+      })
       .sort((a, b) => {
         const al = a.progress.size > 0 ? 1 : 0;
         const bl = b.progress.size > 0 ? 1 : 0;
@@ -2147,15 +2163,19 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     // Exclude progress heartbeats: they arrive every 10-25s and would cause layout jumping.
     return last;
   }
+  let hiddenSignalThreads = 0;
   function buildThreads() {
     if (focusRoot) {
+      hiddenSignalThreads = 0;
       const sub = extractSubJobThread(state.messages || [], state.live_progress || [], focusRoot);
       if (sub) return [sub];
     }
-    return collectThreads()
+    const roomThreads = collectThreads()
       .filter(th => (!focusRoot || th.root.id === focusRoot) &&
-        (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))))
-      .slice(-80);
+        (activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom))));
+    const filtered = filterSignalThreads(roomThreads, signalOnly && !focusRoot);
+    hiddenSignalThreads = filtered.hiddenCount;
+    return filtered.visible.slice(-80);
   }
   function matches(m, room) {
     if (room === 'all') return true;
@@ -3258,7 +3278,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   }
   function renderBoard(unreadNow, force) {
     const buckets = boardBuckets(unreadNow);
-    const key = 'board|' + activeRoom + '|' + BOARD_COLUMNS.map(([k]) => buckets[k].map(th =>
+    const key = 'board|' + activeRoom + '|' + signalOnly + '|' + BOARD_COLUMNS.map(([k]) => buckets[k].map(th =>
       `${th.root.id}:${statusOf(th)}:${latestReplyId(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}`).join(',')).join('|');
     if (!force && key === lastStructKey) return;
     lastStructKey = key;
@@ -3268,17 +3288,34 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       const agent = [...th.progress.keys()][0] || (th.replies.find(x => x.kind === 'report') || {}).from || r.from || '';
       const last = th.replies.length ? th.replies[th.replies.length - 1] : r;
       const unread = unreadNow.has(r.id);
-      return `<button type="button" class="board-card ${unread ? 'unread' : ''}" data-board-open="${esc(r.id)}">
-        <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
-        <div class="bc-title">${esc(plainTitle(r.body, 260))}</div>
+      const sum = summarizeTaskBoardCard(th, state.live_progress || []);
+      const verdictHtml = sum.latestVerdict
+        ? `<div class="bc-verdict${sum.hasBlocker ? ' is-blocker' : ''}">${esc(sum.latestVerdict)}</div>`
+        : '';
+      const subsHtml = sum.totalSubtasks
+        ? `<div class="bc-subs">${sum.subtasks.slice(-4).map(s =>
+            `<span class="bc-sub-chip st-${esc(s.status)}" data-board-sub="${esc(s.id)}" title="#${esc(s.id)} @${esc(s.agent)}: ${esc(s.title)}"><span class="bc-sub-dot"></span>@${esc(s.agent)} #${esc(s.id)}</span>`
+          ).join('')}${sum.totalSubtasks > 4 ? `<span class="bc-sub-more">+${sum.totalSubtasks - 4}</span>` : ''}</div>`
+        : '';
+      const subProgress = sum.totalSubtasks ? `<span class="bc-ratio">${sum.doneCount}/${sum.totalSubtasks}</span>` : '';
+      return `<div class="board-card ${unread ? 'unread' : ''}" role="button" tabindex="0" data-board-open="${esc(r.id)}">
+        <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}${subProgress}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
+        <div class="bc-title">${esc(plainTitle(r.body, 200))}</div>
+        ${verdictHtml}
+        ${subsHtml}
         <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${continuationBadge(r.body)}${statusChip(status)}</div>
-      </button>`;
+      </div>`;
     };
     $('timeline').innerHTML = `<div class="board">${BOARD_COLUMNS.map(([k, label]) => `
       <section class="board-col" data-col="${k}">
         <h3>${label} <span class="cnt">${buckets[k].length}</span></h3>
         <div class="board-cards">${buckets[k].map(card).join('') || '<div class="board-empty">—</div>'}</div>
       </section>`).join('')}</div>`;
+    $('timeline').querySelectorAll('[data-board-sub]').forEach(el => el.onclick = (ev: Event) => {
+      ev.stopPropagation();
+      const id = Number(el.getAttribute('data-board-sub'));
+      if (id) { setView('feed'); focusTask(id); }
+    });
     $('timeline').querySelectorAll('[data-board-open]').forEach(b => b.onclick = () => {
       const id = Number(b.getAttribute('data-board-open'));
       setView('feed');
@@ -3840,11 +3877,27 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     const fullList = buildThreads();
     rebuildTraces();
     const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
-    const structKey = activeRoom + '|' + focusRoot + '|' + threadWindow + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${progressStructKey(th.progressByTarget, traces)}`).join(';');
+    const structKey = activeRoom + '|' + focusRoot + '|' + threadWindow + '|' + signalOnly + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${progressStructKey(th.progressByTarget, traces)}`).join(';');
     const sc = $('feedScroll');
     if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
-    if (!force && scrolling) { pendingRender = true; return; }
+    const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
+    const hasSelection = !!(sel && sel.toString().trim().length > 0);
+    if (!force && (scrolling || hasSelection)) { pendingRender = true; return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+    // Capture exact reading anchor before DOM replacement when user is scrolled up,
+    // so background polls never shift or jitter the message currently being read.
+    let readingAnchor: { msgId: string; top: number } | null = null;
+    if (!atBottom && !stickBottom && !firstLoad) {
+      const msgEls = [...document.querySelectorAll('#timeline [data-msg-id]')];
+      for (const el of msgEls) {
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > 72) {
+          const mid = el.getAttribute('data-msg-id');
+          if (mid) readingAnchor = { msgId: mid, top: rect.top };
+          break;
+        }
+      }
+    }
     lastStructKey = structKey;
 
     if (!fullList.length) {
@@ -3892,6 +3945,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       const hasReport = th.replies.some(x => x.kind === 'report');
       const seen = new Set();
       const unique = th.replies.filter(c => {
+        if (signalOnly && !focusRoot && isInternalNoiseMessage(c)) return false;
         if (c.kind === 'control' || c.kind === 'status') return true;
         const k = c.kind + '\u0000' + c.from + '\u0000' + (c.reply_to || 0) + '\u0000' + String(c.body || '');
         if (seen.has(k)) return false;
@@ -4104,7 +4158,15 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     const stick = stickBottom || (follow && atBottom);
     const settling = stick && firstLoad;
     stickBottom = false;
-    if (stick) sc.scrollTop = sc.scrollHeight;
+    if (stick) {
+      sc.scrollTop = sc.scrollHeight;
+    } else if (readingAnchor) {
+      const again = document.querySelector(`#timeline [data-msg-id="${readingAnchor.msgId}"]`);
+      if (again) {
+        const drift = again.getBoundingClientRect().top - readingAnchor.top;
+        if (Math.abs(drift) >= 1) sc.scrollTop += drift;
+      }
+    }
     // The first paint is measured before fonts and the composer settle, so the
     // feed would stop a hundred pixels short of the newest task.
     if (settling) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
@@ -5190,6 +5252,10 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       else if (e.action === 'blocked') blocked++;
       else if (e.action === 'error') errors++;
     }
+    let approxStateBytes = 0;
+    for (const m of (state && state.messages) || []) {
+      approxStateBytes += String((m && m.body) || '').length + 220;
+    }
     const payload = {
       render_p95_ms: Math.round(perf.p(perf.renderMs, 0.95) || 0),
       poll_p95_ms: Math.round(perf.p(metrics.rtts, 0.95) || 0),
@@ -5198,7 +5264,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       notify_blocked: blocked,
       notify_errors: errors,
       long_tasks: perf.longTasks.length,
-      state_bytes: JSON.stringify(state || {}).length,
+      state_bytes: approxStateBytes,
     };
     api('/fe-metrics', { method: 'POST', body: JSON.stringify(payload) })
       // code-lint: allow(taste.swallowed-failure) - telemetry push is best-effort
@@ -5264,6 +5330,11 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
 
   activeRoom = store.get('room', 'all');
   showProbes = store.get('probes', true);
+  signalOnly = store.get('signal_only', true);
+  if ($('signalToggle')) {
+    $('signalToggle').classList.toggle('off', !signalOnly);
+    $('signalToggle').classList.toggle('on', signalOnly);
+  }
   filter = store.get('filter', 'all');
   follow = store.get('follow', true);
   // A deep link or a restored focus is a destination: do not scroll past it.

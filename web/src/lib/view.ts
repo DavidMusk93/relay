@@ -774,3 +774,168 @@ export class NavHistory {
     return this.stack.length;
   }
 }
+
+/**
+ * Internal automated chatter that crowds out real completions when reading the
+ * operator feed: scheduler tasks, L1 fast reviews, todo-confirmation reviews,
+ * empty review packets, and internal routing callbacks.
+ */
+export function isInternalNoiseMessage(m: MsgLike | null | undefined): boolean {
+  if (!m) return false;
+  if (isRoutingLine(m)) return true;
+  const kind = String(m.kind || '');
+  const body = String((m as any).body || '');
+  if (!body) return false;
+  if (kind === 'task' && body.includes('[relay-todo-scheduler')) return true;
+  if (kind === 'review' && (/\[todo-confirmation review\]/i.test(body) || /\bL1 fast review\b/i.test(body))) {
+    return true;
+  }
+  if (kind === 'report') {
+    if (/"narrative"\s*:\s*"(?:\s*##?\s*)?L1 (?:fast )?review of report #\d+/i.test(body)) return true;
+    if (/Review packet for report #\d+[^\n]*contains no reviewable change/i.test(body)) return true;
+  }
+  return false;
+}
+
+/**
+ * Signal-first thread filter: hides threads that are purely automated noise
+ * (e.g. orphan `[relay-todo-scheduler]` or L1 review threads with no real
+ * operator-facing completion) while preserving strict thread order.
+ */
+export function filterSignalThreads<T extends { root: any; replies?: any[] }>(
+  threads: readonly T[],
+  signalOnly: boolean,
+): { visible: T[]; hiddenCount: number } {
+  if (!signalOnly) return { visible: [...threads], hiddenCount: 0 };
+  const visible: T[] = [];
+  let hiddenCount = 0;
+  for (const th of threads) {
+    if (!th || !th.root) continue;
+    if (isInternalNoiseMessage(th.root)) {
+      hiddenCount++;
+      continue;
+    }
+    visible.push(th);
+  }
+  return { visible, hiddenCount };
+}
+
+export interface BoardSubtaskSummary {
+  id: number;
+  agent: string;
+  status: 'running' | 'done' | 'failed' | 'queued';
+  title: string;
+}
+
+export interface BoardCardSummary {
+  subtasks: BoardSubtaskSummary[];
+  doneCount: number;
+  totalSubtasks: number;
+  latestVerdict: string;
+  hasBlocker: boolean;
+}
+
+/**
+ * Build an Agently-style task relationship & verdict summary for a root thread
+ * card on the Task Control Board: child subtasks (with live/done/failed/queued
+ * state) plus a clean 1-line latest verdict or blocker.
+ */
+export function summarizeTaskBoardCard(
+  th: { root: any; replies?: any[]; progressByTarget?: Map<number, Map<string, any>> },
+  liveProgress: readonly any[] = [],
+): BoardCardSummary {
+  const replies = Array.isArray(th?.replies) ? th.replies : [];
+  const liveIds = new Set<number>();
+  for (const lp of Array.isArray(liveProgress) ? liveProgress : []) {
+    const tid = Number(lp?.task_id || 0);
+    if (tid > 0) liveIds.add(tid);
+  }
+  if (th?.progressByTarget) {
+    for (const [tid, m] of th.progressByTarget.entries()) {
+      if (m && m.size > 0) liveIds.add(Number(tid));
+    }
+  }
+
+  const reportsByReply = new Map<number, any[]>();
+  for (const r of replies) {
+    if (!r || r.kind !== 'report') continue;
+    const pid = Number(r.reply_to || 0);
+    if (!reportsByReply.has(pid)) reportsByReply.set(pid, []);
+    reportsByReply.get(pid)!.push(r);
+  }
+
+  const subtasks: BoardSubtaskSummary[] = [];
+  for (const r of replies) {
+    if (!r || r.kind !== 'task' || isInternalNoiseMessage(r)) continue;
+    const id = Number(r.id || 0);
+    if (!id) continue;
+    const toList = Array.isArray(r.to) ? r.to : [];
+    const agent = String(
+      (toList.find((t: string) => String(t).startsWith('@')) || r.owner || r.from || '').replace(/^@/, ''),
+    );
+    const reps = reportsByReply.get(id) || [];
+    const lastRep = reps.length ? reps[reps.length - 1] : null;
+    let status: BoardSubtaskSummary['status'] = 'queued';
+    if (liveIds.has(id) || r.state === 'running') {
+      status = 'running';
+    } else if (lastRep) {
+      const raw = String(lastRep.body || '');
+      const failed = /"status"\s*:\s*"(?:error|timeout|stopped)"/i.test(raw);
+      status = failed ? 'failed' : 'done';
+    } else if (r.state === 'done') {
+      status = 'done';
+    } else if (r.state === 'failed') {
+      status = 'failed';
+    }
+    const rawBody = String(r.body || '').replace(/^@\S+\s*/, '').replace(/\s+/g, ' ').trim();
+    subtasks.push({
+      id,
+      agent: agent || 'agent',
+      status,
+      title: rawBody.length > 64 ? rawBody.slice(0, 63) + '…' : rawBody,
+    });
+  }
+
+  const doneCount = subtasks.filter(s => s.status === 'done').length;
+
+  // Extract latest non-noise completion verdict
+  let latestVerdict = '';
+  let hasBlocker = false;
+  const signalReports = replies
+    .filter(r => r && r.kind === 'report' && !isInternalNoiseMessage(r))
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+  const latestRep = signalReports.length ? signalReports[signalReports.length - 1] : null;
+  if (latestRep) {
+    const raw = String(latestRep.body || '').trim();
+    let nar = raw;
+    let statusStr = 'ok';
+    if (raw.startsWith('{')) {
+      try {
+        const j = JSON.parse(raw);
+        statusStr = String(j.status || 'ok');
+        nar = String(j.narrative || j.chip || '');
+      } catch {
+        const m = /"narrative"\s*:\s*"([^"]{1,240})/.exec(raw);
+        if (m) nar = m[1].replace(/\\n/g, ' ');
+      }
+    }
+    if (statusStr !== 'ok' || /阻塞|blocker|403|failed|timeout/i.test(nar.slice(0, 200))) {
+      hasBlocker = true;
+    }
+    const firstLine = nar
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/\*\*/g, '')
+      .split('\n')
+      .map(s => s.trim())
+      .find(s => s.length > 2 && !s.startsWith('#')) || '';
+    latestVerdict = firstLine.length > 120 ? firstLine.slice(0, 119) + '…' : firstLine;
+  }
+
+  return {
+    subtasks,
+    doneCount,
+    totalSubtasks: subtasks.length,
+    latestVerdict,
+    hasBlocker,
+  };
+}
