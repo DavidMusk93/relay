@@ -939,3 +939,86 @@ export function summarizeTaskBoardCard(
     hasBlocker,
   };
 }
+
+export interface AgentWorkingSlot {
+  taskId: number;
+  stopId: number;
+  agent: string;
+}
+
+/**
+ * Single-source-of-truth working slot resolver for the FE Agents drawer and
+ * Live Band.
+ *
+ * Rules:
+ * 1. Authoritative Raft state (`m.state === 'running'`) with `m.owner` (or
+ *    legacy `m.claimed_by`) always occupies a working slot for its owner.
+ * 2. Ephemeral `live_progress` entries only overlay tasks that are NOT known
+ *    to be non-running (`queued`/`done`/`failed`) and whose owner matches
+ *    `lp.from`, eliminating ghost busy slots after restarts, releases, or
+ *    task completions.
+ */
+export function computeAgentWorkingSlots(
+  messages: readonly any[],
+  liveProgress: readonly any[],
+  closedAgents: ReadonlySet<string> = new Set(),
+  nowMs: number = Date.now(),
+): Map<string, AgentWorkingSlot[]> {
+  const byId = new Map<number, any>();
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (m && Number(m.id) > 0) byId.set(Number(m.id), m);
+  }
+  const rootOf = (m: any) => {
+    let c = m;
+    let g = 0;
+    while (c && c.reply_to && byId.has(Number(c.reply_to)) && g++ < 16) {
+      c = byId.get(Number(c.reply_to));
+    }
+    return c;
+  };
+
+  const out = new Map<string, AgentWorkingSlot[]>();
+  const seen = new Set<string>();
+  const add = (agent: string, stopId: number, taskId: number) => {
+    if (!agent || !stopId || closedAgents.has(agent)) return;
+    const key = `${agent}:${stopId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const arr = out.get(agent) || [];
+    arr.push({ taskId, stopId, agent });
+    out.set(agent, arr);
+  };
+
+  // 1. Authoritative Raft running tasks first (using `m.owner`, not just `claimed_by`).
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || m.state !== 'running') continue;
+    const stopId = Number(m.id || 0);
+    if (!stopId) continue;
+    const agent = String(m.owner || m.claimed_by || subjectOf(m).name || m.from || '').replace(/^@/, '').trim();
+    const r = rootOf(m);
+    add(agent, stopId, Number(r?.id || stopId));
+  }
+
+  // 2. Overlay fresh `live_progress` ONLY when Raft does not mark the task non-running
+  //    or owned by a different agent.
+  for (const lp of Array.isArray(liveProgress) ? liveProgress : []) {
+    if (!lp) continue;
+    const agent = String(lp.from || '').replace(/^@/, '').trim();
+    const stopId = Number(lp.task_id || 0);
+    if (!agent || !stopId || closedAgents.has(agent)) continue;
+    if (lp.ts && nowMs - Number(lp.ts) > 180_000) continue;
+    const msg = byId.get(stopId);
+    if (msg) {
+      if (msg.state && msg.state !== 'running') continue;
+      const owner = String(msg.owner || msg.claimed_by || '').replace(/^@/, '').trim();
+      if (owner && owner !== agent) continue;
+    }
+    const r = msg ? rootOf(msg) : null;
+    add(agent, stopId, Number(r?.id || stopId));
+  }
+
+  for (const arr of out.values()) {
+    arr.sort((a, b) => a.stopId - b.stopId);
+  }
+  return out;
+}

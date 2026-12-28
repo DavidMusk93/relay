@@ -20,6 +20,7 @@ import {
   isInternalNoiseMessage,
   filterSignalThreads,
   summarizeTaskBoardCard,
+  computeAgentWorkingSlots,
   newsReplies,
   latestNewsId,
   selectAttentionItems,
@@ -407,4 +408,25 @@ test('summarizeTaskBoardCard builds subtask status chips and latest verdict/bloc
   ]);
   assert.match(sum.latestVerdict, /Lag reduced/);
   assert.equal(sum.hasBlocker, false);
+});
+
+test('computeAgentWorkingSlots aligns strictly with Raft running+owner and drops ghost live_progress', () => {
+  const now = 1_798_463_000_000;
+  const msgs = [
+    { id: 97112, kind: 'task', state: 'running', owner: 'se', reply_to: 96900, to: ['@se'] },
+    { id: 99005, kind: 'task', state: 'running', owner: 'se', reply_to: 98708, to: ['@se'] },
+    // Released back to queued -> must NOT occupy a working slot even if live_progress lingers
+    { id: 98722, kind: 'task', state: 'queued', owner: '', reply_to: 98572, to: ['@se'] },
+    // Already finished -> must NOT occupy a working slot even if live_progress lingers
+    { id: 99167, kind: 'task', state: 'done', owner: 'se', reply_to: 98708, to: ['@se'] },
+  ];
+  const liveProgress = [
+    { task_id: 97112, from: 'se', ts: now - 5_000 },
+    { task_id: 99005, from: 'se', ts: now - 5_000 },
+    { task_id: 98722, from: 'se', ts: now - 5_000 },
+    { task_id: 99167, from: 'se', ts: now - 5_000 },
+  ];
+  const slots = computeAgentWorkingSlots(msgs, liveProgress, new Set(), now);
+  const seSlots = slots.get('se') || [];
+  assert.deepEqual(seSlots.map(s => s.stopId), [97112, 99005]);
 });

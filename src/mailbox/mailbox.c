@@ -455,11 +455,26 @@ static void clear_state(mailbox *m) {
 /* Ephemeral in-memory progress table (never enters Raft log or snapshots). */
 static void live_prog_clear_locked(mailbox *m, long long task_id, const char *from) {
     for (int i = 0; i < MAX_LIVE_PROG; i++) {
-        if (m->live_prog[i].used && m->live_prog[i].task_id == task_id && !strcmp(m->live_prog[i].from, from)) {
-            free(m->live_prog[i].body);
-            memset(&m->live_prog[i], 0, sizeof(m->live_prog[i]));
-        }
+        if (!m->live_prog[i].used || m->live_prog[i].task_id != task_id) continue;
+        if (from && *from && strcmp(m->live_prog[i].from, from) != 0) continue;
+        free(m->live_prog[i].body);
+        memset(&m->live_prog[i], 0, sizeof(m->live_prog[i]));
     }
+}
+
+/* Single source of truth: a live_progress entry is never active once the
+ * authoritative Raft task reaches a terminal state ("done"/"failed") or is
+ * owned by a different agent. Explicit release/finish/abandon/takeover also
+ * evict the entry immediately via live_prog_clear_locked(). */
+static int live_prog_is_active_locked(mailbox *m, const live_prog_t *lp, long long lp_now) {
+    if (!lp || !lp->used || !lp->body) return 0;
+    if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) return 0;
+    message_t *msg = find_msg(m, lp->task_id);
+    if (msg) {
+        if (msg->state && (!strcmp(msg->state, "done") || !strcmp(msg->state, "failed"))) return 0;
+        if (msg->owner && *msg->owner && strcmp(msg->owner, lp->from) != 0) return 0;
+    }
+    return 1;
 }
 
 /* Priority trace lines (assistant text `>>` and warnings `!!`) are compact and
@@ -766,6 +781,9 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             if (is_renew) {
                 if (lease > msg->lease_until_ms) msg->lease_until_ms = lease;
             } else if (claimable) {
+                if (msg->owner && *msg->owner && strcmp(msg->owner, agent) != 0) {
+                    live_prog_clear_locked(m, id, msg->owner);
+                }
                 free(msg->state); msg->state = xstrdup("running");
                 free(msg->owner); msg->owner = xstrdup(agent);
                 msg->lease_until_ms = lease;
@@ -780,6 +798,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
         if (msg && !strcmp(msg->state, "running") && !strcmp(msg->owner, agent)) {
             free(msg->state); msg->state = xstrdup(ok ? "done" : "failed");
             msg->lease_until_ms = 0;
+            live_prog_clear_locked(m, id, agent);
             /* A terminal task leaves every queue: the queue is an index of
              * work, and scanning done work forever is how a queue rots. */
             for (int i = 0; i < msg->recipients.n; i++) {
@@ -795,6 +814,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             if (msg->owner) free(msg->owner);
             msg->owner = xstrdup("");
             msg->lease_until_ms = 0;
+            live_prog_clear_locked(m, id, NULL);
             for (int i = 0; i < msg->recipients.n; i++) {
                 agent_t *r = find_agent(m, msg->recipients.v[i]);
                 if (r) agent_queue_remove(r, msg->id);
@@ -808,6 +828,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             free(msg->state); msg->state = xstrdup("queued");
             free(msg->owner); msg->owner = xstrdup("");
             msg->lease_until_ms = 0;
+            live_prog_clear_locked(m, id, agent);
         }
     } else if (!strcmp(op, "close")) {
         const char *name = j_str(j_get(cmd, "name"), "");
@@ -1937,8 +1958,7 @@ static void handle_pulse(hctx *x) {
     int le = 0;
     for (int i = 0; i < MAX_LIVE_PROG; i++) {
         live_prog_t *lp = &m->live_prog[i];
-        if (!lp->used || !lp->body) continue;
-        if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) continue;
+        if (!live_prog_is_active_locked(m, lp, lp_now)) continue;
         const char *nl = strchr(lp->body, '\n');
         size_t hlen = nl ? (size_t)(nl - lp->body) : lp->body_len;
         hlen = utf8_clip_len(lp->body, hlen, 160);
@@ -2122,9 +2142,7 @@ static void handle_state(hctx *x) {
     long long lp_now = wall_ms();
     for (int i = 0; i < MAX_LIVE_PROG; i++) {
         live_prog_t *lp = &m->live_prog[i];
-        if (!lp->used || !lp->body) continue;
-        /* Expire stale live entries after 12 hours without updates. */
-        if (lp->ts > 0 && lp_now - lp->ts > 12LL * 3600LL * 1000LL) continue;
+        if (!live_prog_is_active_locked(m, lp, lp_now)) continue;
         if (lp_emitted++) sb_putc(&out, ',');
         sb_puts(&out, "{\"task_id\":"); sb_printf(&out, "%lld", lp->task_id);
         sb_puts(&out, ",\"from\":"); sb_json_str(&out, lp->from, strlen(lp->from));

@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
@@ -2120,7 +2120,13 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       if (closedAgents.has(lp.from)) return;
       const tid = Number(lp.task_id || 0);
       if (!tid || !byId.has(tid)) return;
-      const r = rootOf(byId.get(tid));
+      const tm = byId.get(tid);
+      // Do not attach ghost live_progress to tasks that Raft already marks queued/done/failed
+      // or owned by another agent.
+      if (tm && tm.state && tm.state !== 'running') return;
+      const owner = String((tm && (tm.owner || tm.claimed_by)) || '').replace(/^@/, '').trim();
+      if (owner && owner !== String(lp.from || '').replace(/^@/, '').trim()) return;
+      const r = rootOf(tm);
       if (!r || !threads.has(r.id)) return;
       const th = threads.get(r.id);
       const synthetic = { id: Number(lp.seq || 0), from: lp.from, kind: 'progress', body: lp.body, ts: lp.ts, reply_to: tid };
@@ -2136,7 +2142,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       if (!r || !threads.has(r.id)) return;
       const th = threads.get(r.id);
       if (th.progressByTarget.has(tid)) return;
-      const ag = String(m.claimed_by || subjectOf(m).name || m.from || '');
+      const ag = String(m.owner || m.claimed_by || subjectOf(m).name || m.from || '');
       if (!ag || closedAgents.has(ag)) return;
       const synthetic = { id: 0, from: ag, kind: 'progress', body: `#${tid} · running`, ts: m.ts, reply_to: tid };
       if (!th.progress.has(ag)) th.progress.set(ag, synthetic);
@@ -2732,50 +2738,21 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   $('focusBack').onclick = closeFocus;
 
   function computeRunning(list) {
-    // Count real active tasks directly from state.live_progress keyed by (agent, task_id),
-    // never from per-thread progress maps (which collapse 2 concurrent tasks in the same thread).
-    const map = new Map<string, { taskId: number; stopId: number; status: string }[]>();
-    const byId = new Map((state.messages || []).map((m: any) => [m.id, m]));
-    const rootOf = (m: any) => { let c = m, g = 0; while (c && c.reply_to && byId.has(c.reply_to) && g++ < 12) c = byId.get(c.reply_to); return c; };
-    const seen = new Set<string>();
+    const closedAgents = new Set<string>(
+      (state.agents || []).filter((a: any) => a && a.closed).map((a: any) => String(a.name || '')),
+    );
     const liveList = Array.isArray(state.live_progress) ? state.live_progress : [];
-    const now = Date.now();
-    for (const lp of liveList) {
-      const agent = String(lp.from || '');
-      const stopId = Number(lp.task_id || 0);
-      if (!agent || !stopId) continue;
-      // Ignore stale progress entries with no heartbeat for >3 minutes.
-      if (lp.ts && now - Number(lp.ts) > 180_000) continue;
-      const key = `${agent}:${stopId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const r = byId.has(stopId) ? rootOf(byId.get(stopId)) : null;
-      const taskId = r ? r.id : stopId;
-      const tr = traces.get(stopId + ':' + agent) || traces.get(taskId + ':' + agent);
-      const arr = map.get(agent) || [];
-      arr.push({ taskId, stopId, status: tr ? tr.status : '' });
-      map.set(agent, arr);
+    const slotMap = computeAgentWorkingSlots(state.messages || [], liveList, closedAgents, Date.now());
+    const map = new Map<string, { taskId: number; stopId: number; status: string }[]>();
+    for (const [agent, slots] of slotMap.entries()) {
+      map.set(agent, slots.map(s => {
+        const tr = traces.get(s.stopId + ':' + agent) || traces.get(s.taskId + ':' + agent);
+        return { taskId: s.taskId, stopId: s.stopId, status: tr ? tr.status : 'running' };
+      }));
     }
-    // Include Raft-authoritative running tasks that haven't sent a heartbeat since
-    // relayd restart so the slot counter and Live Band never undercount.
-    for (const m of (state.messages || [])) {
-      if (m.state !== 'running') continue;
-      const stopId = Number(m.id || 0);
-      if (!stopId) continue;
-      const agent = String(m.claimed_by || subjectOf(m).name || m.from || '');
-      if (!agent) continue;
-      const key = `${agent}:${stopId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const r = rootOf(m);
-      const taskId = r ? r.id : stopId;
-      const tr = traces.get(stopId + ':' + agent) || traces.get(taskId + ':' + agent);
-      const arr = map.get(agent) || [];
-      arr.push({ taskId, stopId, status: tr ? tr.status : 'running' });
-      map.set(agent, arr);
-    }
-    // Fallback if live_progress is absent (legacy state snapshots).
-    if (!liveList.length) {
+    // Fallback if neither Raft running tasks nor live_progress exist (legacy snapshots).
+    if (!map.size && !liveList.length) {
+      const seen = new Set<string>();
       list.forEach(th => th.progress.forEach((pm, agent) => {
         const stopId = (pm && pm.reply_to) ? pm.reply_to : th.root.id;
         const key = `${agent}:${stopId}`;
