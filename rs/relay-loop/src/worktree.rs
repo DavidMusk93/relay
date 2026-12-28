@@ -582,6 +582,12 @@ fn prepare_for_slot_inner(repo: &str, base_ref: &str, root: &str, thread_root: i
         }
     }
 
+    // If `slot_path` still exists on disk as an orphaned non-worktree directory
+    // (e.g. a leftover `build64_release/` without `.git`), clear it before
+    // `git worktree add` so the slot never enters an infinite claim/release loop.
+    if slot_path.exists() {
+        let _ = fs::remove_dir_all(&slot_path);
+    }
     let _ = git_output(repo, &["worktree", "prune"]);
     git_output(repo, &["worktree", "add", "--detach", &slot_str, &base_oid])?;
     link_shared_infra(repo, &slot_str);
@@ -1667,6 +1673,26 @@ mod tests {
         assert!(repos_match(" /a/b/ ", "/a/b"));
         assert!(!repos_match(repo_str, base.to_str().unwrap()));
         assert!(!repos_match("", repo_str));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orphaned_non_worktree_slot_dir_is_cleaned_before_worktree_add() {
+        let base = temp_dir("slot-orphan-dir");
+        let repo = base.join("repo");
+        let root = base.join("tasks");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // Simulate a leftover build directory inside `slot-1` without `.git`
+        let orphan = root.join("slot-1").join("build64_release");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("stale.o"), "garbage").unwrap();
+
+        let wt = prepare_for_slot(repo.to_str().unwrap(), "HEAD", root.to_str().unwrap(), 601, 1)
+            .expect("prepare_for_slot must remove orphaned non-worktree dir and succeed");
+        assert!(!wt.reused);
+        assert!(Path::new(&wt.path).join(".git").exists());
+        assert!(!Path::new(&wt.path).join("build64_release/stale.o").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }
