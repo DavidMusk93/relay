@@ -3120,6 +3120,39 @@ fn review_bounce_target(t: &Task, self_name: &str) -> Option<String> {
     Some(name)
 }
 
+/// True when a clean, read-only status report (no code diff) would only
+/// reopen a repetitive L1 review on open contract items that were already
+/// reviewed earlier in this thread.
+fn should_skip_readonly_contract_review(
+    result_succeeded: bool,
+    diff_hash: Option<&str>,
+    open_contract_items: usize,
+    prior_review_count: usize,
+    readback_complete: bool,
+) -> bool {
+    result_succeeded
+        && diff_hash.map(|h| h.trim().is_empty()).unwrap_or(true)
+        && open_contract_items > 0
+        && readback_complete
+        && prior_review_count >= 1
+}
+
+/// Filter heuristic Todo candidates down to P0 structural blockers
+/// (`permission` / `contract`) before spending a reviewer LLM turn.
+/// Advisory P1/P2 heuristics (`seed_rollout`, `knowledge`, `context_drift`,
+/// `continuation`, `e2e`, `ci_mr`) stay in notes/Attention without burning
+/// a reviewer agent's tokens.
+fn todo_items_requiring_review(items: &[TodoGateItem]) -> Vec<TodoGateItem> {
+    items
+        .iter()
+        .filter(|i| {
+            i.priority.eq_ignore_ascii_case("P0")
+                && matches!(i.category.as_str(), "permission" | "contract")
+        })
+        .cloned()
+        .collect()
+}
+
 /// True when the current diff (by full-patch SHA-256) was already reviewed in a
 /// complete thread readback. Re-opening a review for an unchanged diff wastes a
 /// round: the loop dedupes it and routes the decision to the human instead.
@@ -9460,6 +9493,7 @@ fn process_task(
     let mut budget_human_escalation: Option<(i64, usize)> = None;
     let mut dedup_human_escalation: Option<(i64, String)> = None;
     let mut prior_review_diff_hashes: Vec<String> = Vec::new();
+    let mut prior_review_count: usize = 0;
     let mut prior_review_complete = false;
     let mut prior_review_escalated = false;
     let mut prior_review_root = thread_root;
@@ -9500,6 +9534,7 @@ fn process_task(
             let readback = fetch_thread_readback(&task_cfg, thread_root, t.id);
             let readback_root = if readback.root > 0 { readback.root } else { thread_root };
             let review_count = readback.review_count;
+            prior_review_count = review_count;
             prior_review_diff_hashes = readback.review_diff_hashes.clone();
             prior_review_complete = readback.is_complete();
             prior_review_escalated = readback.review_escalated;
@@ -9785,6 +9820,21 @@ fn process_task(
                 if !prior_review_escalated {
                     dedup_human_escalation = Some((prior_review_root, short.to_string()));
                 }
+            } else if should_skip_readonly_contract_review(
+                result.succeeded,
+                diff_hash.as_deref(),
+                open_contract_items,
+                prior_review_count,
+                prior_review_complete,
+            ) {
+                notes.push(format!(
+                    "review skipped: read-only status report (no diff) on thread #{} with {} prior review(s)",
+                    prior_review_root, prior_review_count
+                ));
+                log.log(&format!(
+                    "task #{}: skipping repetitive read-only L1 review on thread #{} (no diff, prior_reviews={})",
+                    t.id, prior_review_root, prior_review_count
+                ));
             } else if let Some(reviewer) = escalation_target_tiered(
                 &task_cfg,
                 t,
@@ -9881,28 +9931,40 @@ fn process_task(
             }
         }
         if !gate_items.is_empty() {
-            todo_gate_items = gate_items;
-            let summary = todo_gate_items
+            let review_items = todo_items_requiring_review(&gate_items);
+            let summary = gate_items
                 .iter()
                 .map(|i| format!("{}:{} ({})", i.category, i.id, i.lifecycle))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if let Some(reviewer) = todo_review_agent(&task_cfg, &cfg.name) {
-                notes.push(format!(
-                    "todo_gate: unconfirmed candidates {} — routed for review confirmation (@{})",
-                    summary, reviewer
+            if !review_items.is_empty() {
+                todo_gate_items = review_items;
+                if let Some(reviewer) = todo_review_agent(&task_cfg, &cfg.name) {
+                    notes.push(format!(
+                        "todo_gate: P0 candidates {} — routed for review confirmation (@{})",
+                        summary, reviewer
+                    ));
+                    todo_review_target = Some(reviewer);
+                } else {
+                    notes.push(format!(
+                        "todo_gate: P0 candidates {} — no reviewer configured; left unconfirmed",
+                        summary
+                    ));
+                }
+                log.log(&format!(
+                    "task #{}: P0 todo candidates ({}) — review confirmation required",
+                    t.id, one_line(&summary, 160)
                 ));
-                todo_review_target = Some(reviewer);
             } else {
                 notes.push(format!(
-                    "todo_gate: unconfirmed candidates {} — no reviewer configured; left unconfirmed",
+                    "todo_gate: advisory candidates {} — logged for Attention panel (no LLM review)",
                     summary
                 ));
+                log.log(&format!(
+                    "task #{}: advisory todo candidates ({}) — skipped LLM review confirmation",
+                    t.id, one_line(&summary, 160)
+                ));
             }
-            log.log(&format!(
-                "task #{}: heuristic todo candidates ({}) — review confirmation required",
-                t.id, one_line(&summary, 160)
-            ));
         }
     }
     let mut reply = report_json_with_diff(&cfg.name, &result, &notes, diff_summary.as_ref(), &docs_attached);

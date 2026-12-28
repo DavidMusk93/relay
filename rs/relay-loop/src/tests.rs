@@ -7598,3 +7598,37 @@ fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
     stop_wait_watcher(&watchers, &cancels, 7100);
     let _ = fs::remove_file(&log_path);
 }
+
+#[test]
+fn review_noise_gates_skip_advisory_todos_and_repetitive_readonly_l1_reviews() {
+    let mk = |cat: &str, prio: &str| TodoGateItem {
+        id: format!("88078:{}", cat),
+        category: cat.into(),
+        priority: prio.into(),
+        agent: "e2e".into(),
+        title: "t".into(),
+        evidence: "e".into(),
+        suggested_prompt: "p".into(),
+        lifecycle: "open".into(),
+    };
+    let items = vec![
+        mk("seed_rollout", "P1"),
+        mk("knowledge", "P2"),
+        mk("context_drift", "P1"),
+        mk("ci_mr", "P0"),
+        mk("permission", "P0"),
+        mk("contract", "P0"),
+    ];
+    let kept = todo_items_requiring_review(&items);
+    let cats: Vec<&str> = kept.iter().map(|i| i.category.as_str()).collect();
+    assert_eq!(cats, vec!["permission", "contract"]);
+
+    // Read-only status report (no diff) on a thread that already had >=1 review must skip L1 noise.
+    assert!(should_skip_readonly_contract_review(true, None, 1, 1, true));
+    assert!(should_skip_readonly_contract_review(true, Some(""), 2, 2, true));
+    // First review (prior=0), real code diff, or failed turn must still be eligible for review.
+    assert!(!should_skip_readonly_contract_review(true, None, 1, 0, true));
+    assert!(!should_skip_readonly_contract_review(true, Some("abc123"), 1, 2, true));
+    assert!(!should_skip_readonly_contract_review(false, None, 1, 2, true));
+    assert!(!should_skip_readonly_contract_review(true, None, 1, 2, false));
+}
