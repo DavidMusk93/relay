@@ -5,14 +5,15 @@ use std::fs;
 
 use crate::{Config, sha256};
 
-/// Stable, cache-pinned core charter (~550 bytes) shared across all task kinds.
+/// Stable, cache-pinned core charter (~820 bytes) shared across all task kinds.
 /// Keeping this prefix invariant maximizes provider prompt-cache hit rates.
 pub(crate) const COMPACT_CORE_PREAMBLE: &str = "\
 Core rules: \
 (1) Search order: nmem -> codebase-memory-mcp -> rg/grep. \
 (2) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`. \
 (3) Wait policy: for waits <=5m, stay in-turn with condition waits (preserve hot KV cache); use `relay-wait` only for long external waits (>5m) with `interval>=60` and a self-contained `checkpoint:` so cold-context resume never re-explores. \
-(4) Use `git clone --depth 1 --single-branch` or existing worktrees; clean heavy scratch before finishing.";
+(4) Use `git clone --depth 1 --single-branch` or existing worktrees; clean heavy scratch before finishing. \
+(5) 9 Working principles: First principles (reproduce before guessing), Feynman (plain English), Occam's razor (reuse existing primitives), Pyramid (conclusion -> evidence -> next), Pareto (act locally; ask before merge/deploy/delete), Minimal viable step, Cross-validation, Ablation, Compounding (promote repeats into tests/specs/nmem).";
 
 const EXECUTOR_ADDENDUM: &str = "\
 Execution rules: single-owner end-to-end (code + tests + MR in isolated worktree); \

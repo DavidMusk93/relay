@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod audit;
 mod budget;
 mod context;
 mod explore;
@@ -2439,6 +2440,50 @@ fn run_cli(cfg: &Config, c: *mut MbpClient, msg_id: i64, prompt: &str, session_k
     if let Ok(g) = state.lock() {
         if g.usage_in > 0 || g.usage_out > 0 || g.cost_usd > 0.0 {
             let _ = record_thread_usage(cfg, session_key, g.usage_in, g.usage_cached_in, g.usage_out, g.cost_usd);
+        }
+        if let Some(db_path) = audit::default_audit_db_path(cfg) {
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let run_status = if succeeded {
+                "ok"
+            } else if timed_out {
+                "timeout"
+            } else if cancelled {
+                "stopped"
+            } else if fenced {
+                "fenced"
+            } else {
+                "error"
+            };
+            let outcome = if !g.text.trim().is_empty() {
+                g.text.clone()
+            } else if !last_error.trim().is_empty() {
+                last_error.clone()
+            } else {
+                String::new()
+            };
+            audit::record_execution_async(
+                db_path,
+                audit::AuditRecord {
+                    ts_ms,
+                    agent: cfg.name.clone(),
+                    task_id: msg_id,
+                    root_id: audit::parse_root_id(session_key, msg_id),
+                    session_key: session_key.to_string(),
+                    model: cfg.model.clone(),
+                    status: run_status.to_string(),
+                    duration_ms: start.elapsed().as_millis() as i64,
+                    tokens_in: g.usage_in,
+                    tokens_cached_in: g.usage_cached_in,
+                    tokens_out: g.usage_out,
+                    cost_usd: g.cost_usd,
+                    prompt_preview: prompt.to_string(),
+                    outcome_preview: outcome,
+                    worktree: cfg.workdir.clone(),
+                },
+            );
         }
     }
     if supports_resume(f) || f == Flavor::PiJson {
