@@ -78,10 +78,14 @@ function countBulletRequirements(prompt) {
     }
     return n;
 }
-function primaryAgentForThread(root, replies) {
+function primaryAgentForThread(root, replies, byId) {
     for (let i = replies.length - 1; i >= 0; i--) {
         const m = replies[i];
         if (m.kind === 'report' && m.from && !['lead', 'system', 'agy-dev'].includes(m.from)) {
+            // Never let a reviewer's report hijack the thread's primary executor.
+            const parent = byId ? byId.get(Number(m.reply_to || 0)) : null;
+            if (parent && parent.kind === 'review')
+                continue;
             return String(m.from);
         }
     }
@@ -305,10 +309,12 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const latestLow = latestNar.toLowerCase();
         const promptLow = allPromptText.toLowerCase();
         const notesJoined = parsed.notes.join(' | ');
-        const agent = primaryAgentForThread(root, replies);
+        const agent = primaryAgentForThread(root, replies, byId);
         const ts = Number(latestRep.ts || root.ts || 0);
         const refId = Number(latestRep.id);
         const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
+        const latestRawBodyForWait = String(latestRep.body || '');
+        const hasActiveRelayWait = /```relay-wait\b/i.test(latestRawBodyForWait) || /已(?:重)?注册\s*`?relay-wait`?/i.test(latestNar);
         // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
         const hasUnresolvedAcrossReports = (triggerRe, closeRe) => {
             let trigIdx = -1;
@@ -363,8 +369,9 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         const hasUnfinishedSuccessor = successorVal && !/^(?:none|null|n\/a|-)\b/i.test(successorVal) ? [successorM[0], successorVal] : null;
         const ciNoPost = latestLow.replace(/[^\n]*(?:post-merge|after merge|post merge|post_merge)[^\n]*/gi, '');
         const ciPending = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:pending|running|still|仍在运行|运行中|failed|red|未通过|失败|待合入|待验收)|(?:仍在运行|still running)/i.test(ciNoPost);
-        if (ciPending ||
-            (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))) {
+        if (!hasActiveRelayWait &&
+            (ciPending ||
+                (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1])))) {
             push(rootId, refId, 'ci_mr', agent, `#${rootId} CI / MR 待验收合入 · ${rootTitle}`, hasUnfinishedSuccessor ? `successor_id: ${hasUnfinishedSuccessor[1]}` : latestNar, `@${agent} 检查 #${rootId} 关联 MR 的 pre-merge CI 状态：若 all_passed 直接忽略 review 合入；若失败本地复现修复并推送。`, ts);
         }
         // 3. E2E verification requested in prompt/thread but not closed with E2E pass in any report
@@ -377,7 +384,8 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
         }
         // 4. Seed node / full rollout requested or pending across thread reports
         const seedEv = hasUnresolvedAcrossReports(/(暂缓|未部署|待观测|未验证|pending)/i, /(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/);
-        if (/(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
+        if (!hasActiveRelayWait &&
+            /(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
             !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/.test(allRepLow) &&
             (hasUnfinishedSuccessor || hasOpenContract || !!seedEv)) {
             push(rootId, refId, 'seed_rollout', agent, `#${rootId} 种子节点部署与观测待收口 · ${rootTitle}`, hasOpenContract ? hasOpenContract[0] : (seedEv || latestNar), `@${agent} 跟进 #${rootId} 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。`, ts);

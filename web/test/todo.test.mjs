@@ -403,3 +403,64 @@ test('truncated /v1/state report previews never fabricate nmem=0 knowledge Todo 
   const mixedTodos = extractAutoTodos([task, ...mixed], [], new Set());
   assert.equal(mixedTodos.some(t => t.id === '88078:knowledge'), false);
 });
+
+test('active relay-wait suppresses redundant seed_rollout todo and review replies never hijack primary agent', () => {
+  const root = {
+    id: 88078,
+    kind: 'task',
+    from: 'ctl',
+    to: ['@e2e'],
+    reply_to: 0,
+    ts: 1000,
+    body: '@e2e 跟进种子节点部署与观测',
+  };
+  const waitRep = {
+    id: 95827,
+    kind: 'report',
+    from: 'e2e',
+    to: ['#byte-devops'],
+    reply_to: 88078,
+    ts: 2000,
+    body: JSON.stringify({
+      v: 1,
+      status: 'ok',
+      narrative: 'lag 仍在下降，待观测，已重注册 `relay-wait`。\n```relay-wait\ncheck: echo 1\n```',
+      notes: [],
+    }),
+  };
+  const todosWithWait = extractAutoTodos([root, waitRep], [], new Set());
+  assert.equal(todosWithWait.some(t => t.id === '88078:seed_rollout'), false);
+
+  // Without relay-wait, a reviewer's report replying to a review message must NOT hijack primaryAgentForThread.
+  const noWaitRep = {
+    id: 95820,
+    kind: 'report',
+    from: 'e2e',
+    to: ['#byte-devops'],
+    reply_to: 88078,
+    ts: 1500,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '种子节点暂缓扩展，待观测。', notes: [] }),
+  };
+  const revMsg = {
+    id: 95828,
+    kind: 'review',
+    from: 'e2e',
+    to: ['@opencode'],
+    reply_to: 95820,
+    ts: 1600,
+    body: 'review request',
+  };
+  const revRep = {
+    id: 95846,
+    kind: 'report',
+    from: 'opencode',
+    to: ['#byte-devops'],
+    reply_to: 95828,
+    ts: 1700,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: 'verdict: real open work', notes: [] }),
+  };
+  const todosAfterRev = extractAutoTodos([root, noWaitRep, revMsg, revRep], [], new Set());
+  const seedTodo = todosAfterRev.find(t => t.id === '88078:seed_rollout');
+  assert.ok(seedTodo, 'seed_rollout todo should still be extracted when no relay-wait is parked');
+  assert.equal(seedTodo.agent, 'e2e', 'reviewer @opencode must not hijack primary executor @e2e');
+});

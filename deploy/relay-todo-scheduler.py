@@ -29,6 +29,7 @@ FROM_AGENT = os.environ.get("RELAY_TODO_FROM", "ops")
 REPO_ROOT = Path(os.environ.get("RELAY_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
 STATE_FILE = Path(os.environ.get("RELAY_TODO_STATE", str(REPO_ROOT / ".tmp" / "todo-scheduler-seen.json")))
 COOLDOWN_SECS = int(os.environ.get("RELAY_TODO_COOLDOWN_SECS", "3600"))
+MAX_DISPATCHES_PER_TODO = int(os.environ.get("RELAY_TODO_MAX_DISPATCHES", "2"))
 MAX_PER_TICK = int(os.environ.get("RELAY_TODO_MAX_PER_TICK", "4"))
 STATE_LIMIT = int(os.environ.get("RELAY_TODO_STATE_LIMIT", "200"))
 
@@ -155,21 +156,66 @@ def collect_active_roots(pulse: dict[str, Any], state: dict[str, Any]) -> set[in
             if mid > 0:
                 active.add(mid)
                 active.add(resolve_root(mid))
+
+    # Threads with a parked `relay-wait` in their latest report are actively
+    # waiting on an external condition; never re-dispatch while parked.
+    latest_by_root: dict[int, dict[str, Any]] = {}
+    for m in msgs:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), int):
+            continue
+        if m.get("kind") not in ("report", "msg"):
+            continue
+        rid = resolve_root(int(m["id"]))
+        prev = latest_by_root.get(rid)
+        if prev is None or int(m["id"]) > int(prev["id"]):
+            latest_by_root[rid] = m
+    for rid, m in latest_by_root.items():
+        if m.get("kind") != "report":
+            continue
+        body = str(m.get("body") or "")
+        if "```relay-wait" in body or "已重注册 `relay-wait`" in body or "已注册 `relay-wait`" in body:
+            active.add(rid)
     return active
 
 
 def todo_dedup_key(todo: dict[str, Any]) -> str:
-    return f"{todo.get('id', '')}@{todo.get('refMsgId', 0)}"
+    """Key cooldown & dispatch cap by canonical `<rootId>:<category>`, never `@refMsgId`.
+
+    Including `refMsgId` caused every new report to bypass the cooldown and
+    create infinite self-feeding dispatch loops.
+    """
+    return str(todo.get("id") or "").strip()
+
+
+def _seen_entry(seen: dict[str, Any], dkey: str) -> tuple[float, int]:
+    """Return (last_ts, dispatch_count) supporting both legacy float and dict formats."""
+    raw = seen.get(dkey)
+    if isinstance(raw, dict):
+        return float(raw.get("last_ts") or 0.0), int(raw.get("count") or 0)
+    if isinstance(raw, (int, float)):
+        return float(raw), 1
+    # Check legacy `id@ref` entries if caller passed an unmigrated dict directly.
+    prefix = f"{dkey}@"
+    latest = 0.0
+    count = 0
+    for k, v in seen.items():
+        if k.startswith(prefix):
+            ts = float(v.get("last_ts") or 0.0) if isinstance(v, dict) else (float(v) if isinstance(v, (int, float)) else 0.0)
+            if ts > latest:
+                latest = ts
+            count += int(v.get("count") or 1) if isinstance(v, dict) else 1
+    return latest, count
 
 
 def plan_todo_dispatches(
     todos: list[dict[str, Any]],
     idle_slots: dict[str, int],
     active_roots: set[int],
-    seen: dict[str, float],
+    seen: dict[str, Any],
     now_ts: float,
     cooldown_secs: int = COOLDOWN_SECS,
     max_per_tick: int = MAX_PER_TICK,
+    max_dispatches_per_todo: int = MAX_DISPATCHES_PER_TODO,
 ) -> list[dict[str, Any]]:
     """Select eligible open Todos and assign them to idle agents without oversubscription."""
     virtual_idle = dict(idle_slots)
@@ -195,7 +241,9 @@ def plan_todo_dispatches(
         if root_id > 0 and (root_id in active_roots or root_id in dispatched_roots):
             continue
         dkey = todo_dedup_key(todo)
-        last_ts = float(seen.get(dkey, 0.0))
+        last_ts, count = _seen_entry(seen, dkey)
+        if max_dispatches_per_todo > 0 and count >= max_dispatches_per_todo:
+            continue
         if last_ts > 0 and (now_ts - last_ts) < cooldown_secs:
             continue
 
@@ -245,17 +293,34 @@ def plan_todo_dispatches(
     return planned
 
 
-def load_seen(path: Path = STATE_FILE) -> dict[str, float]:
+def load_seen(path: Path = STATE_FILE) -> dict[str, dict[str, Any]]:
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in data.items():
+            base = str(k).split("@", 1)[0]
+            if isinstance(v, dict):
+                ts = float(v.get("last_ts") or 0.0)
+                cnt = int(v.get("count") or 1)
+            elif isinstance(v, (int, float)):
+                ts = float(v)
+                cnt = 1
+            else:
+                continue
+            prev = out.get(base)
+            if prev is None:
+                out[base] = {"last_ts": ts, "count": cnt}
+            else:
+                prev["last_ts"] = max(float(prev["last_ts"]), ts)
+                prev["count"] = int(prev["count"]) + cnt
+        return out
     except Exception:
         return {}
 
 
-def save_seen(seen: dict[str, float], path: Path = STATE_FILE) -> None:
+def save_seen(seen: dict[str, dict[str, Any]], path: Path = STATE_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(seen, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -276,7 +341,7 @@ def main() -> int:
     seen = load_seen()
     # Prune entries older than 24h so state stays bounded.
     prune_after = max(COOLDOWN_SECS * 2, 86400)
-    seen = {k: v for k, v in seen.items() if (now_ts - v) < prune_after}
+    seen = {k: v for k, v in seen.items() if (now_ts - float(v.get("last_ts") or 0.0)) < prune_after}
 
     plan = plan_todo_dispatches(
         todos=todos,
@@ -314,7 +379,9 @@ def main() -> int:
             payload["reply_to"] = item["reply_to"]
         resp = _http_json("POST", "/v1/messages", payload)
         if resp.get("ok"):
-            seen[item["dedup_key"]] = now_ts
+            prev = seen.get(item["dedup_key"])
+            prev_cnt = int(prev.get("count") or 0) if isinstance(prev, dict) else 0
+            seen[item["dedup_key"]] = {"last_ts": now_ts, "count": prev_cnt + 1}
             print(
                 f"todo-scheduler: dispatched #{resp.get('id')} for {todo.get('id')} "
                 f"({todo.get('priority')}/{todo.get('category')}) -> @{agent}"

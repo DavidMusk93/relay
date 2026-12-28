@@ -133,10 +133,13 @@ function countBulletRequirements(prompt: string): number {
   return n;
 }
 
-function primaryAgentForThread(root: any, replies: any[]): string {
+function primaryAgentForThread(root: any, replies: any[], byId?: Map<number, any>): string {
   for (let i = replies.length - 1; i >= 0; i--) {
     const m = replies[i];
     if (m.kind === 'report' && m.from && !['lead', 'system', 'agy-dev'].includes(m.from)) {
+      // Never let a reviewer's report hijack the thread's primary executor.
+      const parent = byId ? byId.get(Number(m.reply_to || 0)) : null;
+      if (parent && parent.kind === 'review') continue;
       return String(m.from);
     }
   }
@@ -354,10 +357,12 @@ export function extractAutoTodos(
     const latestLow = latestNar.toLowerCase();
     const promptLow = allPromptText.toLowerCase();
     const notesJoined = parsed.notes.join(' | ');
-    const agent = primaryAgentForThread(root, replies);
+    const agent = primaryAgentForThread(root, replies, byId);
     const ts = Number(latestRep.ts || root.ts || 0);
     const refId = Number(latestRep.id);
     const rootTitle = firstLine(rootText.replace(/^@\S+\s*/, ''), 120);
+    const latestRawBodyForWait = String(latestRep.body || '');
+    const hasActiveRelayWait = /```relay-wait\b/i.test(latestRawBodyForWait) || /已(?:重)?注册\s*`?relay-wait`?/i.test(latestNar);
 
     // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
     const hasUnresolvedAcrossReports = (triggerRe: RegExp, closeRe: RegExp): string | null => {
@@ -423,8 +428,9 @@ export function extractAutoTodos(
     const ciNoPost = latestLow.replace(/[^\n]*(?:post-merge|after merge|post merge|post_merge)[^\n]*/gi, '');
     const ciPending = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:pending|running|still|仍在运行|运行中|failed|red|未通过|失败|待合入|待验收)|(?:仍在运行|still running)/i.test(ciNoPost);
     if (
-      ciPending ||
-      (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1]))
+      !hasActiveRelayWait &&
+      (ciPending ||
+      (hasUnfinishedSuccessor && /ci|mr|merge|pipeline/i.test(hasUnfinishedSuccessor[1])))
     ) {
       push(
         rootId, refId, 'ci_mr', agent,
@@ -458,6 +464,7 @@ export function extractAutoTodos(
       /(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/,
     );
     if (
+      !hasActiveRelayWait &&
       /(种子节点|seed\s*node|扩展到全量|线上验证数据)/.test(promptLow) &&
       !/(全量.*完成|种子.*验收通过|lag\s*=\s*0.*已扩展|全量验收通过)/.test(allRepLow) &&
       (hasUnfinishedSuccessor || hasOpenContract || !!seedEv)

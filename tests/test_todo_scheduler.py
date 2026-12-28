@@ -120,7 +120,7 @@ class TodoSchedulerTest(unittest.TestCase):
         self.assertTrue(plan[0]["rerouted"])
         self.assertTrue(plan[0]["body"].startswith("@flowkit "))
 
-    def test_skips_active_roots_and_respects_cooldown_per_ref_msg(self) -> None:
+    def test_skips_active_roots_and_enforces_cooldown_across_new_ref_msgs(self) -> None:
         todos = [
             {
                 "id": "30:e2e",
@@ -155,12 +155,48 @@ class TodoSchedulerTest(unittest.TestCase):
                 "lifecycle": "open",
                 "ts": 100,
             },
+            {
+                "id": "60:e2e",
+                "rootId": 60,
+                "refMsgId": 62,
+                "category": "e2e",
+                "priority": "P1",
+                "agent": "gw",
+                "suggestedPrompt": "@gw run e2e",
+                "lifecycle": "open",
+                "ts": 100,
+            },
         ]
-        idle = {"gw": 3}
+        idle = {"gw": 4}
         active_roots = {30}
-        seen = {"40:e2e@41": 900.0, "50:e2e@51": 900.0}  # 50 has newer refMsgId=52
-        plan = MOD.plan_todo_dispatches(todos, idle, active_roots, seen, now_ts=1000.0, cooldown_secs=3600)
-        self.assertEqual([p["todo"]["id"] for p in plan], ["50:e2e"])
+        # 40 and 50 are both inside cooldown (50's newer refMsgId=52 must NOT bypass cooldown);
+        # 60 has already hit the max_dispatches_per_todo=2 cap even though cooldown elapsed.
+        seen = {
+            "40:e2e@41": 900.0,
+            "50:e2e@51": 900.0,
+            "60:e2e": {"last_ts": 100.0, "count": 2},
+        }
+        plan = MOD.plan_todo_dispatches(
+            todos, idle, active_roots, seen, now_ts=1000.0, cooldown_secs=3600, max_dispatches_per_todo=2
+        )
+        self.assertEqual(plan, [])
+
+    def test_collect_active_roots_includes_parked_relay_wait(self) -> None:
+        pulse = {"live": []}
+        state = {
+            "messages": [
+                {"id": 88078, "kind": "task", "reply_to": 0, "state": "done", "body": "@e2e seed"},
+                {
+                    "id": 95827,
+                    "kind": "report",
+                    "reply_to": 88078,
+                    "state": "done",
+                    "body": "lag draining, 已重注册 `relay-wait`.",
+                },
+            ]
+        }
+        active = MOD.collect_active_roots(pulse, state)
+        self.assertIn(88078, active)
 
 
 if __name__ == "__main__":
