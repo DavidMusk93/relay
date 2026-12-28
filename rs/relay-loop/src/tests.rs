@@ -7632,3 +7632,70 @@ fn review_noise_gates_skip_advisory_todos_and_repetitive_readonly_l1_reviews() {
     assert!(!should_skip_readonly_contract_review(false, None, 1, 2, true));
     assert!(!should_skip_readonly_contract_review(true, None, 1, 2, false));
 }
+
+#[test]
+fn context_fit_vetoes_cross_topic_pollution_and_reuses_high_fit_continuations() {
+    let now = 1_798_440_000u64;
+    // Simulate @opencode's prior turn on thread #88078 editing nmem-draft.md (knowledge bucket).
+    let prior_knowledge = context::build_next_record(
+        None,
+        false,
+        "/repo/flowkit",
+        "task",
+        "@opencode 复盘 #88078 沉淀到 nmem，修改 nmem-draft.md 并运行 nmem-lint",
+        now - 300,
+        true,
+    );
+    assert_eq!(prior_knowledge.topic_bucket, "knowledge");
+
+    // Incoming #95849 seed_rollout task on the SAME thread #88078 MUST NOT reuse knowledge context.
+    let d_cross = context::evaluate_context_fit(
+        Some(&prior_knowledge),
+        "/repo/flowkit",
+        "task",
+        "@opencode 跟进 #88078 的种子节点部署与持续消费观测（注意重启更换 consume id，回报 lag 与 CPU/Mem 曲线）。[relay-todo-scheduler id=88078:seed_rollout]",
+        now,
+    );
+    assert_eq!(d_cross.action, context::ContextAction::Fresh);
+    assert_eq!(d_cross.reason, "topic_bucket_mismatch");
+
+    // Same-topic continuation with shared entities and recent turn SHOULD reuse.
+    let prior_seed = context::build_next_record(
+        None,
+        false,
+        "/repo/flowkit",
+        "task",
+        "@e2e 跟进 #88078 host18 6510 seed job 30731 种子节点部署与持续消费观测 consume id lag",
+        now - 180,
+        true,
+    );
+    let d_same = context::evaluate_context_fit(
+        Some(&prior_seed),
+        "/repo/flowkit",
+        "task",
+        "@e2e 继续跟进 #88078 host18 6510 seed job 30731 种子节点部署与消费观测 lag 曲线",
+        now,
+    );
+    assert_eq!(d_same.action, context::ContextAction::Reuse, "prob={:.2} reason={}", d_same.prob, d_same.reason);
+    assert!(d_same.prob >= context::REUSE_THRESHOLD);
+
+    // Workdir change, expired TTL, prior failure, and review kind all force Fresh.
+    let d_wd = context::evaluate_context_fit(Some(&prior_seed), "/repo/other", "task", "host18 6510 seed job 30731", now);
+    assert_eq!(d_wd.reason, "workdir_mismatch");
+
+    let d_ttl = context::evaluate_context_fit(Some(&prior_seed), "/repo/flowkit", "task", "host18 6510 seed job 30731", now + 9000);
+    assert_eq!(d_ttl.reason, "ttl_expired");
+
+    let mut failed_rec = prior_seed.clone();
+    failed_rec.last_succeeded = false;
+    let d_fail = context::evaluate_context_fit(Some(&failed_rec), "/repo/flowkit", "task", "host18 6510 seed job 30731", now);
+    assert_eq!(d_fail.reason, "prior_turn_failed");
+
+    let d_rev = context::evaluate_context_fit(Some(&prior_seed), "/repo/flowkit", "review", "host18 6510 seed job 30731", now);
+    assert_eq!(d_rev.reason, "review_stateless");
+
+    // Unrelated general prompt on same thread/workdir gets low_fit_score -> Fresh (default-fresh).
+    let d_low = context::evaluate_context_fit(Some(&prior_seed), "/repo/flowkit", "task", "refactor css button color in navbar", now);
+    assert_eq!(d_low.action, context::ContextAction::Fresh);
+    assert_eq!(d_low.reason, "low_fit_score");
+}

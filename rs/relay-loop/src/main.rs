@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod budget;
+mod context;
 mod explore;
 mod preflight;
 mod prompt;
@@ -9171,6 +9172,33 @@ fn process_task(
         log.log(&format!("task #{}: tier routing selected {} ({})", t.id, active_tier.label(), initial_model));
         task_cfg.model = initial_model;
     }
+    let ctx_meta_path = context::context_meta_path(&task_cfg.session_dir, &task_cfg.name, &session_key);
+    let existing_ctx = if t.kind == "review" {
+        None
+    } else {
+        context::read_context_record(&ctx_meta_path)
+    };
+    let ctx_decision = context::evaluate_context_fit(
+        existing_ctx.as_ref(),
+        &task_cfg.workdir,
+        &t.kind,
+        &t.body,
+        now_epoch_secs(),
+    );
+    let ctx_reused = ctx_decision.action == context::ContextAction::Reuse;
+    if !ctx_reused && t.kind != "review" && (existing_ctx.is_some() || read_session_id(&task_cfg, &session_key).is_some()) {
+        log.log(&format!(
+            "task #{}: context_fit -> fresh (p={:.2}, reason={}); rotating session {}",
+            t.id, ctx_decision.prob, ctx_decision.reason, session_key
+        ));
+        rotate_session(&task_cfg, &session_key);
+    } else if ctx_reused {
+        log.log(&format!(
+            "task #{}: context_fit -> reuse (p={:.2}, reason={}) for session {}",
+            t.id, ctx_decision.prob, ctx_decision.reason, session_key
+        ));
+    }
+
     let mut result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
         let shared_rem = remaining_rate_limit_cooldown_secs();
@@ -9357,6 +9385,26 @@ fn process_task(
         ));
     }
     let thread_usage_after = read_thread_usage(cfg, &session_key);
+    if !result.cancelled && t.kind != "review" {
+        let next_ctx = context::build_next_record(
+            existing_ctx.as_ref(),
+            ctx_reused,
+            &task_cfg.workdir,
+            &t.kind,
+            &t.body,
+            now_epoch_secs(),
+            result.succeeded,
+        );
+        context::write_context_record(&ctx_meta_path, &next_ctx);
+    }
+    if t.kind != "review" {
+        notes.push(format!(
+            "context_fit: {} (p={:.2}, {})",
+            if ctx_reused { "reuse" } else { "fresh" },
+            ctx_decision.prob,
+            ctx_decision.reason
+        ));
+    }
     if let Some(telem) = usage_telemetry_note(&thread_usage_after, cfg.thread_token_cap) {
         notes.push(telem);
     }
