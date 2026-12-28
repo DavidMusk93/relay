@@ -9,7 +9,7 @@
 // Splits Markdown into blocks, assigns labels using explicit fence tags or the
 // shared structural validators (same lossless contract as the renderer), then
 // writes ONLY quantized feature vectors + labels to
-// web/auto-ui/data/real-features.jsonl.gz (committed, no raw text, no IDs).
+// src/lib/auto-ui/train/data/real-features.jsonl.gz (submodule, no raw text, no IDs).
 // Raw blocks are written to .tmp/auto-ui/real-blocks.jsonl for local review.
 //
 // Usage: node web/auto-ui/harvest.mjs [--repo DIR] [--state FILE] [--messages FILE]
@@ -22,9 +22,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { marked } from '../dist/vendor/marked.esm.js';
-import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui-features.js';
+import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui/auto-ui-features.js';
 import { autoUiValidateBlock } from '../dist/lib/markdown.js';
-import { sanitizeAutoUiText } from '../dist/lib/auto-ui-core.js';
+import { sanitizeAutoUiText } from '../dist/lib/auto-ui/auto-ui-core.js';
 import { unwrapNestedReportJson } from '../dist/lib/report.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -39,7 +39,7 @@ const REPO_DIR = arg('--repo', repoRoot);
 const STATE_FILE = arg('--state', join(repoRoot, '.tmp', 'relay-state.json'));
 const MESSAGES_FILE = arg('--messages', join(repoRoot, '.tmp', 'relay-bodies.jsonl.gz'));
 const NMEM_FILE = arg('--nmem', join(repoRoot, '.tmp', 'nmem-memories.jsonl'));
-const OUT_FEATURES = arg('--out-features', join(here, 'data', 'real-features.jsonl.gz'));
+const OUT_FEATURES = arg('--out-features', join(webRoot, 'src', 'lib', 'auto-ui', 'train', 'data', 'real-features.jsonl.gz'));
 const OUT_BLOCKS = arg('--out-blocks', join(repoRoot, '.tmp', 'auto-ui', 'real-blocks.jsonl'));
 
 const LANG_MAP = {

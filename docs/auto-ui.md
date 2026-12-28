@@ -1,7 +1,11 @@
 # Auto-UI: trained block and language models for arbitrary Markdown
 
-`auto-ui` is Relay's rendering router for agent output and human input. Two
-small quantized decision-tree ensembles classify every text block:
+`auto-ui` (`github.com/DavidMusk93/auto-ui`, embedded here as the git submodule
+`web/src/lib/auto-ui`) is Relay's rendering router for agent output and human
+input. Relay owns only the DOM renderer, structural validators and integration
+scripts; the classifier, sanitizer, training pipeline and Rust port live in the
+shared repo. Two small quantized decision-tree ensembles classify every text
+block:
 
 - a **12-class block model** (113 integer features, 40 boosting rounds, depth 4,
   480 trees, ~41 KB) routes blocks to lossless UI primitives — prose, table,
@@ -114,7 +118,7 @@ models as source, and run inference on CPU.
 
 ## Features and models
 
-`web/src/lib/auto-ui-features.ts` is the single feature definition imported by
+`auto-ui-features.ts` (in the `auto-ui` submodule) is the single feature definition imported by
 both training and browser inference, so the two can never drift. The 113
 language-agnostic shape cues cover: line/size statistics, pipe and separator
 density, task boxes and glyph checklists, ordered/bullet ratios, key-value
@@ -125,13 +129,12 @@ punctuation, code keyword ratios, per-language keyword cues (ten code
 languages), Markdown markup ratios, and 32 hashed word-frequency buckets. Every
 feature is quantized to an integer in `[0, 255]`.
 
-`web/auto-ui/train.mjs` fits two softmax gradient-boosted ensembles with Newton
+`train/train.mjs` (in the `auto-ui` submodule) fits two softmax gradient-boosted ensembles with Newton
 leaf values and balanced class weights, quantizes leaves to a scale of 32, and
 calibrates a temperature on holdout data to minimise log loss. The language
 model masks the hashed word buckets so it generalizes from syntax cues rather
-than memorised vocabulary. Training is deterministic: `node
-web/auto-ui/train.mjs --check` regenerates both artifacts in memory and fails
-if the committed files or any quality gate differ.
+than memorised vocabulary. Training is deterministic: `train/train.mjs --check` regenerates both artifacts in memory and fails if the
+committed TS/JSON files or any quality gate differ.
 
 Training data combines:
 
@@ -145,7 +148,7 @@ Training data combines:
 `web/auto-ui/harvest.mjs` extracts blocks, assigns labels with explicit fence
 tags plus the shared structural validators, deduplicates, splits by source
 group, and writes **only quantized feature vectors + labels** to
-`web/auto-ui/data/real-features.jsonl.gz`. Raw text, memory IDs and message IDs
+`train/data/real-features.jsonl.gz` (in the `auto-ui` submodule). Raw text, memory IDs and message IDs
 stay in gitignored `.tmp/` for local review. The current dataset holds 2,147
 block rows (1,653 train / 414 holdout) and 443 language rows (365 / 78).
 
@@ -260,20 +263,25 @@ original content instead of a broken card.
 ## Commands
 
 ```bash
+git submodule update --init --recursive   # fetch shared auto-ui at web/src/lib/auto-ui
 make web-build         # compile TypeScript and refresh committed web/dist
 make web-test          # includes auto-ui runtime, holdout accuracy, and reproducibility gates
 make web-build-check   # fail if web/dist does not match web/src
 make docs-check        # Markdown layout gate
-make auto-ui-build     # build dist then run harvest.mjs to refresh anonymized features
-make auto-ui-train     # train both models + metrics from synthetic + committed features
+make auto-ui-build     # install/build the auto-ui submodule (npm ci && npm run build)
+make auto-ui-train     # retrain inside the auto-ui submodule; bump pointer after committing
 make auto-ui-check     # verify committed models are reproducible and pass gates
+make auto-ui-harvest   # Relay-specific collector -> auto-ui feature rows
 ```
+
+Training guide for other UI libraries: `TRAINING.md` in the `auto-ui` repo.
 
 ## Boundaries
 
 - The classifiers are routers, not parsers. They never rewrite block text.
 - Real-world drift should be measured by refreshing the nmem/relay harvest and
-  running `make auto-ui-build && make auto-ui-train` followed by the web gates.
+  retraining in the shared `auto-ui` repo (`TRAINING.md`), then bumping the
+  submodule pointer and running the web gates.
 - Diagram rendering preserves the exact character grid; vectorization of ASCII
   diagrams is a separate, lossless-geometry problem and is not part of this
   layer.

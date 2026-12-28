@@ -2,7 +2,7 @@ import { esc } from './text.js';
 import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
-import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 

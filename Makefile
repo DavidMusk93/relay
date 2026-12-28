@@ -170,14 +170,20 @@ web-build-check:
 	@test -d web/node_modules || (cd web && npm ci --no-audit --no-fund)
 	@cd web && npm run build && { test -z "$$(git status --porcelain -- dist)" || { git status --porcelain -- dist; git diff --stat -- dist; echo "web/dist does not match web/src: run 'make web-build' and commit web/dist."; exit 1; }; }
 
+# Auto-UI lives in the submodule web/src/lib/auto-ui (github.com/DavidMusk93/auto-ui).
+AUTO_UI_DIR ?= web/src/lib/auto-ui
+
 auto-ui-build:
-	cd web && npm run build && node auto-ui/harvest.mjs
+	cd $(AUTO_UI_DIR) && npm ci --no-audit --no-fund && npm run build
 
 auto-ui-train:
-	cd web && npm run build && node auto-ui/train.mjs
+	cd $(AUTO_UI_DIR) && npm ci --no-audit --no-fund && npm run train
 
 auto-ui-check:
-	cd web && node auto-ui/train.mjs --check
+	cd web && npm run build && node src/lib/auto-ui/train/train.mjs --check --features dist/lib/auto-ui/auto-ui-features.js
+
+auto-ui-harvest:
+	cd web && npm run build && node auto-ui/harvest.mjs
 
 # ---- formal model gate (tla-ts) ----
 TLA ?=

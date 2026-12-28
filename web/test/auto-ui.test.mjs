@@ -6,11 +6,11 @@ import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText, autoUiModelInfo } from '../dist/lib/auto-ui-core.js';
-import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui-features.js';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText, autoUiModelInfo } from '../dist/lib/auto-ui/auto-ui-core.js';
+import { extractAutoUiFeatures, AUTO_UI_LABELS, AUTO_UI_FEATURES, AUTO_UI_CODE_LANGS } from '../dist/lib/auto-ui/auto-ui-features.js';
 import { fmtBody, lintRenderedMarkdown, codeStore, setAutoUiMetricsObserver } from '../dist/lib/markdown.js';
 import { AutoUiMetrics } from '../dist/lib/telemetry.js';
-import { generateCorpus, generateLangCorpus } from '../auto-ui/corpus.mjs';
+import { generateCorpus, generateLangCorpus } from '../src/lib/auto-ui/train/corpus.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(__dirname, '..');
@@ -39,8 +39,8 @@ test('auto-ui model artifacts are tiny, integer-quantized, and structurally vali
   assert.equal(info.treeCount, AUTO_UI_LABELS.length * 40);
   assert.equal(info.langTreeCount, AUTO_UI_CODE_LANGS.length * 30);
   assert.ok(info.temperature > 0 && info.temperature < 5);
-  const src = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui-model.ts'), 'utf8');
-  const langSrc = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui-lang-model.ts'), 'utf8');
+  const src = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui', 'auto-ui-model.ts'), 'utf8');
+  const langSrc = readFileSync(join(webRoot, 'src', 'lib', 'auto-ui', 'auto-ui-lang-model.ts'), 'utf8');
   assert.ok(Buffer.byteLength(src) < 64 * 1024, `block model artifact too large: ${Buffer.byteLength(src)} bytes`);
   assert.ok(Buffer.byteLength(langSrc) < 48 * 1024, `language model artifact too large: ${Buffer.byteLength(langSrc)} bytes`);
   const stripped = src.replace(/^\/\/.*$/gm, '');
@@ -52,7 +52,7 @@ test('auto-ui model artifacts are tiny, integer-quantized, and structurally vali
 });
 
 test('real feature dataset is anonymized, typed, and sized for training', () => {
-  const raw = gunzipSync(readFileSync(join(webRoot, 'auto-ui', 'data', 'real-features.jsonl.gz'))).toString('utf8');
+  const raw = gunzipSync(readFileSync(join(webRoot, 'src', 'lib', 'auto-ui', 'train', 'data', 'real-features.jsonl.gz'))).toString('utf8');
   const rows = raw.trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(rows.length > 1500, `expected real feature rows, got ${rows.length}`);
   const keys = new Set();
@@ -261,9 +261,13 @@ test('fmtBody routes user input and agent output through auto-ui without ugly fa
 });
 
 test('auto-ui training artifact is deterministic and reproducible (train.mjs --check)', () => {
-  const out = execFileSync(process.execPath, [join(webRoot, 'auto-ui', 'train.mjs'), '--check'], {
+  const out = execFileSync(process.execPath, [
+    join(webRoot, 'src', 'lib', 'auto-ui', 'train', 'train.mjs'),
+    '--check',
+    '--features', join(webRoot, 'dist', 'lib', 'auto-ui', 'auto-ui-features.js'),
+  ], {
     cwd: webRoot,
-    timeout: 30000,
+    timeout: 60000,
     encoding: 'utf8',
   });
   assert.match(out, /auto-ui --check: models reproducible and quality gates pass/);

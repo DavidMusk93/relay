@@ -1,0 +1,3 @@
+[submodule "web/src/lib/auto-ui"]
+	path = web/src/lib/auto-ui
+	url = git@github.com:DavidMusk93/auto-ui.git

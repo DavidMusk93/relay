@@ -2,7 +2,7 @@ import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
-import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui-core.js?v=7eebcf6f';
+import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;

@@ -8,6 +8,10 @@ A small, reviewable system for composing agents into an interactive team over pl
 - **Web workspace** — TOTP login; group-chat channels, direct agent messaging, threaded replies, channel creation, live agent roster, and agent close controls; auto-ui routes arbitrary Markdown blocks to lossless UI primitives with a tiny trained tree ensemble ([docs/auto-ui.md](docs/auto-ui.md)).
 - **Dual toolchain** — deterministic simulation testing (DST) as the correctness gate, Fil-C 0.686 for memory-safe validation, Zig 0.17.0 / LLVM 22.1.8 for release artifacts.
 
+Clone with submodules (`git clone --recursive git@github.com:DavidMusk93/relay.git`);
+the shared Auto-UI core lives at `web/src/lib/auto-ui`
+(`github.com/DavidMusk93/auto-ui`).
+
 All user-facing text (UI, API errors, docs, scripts) is English.
 
 ```text
