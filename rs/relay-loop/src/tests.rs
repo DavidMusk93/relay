@@ -5888,7 +5888,73 @@ fn escalation_gate_retains_partial_dispatch_obligations() {
     assert!(sota_closure_gate_enabled(&gate_no_dispatch, true, true, "sota", &ok_res));
     assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "sota", &ok_res));
     assert!(sota_closure_gate_enabled(&gate_partial, true, false, "sota", &ok_res));
-    assert!(!sota_closure_gate_enabled(&gate_partial, true, false, "standard", &ok_res));
+    // Standard-tier dispatch-capable agents also enter the Action-Closure Gate
+    // once lookup confirms uncovered open obligations (#100324), while still
+    // deferring when lookup is unavailable.
+    assert!(!sota_closure_gate_enabled(&gate_partial, true, true, "standard", &ok_res));
+    assert!(sota_closure_gate_enabled(&gate_partial, true, false, "standard", &ok_res));
+    assert!(sota_closure_gate_enabled(&gate_no_dispatch, true, false, "standard", &ok_res));
+    assert!(!sota_closure_gate_enabled(&gate_no_dispatch, true, true, "standard", &ok_res));
+}
+
+#[test]
+fn issue_100324_standard_closure_gate_review_closure_clause_and_gate_repair_dispatch_preservation() {
+    let ok_res = RunResult {
+        succeeded: true,
+        timed_out: false,
+        cancelled: false,
+        output: String::new(),
+        trace_tail: String::new(),
+        spawn_error: None,
+        error_detail: String::new(),
+        stderr_tail: String::new(),
+    };
+    let gate_no_dispatch = escalation_gate_state(false, Some("dispatched:@fd,@se"), 3, None, 0);
+    // Lookup complete -> standard agent gets 1-shot Action-Closure Gate instead of L1 review dead-end.
+    assert!(sota_closure_gate_enabled(&gate_no_dispatch, true, false, "standard", &ok_res));
+    // Lookup unavailable -> standard agent defers without speculative closure dispatch.
+    assert!(!sota_closure_gate_enabled(&gate_no_dispatch, true, true, "standard", &ok_res));
+    // No pending escalation -> never triggers.
+    assert!(!sota_closure_gate_enabled(&gate_no_dispatch, false, false, "standard", &ok_res));
+
+    // Incomplete/uncovered review requests must instruct the reviewer to FAIL when obligations remain uncovered.
+    let inc_review = build_review_request_body(
+        "L1 fast review",
+        "flowkit",
+        "standard",
+        99908,
+        100324,
+        "incomplete (successor=dispatched:@fd,@se) with no relay-dispatch",
+        Some("9548f4b1533d"),
+    );
+    assert!(inc_review.contains("Closure check:"), "{}", inc_review);
+    assert!(inc_review.contains("return `VERDICT: FAIL`"), "{}", inc_review);
+    let timeout_review = build_review_request_body(
+        "L1 fast review",
+        "flowkit",
+        "standard",
+        99908,
+        100324,
+        "turn timed out",
+        None,
+    );
+    assert!(!timeout_review.contains("Closure check:"), "{}", timeout_review);
+
+    // Full-length gate repair (e.g. relay-chart lint fix) must not drop relay-dispatch / relay-wait blocks from primary.
+    let primary = "Initial report with mixed chart.\n\n```relay-dispatch\nto: @fd\nkind: task\n---\n@fd export boundary_* counters\n```\n\n```relay-wait\nafter: 300\nresume: re-check boundary metrics\n```\n";
+    let full_repair = "Repaired report with separate CPU and RSS charts and full summary narrative that is longer than half the primary output to trigger replacement branch.";
+    let merged = merge_gate_repair_output(primary, full_repair);
+    let dispatches = parse_dispatches(&merged);
+    assert_eq!(dispatches.len(), 1, "primary relay-dispatch must survive full-length gate repair: {}", merged);
+    assert_eq!(dispatches[0].to, "@fd");
+    assert_eq!(extract_fenced_blocks(&merged, "relay-wait").len(), 1, "primary relay-wait must survive full-length gate repair");
+
+    // When repair emits its own relay-dispatch, do not duplicate primary's block.
+    let repair_with_dispatch = "Repaired report with separate CPU and RSS charts and updated dispatch.\n\n```relay-dispatch\nto: @se\nkind: task\n---\n@se run validation\n```\n";
+    let merged_own = merge_gate_repair_output(primary, repair_with_dispatch);
+    let own_dispatches = parse_dispatches(&merged_own);
+    assert_eq!(own_dispatches.len(), 1, "must not duplicate dispatch when repair already has one: {}", merged_own);
+    assert_eq!(own_dispatches[0].to, "@se");
 }
 
 /// Report #46657 fixture: two open `external-owner` items in one contract,

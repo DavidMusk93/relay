@@ -3210,6 +3210,18 @@ fn review_diff_already_reviewed(
     matches!(diff_hash, Some(h) if !h.is_empty() && readback_complete && prior_review_hashes.iter().any(|x| x == h))
 }
 
+/// True when a review request was escalated because open obligations
+/// (`relay-contract` or `successor_id`) lacked concrete `relay-dispatch` or
+/// `relay-wait` carriers.
+fn is_incomplete_review_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    lower.starts_with("incomplete (")
+        || lower.starts_with("uncovered relay-contract")
+        || lower.contains("open relay-contract")
+        || lower.contains("with no relay-dispatch")
+        || lower.contains("after partial relay-dispatch")
+}
+
 /// Build the `review` request body. The packet is not duplicated inline: the
 /// reviewer resolves the referenced report through `preflight_forwarded_reports`,
 /// which renders the diff patch, file list, deterministic applet receipts and
@@ -3229,11 +3241,19 @@ fn build_review_request_body(
         .filter(|h| !h.trim().is_empty())
         .map(|h| format!("\ndiff_hash={}", h))
         .unwrap_or_default();
+    let closure_clause = if is_incomplete_review_reason(reason) {
+        format!(
+            " Closure check: this review was escalated because open relay-contract items or an unresolved successor lacked a concrete `relay-dispatch`, `relay-wait`, or valid `human-authorization` blocker. Even if the code diff is clean, return `VERDICT: FAIL` unless every open item is genuinely already covered or closed, so @{} is bounced back to emit the missing dispatches or close the remaining work.",
+            requester
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{} requested by @{} (tier={}, task #{}, report #{}, reason: {}).\n\n\
-         The review packet (changed files, diff patch, deterministic applet receipts, narrative) is auto-attached from report #{}. Judge it directly in ONE round and end with `VERDICT: PASS` or `VERDICT: FAIL` plus concrete `path:line` findings (no redesign, no new scope). Do NOT dispatch another agent and do NOT ask for another review round; a FAIL bounces straight back to @{} with your findings. Use the applets (`code-lint`, `md-lint`, `mr-lint`, `nmem-lint`) for deterministic checks instead of hand-rolled ones.{}",
+         The review packet (changed files, diff patch, deterministic applet receipts, narrative) is auto-attached from report #{}. Judge it directly in ONE round and end with `VERDICT: PASS` or `VERDICT: FAIL` plus concrete `path:line` findings (no redesign, no new scope). Do NOT dispatch another agent and do NOT ask for another review round; a FAIL bounces straight back to @{} with your findings. Use the applets (`code-lint`, `md-lint`, `mr-lint`, `nmem-lint`) for deterministic checks instead of hand-rolled ones.{}{}",
         review_tier_label, requester, tier, task_id, report_id,
-        one_line(reason, 220), report_id, requester, diff_line
+        one_line(reason, 220), report_id, requester, closure_clause, diff_line
     )
 }
 
@@ -3391,9 +3411,36 @@ fn gate_repair_prompt(failures: &[String], attempt: u32, max_retries: u32) -> St
     )
 }
 
+/// Extract complete fenced blocks for a given info string (e.g. `relay-dispatch`
+/// or `relay-wait`), preserving their original markdown formatting.
+fn extract_fenced_blocks(output: &str, lang: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur: Option<Vec<&str>> = None;
+    for line in output.lines() {
+        let t = line.trim();
+        if let Some(ref mut buf) = cur {
+            buf.push(line);
+            if t == "```" {
+                blocks.push(buf.join("\n"));
+                cur = None;
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("```") {
+            if rest.trim().eq_ignore_ascii_case(lang) {
+                cur = Some(vec![line]);
+            }
+        }
+    }
+    blocks
+}
+
 /// Preserve the substantive report produced on the primary turn when a short
 /// gate-repair turn follows (prevents "Both gate failures are fixed" from
-/// overwriting the actual task report).
+/// overwriting the actual task report). When a full-length repair replaces the
+/// primary output (e.g. after a `relay-chart` lint repair), preserve any
+/// `relay-dispatch` or `relay-wait` blocks from the primary turn that the
+/// repair omitted so downstream work is never silently dropped.
 fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
     let p = primary.trim();
     let r = repair.trim();
@@ -3406,7 +3453,20 @@ fn merge_gate_repair_output(primary: &str, repair: &str) -> String {
     if r.len() * 2 < p.len() {
         format!("{}\n\n---\n**Gate repair:** {}", p, r)
     } else {
-        r.to_string()
+        let mut out = r.to_string();
+        if parse_dispatches(r).is_empty() && !parse_dispatches(p).is_empty() {
+            for blk in extract_fenced_blocks(p, "relay-dispatch") {
+                out.push_str("\n\n");
+                out.push_str(&blk);
+            }
+        }
+        if extract_fenced_blocks(r, "relay-wait").is_empty() {
+            for blk in extract_fenced_blocks(p, "relay-wait") {
+                out.push_str("\n\n");
+                out.push_str(&blk);
+            }
+        }
+        out
     }
 }
 
@@ -3718,10 +3778,16 @@ fn auto_review_permitted(
     !thread_review_budget_exhausted && !defer_review_for_lookup_unavailable
 }
 
-/// SOTA Action-Closure Gate eligibility. A zero-dispatch incomplete report
-/// still reaches the gate when lookup is unavailable (pre-#24614 behavior),
-/// while a partial dispatch with unverifiable coverage defers instead of
-/// dispatching on incomplete evidence.
+/// Action-Closure Gate eligibility.
+/// - `tier == "sota"`: a zero-dispatch incomplete report still reaches the gate
+///   when lookup is unavailable (pre-#24614 behavior), while a partial dispatch
+///   requires verified coverage (`!defer_review_for_lookup_unavailable`).
+/// - Non-SOTA dispatch-capable agents: when thread lookup is available
+///   (`!defer_review_for_lookup_unavailable`) and proves uncovered open
+///   obligations remain (`retain_escalation`), run the 1-shot Action-Closure
+///   Gate on the same session so the agent emits concrete `relay-dispatch` /
+///   `relay-wait` blocks directly instead of escalating to an L1 code reviewer
+///   that is forbidden to dispatch (#100324).
 fn sota_closure_gate_enabled(
     gate: &EscalationGateState,
     retain_escalation: bool,
@@ -3729,11 +3795,13 @@ fn sota_closure_gate_enabled(
     tier: &str,
     res: &RunResult,
 ) -> bool {
-    retain_escalation
-        && (gate.incomplete_without_dispatch || !defer_review_for_lookup_unavailable)
-        && tier == "sota"
-        && res.succeeded
-        && !res.cancelled
+    if !retain_escalation || !res.succeeded || res.cancelled {
+        return false;
+    }
+    if tier == "sota" {
+        return gate.incomplete_without_dispatch || !defer_review_for_lookup_unavailable;
+    }
+    !defer_review_for_lookup_unavailable
 }
 
 /// Escalation reason suffix distinguishing a zero-dispatch report from a
@@ -9791,18 +9859,25 @@ fn process_task(
                 ));
             }
         }
-        // SOTA Action-Closure Gate: when SOTA itself (@gpt) exits with an unfinished
-        // `successor_id` or open `relay-contract` and no dispatch / `relay-wait`,
-        // run a 1-shot fast continuation on the same session to emit concrete dispatches
-        // instead of silently dropping the baton. A partial dispatch that left an
-        // unowned item also triggers this gate for the remaining unowned work.
-        if sota_closure_gate_enabled(
-            &gate,
-            retain_escalation,
-            defer_review_for_lookup_unavailable,
-            task_cfg.agent_tier.as_str(),
-            &result,
-        ) {
+        // Action-Closure Gate: when a dispatch-capable agent exits with an
+        // unfinished `successor_id` or open `relay-contract` and no dispatch /
+        // `relay-wait` (or a partial dispatch that left verified unowned items),
+        // run a 1-shot fast continuation on the same session to emit concrete
+        // dispatches instead of silently dropping the baton or escalating to a
+        // code reviewer that cannot dispatch (#100324).
+        let closure_depth_ok =
+            task_cfg.agent_tier == "sota" || t.depth < task_cfg.max_dispatch_depth as i32;
+        if t.kind != "review"
+            && dispatch_budget_ok
+            && closure_depth_ok
+            && sota_closure_gate_enabled(
+                &gate,
+                retain_escalation,
+                defer_review_for_lookup_unavailable,
+                task_cfg.agent_tier.as_str(),
+                &result,
+            )
+        {
             let cap_board = scheduler::format_capacity_board(&fetch_squad_snapshot(&task_cfg), &cfg.name);
             let why = incomplete_successor.as_deref()
                 .or(env_scope_gap)
@@ -9874,6 +9949,16 @@ fn process_task(
                         notes.push(format!("dispatched {} (depth {}, message #{})", to, next_depth, id));
                     }
                 }
+            }
+            if added > 0 && dispatched_ids.len() >= 2 {
+                join_barrier.lock().unwrap().register_fanout(
+                    t.id,
+                    &dispatched_ids,
+                    thread_root,
+                    t.depth,
+                    next_chain.clone(),
+                );
+                notes.push(format!("fanout: awaiting {} parallel subtasks", dispatched_ids.len()));
             }
             if closure_gate_suppresses_escalation(added, wait_registered, cancelled) {
                 retain_escalation = false;
