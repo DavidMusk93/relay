@@ -231,6 +231,19 @@ export function extractAutoTodos(
     }
     return 0;
   };
+  // Scheduler-dispatched tasks carry `[relay-todo-scheduler id=<rootId>:<cat> ...]`.
+  // When the original root falls outside `/v1/state`'s sliding window, recover
+  // `<rootId>` so a scheduler task NEVER becomes a brand-new synthetic Todo root
+  // (which previously caused exponential Todo mitosis).
+  const isSchedulerTask = (m: any): boolean =>
+    !!m && m.kind === 'task' && String(m.body || '').includes('[relay-todo-scheduler');
+  const schedulerOriginRoot = (m: any): number => {
+    if (!m) return 0;
+    const body = String(m.body || '');
+    const sm = /\[relay-todo-scheduler\s+id=(\d+):[a-z_]+/i.exec(body);
+    if (sm) return Number(sm[1]);
+    return 0;
+  };
   const rootOf = (m: any) => {
     let cur = m;
     let guard = 0;
@@ -240,15 +253,18 @@ export function extractAutoTodos(
     return cur;
   };
 
-  // Group messages by true thread root (merging windowed orphans via `session: t<rootId>`)
+  // Group messages by true thread root (merging windowed orphans via `session: t<rootId>`
+  // and `[relay-todo-scheduler id=<rootId>:...]`).
   const threads = new Map<number, { root: any; replies: any[] }>();
   for (const m of list) {
     if (!m || !m.id || m.kind === 'progress' || m.kind === 'control' || m.kind === 'shutdown') continue;
     const r = rootOf(m);
     if (!r || !r.id) continue;
     let rid = Number(r.id);
-    // If `r` itself has a non-zero reply_to (parent outside window), check session tag on m or r
-    if (Number(r.reply_to || 0) > 0) {
+    const schedOrigin = schedulerOriginRoot(r) || schedulerOriginRoot(m);
+    if (schedOrigin > 0 && schedOrigin !== rid) {
+      rid = schedOrigin;
+    } else if (Number(r.reply_to || 0) > 0) {
       const sRoot = sessionRootOf(m) || sessionRootOf(r);
       if (sRoot > 0) rid = sRoot;
     }
@@ -258,23 +274,25 @@ export function extractAutoTodos(
     }
     if (Number(m.id) !== rid) threads.get(rid)!.replies.push(m);
   }
-  // Drop synthetic orphan clusters whose root is a mid-thread callback/report with no real root task
+  // Drop synthetic orphan clusters whose root is a mid-thread callback/report OR an
+  // orphan scheduler-dispatched task whose original root fell out of the state window.
   for (const [rid, th] of [...threads.entries()]) {
-    if (Number(th.root.reply_to || 0) > 0 && th.root.from !== 'lead' && th.root.kind !== 'task') {
-      // Check if any reply carries a known `session: t<id>` pointing to an existing real thread
-      let targetRoot = 0;
-      for (const rep of th.replies) {
-        const sr = sessionRootOf(rep);
-        if (sr > 0 && sr !== rid) { targetRoot = sr; break; }
-      }
-      if (targetRoot > 0) {
-        if (!threads.has(targetRoot)) {
-          threads.set(targetRoot, { root: byId.get(targetRoot) || th.root, replies: [] });
+    const schedOrphan = isSchedulerTask(th.root);
+    const midThreadOrphan = Number(th.root.reply_to || 0) > 0 && th.root.from !== 'lead' && th.root.kind !== 'task';
+    if (schedOrphan || midThreadOrphan) {
+      let targetRoot = schedulerOriginRoot(th.root);
+      if (!targetRoot || targetRoot === rid) {
+        for (const rep of th.replies) {
+          const sr = schedulerOriginRoot(rep) || sessionRootOf(rep);
+          if (sr > 0 && sr !== rid) { targetRoot = sr; break; }
         }
+      }
+      if (targetRoot > 0 && threads.has(targetRoot)) {
         threads.get(targetRoot)!.replies.push(th.root, ...th.replies);
         threads.delete(rid);
       } else {
-        // Pure orphan report/callback whose root task is outside the window -> skip to prevent duplicate spam
+        // Pure orphan callback or scheduler task whose original root is outside window ->
+        // drop to prevent self-replicating Todo mitosis.
         threads.delete(rid);
       }
     }
@@ -385,12 +403,12 @@ export function extractAutoTodos(
     const hasActiveRelayWait = /```relay-wait\b/i.test(latestRawBodyForWait) || /已(?:重)?注册\s*`?relay-wait`?/i.test(latestNar);
     const schedulerTaskCount = replies.filter(
       m => m.kind === 'task' && String(m.body || '').includes('[relay-todo-scheduler'),
-    ).length;
+    ).length + (isSchedulerTask(root) ? 1 : 0);
     const threadModelCtx = {
       latestNarrative: latestNar,
       reportCount: reports.length,
       hasActiveRelayWait,
-      hasSchedulerLoop: schedulerTaskCount >= 2,
+      hasSchedulerLoop: schedulerTaskCount >= 1,
     };
 
     // Helper: true if a trigger appeared in some report[i] and NO later report[j >= i] closed it
@@ -853,10 +871,13 @@ export function mergeTrackedTodos(
     if (dismissed.has(id) || outMap.has(id)) continue;
     const tid = Number(info.task.id);
     const res = resolveTreeState(tid, info.category);
+    const body = String(info.task.body || '');
+    // Never resurrect a settled `[relay-todo-scheduler` task back into an `open` Todo
+    // when `extractAutoTodos` + `scoreTodoValue` already suppressed or converged it.
+    if (body.includes('[relay-todo-scheduler') && res.lifecycle === 'open') continue;
     const tsMs = Number(info.task.ts || 0) > 1e12 ? Number(info.task.ts) : Number(info.task.ts || 0) * 1000;
     if (res.lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS) continue;
     const meta = CAT_META[info.category];
-    const body = String(info.task.body || '');
     const toList = Array.isArray(info.task.to) ? info.task.to : [];
     const agent = (toList.find((t: string) => String(t).startsWith('@')) || '@flowkit').replace(/^@/, '');
     const rootMsg = byId.get(info.rootId);

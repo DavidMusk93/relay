@@ -198,6 +198,42 @@ class TodoSchedulerTest(unittest.TestCase):
         active = MOD.collect_active_roots(pulse, state)
         self.assertIn(88078, active)
 
+    def test_rejects_scheduler_originated_todo_mitosis_and_caps_seed_rollout(self) -> None:
+        todos = [
+            {
+                "id": "97572:seed_rollout",
+                "rootId": 97572,
+                "refMsgId": 97580,
+                "category": "seed_rollout",
+                "priority": "P1",
+                "agent": "e2e",
+                "title": "#97572 种子/全量 [relay-todo-scheduler id=96500:seed_rollout]",
+                "evidence": "只读复核",
+                "suggestedPrompt": "@e2e 跟进 #97572",
+                "lifecycle": "open",
+                "ts": 100,
+            },
+            {
+                "id": "96500:seed_rollout",
+                "rootId": 96500,
+                "refMsgId": 96510,
+                "category": "seed_rollout",
+                "priority": "P1",
+                "agent": "e2e",
+                "title": "#96500 种子/全量",
+                "evidence": "待观测",
+                "suggestedPrompt": "@e2e 跟进 #96500",
+                "lifecycle": "open",
+                "ts": 100,
+            },
+        ]
+        idle = {"e2e": 3}
+        # 96500 already dispatched once -> seed_rollout cap=1 blocks second dispatch;
+        # 97572 contains [relay-todo-scheduler -> rejected outright.
+        seen = {"96500:seed_rollout": {"last_ts": 100.0, "count": 1}}
+        plan = MOD.plan_todo_dispatches(todos, idle, set(), seen, now_ts=10000.0)
+        self.assertEqual(plan, [])
+
 
 if __name__ == "__main__":
     unittest.main()

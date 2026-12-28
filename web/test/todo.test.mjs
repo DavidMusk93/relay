@@ -545,4 +545,43 @@ test('todo-value small model suppresses merged MR, sedimented nmem, and readonly
   ];
   const loopTodos = extractAutoTodos(loopMsgs, [], new Set());
   assert.equal(loopTodos.some(t => t.id === '88078:seed_rollout'), false);
+
+  // 4. Orphan scheduler-dispatched task whose original root fell outside /v1/state
+  //    must NEVER spawn a new synthetic root Todo (regression test for Todo mitosis).
+  const mitosisMsgs = [
+    {
+      id: 97572,
+      kind: 'task',
+      from: 'ops',
+      to: ['@e2e'],
+      reply_to: 96500, // #96500 fell outside sliding window
+      ts: 1000,
+      body: '@e2e 跟进 #96500 的种子节点部署与持续消费观测（注意重启更换 consume id）。\n\n[relay-todo-scheduler id=96500:seed_rollout ref=#96500 priority=P1]',
+    },
+    {
+      id: 97580,
+      kind: 'report',
+      from: 'e2e',
+      to: ['#byte-devops'],
+      reply_to: 97572,
+      ts: 2000,
+      body: JSON.stringify({
+        v: 1,
+        status: 'ok',
+        narrative: '**结论**：只读复核确认 seed job 30731 持续运行且 error 0；待观测。',
+        notes: [],
+      }),
+    },
+  ];
+  const mitosisTodos = extractAutoTodos(mitosisMsgs, [], new Set());
+  assert.equal(mitosisTodos.length, 0, 'orphan scheduler task must never clone a new Todo root');
+
+  // 5. mergeTrackedTodos must NOT resurrect a settled `[relay-todo-scheduler` task
+  //    back into an `open` Todo when extractAutoTodos already converged/suppressed it.
+  const resurrected = mergeTrackedTodos([], {}, mitosisMsgs, [], new Set());
+  assert.equal(
+    resurrected.filter(t => t.lifecycle === 'open').length,
+    0,
+    'mergeTrackedTodos must not resurrect settled scheduler tasks as open Todos',
+  );
 });

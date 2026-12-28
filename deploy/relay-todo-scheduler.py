@@ -237,12 +237,20 @@ def plan_todo_dispatches(
         category = str(todo.get("category") or "")
         if category in SKIP_CATEGORIES:
             continue
+        # Defense in depth: never re-dispatch a todo that was itself generated from
+        # a `[relay-todo-scheduler` task (prevents self-replicating Todo mitosis).
+        todo_text = " ".join(
+            str(todo.get(k) or "") for k in ("title", "evidence", "suggestedPrompt")
+        )
+        if "[relay-todo-scheduler" in todo_text:
+            continue
         root_id = int(todo.get("rootId") or 0)
         if root_id > 0 and (root_id in active_roots or root_id in dispatched_roots):
             continue
         dkey = todo_dedup_key(todo)
         last_ts, count = _seen_entry(seen, dkey)
-        if max_dispatches_per_todo > 0 and count >= max_dispatches_per_todo:
+        cat_cap = 1 if category == "seed_rollout" else max_dispatches_per_todo
+        if cat_cap > 0 and count >= cat_cap:
             continue
         if last_ts > 0 and (now_ts - last_ts) < cooldown_secs:
             continue

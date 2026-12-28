@@ -69,6 +69,12 @@ export function scoreTodoValue(ctx: TodoValueContext): TodoValueVerdict {
     return { prob: 1.0, actionable: true, reason: 'authoritative_category' };
   }
   const x = extractTodoFeatures(ctx);
+  // Convergence guard: read-only rechecks without a hard blocker that are already
+  // part of a scheduler loop, high report churn, or seed_rollout observation never
+  // converge if re-dispatched as new Todos.
+  if (x[6] && !x[3] && (ctx.category === 'seed_rollout' || x[8] || x[11])) {
+    return { prob: 0.12, actionable: false, reason: 'readonly_recheck_converged' };
+  }
   let z: number = TODO_VALUE_MODEL.bias;
   for (let i = 0; i < TODO_VALUE_MODEL.weights.length; i++) {
     z += TODO_VALUE_MODEL.weights[i] * x[i];
