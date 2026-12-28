@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   planOrderedNotifications,
+  planRaftEventSync,
   notificationContentKey,
   notificationTag,
   NOTIFY_JOB_COOLDOWN_MS,
@@ -402,4 +403,46 @@ test('planner reports why a report was suppressed and why the operator-present t
   const present = planOrderedNotifications(msgs, baseOpts({ highWater: 909, isVisible: true }));
   assert.deepEqual(present.toDeliver, []);
   assert.ok(present.suppressed.some(s => s.id === 911 && s.reason === 'visible'));
+});
+
+test('planRaftEventSync preserves per-client cursor and never steals events across tabs or blocked permissions', () => {
+  const events = [
+    { seq: 205, msg_id: 205, reply_to: 102, root_id: 100, from: 'e2e', status: 'ok', summary: 'seed verified' },
+    { seq: 201, msg_id: 201, reply_to: 101, root_id: 100, from: 'gw', status: 'ok', summary: 'cube route ready' },
+  ];
+  const tabA = planRaftEventSync(events, {
+    clientCursor: 200,
+    present: true,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+  });
+  assert.equal(tabA.shouldServerAck, false);
+  assert.equal(tabA.nextClientCursor, 205);
+  assert.deepEqual(tabA.toNotify, []);
+  assert.deepEqual(tabA.unreadRootIds, [100]);
+  assert.deepEqual(tabA.suppressed.map(s => [s.ev.seq, s.reason]), [[201, 'visible'], [205, 'visible']]);
+
+  const tabB = planRaftEventSync(events, {
+    clientCursor: 200,
+    present: false,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+  });
+  assert.equal(tabB.shouldServerAck, false);
+  assert.deepEqual(tabB.toNotify.map(e => e.seq), [201, 205]);
+  assert.equal(tabB.nextClientCursor, 205);
+
+  const blocked = planRaftEventSync(events, {
+    clientCursor: 200,
+    present: false,
+    alertsOn: true,
+    permissionGranted: false,
+    notifiedIds: new Set(),
+  });
+  assert.equal(blocked.shouldServerAck, false);
+  assert.deepEqual(blocked.toNotify, []);
+  assert.deepEqual(blocked.suppressed.map(s => s.reason), ['blocked', 'blocked']);
+  assert.deepEqual(blocked.unreadRootIds, [100]);
 });

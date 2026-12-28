@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
-import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js';
+import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
@@ -3233,6 +3233,15 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     readMark = {};
     threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
     store.set('read', readMark);
+    if (latestServerEventSeq > 0) {
+      if (latestServerEventSeq > clientEventCursor) {
+        clientEventCursor = latestServerEventSeq;
+        store.set('event_cursor', clientEventCursor);
+      }
+      api('/events/ack', { method: 'POST', body: JSON.stringify({ seq: latestServerEventSeq }) })
+        // code-lint: allow(taste.swallowed-failure) - server ack is best-effort on explicit operator clear
+        .catch(() => {});
+    }
     refreshUnread(threads);
     lastStructKey = ''; renderTimeline(false);
   }
@@ -5099,52 +5108,69 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     renderTimeline(false);
     firstLoad = false;
   }
-  let lastRaftEventAck = 0;
+  let clientEventCursor = Number(store.get('event_cursor', 0)) || 0;
+  let latestServerEventSeq = 0;
   let raftEventSyncInFlight = false;
   async function syncRaftCompletionEvents(s: any) {
     const latestSeq = Number(s && s.event_latest_seq) || 0;
-    const ackSeq = Number(s && s.event_ack_seq) || 0;
-    if (ackSeq > lastRaftEventAck) lastRaftEventAck = ackSeq;
-    if (latestSeq <= lastRaftEventAck || raftEventSyncInFlight) return;
+    if (latestSeq > latestServerEventSeq) latestServerEventSeq = latestSeq;
+    // Cold start on a fresh browser: anchor per-client cursor to server ack_seq
+    // (or latestSeq if server ack_seq is 0) so we don't replay ancient history,
+    // without touching the cluster-wide Raft event_ack_seq for other devices.
+    if (clientEventCursor === 0 && latestSeq > 0) {
+      clientEventCursor = Number(s && s.event_ack_seq) || latestSeq;
+      store.set('event_cursor', clientEventCursor);
+      return;
+    }
+    if (latestSeq <= clientEventCursor || raftEventSyncInFlight) return;
     raftEventSyncInFlight = true;
     try {
-      const data = await api(`/events?after=${lastRaftEventAck}&limit=64`);
+      const data = await api(`/events?after=${clientEventCursor}&limit=64`);
       const events = Array.isArray(data && data.events) ? data.events : [];
-      const serverAck = Number(data && data.ack_seq) || 0;
-      if (serverAck > lastRaftEventAck) lastRaftEventAck = serverAck;
       const present = operatorPresent(document.hidden, document.hasFocus());
+      const permGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
       const now = Date.now();
-      let maxHandled = lastRaftEventAck;
-      for (const ev of events) {
-        const seq = Number(ev && ev.seq) || 0;
-        if (seq <= lastRaftEventAck) continue;
-        maxHandled = Math.max(maxHandled, seq);
-        if (present) {
-          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'suppressed', reason: 'visible', present }]);
-          continue;
+      const plan = planRaftEventSync(events, {
+        clientCursor: clientEventCursor,
+        present,
+        alertsOn,
+        permissionGranted: permGranted,
+        notifiedIds,
+      });
+      for (const sup of plan.suppressed) {
+        const target = sup.ev.root_id || sup.ev.reply_to || sup.ev.msg_id;
+        recordNotifyDebug([{
+          ts: now,
+          id: sup.ev.msg_id,
+          from: sup.ev.from,
+          targetId: target,
+          action: sup.reason === 'blocked' ? 'blocked' : 'suppressed',
+          reason: sup.reason,
+          present,
+        }]);
+      }
+      for (const ev of plan.toNotify) {
+        notifiedIds.add(ev.msg_id);
+        const target = ev.root_id || ev.reply_to || ev.msg_id;
+        try {
+          const failed = ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped';
+          const title = `${failed ? '✗' : '✓'} @${ev.from} · #${target}`;
+          const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
+          const tag = `relay-job-${target}`;
+          const n = new Notification(title, { body, tag, renotify: true } as NotificationOptions);
+          liveNotifications.set(tag, n);
+          n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
+          n.onclick = () => { window.focus(); openTask(target); n.close(); };
+          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'delivered', reason: 'raft-event', present }]);
         }
-        if (alertsOn && typeof Notification !== 'undefined' && Notification.permission === 'granted' && !notifiedIds.has(ev.msg_id)) {
-          notifiedIds.add(ev.msg_id);
-          try {
-            const failed = ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped';
-            const title = `${failed ? '✗' : '✓'} @${ev.from} · #${ev.reply_to || ev.msg_id}`;
-            const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
-            const tag = `relay-job-${ev.reply_to || ev.msg_id}`;
-            const n = new Notification(title, { body, tag, renotify: true } as NotificationOptions);
-            liveNotifications.set(tag, n);
-            n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
-            n.onclick = () => { window.focus(); openTask(ev.reply_to || ev.msg_id); n.close(); };
-            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'delivered', reason: 'raft-event', present }]);
-          }
-          // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug
-          catch (e) {
-            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: ev.reply_to, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
-          }
+        // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug
+        catch (e) {
+          recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: target, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
         }
       }
-      if (maxHandled > lastRaftEventAck) {
-        await api('/events/ack', { method: 'POST', body: JSON.stringify({ seq: maxHandled }) });
-        lastRaftEventAck = maxHandled;
+      if (plan.nextClientCursor > clientEventCursor) {
+        clientEventCursor = plan.nextClientCursor;
+        store.set('event_cursor', clientEventCursor);
       }
     }
     // code-lint: allow(taste.swallowed-failure) - retry on next poll if Raft leader is transitioning

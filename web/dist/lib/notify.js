@@ -304,3 +304,54 @@ export function reportSignal(body) {
         return 'delivery';
     return 'status';
 }
+/**
+ * Plan per-client consumption of Raft completion events without destroying
+ * unacknowledged events for other tabs or devices.
+ *
+ * Invariants:
+ * 1. Events are processed in strictly ascending `seq` order.
+ * 2. Each client advances only its own `clientCursor`; background polls,
+ *    visible tabs, and blocked notification permissions NEVER advance the
+ *    cluster-wide Raft `event_ack_seq` (`shouldServerAck` is always `false`).
+ * 3. Events that cannot be pushed as OS notifications (visible tab or blocked
+ *    permission) still emit their `root_id`/`reply_to` in `unreadRootIds` so
+ *    in-app indicators surface them instead of dropping them silently.
+ */
+export function planRaftEventSync(events, opts) {
+    const sorted = (Array.isArray(events) ? events : [])
+        .filter(ev => ev && Number(ev.seq) > (Number(opts.clientCursor) || 0))
+        .slice()
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+    let nextClientCursor = Number(opts.clientCursor) || 0;
+    const toNotify = [];
+    const suppressed = [];
+    const unreadSet = new Set();
+    for (const ev of sorted) {
+        const seq = Number(ev.seq) || 0;
+        if (seq > nextClientCursor)
+            nextClientCursor = seq;
+        const rootId = Number(ev.root_id || ev.reply_to || ev.msg_id) || 0;
+        if (rootId > 0)
+            unreadSet.add(rootId);
+        if (opts.notifiedIds.has(Number(ev.msg_id))) {
+            suppressed.push({ ev, reason: 'duplicate' });
+            continue;
+        }
+        if (opts.present) {
+            suppressed.push({ ev, reason: 'visible' });
+            continue;
+        }
+        if (!opts.alertsOn || !opts.permissionGranted) {
+            suppressed.push({ ev, reason: 'blocked' });
+            continue;
+        }
+        toNotify.push(ev);
+    }
+    return {
+        nextClientCursor,
+        toNotify,
+        suppressed,
+        unreadRootIds: [...unreadSet],
+        shouldServerAck: false,
+    };
+}

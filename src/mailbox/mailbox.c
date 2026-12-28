@@ -114,11 +114,12 @@ typedef struct {
 typedef struct session { char token[65]; long long expires_ms; struct session *next; } session_t;
 
 #define MAX_LIVE_PROG 128
-#define MAX_COMPLETION_EVENTS 512
+#define MAX_COMPLETION_EVENTS 1024
 typedef struct {
     long long seq;
     long long msg_id;
     long long reply_to;
+    long long root_id;
     char *from;
     char *kind;
     char *status;
@@ -372,12 +373,16 @@ static void completion_event_free(completion_event_t *ev) {
     free(ev->from); free(ev->kind); free(ev->status); free(ev->summary);
     free(ev);
 }
+static long long msg_root(mailbox *m, long long id);
+
 static void record_completion_event_locked(mailbox *m, const message_t *msg) {
     if (!msg || !msg->from || is_human_identity(msg->from)) return;
     completion_event_t *ev = xcalloc(1, sizeof(*ev));
     ev->seq = msg->id;
     ev->msg_id = msg->id;
     ev->reply_to = msg->reply_to > 0 ? msg->reply_to : msg->id;
+    ev->root_id = msg_root(m, msg->id);
+    if (ev->root_id <= 0) ev->root_id = ev->reply_to;
     ev->from = xstrdup(msg->from);
     ev->kind = xstrdup(msg->kind ? msg->kind : "report");
     ev->ts = msg->ts;
@@ -985,7 +990,8 @@ static void sb_group(sb *b, const group_t *g) {
     sb_printf(b, ",\"idx\":%lld}", g->idx);
 }
 static void sb_completion_event(sb *b, const completion_event_t *ev) {
-    sb_printf(b, "{\"seq\":%lld,\"msg_id\":%lld,\"reply_to\":%lld,\"from\":", ev->seq, ev->msg_id, ev->reply_to);
+    long long rid = ev->root_id > 0 ? ev->root_id : ev->reply_to;
+    sb_printf(b, "{\"seq\":%lld,\"msg_id\":%lld,\"reply_to\":%lld,\"root_id\":%lld,\"from\":", ev->seq, ev->msg_id, ev->reply_to, rid);
     sb_json_str(b, ev->from ? ev->from : "", strlen(ev->from ? ev->from : ""));
     sb_puts(b, ",\"kind\":"); sb_json_str(b, ev->kind ? ev->kind : "", strlen(ev->kind ? ev->kind : ""));
     sb_puts(b, ",\"status\":"); sb_json_str(b, ev->status ? ev->status : "ok", strlen(ev->status ? ev->status : "ok"));
@@ -1165,6 +1171,7 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
         ev->seq = j_int(j_get(je, "seq"), 0);
         ev->msg_id = j_int(j_get(je, "msg_id"), 0);
         ev->reply_to = j_int(j_get(je, "reply_to"), 0);
+        ev->root_id = j_int(j_get(je, "root_id"), ev->reply_to);
         ev->from = xstrdup(j_str(j_get(je, "from"), ""));
         ev->kind = xstrdup(j_str(j_get(je, "kind"), "report"));
         ev->status = xstrdup(j_str(j_get(je, "status"), "ok"));
