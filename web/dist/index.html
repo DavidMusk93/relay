@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=d502fa1f">
+<link rel="stylesheet" href="style.css?v=00efc1d8">
 </head>
 <body data-mtab="chat">
 
@@ -109,6 +109,11 @@
 
       <div class="composer-wrap">
         <div class="composer">
+          <button type="button" class="composer-mini" id="composerMini" aria-expanded="false" aria-label="Write a message">
+            <span class="composer-mini-icon" aria-hidden="true">✎</span>
+            <span class="composer-mini-text" id="composerMiniText">Message…</span>
+            <span class="composer-mini-caret" aria-hidden="true">↑</span>
+          </button>
           <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an agent"></div>
           <div class="session-bar" id="sessionBar" aria-live="polite">
             <span class="session-ctx" id="sessionCtx">New thread · #chatroom</span>
@@ -147,6 +152,9 @@
               </div>
               <span class="hint" id="targetHint">#chatroom</span>
               <div class="spacer"></div>
+              <button type="button" class="hist-btn" id="histPrevBtn" hidden title="Previous input (↑)" aria-label="Previous input">↑</button>
+              <button type="button" class="hist-btn" id="histNextBtn" hidden title="Next input (↓)" aria-label="Next input">↓</button>
+              <button type="button" class="composer-collapse-btn" id="composerCollapseBtn" title="Hide composer (Esc)" aria-label="Hide composer">⌄</button>
               <button type="button" class="send" id="c-send" disabled aria-label="Send" title="Send (⌘↩)">
                 <svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
               </button>
@@ -215,6 +223,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=38b2790c"></script>
+<script type="module" src="app.js?v=a87a8082"></script>
 </body>
 </html>

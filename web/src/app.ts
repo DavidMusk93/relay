@@ -11,6 +11,7 @@ import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/i
 import { planOrderedNotifications, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
+import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -167,10 +168,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     }
     let html = '';
     if (primary.length || secondary.length) {
-      const diag = secondary.length
-        ? `<details class="meta-details"><summary>Details (${secondary.length})</summary><div class="meta-details-pills">${secondary.join('')}</div></details>`
-        : '';
-      html += `<div class="meta-pills">${primary.join('')}${diag}</div>`;
+      // Every note pill is visible by default: these are a small finite set of
+      // tags, and hiding them behind a disclosure added interaction with no value.
+      html += `<div class="meta-pills">${primary.join('')}${secondary.join('')}</div>`;
     }
     if (rest.length) {
       const kv = rest.map(s => /^([A-Za-z_][A-Za-z0-9_.-]{0,40})\s*[:=]\s*(.+)$/.exec(s));
@@ -214,13 +214,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const t = e.t !== null ? `<span class="trace-note-t">+${esc(e.t)}s</span>` : '';
       return `<div class="trace-note">${t}<div class="trace-note-body md-mini">${fmtBody(e.lines.join('\n'))}</div></div>`;
     };
-    const MAX_VISIBLE = 5;
-    const recent = notes.slice(-MAX_VISIBLE);
-    const hidden = notes.length - recent.length;
-    const earlier = hidden > 0
-      ? `<details class="trace-notes-more"><summary>${hidden} earlier ${hidden === 1 ? 'note' : 'notes'}</summary>${notes.slice(0, hidden).map(renderNote).join('')}</details>`
-      : '';
-    return `<div class="trace-notes">${earlier}${recent.map(renderNote).join('')}</div>`;
+    return `<div class="trace-notes">${notes.map(renderNote).join('')}</div>`;
   }
   function traceSummaryLabel(events) {
     let tools = 0, diffs = 0, texts = 0, warns = 0;
@@ -434,7 +428,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         closeDiffDrawer();
         openTask(threadOfMessage(msgId)?.root.id || msgId);
         bodyEl.value = `${askTarget ? askTarget + ' ' : ''}关于 \`${df.path}\` (#${msgId})：`;
-        bodyEl.focus();
+        expandComposer(true);
         bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
         syncInput();
       });
@@ -541,7 +535,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         if (focusRoot !== targetRoot) openTask(targetRoot);
         setReply(null, false);
         updateHint();
-        bodyEl.focus();
+        expandComposer(true);
         trackUx('session_input_jump');
       }
       return;
@@ -1631,8 +1625,98 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     const label = to.join(', ');
     return { to, replyToId, threadRootId, boundAgent, isLive, label };
   }
+  const bodyEl = $('c-body');
+  let composerExpanded = false;
+  let composerHistory = normalizeComposerHistory(store.get('composerHistory', {}));
+  let historyKey = '';
+  let historyCursor = { index: LIVE_DRAFT_INDEX, draft: '' };
+  let historyNavLock = false;
+  function paintComposerExpanded() {
+    const comp = bodyEl ? bodyEl.closest('.composer') : null;
+    if (comp) comp.classList.toggle('expanded', composerExpanded);
+    const mini = $('composerMini');
+    if (mini) mini.setAttribute('aria-expanded', String(composerExpanded));
+  }
+  function expandComposer(focus = true) {
+    const wasExpanded = composerExpanded;
+    composerExpanded = true;
+    paintComposerExpanded();
+    if (!wasExpanded) syncInput();
+    if (focus && bodyEl) {
+      bodyEl.focus();
+      try {
+        const end = bodyEl.value.length;
+        bodyEl.setSelectionRange(end, end);
+      } catch {}
+    }
+  }
+  function collapseComposer() {
+    if (!composerExpanded) return;
+    composerExpanded = false;
+    hideMention();
+    paintComposerExpanded();
+    const mini = $('composerMini');
+    if (mini && typeof mini.focus === 'function') mini.focus();
+  }
+  function activeHistoryEntries() {
+    const key = historyKey || composerHistoryKey(composerTarget().to, activeRoom);
+    const entries = Array.isArray(composerHistory[key]) ? composerHistory[key] : [];
+    return { key, entries };
+  }
+  function paintHistoryButtons() {
+    const prev = $('histPrevBtn');
+    const next = $('histNextBtn');
+    if (!prev || !next) return;
+    const { entries } = activeHistoryEntries();
+    const has = entries.length > 0;
+    prev.hidden = !has;
+    next.hidden = !has;
+    prev.disabled = !has || historyCursor.index === 0;
+    next.disabled = !has || historyCursor.index === LIVE_DRAFT_INDEX;
+    prev.title = has ? `Previous input (↑) · ${entries.length} saved` : 'Previous input (↑)';
+    next.title = 'Next input (↓)';
+  }
+  function applyHistoryValue(value) {
+    historyNavLock = true;
+    bodyEl.value = value;
+    syncInput();
+    historyNavLock = false;
+    try {
+      const end = bodyEl.value.length;
+      bodyEl.setSelectionRange(end, end);
+    } catch {}
+  }
+  function stepComposerHistoryNav(dir: 'up' | 'down') {
+    const { key, entries } = activeHistoryEntries();
+    if (!entries.length) return false;
+    historyKey = key;
+    if (dir === 'up' && historyCursor.index === LIVE_DRAFT_INDEX) {
+      historyCursor = { ...historyCursor, draft: bodyEl.value };
+    }
+    const res = stepComposerHistory(entries, historyCursor, dir);
+    if (res.value === null) return false;
+    historyCursor = res.cursor;
+    applyHistoryValue(res.value);
+    return true;
+  }
   function updateHint() {
     const ct = composerTarget();
+    const nextHistoryKey = composerHistoryKey(ct.to, activeRoom);
+    if (!historyNavLock && nextHistoryKey !== historyKey) {
+      historyKey = nextHistoryKey;
+      historyCursor = { index: LIVE_DRAFT_INDEX, draft: '' };
+    }
+    paintHistoryButtons();
+    const mini = $('composerMini');
+    const miniText = $('composerMiniText');
+    if (mini) mini.classList.toggle('bound', !!(focusRoot || replyTo));
+    if (miniText) {
+      miniText.textContent = focusRoot
+        ? `Continue #${focusRoot} · ${ct.label}…`
+        : (replyTo && ct.threadRootId)
+          ? `Reply #${replyTo.id} · ${ct.label}…`
+          : (activeRoom.startsWith('@') ? `Message ${ct.label}…` : `Message ${ct.label}… @ to address one agent`);
+    }
     const sBar = $('sessionBar');
     const sCtx = $('sessionCtx');
     const sLoc = $('sessionLocateBtn');
@@ -1711,8 +1795,16 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
   }
 
   /* ---------- composer ---------- */
-  const bodyEl = $('c-body');
   let composerPreviewOn = false;
+  paintComposerExpanded();
+  const composerMini = $('composerMini');
+  if (composerMini) composerMini.onclick = () => expandComposer(true);
+  const composerCollapseBtn = $('composerCollapseBtn');
+  if (composerCollapseBtn) composerCollapseBtn.onclick = () => collapseComposer();
+  const histPrevBtn = $('histPrevBtn');
+  if (histPrevBtn) histPrevBtn.onclick = () => { stepComposerHistoryNav('up'); bodyEl.focus(); };
+  const histNextBtn = $('histNextBtn');
+  if (histNextBtn) histNextBtn.onclick = () => { stepComposerHistoryNav('down'); bodyEl.focus(); };
   function paintComposerMeta() {
     const countEl = $('composerCount');
     if (countEl) {
@@ -1764,7 +1856,11 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
     if (!composerPreviewOn) bodyEl.focus();
     trackUx('composer_preview_' + (composerPreviewOn ? 'on' : 'off'));
   };
-  bodyEl.addEventListener('input', syncInput);
+  bodyEl.addEventListener('input', () => {
+    historyKey = '';
+    historyCursor = { index: LIVE_DRAFT_INDEX, draft: '' };
+    syncInput();
+  });
   bodyEl.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
       const k = String(e.key || '').toLowerCase();
@@ -1778,6 +1874,14 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(mentionIdx); return; }
       if (e.key === 'Escape') { hideMention(); return; }
     }
+    if (!menuOpen() && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.isComposing && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const atStart = bodyEl.selectionStart === 0 && bodyEl.selectionEnd === 0;
+      const atEnd = bodyEl.selectionStart === bodyEl.value.length && bodyEl.selectionEnd === bodyEl.value.length;
+      if ((e.key === 'ArrowUp' && atStart) || (e.key === 'ArrowDown' && atEnd)) {
+        if (stepComposerHistoryNav(e.key === 'ArrowUp' ? 'up' : 'down')) { e.preventDefault(); return; }
+      }
+    }
+    if (e.key === 'Escape' && !menuOpen()) { e.preventDefault(); collapseComposer(); return; }
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   $('atBtn').onclick = () => {
@@ -1860,7 +1964,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       $('replyBar').classList.add('show');
     }
     updateHint();
-    if (focus) bodyEl.focus();
+    if (focus) expandComposer(true);
   }
   $('clearReply').onclick = () => setReply(null);
   if ($('sessionLocateBtn')) {
@@ -1886,14 +1990,15 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       } else if (focusRoot) {
         closeFocus();
       }
-      bodyEl.focus();
+      expandComposer(true);
       trackUx('session_unbind');
     };
   }
   function insertMention(name) {
     const v = bodyEl.value;
     bodyEl.value = v + (v && !v.endsWith(' ') ? ' ' : '') + '@' + name + ' ';
-    bodyEl.focus(); syncInput();
+    expandComposer(true);
+    syncInput();
   }
   let sending = false;
   async function send() {
@@ -1937,12 +2042,18 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         }
       }
       const ct = composerTarget(body);
+      const sentKey = composerHistoryKey(ct.to, activeRoom);
       await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
+      composerHistory = pushComposerHistory(composerHistory, sentKey, body);
+      store.set('composerHistory', composerHistory);
+      historyKey = sentKey;
+      historyCursor = { index: LIVE_DRAFT_INDEX, draft: '' };
       trackUx('send');
       bodyEl.value = '';
       // Never re-open a redundant replyBar after sending; focusRoot already anchors the thread.
       setReply(null, false);
       hideMention(); syncInput();
+      collapseComposer();
       follow = true; lastStructKey = '';
       await load();
     } catch (e) {
@@ -2510,7 +2621,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const stBtn = root.querySelector('[data-steer-focus]') as HTMLButtonElement | null;
       if (stBtn) stBtn.onclick = () => {
         bodyEl.value = '/steer ';
-        bodyEl.focus();
+        expandComposer(true);
         syncInput();
       };
       const contBtn = root.querySelector('[data-continue-focus]') as HTMLButtonElement | null;
@@ -2518,7 +2629,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
         const lastRep = th && [...th.replies].reverse().find(x => x.kind === 'report');
         const refId = lastRep ? lastRep.id : focusRoot;
         bodyEl.value = continuePrompt(agent, refId, !!timedOut);
-        bodyEl.focus();
+        expandComposer(true);
         bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
         syncInput();
       };
@@ -3981,7 +4092,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const lastRep = [...msgs].reverse().find(m => m.reply_to === id && m.kind === 'report' && (!ag || m.from === ag));
       const refId = lastRep ? lastRep.id : id;
       bodyEl.value = continuePrompt(ag, refId, to);
-      bodyEl.focus();
+      expandComposer(true);
       bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
       syncInput();
     });
@@ -4005,7 +4116,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       const f = m.kind === 'report' ? reportFields(m.body) : { narrative: String(m.body || '') };
       const snippet = clip(String(f.narrative || m.body || '').trim(), 2000);
       bodyEl.value = `@ [ref @${m.from} #${m.id}]\n${snippet}\n\n请审阅并给出结论。`;
-      bodyEl.focus();
+      expandComposer(true);
       bodyEl.setSelectionRange(1, 1);
       syncInput();
       showMention();
@@ -4906,8 +5017,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
       if (view === 'board') setView('feed');
       focusTask(queueIds[next]);
     }
-    if (e.key === 'r') { e.preventDefault(); bodyEl.focus(); }
-    if (e.key === '/') { e.preventDefault(); bodyEl.focus(); }
+    if (e.key === 'r' || e.key === '/') { e.preventDefault(); expandComposer(true); }
     if (e.key === 'Escape') {
       if ($('palette').classList.contains('show')) { closePalette(); return; }
       if (focusId) { closeFocus(); return; }

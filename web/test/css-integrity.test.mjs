@@ -123,3 +123,28 @@ test('typography follows cuvii rhythm: 68ch prose measure, heading proximity, an
   assert.match(css, /margin-top:\s*1\.5em;\s*\n\s*margin-bottom:\s*0\.38em/, 'headings should bind tightly to following text via proximity');
   assert.match(css, /span\.status-pill\s*\{[^}]*background:\s*transparent/, 'read-only status indicators must visually separate from interactive buttons');
 });
+
+test('summary key/value grids size the label column to content instead of a fixed empty gutter', () => {
+  assert.doesNotMatch(css, /\.receipt-row\s*\{[^}]*grid-template-columns:\s*\d+px\s+minmax\(0,\s*1fr\)/, 'receipt label column must not be a fixed pixel width');
+  assert.match(css, /\.receipt-row\s*\{[^}]*grid-template-columns:\s*fit-content\(/, 'receipt label column must fit content');
+  assert.match(css, /\.aui-kv-row\s*\{[^}]*grid-template-columns:\s*fit-content\(/, 'auto-ui kv label column must fit content');
+  assert.doesNotMatch(css, /\.aui-kv-row\s*\{[^}]*grid-template-columns:\s*minmax\(\d+px/, 'auto-ui kv label column must not reserve a fixed minimum gutter');
+});
+
+test('note tag pills are never folded behind a Details disclosure', () => {
+  const app = fs.readFileSync(path.join(webRoot, 'src', 'app.ts'), 'utf8');
+  assert.doesNotMatch(app, /meta-details/, 'report note pills must render inline without <details>');
+  assert.doesNotMatch(css, /\.meta-details/, 'retired meta-details CSS should be removed');
+});
+
+test('composer is collapsed by default, expands on intent, and exposes per-agent history controls', () => {
+  assert.match(html, /id="composerMini"/, 'index.html must include the collapsed composer trigger');
+  assert.match(html, /id="histPrevBtn"/, 'index.html must include a previous-input button');
+  assert.match(html, /id="histNextBtn"/, 'index.html must include a next-input button');
+  assert.match(html, /id="composerCollapseBtn"/, 'index.html must include a composer collapse control');
+  assert.match(css, /\.composer:not\(\.expanded\)\s*>\s*:not\(\.composer-mini\)\s*\{\s*display:\s*none/, 'collapsed composer must hide the full input shell');
+  assert.match(css, /\.composer:not\(\.expanded\)\s+\.composer-mini\s*\{\s*display:\s*flex/, 'collapsed composer must show the compact trigger');
+  const app = fs.readFileSync(path.join(webRoot, 'src', 'app.ts'), 'utf8');
+  assert.match(app, /stepComposerHistoryNav\('up'\)/, 'arrow-up must recall previous input');
+  assert.match(app, /stepComposerHistoryNav\('down'\)/, 'arrow-down must step forward through input history');
+});
