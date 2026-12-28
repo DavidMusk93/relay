@@ -151,7 +151,14 @@ release: toolchain
 
 # ---- web: TypeScript sources in web/src, the built tree is web/dist ----
 web-build:
-	cd web && npm ci --no-audit --no-fund && npm run build
+	@test -d web/node_modules || (cd web && npm ci --no-audit --no-fund)
+	cd web && npm run build
+
+dev-gate:
+	./scripts/dev-gate.sh --scope $(or $(SCOPE),all)
+
+diag:
+	python3 scripts/relay-diag.py
 
 web-test:
 	cd web && node --test test/*.test.mjs
@@ -225,4 +232,4 @@ ci: test verify-filc release docs-check web-build-check spec-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-build auto-ui-train auto-ui-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check ci clean
+.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-build auto-ui-train auto-ui-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check dev-gate diag ci clean
