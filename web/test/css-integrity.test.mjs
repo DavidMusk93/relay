@@ -148,3 +148,16 @@ test('composer is collapsed by default, expands on intent, and exposes per-agent
   assert.match(app, /stepComposerHistoryNav\('up'\)/, 'arrow-up must recall previous input');
   assert.match(app, /stepComposerHistoryNav\('down'\)/, 'arrow-down must step forward through input history');
 });
+
+test('key/value table label tracks are shared across rows so the left column aligns consistently', () => {
+  for (const [name, container, row] of [
+    ['receipt', '.receipt-dl', '.receipt-row'],
+    ['auto-ui kv', '.aui-kv', '.aui-kv-row'],
+    ['report notes', '.note-kv', '.note-kv-row'],
+  ]) {
+    const containerRe = new RegExp(container.replace('.', '\\.') + '\\s*\\{[^}]*display:\\s*grid[^}]*grid-template-columns:\\s*fit-content\\(');
+    const rowRe = new RegExp(row.replace('.', '\\.') + '\\s*\\{[^}]*grid-template-columns:\\s*subgrid');
+    assert.match(css.replace(/\n\s*/g, ' '), containerRe, `${name} container must own the shared content-flow grid tracks`);
+    assert.match(css.replace(/\n\s*/g, ' '), rowRe, `${name} rows must inherit the shared tracks via subgrid`);
+  }
+});

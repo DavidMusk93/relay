@@ -1817,12 +1817,31 @@ function paintComposerExpanded() {
     if (mini)
         mini.setAttribute('aria-expanded', String(composerExpanded));
 }
+function keepFeedAnchored(mutate) {
+    const sc = $('feedScroll');
+    const stick = !!sc && (follow || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32));
+    const prevTop = sc ? sc.scrollTop : 0;
+    mutate();
+    if (!sc)
+        return;
+    const align = () => {
+        if (stick)
+            sc.scrollTop = sc.scrollHeight;
+        else
+            sc.scrollTop = prevTop;
+    };
+    align();
+    if (typeof requestAnimationFrame === 'function')
+        requestAnimationFrame(align);
+}
 function expandComposer(focus = true) {
     const wasExpanded = composerExpanded;
     composerExpanded = true;
-    paintComposerExpanded();
-    if (!wasExpanded)
-        syncInput();
+    keepFeedAnchored(() => {
+        paintComposerExpanded();
+        if (!wasExpanded)
+            syncInput();
+    });
     if (focus && bodyEl) {
         bodyEl.focus();
         try {
@@ -1837,7 +1856,7 @@ function collapseComposer() {
         return;
     composerExpanded = false;
     hideMention();
-    paintComposerExpanded();
+    keepFeedAnchored(() => paintComposerExpanded());
     const mini = $('composerMini');
     if (mini && typeof mini.focus === 'function')
         mini.focus();
@@ -3111,10 +3130,30 @@ if (fmtToggleBtn)
     };
 if (typeof window !== 'undefined' && window.visualViewport) {
     const syncKbd = () => {
-        const shrink = window.innerHeight - (window.visualViewport?.height || window.innerHeight);
-        document.body.classList.toggle('kbd-open', window.innerWidth <= 860 && shrink > 140);
+        const vv = window.visualViewport;
+        const vh = vv?.height || window.innerHeight;
+        const shrink = window.innerHeight - vh;
+        const open = window.innerWidth <= 860 && shrink > 140;
+        document.body.classList.toggle('kbd-open', open);
+        // iOS Safari keeps the layout viewport at 100dvh when the keyboard opens;
+        // pin #app to the visual viewport so no dead band remains under the composer.
+        const app = $('app');
+        if (app) {
+            if (open) {
+                app.style.height = `${Math.round(vh)}px`;
+                app.style.transform = vv && vv.offsetTop ? `translateY(${Math.round(vv.offsetTop)}px)` : '';
+            }
+            else {
+                app.style.height = '';
+                app.style.transform = '';
+            }
+        }
+        if (open)
+            window.scrollTo(0, 0);
     };
     window.visualViewport.addEventListener('resize', syncKbd);
+    window.visualViewport.addEventListener('scroll', syncKbd);
+    syncKbd();
 }
 $('focusBack').onclick = closeFocus;
 function computeRunning(list) {
