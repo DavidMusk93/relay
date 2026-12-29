@@ -1987,6 +1987,29 @@ static void handle_pulse(hctx *x) {
     send_json(x->c, 200, out.s); sb_free(&out);
 }
 
+/* Oldest message id in the newest `/v1/state` window (same 300-message /
+ * 256 KiB body budget as the payload), computed without `since` delta filtering
+ * so every poll carries a stable boundary clients can use to scope derived views
+ * (Auto-Todo) to the canonical recent window instead of local cache history.
+ * Progress heartbeats are ephemeral and never stored in m->msgs. */
+static long long state_window_from(mailbox *m) {
+    int n = m->n_msgs;
+    int nwin = 0;
+    size_t used = 0;
+    const size_t budget = 256 * 1024;
+    long long window_from = 0;
+    for (int i = n - 1; i >= 0 && nwin < 300; i--) {
+        message_t *msg = m->msgs[i];
+        size_t blen = strlen(msg->body);
+        size_t sz = (blen > STATE_BODY_PREVIEW ? STATE_BODY_PREVIEW : blen) + 300;
+        if (nwin >= 60 && used + sz > budget) break;
+        used += sz;
+        nwin++;
+        window_from = msg->id;
+    }
+    return window_from;
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -2044,6 +2067,7 @@ static void handle_state(hctx *x) {
         }
     }
     if (delta) sb_puts(&out, ",\"delta\":true");
+    sb_printf(&out, ",\"window_from\":%lld", state_window_from(m));
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
     for (int i = 0; i < m->n_agents; i++) {

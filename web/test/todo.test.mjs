@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from '../dist/lib/todo.js';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from '../dist/lib/todo.js';
 
 test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/harness todos', () => {
   const msgs = [
@@ -584,4 +584,79 @@ test('todo-value small model suppresses merged MR, sedimented nmem, and readonly
     0,
     'mergeTrackedTodos must not resurrect settled scheduler tasks as open Todos',
   );
+});
+
+test('selectTodoMessages scopes Auto-Todo to the canonical server window and drops cached history', () => {
+  const oldThread = [
+    {
+      id: 100, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: 1000,
+      body: '@flowkit 种子节点部署验证',
+    },
+    {
+      id: 101, kind: 'report', from: 'flowkit', to: ['#byte-devops'], reply_to: 100, ts: 2000,
+      body: JSON.stringify({
+        v: 1, status: 'ok', narrative: '待观测 pre-merge CI still running',
+        notes: ['contract: 0/1 closed (open: x)'],
+      }),
+    },
+  ];
+  const revivedRoot = { id: 200, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: 3000, body: '@flowkit 种子节点部署' };
+  const revivedReply = {
+    id: 700, kind: 'report', from: 'flowkit', to: ['#byte-devops'], reply_to: 200, ts: 9000,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '本轮观测待观测', notes: [] }),
+  };
+  const recent = [
+    { id: 600, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: 8000, body: '@flowkit contract check' },
+    {
+      id: 601, kind: 'report', from: 'flowkit', to: ['#byte-devops'], reply_to: 600, ts: 8500,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: 'contract open', notes: [] }) +
+        '\n```relay-contract\n- [ ] item-recent — pending\n```',
+    },
+  ];
+  const all = [...oldThread, revivedRoot, revivedReply, ...recent];
+  const scoped = selectTodoMessages(all, [], 500);
+  assert.deepEqual(scoped.map(m => m.id), [200, 700, 600, 601]);
+  assert.ok(scoped.some(m => m.id === 200), 'older root of a revived thread must stay for title/ledger context');
+  const allTodoIds = extractAutoTodos(all, [], new Set()).map(t => t.id);
+  const scopedTodoIds = extractAutoTodos(scoped, [], new Set()).map(t => t.id);
+  assert.ok(allTodoIds.some(id => id.startsWith('100:')), `legacy projection sees cached old todo: ${allTodoIds}`);
+  assert.ok(!scopedTodoIds.some(id => id.startsWith('100:')), `scoped projection must drop out-of-window thread: ${scopedTodoIds}`);
+  assert.ok(scopedTodoIds.includes('600:contract'), `scoped projection keeps in-window contract todo: ${scopedTodoIds}`);
+  assert.ok(scopedTodoIds.includes('200:seed_rollout'), `scoped projection keeps revived in-window root: ${scopedTodoIds}`);
+  // Active live progress below the boundary keeps its thread.
+  const activeScoped = selectTodoMessages(all, [{ task_id: 100, from: 'flowkit' }], 500);
+  assert.ok(activeScoped.some(m => m.id === 100), 'active task below floor must stay');
+  // A missing/zero windowFrom preserves legacy behavior.
+  assert.equal(selectTodoMessages(all, [], 0).length, all.length);
+});
+
+test('mergeTrackedTodos collapses chained scheduler todos onto the original root (no mitosis)', () => {
+  const now = Date.now();
+  const rep = (id, replyTo, ts, status = 'ok') => ({
+    id, kind: 'report', from: 'e2e', reply_to: replyTo, ts,
+    body: JSON.stringify({ v: 1, status, narrative: '本轮观测完成，待观测', notes: [] }),
+  });
+  const chain = [
+    { id: 88078, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, state: 'done', ts: now - 60000, body: '@e2e 种子节点部署验证' },
+    rep(88602, 88078, now - 55000),
+    {
+      id: 94601, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 88602, state: 'done', ts: now - 50000,
+      body: '@e2e 跟进 #88078 的种子节点部署与持续消费观测。 [relay-todo-scheduler id=88078:seed_rollout ref=#88602 priority=P1]',
+    },
+    rep(95613, 94601, now - 45000),
+    {
+      id: 95895, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 95613, state: 'done', ts: now - 40000,
+      body: '@e2e 跟进 #94601 的种子节点部署与持续消费观测。 [relay-todo-scheduler id=94601:seed_rollout ref=#95613 priority=P1]',
+    },
+    rep(96154, 95895, now - 35000),
+    {
+      id: 97455, kind: 'task', from: 'ops', to: ['@e2e'], reply_to: 96154, state: 'done', ts: now - 30000,
+      body: '@e2e 跟进 #95895 的种子节点部署与持续消费观测。 [relay-todo-scheduler id=95895:seed_rollout ref=#96154 priority=P1]',
+    },
+    rep(98708, 97455, now - 25000, 'timeout'),
+  ];
+  const merged = mergeTrackedTodos([], {}, chain, [], new Set());
+  assert.deepEqual(merged.map(t => t.id), ['88078:seed_rollout']);
+  assert.equal(merged[0].rootId, 88078);
+  assert.notEqual(merged[0].lifecycle, 'done');
 });

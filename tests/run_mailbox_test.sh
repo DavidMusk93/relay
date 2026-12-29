@@ -123,6 +123,10 @@ assert all(not m.get('body_cut') for m in active['messages']), 'active tasks car
 assert rep['id'] not in [m['id'] for m in active['messages']], 'active view must exclude reports'
 st, delta_state = call('GET', f"/api/state?since={rep['id']}")
 assert st == 200 and delta_state.get('delta') is True, delta_state
+wf = state.get('window_from')
+assert isinstance(wf, int) and wf > 0, state.get('window_from')
+assert delta_state.get('window_from') == wf, (delta_state.get('window_from'), wf)
+assert all(m['id'] >= wf or not m.get('reply_to') for m in state['messages']), 'messages below window_from must only be re-attached thread roots'
 delta_ids = [m['id'] for m in delta_state.get('messages', [])]
 assert rep['id'] not in delta_ids, 'incremental state must not resend unchanged reports'
 assert all(m.get('state') in ('queued', 'running') for m in delta_state.get('messages', []) if m.get('id') <= rep['id']), delta_state['messages']
