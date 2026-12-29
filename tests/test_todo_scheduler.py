@@ -234,6 +234,30 @@ class TodoSchedulerTest(unittest.TestCase):
         plan = MOD.plan_todo_dispatches(todos, idle, set(), seen, now_ts=10000.0)
         self.assertEqual(plan, [])
 
+    def test_retries_failed_todo_within_cap_and_cooldown(self) -> None:
+        todos = [
+            {
+                "id": "88078:e2e",
+                "rootId": 88078,
+                "refMsgId": 90000,
+                "category": "e2e",
+                "priority": "P1",
+                "agent": "e2e",
+                "suggestedPrompt": "@e2e rerun local e2e",
+                "lifecycle": "failed",
+                "ts": 100,
+            }
+        ]
+        idle = {"e2e": 3}
+        plan = MOD.plan_todo_dispatches(todos, idle, set(), {}, now_ts=10000.0)
+        self.assertEqual([p["todo"]["id"] for p in plan], ["88078:e2e"])
+        # Exhausted attempt cap (2) keeps the failed todo parked.
+        seen = {"88078:e2e": {"last_ts": 100.0, "count": 2}}
+        self.assertEqual(MOD.plan_todo_dispatches(todos, idle, set(), seen, now_ts=10000.0), [])
+        # Cooldown still applies to the first retry.
+        seen = {"88078:e2e": {"last_ts": 9500.0, "count": 1}}
+        self.assertEqual(MOD.plan_todo_dispatches(todos, idle, set(), seen, now_ts=10000.0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

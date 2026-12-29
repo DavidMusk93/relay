@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=58b654f1';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation } from './lib/todo.js?v=fa4dee8b';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=9c2b2e45';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=8b7e86a0';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
@@ -3849,8 +3849,13 @@ function renderQueueRail(unreadNow) {
     recent.sort((a, b) => threadLastActivity(b) - threadLastActivity(a));
     const activeJobs = expandActiveJobs(active);
     const byId = new Map((state.messages || []).map((m) => [m.id, m]));
-    const rawAutoTodos = extractAutoTodos(state.messages || [], state.live_progress || [], dismissedTodos);
-    const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, state.messages || [], state.live_progress || [], dismissedTodos);
+    // Todo projection must use the same canonical recent window as the server
+    // scheduler / completion gate (`window_from`), not the browser's accumulated
+    // cache/delta history: out-of-window threads cannot be acted on and used to
+    // pile up as never-closing Todos in the UI.
+    const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number(state.window_from || 0));
+    const rawAutoTodos = extractAutoTodos(todoMessages, state.live_progress || [], dismissedTodos);
+    const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
     renderAttentionBar(autoTodos);

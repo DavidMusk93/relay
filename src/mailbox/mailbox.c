@@ -2087,6 +2087,69 @@ static int state_admit_index(state_window *sw, int i) {
     return 1;
 }
 
+/* Select the `/v1/state` message window with three priority passes (class 0,
+ * 1, 2) newest-first within each class, then sort selected indices ascending
+ * by Raft id. Caller holds `m->mu`. */
+static void state_select_window(mailbox *m, int delta, long long since, state_window *sw) {
+    memset(sw, 0, sizeof(*sw));
+    int n = m->n_msgs;
+    sw->m = m;
+    sw->n = n;
+    sw->sel = xcalloc((size_t)(n > 0 ? n : 1), sizeof(int));
+    sw->picked = xcalloc((size_t)(n > 0 ? n : 1), 1);
+    sw->budget = 256 * 1024;
+    sw->cap = 300;
+    long long seen_reply[300];
+    const char *seen_from[300];
+    int nseen = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        int want = pass;
+        for (int i = n - 1; i >= 0 && sw->nsel < sw->cap; i--) {
+            message_t *msg = m->msgs[i];
+            int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
+            if (delta && !is_active && msg->id <= since) continue;
+            if (msg_window_class(msg) != want) continue;
+            if (!strcmp(msg->kind, "progress")) {
+                int dup = 0;
+                const char *from = msg->from ? msg->from : "";
+                for (int j = 0; j < nseen; j++) {
+                    if (seen_reply[j] == msg->reply_to && !strcmp(seen_from[j], from)) { dup = 1; break; }
+                }
+                if (dup) continue;
+                if (nseen < 300) { seen_reply[nseen] = msg->reply_to; seen_from[nseen] = from; nseen++; }
+            }
+            if (!state_admit_index(sw, i)) {
+                if (sw->nsel >= 60) break;
+            } else if (!delta && want != 2) {
+                long long root_id = msg_root(m, msg->id);
+                if (root_id > 0 && root_id != msg->id) {
+                    int ridx = msg_index_by_id(m, root_id);
+                    if (ridx >= 0 && !sw->picked[ridx]) state_admit_index(sw, ridx);
+                }
+            }
+        }
+    }
+    for (int a = 1; a < sw->nsel; a++) {
+        int v = sw->sel[a], b = a - 1;
+        while (b >= 0 && sw->sel[b] > v) { sw->sel[b + 1] = sw->sel[b]; b--; }
+        sw->sel[b + 1] = v;
+    }
+}
+
+/* Oldest message id in the newest `/v1/state` window (same priority admission
+ * and 300-message / 256 KiB body budget as the payload), computed without
+ * `since` delta filtering so every poll carries a stable boundary clients can
+ * use to scope derived views (Auto-Todo) to the canonical recent window.
+ * Progress heartbeats are ephemeral and never stored in m->msgs. */
+static long long state_window_from(mailbox *m) {
+    state_window sw;
+    state_select_window(m, 0, 0, &sw);
+    long long window_from = sw.nsel > 0 ? m->msgs[sw.sel[0]]->id : 0;
+    free(sw.sel);
+    free(sw.picked);
+    return window_from;
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -2144,6 +2207,7 @@ static void handle_state(hctx *x) {
         }
     }
     if (delta) sb_puts(&out, ",\"delta\":true");
+    sb_printf(&out, ",\"window_from\":%lld", state_window_from(m));
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
     for (int i = 0; i < m->n_agents; i++) {
@@ -2166,55 +2230,8 @@ static void handle_state(hctx *x) {
        Tracking already-seen (reply_to, from) progress streams while scanning
        backwards supersedes older heartbeats in O(window) instead of O(n^2)
        and stops as soon as the window is full. */
-    int n = m->n_msgs;
     state_window sw;
-    memset(&sw, 0, sizeof(sw));
-    sw.m = m;
-    sw.n = n;
-    sw.sel = xcalloc((size_t)(n > 0 ? n : 1), sizeof(int));
-    sw.picked = xcalloc((size_t)(n > 0 ? n : 1), 1);
-    sw.budget = 256 * 1024;
-    sw.cap = 300;
-    long long seen_reply[300];
-    const char *seen_from[300];
-    int nseen = 0;
-    /* Three priority passes (class 0, 1, 2) newest-first within each class.
-     * The old newest-first scan let a flood of L1 reviews / scheduler tasks /
-     * relay-wait lines consume the whole 300-message / 256 KiB window and
-     * evict older lead tasks, active work and substantive reports. */
-    for (int pass = 0; pass < 3; pass++) {
-        int want = pass;
-        for (int i = n - 1; i >= 0 && sw.nsel < sw.cap; i--) {
-            message_t *msg = m->msgs[i];
-            int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
-            if (delta && !is_active && msg->id <= since) continue;
-            if (msg_window_class(msg) != want) continue;
-            if (!strcmp(msg->kind, "progress")) {
-                int dup = 0;
-                const char *from = msg->from ? msg->from : "";
-                for (int j = 0; j < nseen; j++) {
-                    if (seen_reply[j] == msg->reply_to && !strcmp(seen_from[j], from)) { dup = 1; break; }
-                }
-                if (dup) continue;
-                if (nseen < 300) { seen_reply[nseen] = msg->reply_to; seen_from[nseen] = from; nseen++; }
-            }
-            if (!state_admit_index(&sw, i)) {
-                if (sw.nsel >= 60) break;
-            } else if (!delta && want != 2) {
-                long long root_id = msg_root(m, msg->id);
-                if (root_id > 0 && root_id != msg->id) {
-                    int ridx = msg_index_by_id(m, root_id);
-                    if (ridx >= 0 && !sw.picked[ridx]) state_admit_index(&sw, ridx);
-                }
-            }
-        }
-    }
-    /* Emit ascending Raft message id. */
-    for (int a = 1; a < sw.nsel; a++) {
-        int v = sw.sel[a], b = a - 1;
-        while (b >= 0 && sw.sel[b] > v) { sw.sel[b + 1] = sw.sel[b]; b--; }
-        sw.sel[b + 1] = v;
-    }
+    state_select_window(m, delta, since, &sw);
     int emitted = 0;
     for (int k = 0; k < sw.nsel; k++) {
         if (emitted++) sb_putc(&out, ',');
