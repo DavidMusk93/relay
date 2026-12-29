@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Relay — signal</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23ff4a00'/%3E%3Cpath d='M11 23.5L18 11.5L25 23.5' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' opacity='.65'/%3E%3Cpath d='M11 23.5H25' fill='none' stroke='%23fff' stroke-width='2.3' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='11.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='11' cy='23.5' r='3.1' fill='%23fff'/%3E%3Ccircle cx='25' cy='23.5' r='3.1' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=a91fc1af">
+<link rel="stylesheet" href="style.css?v=314289f5">
 </head>
 <body data-mtab="chat">
 
@@ -142,9 +142,12 @@
           <div class="composer-preview md-body" id="composerPreview" hidden aria-live="polite"></div>
           <div class="err-line" id="err" role="alert"></div>
           <div class="input-shell">
+            <div class="attach-strip" id="attachStrip" role="list" aria-label="Attached images" hidden></div>
             <textarea id="c-body" rows="1" placeholder="Broadcast to #chatroom…  @ to address one agent" aria-label="Message"></textarea>
             <div class="input-foot">
               <button type="button" class="at" id="atBtn" title="Mention an agent" aria-label="Mention an agent">@</button>
+              <button type="button" class="at attach-btn" id="attachBtn" title="Attach image (paste or drop)" aria-label="Attach image"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="2.2"/><circle cx="5.8" cy="6.2" r="1.1"/><path d="M2.6 11.4 6 8.2l2.6 2.2 2.1-1.8 2.7 2.6"/></svg></button>
+              <input type="file" id="imageInput" class="attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden/>
               <button type="button" class="fmt-toggle only-sm" id="fmtToggleBtn" aria-pressed="false" title="Toggle formatting toolbar" aria-label="Formatting toolbar">Aa</button>
               <div class="seg" id="kindSeg" role="group" aria-label="Message kind">
                 <button type="button" class="on" data-kind="task">task</button>
@@ -224,6 +227,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script type="module" src="app.js?v=57403149"></script>
+<script type="module" src="app.js?v=ef55800a"></script>
 </body>
 </html>

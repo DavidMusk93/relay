@@ -149,6 +149,19 @@ test('composer is collapsed by default, expands on intent, and exposes per-agent
   assert.match(app, /stepComposerHistoryNav\('down'\)/, 'arrow-down must step forward through input history');
 });
 
+test('composer image input keeps the HIG control language and previews attachments in place', () => {
+  assert.match(html, /id="attachBtn"/, 'index.html must include the composer image attach button');
+  assert.match(html, /id="imageInput"[^>]*accept="image\/png,image\/jpeg,image\/webp,image\/gif"/, 'file input must restrict the raster image MIME allowlist');
+  assert.match(html, /id="attachStrip"/, 'index.html must include the pending image strip');
+  assert.match(css, /\.attach-btn\s*\{[^}]*height:\s*26px/, 'attach button must match the 26px composer control height');
+  assert.match(css, /\.attach-chip\s*\{[^}]*border-radius:\s*10px/, 'pending thumbnails must match the 10px media radius');
+  assert.match(css, /\.attach-strip\[hidden\]\s*\{[^}]*display:\s*none/, 'empty attachment strip must stay hidden');
+  assert.match(css, /\.md-img-pending\s*\{[^}]*background:\s*var\(--hig-fill\)/, 'truncated image placeholder must use HIG fill tokens');
+  const app = fs.readFileSync(path.join(webRoot, 'src', 'app.ts'), 'utf8');
+  assert.match(app, /clipboardImageFiles\(ev\.clipboardData\)/, 'composer paste must accept clipboard images');
+  assert.match(app, /addImageFiles\(files\)/, 'composer drop and picker must share the same admission path');
+});
+
 test('key/value table label tracks are shared across rows so the left column aligns consistently', () => {
   for (const [name, container, row] of [
     ['receipt', '.receipt-dl', '.receipt-row'],

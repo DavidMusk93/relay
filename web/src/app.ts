@@ -12,6 +12,7 @@ import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, co
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
+import { admitPendingImages, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -635,11 +636,12 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
       void requestCodeReview(Number(revBtn.getAttribute('data-request-review')), revBtn.getAttribute('data-reviewer') || undefined);
       return;
     }
-    const lbImg = t.closest('[data-lightbox]') as HTMLElement | null;
+    const lbImg = t.closest('[data-lightbox], img.md-img, img.attach-thumb') as HTMLElement | null;
     if (lbImg) {
       ev.preventDefault();
-      const src = lbImg.getAttribute('data-lightbox') || '';
-      const alt = lbImg.getAttribute('data-lightbox-alt') || '';
+      const isImg = lbImg.tagName === 'IMG';
+      const src = lbImg.getAttribute('data-lightbox') || (isImg ? lbImg.getAttribute('src') : '') || '';
+      const alt = lbImg.getAttribute('data-lightbox-alt') || (isImg ? lbImg.getAttribute('alt') : '') || '';
       if (!src) return;
       document.getElementById('imgLightbox')?.remove();
       const ov = document.createElement('div');
@@ -1369,6 +1371,9 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   let probeOpen = new Set();
   let showProbes = true;
   let signalOnly = true;
+  // Declared before the Signal toggle init below calls paintSignalToggle(); a
+  // later `let` would throw a module-eval TDZ ReferenceError and blank the app.
+  let hiddenSignalThreads = 0;
   let evOpen = new Set();
   let reportTraceOpen = new Set();
   // Read state per task, persisted: a task is "new" when an agent reply arrived
@@ -1824,6 +1829,137 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
 
   /* ---------- composer ---------- */
   let composerPreviewOn = false;
+  let pendingImages: any[] = [];
+  let imageSeq = 0;
+  const composerEl = bodyEl ? bodyEl.closest('.composer') : null;
+  const attachStripEl = $('attachStrip');
+  const imageInputEl = $('imageInput');
+  function formatAttachSize(bytes: number): string {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+  function composeDraftBody(): string {
+    return composeMessageWithImages(bodyEl.value, pendingImages);
+  }
+  function paintAttachStrip() {
+    if (!attachStripEl) return;
+    attachStripEl.hidden = pendingImages.length === 0;
+    attachStripEl.innerHTML = pendingImages.map(img => `
+      <div class="attach-chip" role="listitem" data-attach-id="${esc(img.id)}" title="${esc(img.name)} · ${esc(formatAttachSize(img.size))}">
+        <img class="attach-thumb" src="${esc(img.dataUrl)}" alt="${esc(img.name)}"/>
+        <button type="button" class="attach-x" data-remove-attach="${esc(img.id)}" title="Remove image" aria-label="Remove ${esc(img.name)}">×</button>
+      </div>`).join('');
+    attachStripEl.querySelectorAll('[data-remove-attach]').forEach((btn: any) => {
+      btn.onclick = () => {
+        pendingImages = removePendingImage(pendingImages, btn.getAttribute('data-remove-attach'));
+        paintAttachStrip();
+        syncInput();
+        trackUx('composer_image_remove');
+      };
+    });
+  }
+  function addImageFiles(files: any[]) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    expandComposer(true);
+    const candidates: any[] = [];
+    const rejected: any[] = [];
+    let pendingReads = 0;
+    const finish = () => {
+      const admission = admitPendingImages(pendingImages, candidates, bodyEl.value);
+      pendingImages = admission.pending;
+      const allRejected = rejected.concat(admission.rejected);
+      paintAttachStrip();
+      syncInput();
+      if (allRejected.length) {
+        const msg = describeImageRejection(allRejected[0]);
+        $('err').textContent = allRejected.length > 1 ? `${msg} (+${allRejected.length - 1} more)` : msg;
+        trackUx('composer_image_reject');
+      } else {
+        $('err').textContent = '';
+        trackUx('composer_image_add');
+      }
+    };
+    for (const file of list) {
+      const name = String((file && file.name) || 'image');
+      const meta = validateImageFileMeta({ name, mime: file && file.type, size: file && file.size });
+      if (!meta.ok) {
+        rejected.push({ name, reason: meta.reason || 'bad-data' });
+        continue;
+      }
+      pendingReads++;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        candidates.push({ id: 'img-' + (++imageSeq), name, mime: meta.mime || '', size: Number(file.size), dataUrl });
+        if (--pendingReads === 0) finish();
+      };
+      reader.onerror = () => {
+        rejected.push({ name, reason: 'bad-data' });
+        if (--pendingReads === 0) finish();
+      };
+      reader.readAsDataURL(file);
+    }
+    if (pendingReads === 0) finish();
+  }
+  function clipboardImageFiles(clipboard: any): any[] {
+    const out: any[] = [];
+    if (!clipboard) return out;
+    if (clipboard.items && clipboard.items.length) {
+      for (const item of Array.from(clipboard.items) as any[]) {
+        if (item && item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+          const f = item.getAsFile && item.getAsFile();
+          if (f) out.push(f);
+        }
+      }
+    }
+    if (!out.length && clipboard.files && clipboard.files.length) {
+      for (const f of Array.from(clipboard.files) as any[]) {
+        if (f && String(f.type || '').startsWith('image/')) out.push(f);
+      }
+    }
+    return out;
+  }
+  if (composerEl) {
+    composerEl.addEventListener('paste', (ev: ClipboardEvent) => {
+      const files = clipboardImageFiles(ev.clipboardData);
+      if (!files.length) return;
+      ev.preventDefault();
+      addImageFiles(files);
+    });
+    composerEl.addEventListener('dragover', (ev: DragEvent) => {
+      const dt = ev.dataTransfer;
+      const types = dt && dt.types ? Array.from(dt.types as any) : [];
+      if (!types.includes('Files')) return;
+      ev.preventDefault();
+      if (dt) dt.dropEffect = 'copy';
+      composerEl.classList.add('dropping');
+    });
+    composerEl.addEventListener('dragleave', (ev: DragEvent) => {
+      const next = ev.relatedTarget as Node | null;
+      if (next && composerEl.contains(next)) return;
+      composerEl.classList.remove('dropping');
+    });
+    composerEl.addEventListener('drop', (ev: DragEvent) => {
+      composerEl.classList.remove('dropping');
+      const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];
+      if (!files.length) return;
+      ev.preventDefault();
+      addImageFiles(files);
+    });
+  }
+  const attachBtn = $('attachBtn');
+  if (attachBtn && imageInputEl) {
+    attachBtn.onclick = () => { expandComposer(true); imageInputEl.click(); };
+  }
+  if (imageInputEl) {
+    imageInputEl.addEventListener('change', () => {
+      const files = imageInputEl.files ? Array.from(imageInputEl.files) : [];
+      if (files.length) addImageFiles(files);
+      imageInputEl.value = '';
+    });
+  }
   paintComposerExpanded();
   const composerMini = $('composerMini');
   if (composerMini) composerMini.onclick = () => expandComposer(true);
@@ -1836,16 +1972,17 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   function paintComposerMeta() {
     const countEl = $('composerCount');
     if (countEl) {
-      const bytes = utf8Bytes(bodyEl.value);
+      const bytes = utf8Bytes(composeDraftBody());
       countEl.textContent = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
-      countEl.classList.toggle('warn', bytes > 15000);
-      countEl.classList.toggle('over', bytes > 16000);
-      countEl.title = `UTF-8 ${bytes} B / 16 KiB mailbox message limit`;
+      countEl.classList.toggle('warn', bytes > 1024 * 1024);
+      countEl.classList.toggle('over', bytes > MAX_MESSAGE_BYTES);
+      countEl.title = `UTF-8 ${bytes} B / 2 MiB message limit`;
     }
     if (composerPreviewOn) {
       const prev = $('composerPreview');
-      if (prev) prev.innerHTML = bodyEl.value.trim()
-        ? fmtBody(bodyEl.value)
+      const draft = composeDraftBody();
+      if (prev) prev.innerHTML = draft.trim()
+        ? fmtBody(draft)
         : '<span class="composer-preview-empty">Preview appears here — rendered exactly as it will appear in the feed.</span>';
     }
   }
@@ -1853,7 +1990,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     bodyEl.style.height = 'auto';
     const cap = Math.min(420, Math.max(180, Math.round(window.innerHeight * 0.45)));
     bodyEl.style.height = Math.min(bodyEl.scrollHeight, cap) + 'px';
-    $('c-send').disabled = !bodyEl.value.trim() || !authenticated;
+    $('c-send').disabled = (!bodyEl.value.trim() && pendingImages.length === 0) || !authenticated;
     updateHint();
     updateMention();
     paintComposerMeta();
@@ -2031,15 +2168,14 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   let sending = false;
   async function send() {
     if (sending) return;
-    const body = bodyEl.value;
-    if (!body.trim()) return;
-    if (utf8Bytes(body) > 2097152) { $('err').textContent = 'Message exceeds 2 MiB.'; return; }
+    const typed = bodyEl.value;
+    if (!typed.trim() && pendingImages.length === 0) return;
     sending = true;
     $('c-send').disabled = true;
     $('err').textContent = '';
     try {
       // Slash commands in the composer for keyboard-first control.
-      const trimmed = body.trim();
+      const trimmed = typed.trim();
       if (trimmed.startsWith('/')) {
         const sp = trimmed.indexOf(' ');
         const cmd = (sp >= 0 ? trimmed.slice(1, sp) : trimmed.slice(1)).toLowerCase();
@@ -2069,15 +2205,21 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
           return;
         }
       }
-      const ct = composerTarget(body);
+      const body = composeDraftBody();
+      if (!body.trim()) return;
+      if (utf8Bytes(body) > MAX_MESSAGE_BYTES) { $('err').textContent = 'Message exceeds 2 MiB (images included).'; return; }
+      const ct = composerTarget(typed);
       const sentKey = composerHistoryKey(ct.to, activeRoom);
       await api('/messages', { method: 'POST', body: JSON.stringify({ from: 'lead', to: ct.to, kind, body, reply_to: ct.replyToId }) });
-      composerHistory = pushComposerHistory(composerHistory, sentKey, body);
+      // Keep large inline image payloads out of localStorage-backed input history.
+      composerHistory = pushComposerHistory(composerHistory, sentKey, pendingImages.length ? typed : body);
       store.set('composerHistory', composerHistory);
       historyKey = sentKey;
       historyCursor = { index: LIVE_DRAFT_INDEX, draft: '' };
       trackUx('send');
       bodyEl.value = '';
+      pendingImages = [];
+      paintAttachStrip();
       // Never re-open a redundant replyBar after sending; focusRoot already anchors the thread.
       setReply(null, false);
       hideMention(); syncInput();
@@ -2171,7 +2313,6 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     // Exclude progress heartbeats: they arrive every 10-25s and would cause layout jumping.
     return last;
   }
-  let hiddenSignalThreads = 0;
   /* The Signal pill is a display filter only (it never touches notifications);
    * render the hidden-thread count so the toggle's effect is observable. */
   function paintSignalToggle() {

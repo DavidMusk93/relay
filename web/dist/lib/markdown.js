@@ -52,13 +52,27 @@ export const mdInline = (seg) => {
         codes.push(c);
         return '\u0000' + (codes.length - 1) + '\u0000';
     });
-    // 2. Protect safe images ![alt](https?://...) and explicit markdown links [label](url).
+    // 2. Protect safe images ![alt](https?://...) and composer-attached data
+    // images ![alt](data:image/<raster>;base64,...), then explicit markdown links.
     const links = [];
+    const imageFigure = (alt, url, inlineData = false) => {
+        // Inline data URLs already carry the bytes; the click handler reads the
+        // image src directly instead of duplicating them into a lightbox attribute.
+        const lightbox = inlineData ? '' : ` data-lightbox="${esc(url)}" data-lightbox-alt="${alt}"`;
+        return `<figure class="md-img-wrap"><img class="md-img" src="${esc(url)}" alt="${alt}" loading="lazy"${lightbox}/>${alt ? `<figcaption class="md-img-cap">${alt}</figcaption>` : ''}</figure>`;
+    };
     out = out.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt, url) => {
         const cleanUrl = url.replace(/&amp;/g, '&');
-        links.push(`<figure class="md-img-wrap"><img class="md-img" src="${esc(cleanUrl)}" alt="${alt}" loading="lazy" data-lightbox="${esc(cleanUrl)}" data-lightbox-alt="${alt}"/>${alt ? `<figcaption class="md-img-cap">${alt}</figcaption>` : ''}</figure>`);
+        links.push(imageFigure(alt, cleanUrl));
         return '\u0001' + (links.length - 1) + '\u0001';
     });
+    out = out.replace(/!\[([^\]]*)\]\((data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2})\)/g, (_m, alt, url) => {
+        links.push(imageFigure(alt, url, true));
+        return '\u0001' + (links.length - 1) + '\u0001';
+    });
+    // `/v1/state` cuts long bodies at 4 KiB (`body_cut`): a cut data image URL
+    // must not leak raw base64 as text while the full body hydrates.
+    out = out.replace(/!\[[^\]]*\]\(data:image\/[^\s)]*$/, '<span class="md-img-pending" title="Image loads with the full message">image · loading…</span>');
     out = out.replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g, (_m, label, url) => {
         const cleanUrl = url.replace(/&amp;/g, '&');
         links.push(`<a class="md-link" href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
