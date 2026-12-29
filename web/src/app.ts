@@ -12,7 +12,7 @@ import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, co
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
-import { admitPendingImages, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
+import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1891,7 +1891,8 @@ import { admitPendingImages, composeMessageWithImages, removePendingImage, descr
       pendingReads++;
       const reader = new FileReader();
       reader.onload = () => {
-        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const raw = typeof reader.result === 'string' ? reader.result : '';
+        const dataUrl = alignImageDataUrlMime(raw, meta.mime);
         candidates.push({ id: 'img-' + (++imageSeq), name, mime: meta.mime || '', size: Number(file.size), dataUrl });
         if (--pendingReads === 0) finish();
       };

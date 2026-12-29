@@ -8,6 +8,7 @@ import {
   normalizeImageMime,
   isSupportedImageMime,
   imageMimeFromName,
+  alignImageDataUrlMime,
   sanitizeImageAlt,
   parseImageDataUrl,
   imageMarkdown,
@@ -101,6 +102,44 @@ test('admitPendingImages enforces count, size, MIME, data integrity, and the mes
   assert.deepEqual(overBytes.rejected.map((r) => r.reason), ['message-limit']);
   const composed = composeMessageWithImages('', overBytes.pending);
   assert.ok(Buffer.byteLength(composed) <= MAX_MESSAGE_BYTES);
+});
+
+test('empty-MIME and image/jpg files are admitted after the data-URL prefix is aligned', () => {
+  const b64 = Buffer.alloc(8, 0x41).toString('base64');
+  // OS drag-drop that omits file.type: meta falls back to the filename, but
+  // FileReader emits data:application/octet-stream;base64,...
+  const octet = `data:application/octet-stream;base64,${b64}`;
+  const meta = validateImageFileMeta({ name: 'shot.png', mime: '', size: 8 });
+  assert.deepEqual(meta, { ok: true, mime: 'image/png' });
+  const aligned = alignImageDataUrlMime(octet, meta.mime);
+  assert.equal(aligned, `data:image/png;base64,${b64}`);
+  const admitted = admitPendingImages([], [{ id: 'i1', name: 'shot.png', mime: meta.mime, size: 8, dataUrl: aligned }]);
+  assert.equal(admitted.pending.length, 1);
+  assert.equal(admitted.pending[0].mime, 'image/png');
+  assert.equal(admitted.rejected.length, 0);
+
+  // image/jpg normalizes to image/jpeg; FileReader emits data:image/jpg;base64,...
+  const jpgMeta = validateImageFileMeta({ name: 'shot.jpg', mime: 'image/jpg', size: 8 });
+  assert.deepEqual(jpgMeta, { ok: true, mime: 'image/jpeg' });
+  const jpgAligned = alignImageDataUrlMime(`data:image/jpg;base64,${b64}`, jpgMeta.mime);
+  assert.equal(jpgAligned, `data:image/jpeg;base64,${b64}`);
+  const jpgAdmitted = admitPendingImages([], [{ id: 'i2', name: 'shot.jpg', mime: jpgMeta.mime, size: 8, dataUrl: jpgAligned }]);
+  assert.equal(jpgAdmitted.pending.length, 1);
+  assert.equal(jpgAdmitted.pending[0].mime, 'image/jpeg');
+  assert.equal(alignImageDataUrlMime(`data:image/png;base64,${b64}`, 'image/svg+xml'), '');
+});
+
+test('admission counts block separators so the composed body never exceeds MAX_MESSAGE_BYTES', () => {
+  // Four 393000-byte images fit the per-image cap and fit the old raw sum once
+  // the block separators are ignored, but the exact composed body is over 2 MiB.
+  const imgs = Array.from({ length: MAX_IMAGES_PER_MESSAGE }, (_, i) =>
+    candidate(`b${i}`, `b${i}.png`, 'image/png', 393000));
+  const text = 'a'.repeat(1017);
+  const admission = admitPendingImages([], imgs, text);
+  const composedBytes = Buffer.byteLength(composeMessageWithImages(text, admission.pending));
+  assert.ok(composedBytes <= MAX_MESSAGE_BYTES);
+  assert.ok(admission.pending.length < MAX_IMAGES_PER_MESSAGE);
+  assert.ok(admission.rejected.some((r) => r.reason === 'message-limit'));
 });
 
 test('composeMessageWithImages appends image blocks after the typed text and keeps history clean', () => {

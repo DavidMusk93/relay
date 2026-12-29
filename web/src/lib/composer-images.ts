@@ -94,6 +94,19 @@ export interface ImageMetaResult {
   reason?: ImageRejectReason;
 }
 
+/**
+ * FileReader emits the Blob's own media type (`application/octet-stream` when
+ * the OS omits it, or `image/jpg`). Rewrite the data-URL prefix to the admitted
+ * MIME so admission compares like for like; invalid input passes through and is
+ * rejected by parseImageDataUrl.
+ */
+export function alignImageDataUrlMime(dataUrl: unknown, mime: unknown): string {
+  const target = normalizeImageMime(mime);
+  const s = String(dataUrl ?? '');
+  if (!target) return '';
+  return s.replace(/^data:[^,]*;base64,/, `data:${target};base64,`);
+}
+
 export function validateImageFileMeta(file: { name?: unknown; mime?: unknown; size?: unknown }): ImageMetaResult {
   const mime = normalizeImageMime(file.mime) || imageMimeFromName(file.name);
   if (!mime) return { ok: false, reason: 'unsupported' };
@@ -115,8 +128,6 @@ export function admitPendingImages(
 ): ImageAdmission {
   const pending: PendingImage[] = Array.isArray(existing) ? [...existing] : [];
   const rejected: ImageRejection[] = [];
-  let usedBytes = utf8Bytes(typedText);
-  for (const img of pending) usedBytes += utf8Bytes(imageMarkdown(img.name, img.dataUrl));
   for (const cand of Array.isArray(candidates) ? candidates : []) {
     const name = String(cand?.name ?? 'image');
     const meta = validateImageFileMeta({ name, mime: cand?.mime, size: cand?.size });
@@ -135,20 +146,20 @@ export function admitPendingImages(
       continue;
     }
     const alt = sanitizeImageAlt(name);
-    const markdown = imageMarkdown(alt, cand.dataUrl);
-    const bytes = utf8Bytes(markdown);
-    if (usedBytes + bytes > MAX_MESSAGE_BYTES) {
-      rejected.push({ name, reason: 'message-limit' });
-      continue;
-    }
-    pending.push({
+    const next: PendingImage = {
       id: String(cand?.id || `img-${pending.length + 1}-${parsed.bytes}`),
       name: alt,
       mime: meta.mime || '',
       size: parsed.bytes,
       dataUrl: String(cand.dataUrl),
-    });
-    usedBytes += bytes;
+    };
+    // Judge the exact composed body (text + block separators) that send() enforces.
+    const composedBytes = utf8Bytes(composeMessageWithImages(typedText, [...pending, next]));
+    if (composedBytes > MAX_MESSAGE_BYTES) {
+      rejected.push({ name, reason: 'message-limit' });
+      continue;
+    }
+    pending.push(next);
   }
   return { pending, rejected };
 }
