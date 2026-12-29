@@ -584,8 +584,8 @@ export function isRoutingLine(m) {
         /\[Coalesced \d+ subtask callbacks? for the same thread\]/i.test(body) ||
         /\[relay-wait (?:armed|settled|renewed|expired|timed out) for #\d+\]/i.test(body));
 }
-/** Replies that can carry news for the operator (routing lines removed). */
-export function newsReplies(replies, isRouting = (m) => isRoutingLine(m)) {
+/** Replies that can carry news for the operator (routing and internal noise removed). */
+export function newsReplies(replies, isRouting = (m) => isInternalNoiseMessage(m)) {
     const out = [];
     for (const r of Array.isArray(replies) ? replies : []) {
         if (!r || Number(r.id || 0) <= 0)
@@ -698,13 +698,25 @@ export function isInternalNoiseMessage(m) {
     const body = String(m.body || '');
     if (!body)
         return false;
+    const head = body.trim().slice(0, 768);
     if (kind === 'task' && body.includes('[relay-todo-scheduler'))
         return true;
-    if (kind === 'review' && (/\[todo-confirmation review\]/i.test(body) || /\bL1 fast review\b/i.test(body))) {
-        return true;
+    if (kind === 'review') {
+        if (/\[todo-confirmation review\]/i.test(body) || /\bL1 (?:fast )?review\b/i.test(head))
+            return true;
+        if (/^Review packet for report #\d+/i.test(head))
+            return true;
     }
     if (kind === 'report') {
-        if (/"narrative"\s*:\s*"(?:\s*##?\s*)?L1 (?:fast )?review of report #\d+/i.test(body))
+        // L1 fast reviews and todo-confirmation reviews arrive as `kind=report`
+        // in several shapes: JSON narrative headings, relay-notes blocks, and
+        // plain review summaries. None of them is operator news; the review's
+        // executor is the consumer.
+        if (/"narrative"\s*:\s*"(?:\\n|\s)*(?:```relay-notes\\n)?(?:##?\s*)?(?:L1 (?:fast )?review\b|Review of report #\d+|reviewer:\s*@)/i.test(head))
+            return true;
+        if (/^(?:```relay-notes\s*)?(?:##?\s*)?(?:L1 (?:fast )?review\b|Review of report #\d+|reviewer:\s*@)/i.test(head))
+            return true;
+        if (/todo-confirmation review/i.test(head))
             return true;
         if (/Review packet for report #\d+[^\n]*contains no reviewable change/i.test(body))
             return true;

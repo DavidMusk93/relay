@@ -1,5 +1,5 @@
 import { reportParts, parseReport } from './report.js';
-import { isRoutingLine } from './view.js';
+import { isRoutingLine, isInternalNoiseMessage } from './view.js';
 
 export type NotifyCandidate = {
   id: number;
@@ -56,14 +56,16 @@ export type NotifyPlanResult = {
  *    must not expire it (the old 5-minute cutoff silently dropped deliveries
  *    that arrived while the machine was asleep, #85876). Cold start already
  *    consumes history without notifying.
- * 6. Value gate (`reportSignal`): a wake-up must carry a delta or a failure.
- *    A report that only restates state ("no new code change", "0/2 subtasks
- *    settled, nothing to compose") and an agent-to-agent routing line never
- *    notify. The operator already said (mailbox #39185) that a status with no
- *    value and no progress must not be pushed at them; the feed still shows it.
- *    Suppression must not become a tombstone: a skipped report takes no claim,
- *    so the next genuine report on that thread still fires, and the watermark
- *    still advances past it (checked by `web/spec/notify_value_gate.ts`).
+ * 6. Value gate (`reportSignal`): an explicit no-change status report and an
+ *    internal-noise report (L1 fast review, todo-confirmation review,
+ *    scheduler task, relay-wait/routing line) never notify. A report without
+ *    an explicit no-change marker is fail-open (delivery), so an analytical
+ *    answer, review finding or decision request is never dropped for lacking
+ *    a commit keyword; failures, timeouts and human-decision escalations always
+ *    notify. Suppression must not become a tombstone: a skipped report takes
+ *    no claim, so the next genuine report on that thread still fires, and the
+ *    watermark still advances past it (checked by
+ *    `web/spec/notify_value_gate.ts` and `web/spec/event_attention.ts`).
  */
 
 /** One notification per thread per away-window; the OS notification itself is
@@ -184,7 +186,8 @@ export function planOrderedNotifications(
   // Structure only: the watermark is computed over every real report, so a
   // suppressed one is consumed rather than left for a later poll to replay.
   const reports = (msgs || [])
-    .filter(m => m && m.kind === 'report' && m.from && m.from !== 'lead' && Number(m.id || 0) > 0)
+    .filter(m => m && (m.kind === 'report' || m.kind === 'review_escalation')
+      && m.from && m.from !== 'lead' && Number(m.id || 0) > 0)
     .sort((a, b) => Number(a.id) - Number(b.id));
 
   const suppressed: NotifySuppression[] = [];
@@ -301,16 +304,37 @@ const STATUS_ONLY_MARKERS: RegExp[] = [
   /误判升级/,
   /暂无可合成/,
   /\b0\/\d+\s*子任务结算/,
-  /(?:仍|保持|依然)(?:为|是)?\s*`?unknown`?/i,
-  /全部\s*`?unknown`/i,
-  /仍(?:然)?阻塞|阻塞在/,
-  /状态未变|仍(?:缺|未变)/,
   /无(?:新增|新的)?(?:代码)?改动/,
   /未(?:新增|创建)(?:任何)?(?:提交|代码|worker|端口)/,
   /重复批准/,
-  /等待(?:操作员|operator)?授权|未获授权|尚未获得[^。\n]{0,24}授权/i,
+];
+
+/**
+ * Markers that only mean "nothing changed" when there is no delivery marker.
+ * `仍为 unknown` can appear in a real delivery ("MR merged; one counter still
+ * unknown") and must not suppress it, while a report whose whole conclusion is
+ * an unchanged unknown is a status line.
+ */
+const WEAK_STATUS_MARKERS: RegExp[] = [
+  /(?:仍|保持|依然)(?:为|是)?\s*`?unknown`?/i,
+  /全部\s*`?unknown`/i,
+  /状态未变|仍(?:缺|未变)/,
+];
+
+/**
+ * Human-decision / blocker markers: an approval or authorization request is
+ * the opposite of a status line. It always reaches the operator even when the
+ * report also says it changed no code.
+ */
+const DECISION_MARKERS: RegExp[] = [
+  /human decision required/i,
+  /human-authorization/i,
+  /\brelay-approve\b/,
+  /\brelay-blocker\b/,
+  /需要(?:操作员|人工|你)?(?:决定|授权|确认|批准)/,
+  /等待(?:操作员|人工|你)(?:决定|授权|确认|批准)/,
+  /未获授权|尚未获得[^。\n]{0,24}授权/i,
   /waiting (?:on|for) (?:the )?(?:operator|approval)/i,
-  /只读(?:核验|复核)/,
 ];
 
 /** Markers that something shipped: a commit, a merge, a deploy, a fixed bug. */
@@ -324,6 +348,7 @@ const DELIVERY_MARKERS: RegExp[] = [
   /(?:完成|就绪|通过验证)/,
   /新增(?:测试|用例)|测试通过|tests? (?:pass|green)/i,
   /\brelay-chart\b/,
+  /VERDICT:\s*(?:FAIL|PASS)/i,
 ];
 
 /**
@@ -345,15 +370,26 @@ function reportText(body: unknown): { full: string; head: string } {
  * Classify a report body. `failure` is taken from the structured status the
  * runner sets (a timeout, an error, an operator stop) so a *new* block still
  * wakes the operator, while prose that merely restates an old block does not.
+ *
+ * Fail-open: only an explicit no-change/status marker or internal noise is
+ * `status`. A substantive report with no commit keyword (an analytical answer,
+ * a review finding, a question) is `delivery`, never silently dropped as a
+ * status line. This is the fix for #106023 / #102014, which the old
+ * default-to-status gate swallowed.
  */
 export function reportSignal(body: unknown): ReportSignal {
   const parsed = parseReport(body);
   const status = String((parsed && parsed.status) || '').toLowerCase();
   if (status === 'error' || status === 'stopped' || status === 'timeout') return 'failure';
   const { full, head } = reportText(body);
+  if (DECISION_MARKERS.some(re => re.test(head))) return 'failure';
+  if (isInternalNoiseMessage({ kind: 'report', body: full })) return 'status';
   if (STATUS_ONLY_MARKERS.some(re => re.test(head))) return 'status';
   if (DELIVERY_MARKERS.some(re => re.test(full))) return 'delivery';
-  return 'status';
+  if (WEAK_STATUS_MARKERS.some(re => re.test(head))) return 'status';
+  const compact = head.replace(/\s+/g, ' ').trim();
+  if (!compact || /^(?:done|ok|ack|received|已收到|收到|status:?\s*ok)\.?$/i.test(compact)) return 'status';
+  return 'delivery';
 }
 
 export type RaftCompletionEvent = {
@@ -371,11 +407,26 @@ export type RaftCompletionEvent = {
 export type RaftEventSyncPlan = {
   nextClientCursor: number;
   toNotify: RaftCompletionEvent[];
-  suppressed: { ev: RaftCompletionEvent; reason: 'visible' | 'blocked' | 'duplicate' }[];
+  suppressed: { ev: RaftCompletionEvent; reason: 'visible' | 'blocked' | 'duplicate' | 'status' }[];
   unreadRootIds: number[];
   /** Only explicit operator acknowledgement may advance cluster-wide /events/ack. */
   shouldServerAck: false;
 };
+
+/** Why a Raft completion event is or is not worth waking the operator with. */
+export function raftEventSignal(ev: RaftCompletionEvent): ReportSignal {
+  const kind = String(ev && ev.kind || 'report');
+  const status = String(ev && ev.status || '').toLowerCase();
+  if (kind === 'review_escalation') return 'failure';
+  if (status === 'error' || status === 'stopped' || status === 'timeout' || status === 'decision') return 'failure';
+  const summary = String(ev && ev.summary || '');
+  // The event summary is the narrative preview; it can only be suppressed by
+  // an explicit no-change marker or a recognised internal-noise shape, never
+  // by the absence of a commit keyword (fail-open).
+  if (isInternalNoiseMessage({ kind: 'report', body: summary })) return 'status';
+  const sig = reportSignal(summary);
+  return sig === 'status' ? 'status' : sig;
+}
 
 /**
  * Plan per-client consumption of Raft completion events without destroying
@@ -389,6 +440,10 @@ export type RaftEventSyncPlan = {
  * 3. Events that cannot be pushed as OS notifications (visible tab or blocked
  *    permission) still emit their `root_id`/`reply_to` in `unreadRootIds` so
  *    in-app indicators surface them instead of dropping them silently.
+ * 4. Internal noise and explicit no-change status events are consumed silently
+ *    (suppressed reason `status`), never delivered and never added to
+ *    `unreadRootIds`; `review_escalation` (human decision required) always
+ *    passes the gate.
  */
 export function planRaftEventSync(
   events: RaftCompletionEvent[],
@@ -407,15 +462,18 @@ export function planRaftEventSync(
 
   let nextClientCursor = Number(opts.clientCursor) || 0;
   const toNotify: RaftCompletionEvent[] = [];
-  const suppressed: { ev: RaftCompletionEvent; reason: 'visible' | 'blocked' | 'duplicate' }[] = [];
+  const suppressed: { ev: RaftCompletionEvent; reason: 'visible' | 'blocked' | 'duplicate' | 'status' }[] = [];
   const unreadSet = new Set<number>();
 
   for (const ev of sorted) {
     const seq = Number(ev.seq) || 0;
     if (seq > nextClientCursor) nextClientCursor = seq;
     const rootId = Number(ev.root_id || ev.reply_to || ev.msg_id) || 0;
+    if (raftEventSignal(ev) === 'status') {
+      suppressed.push({ ev, reason: 'status' });
+      continue;
+    }
     if (rootId > 0) unreadSet.add(rootId);
-
     if (opts.notifiedIds.has(Number(ev.msg_id))) {
       suppressed.push({ ev, reason: 'duplicate' });
       continue;

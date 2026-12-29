@@ -3,12 +3,12 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isRoutingLine, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
-import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent } from './lib/notify.js';
+import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
@@ -3006,7 +3006,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     for (const th of threads) {
       const last = latestReplyId(th);
       if (!last || last <= (readMark[th.root.id] || 0)) continue;
-      const isMeaningful = (x) => !isRoutingLine(x) && !(x.kind === 'report' && reportSignal(x.body) === 'status');
+      const isMeaningful = (x) => !isInternalNoiseMessage(x) && !(x.kind === 'report' && reportSignal(x.body) === 'status');
       const newestReport = [...th.replies].reverse().find(x => x.kind === 'report' && x.from && x.from !== 'lead' && isMeaningful(x));
       const newest = newestReport || th.replies.filter(isMeaningful).reduce((a, b) => (b.id > a.id ? b : a), { id: 0 });
       if (newest && newest.from && newest.from !== 'lead') {
@@ -3162,7 +3162,8 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
         try {
           const f = reportParts(item.body);
           const parsed = parseReport(item.body);
-          const failed = isTimeout(item.body) || (parsed && (parsed.status === 'error' || parsed.status === 'stopped'));
+          const failed = reportSignal(item.body) === 'failure' || isTimeout(item.body)
+            || (parsed && (parsed.status === 'error' || parsed.status === 'stopped' || parsed.status === 'timeout'));
           const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
           const summary = plainTitle(f.narrative || f.chip || item.body, 140);
           const body = oneLine(summary, 140) || `Report #${item.id} ready`;
@@ -3247,7 +3248,8 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
    * per status, cards are tasks. The feed stays the detail view. */
   const BOARD_COLUMNS = [['running', 'Running'], ['review', 'Review'], ['open', 'Open'], ['done', 'Done']];
   function boardBuckets(unreadNow) {
-    const threads = collectThreads().filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)));
+    const roomThreads = collectThreads().filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)));
+    const threads = filterSignalThreads(roomThreads, signalOnly).visible;
     const buckets = { running: [], review: [], open: [], done: [] };
     threads.forEach(th => { const st = statusOf(th); buckets[buckets[st] ? st : 'open'].push(th); });
     Object.keys(buckets).forEach(k => buckets[k].sort((a, b) => threadLastActivity(b) - threadLastActivity(a)));
@@ -5162,7 +5164,11 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     // (or latestSeq if server ack_seq is 0) so we don't replay ancient history,
     // without touching the cluster-wide Raft event_ack_seq for other devices.
     if (clientEventCursor === 0 && latestSeq > 0) {
-      clientEventCursor = Number(s && s.event_ack_seq) || latestSeq;
+      // A fresh browser must not burst historical completion events. Anchor to
+      // the latest server event seq, not the cluster-wide ack_seq (which can
+      // lag behind by dozens of events because only explicit operator clear
+      // advances it).
+      clientEventCursor = latestSeq;
       store.set('event_cursor', clientEventCursor);
       return;
     }
@@ -5194,14 +5200,20 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
         }]);
       }
       for (const ev of plan.toNotify) {
-        notifiedIds.add(ev.msg_id);
         const target = ev.root_id || ev.reply_to || ev.msg_id;
+        const jobKey = `${ev.from}:${target}`;
+        const contentKey = notificationContentKey(String(ev.from), Number(target), String(ev.summary || ''));
+        if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
+          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'suppressed', reason: 'duplicate', present }]);
+          continue;
+        }
         try {
-          const failed = ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped';
+          const failed = ev.kind === 'review_escalation'
+            || ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped' || ev.status === 'decision';
           const title = `${failed ? '✗' : '✓'} @${ev.from} · #${target}`;
           const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
           const tag = `relay-job-${target}`;
-          const n = new Notification(title, { body, tag, renotify: true } as NotificationOptions);
+          const n = new Notification(title, { body, tag, renotify: false } as NotificationOptions);
           liveNotifications.set(tag, n);
           n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
           n.onclick = () => { window.focus(); openTask(target); n.close(); };
