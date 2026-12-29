@@ -745,6 +745,15 @@ export function filterSignalThreads(threads, signalOnly) {
     return { visible, hiddenCount };
 }
 /**
+ * Header pill label for the Signal display filter: show how many noise
+ * threads the filter is actually hiding so the toggle's value is observable
+ * instead of a bare "Signal" word.
+ */
+export function signalToggleLabel(signalOnly, hiddenCount) {
+    const n = Number(hiddenCount) || 0;
+    return signalOnly && n > 0 ? `Signal · ${n}` : 'Signal';
+}
+/**
  * Build an Agently-style task relationship & verdict summary for a root thread
  * card on the Task Control Board: child subtasks (with live/done/failed/queued
  * state) plus a clean 1-line latest verdict or blocker.

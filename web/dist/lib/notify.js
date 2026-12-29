@@ -1,5 +1,5 @@
 import { reportParts, parseReport } from './report.js?v=dac06550';
-import { isRoutingLine, isInternalNoiseMessage } from './view.js?v=58b654f1';
+import { isRoutingLine, isInternalNoiseMessage } from './view.js?v=fc63655f';
 /**
  * Notifications are a "you were away" signal, not a live ticker:
  *
