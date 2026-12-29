@@ -1369,6 +1369,9 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
   let probeOpen = new Set();
   let showProbes = true;
   let signalOnly = true;
+  // Declared before the Signal toggle init below calls paintSignalToggle(); a
+  // later `let` would throw a module-eval TDZ ReferenceError and blank the app.
+  let hiddenSignalThreads = 0;
   let evOpen = new Set();
   let reportTraceOpen = new Set();
   // Read state per task, persisted: a task is "new" when an agent reply arrived
@@ -2171,7 +2174,6 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
     // Exclude progress heartbeats: they arrive every 10-25s and would cause layout jumping.
     return last;
   }
-  let hiddenSignalThreads = 0;
   /* The Signal pill is a display filter only (it never touches notifications);
    * render the hidden-thread count so the toggle's effect is observable. */
   function paintSignalToggle() {
