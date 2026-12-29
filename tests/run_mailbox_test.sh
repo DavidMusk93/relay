@@ -107,6 +107,7 @@ assert len(prog) == 0, f'ephemeral progress must stay out of the state message w
 live = [p for p in state.get('live_progress', []) if p.get('task_id') == tid and p.get('from') == 'alice']
 assert len(live) == 1 and '319s' in live[0]['body'], live
 print('state window ok: task', tid, 'messages in state', len(ids))
+
 # Long reports are previewed in /state (never bloating every 1.5s poll) while
 # ?active=1 returns only queued/running task bodies for relay-loop checks.
 long_body = 'R' * 20000
@@ -131,6 +132,44 @@ assert st == 200 and len(single.get('messages', [])) == 1, single
 assert single['messages'][0]['id'] == rep['id'] and len(single['messages'][0].get('body') or '') == 20000, 'single fetch returns full body'
 assert not single['messages'][0].get('body_cut'), single['messages'][0]
 print('state preview/active/delta/single ok: report', rep['id'], 'preview', len(rm['body']), 'of', rm['body_bytes'])
+PY
+# Priority state window: a flood of internal-noise reports must not evict an
+# older lead task from /api/state (mailbox #108580). Old newest-first selection
+# dropped the important message once noise consumed the 256 KiB budget.
+python3 - "$WEB" "$JAR" <<'PY'
+import sys, json, http.client
+from urllib.parse import urlsplit
+u = urlsplit(sys.argv[1]); base = u.path.rstrip('/')
+token = ''
+for line in open(sys.argv[2]):
+    parts = line.rstrip('\n').split('\t')
+    if len(parts) >= 7 and parts[5] == 'relay_sess':
+        token = parts[6]
+conn = http.client.HTTPConnection(u.hostname, u.port, timeout=15)
+def call(method, path, body=None):
+    hdr = {'Cookie': 'relay_sess=' + token}
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode(); hdr['content-type'] = 'application/json'
+    conn.request(method, base + path, payload, hdr)
+    r = conn.getresponse(); data = r.read().decode()
+    return r.status, json.loads(data or '{}')
+st, imp = call('POST', '/api/messages', {'from': 'lead', 'to': ['#chatroom'], 'kind': 'task', 'body': 'priority state window important task'})
+assert st == 200, (st, imp)
+iid = imp['id']
+noise_ids = []
+for i in range(80):
+    body = json.dumps({'v': 1, 'status': 'ok', 'narrative': f'## L1 review — report #{1000+i} (task #1)\n\n' + 'N' * 3800})
+    st, m = call('POST', '/api/messages', {'from': 'alice', 'to': ['#chatroom'], 'kind': 'report', 'body': body})
+    assert st == 200, (st, m)
+    noise_ids.append(m['id'])
+st, state = call('GET', '/api/state')
+ids = {m['id'] for m in state['messages']}
+assert iid in ids, 'important lead task must survive a flood of L1 review noise'
+kept_noise = [n for n in noise_ids if n in ids]
+assert len(kept_noise) < len(noise_ids), 'noise flood must be capped by the priority window budget'
+assert noise_ids[0] not in ids, 'oldest noise must yield to the important message'
+print('state priority window ok: important', iid, 'noise kept', len(kept_noise), '/', len(noise_ids))
 PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }

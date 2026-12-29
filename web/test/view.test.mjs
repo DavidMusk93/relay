@@ -430,3 +430,33 @@ test('computeAgentWorkingSlots aligns strictly with Raft running+owner and drops
   const seSlots = slots.get('se') || [];
   assert.deepEqual(seSlots.map(s => s.stopId), [97112, 99005]);
 });
+
+test('isInternalNoiseMessage recognises L1 review report shapes beyond JSON narrative headings', () => {
+  const flowkitHeading = {
+    id: 106536, kind: 'report', from: 'flowkit',
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '## L1 review — report #106515 (task #106406, #103628 closure)\n\nVERDICT: FAIL' }),
+  };
+  const relayNotesL1 = {
+    id: 107678, kind: 'report', from: 'opencode',
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-notes\nL1 review — report #107647（task #104389）\n\nVERDICT: FAIL' }),
+  };
+  const relayNotesReviewer = {
+    id: 107937, kind: 'report', from: 'opencode',
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-notes\nreviewer: @opencode\nscope: report\nfindings: none' }),
+  };
+  const plainReview = {
+    id: 107711, kind: 'report', from: 'opencode',
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: 'Review of report #107688 (task #103581)\n\nVerdict basis' }),
+  };
+  const realDelivery = {
+    id: 103273, kind: 'report', from: 'flowkit',
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: '已完成并推送 Frontier Cube 路由文档到 origin/main。' }),
+  };
+  for (const m of [flowkitHeading, relayNotesL1, relayNotesReviewer, plainReview]) {
+    assert.equal(isInternalNoiseMessage(m), true, `noise shape missed: #${m.id}`);
+  }
+  assert.equal(isInternalNoiseMessage(realDelivery), false);
+  // L1 review report noise is not "news": it cannot open a read thread as new.
+  assert.equal(latestNewsId([{ id: 500, kind: 'report', from: 'flowkit', body: realDelivery.body }, flowkitHeading]), 500);
+  assert.deepEqual(newsReplies([{ id: 500, kind: 'report', from: 'flowkit', body: realDelivery.body }, flowkitHeading]).map(r => r.id), [500]);
+});

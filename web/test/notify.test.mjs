@@ -446,3 +446,106 @@ test('planRaftEventSync preserves per-client cursor and never steals events acro
   assert.deepEqual(blocked.suppressed.map(s => s.reason), ['blocked', 'blocked']);
   assert.deepEqual(blocked.unreadRootIds, [100]);
 });
+
+// ---------------------------------------------------------------------------
+// Important events must not be dropped while internal noise is filtered
+// (mailbox #108580: Relay dropped important events, unimportant ones were many).
+// ---------------------------------------------------------------------------
+
+test('reportSignal is fail-open: an analytical answer or review finding with no commit keyword is a delivery', () => {
+  // Real live body #106023 (e2e answer to "what is metadata miss?") was
+  // classified `status` by the old default-to-status gate and never marked
+  // unread or notified. It has no commit sha and no "已推送/已修复" marker.
+  const analytical = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative:
+      '**1. 元数据 miss 是什么**\n\n这里的元数据是每个 block 目录下的 `metadata` 文件，' +
+      '不是表 schema、也不是 query-selection-cache/结果缓存。\n\n' +
+      '- 文件内容：`offset index + Parquet FileMetaData`，写入见 `src/fringedb/detail/block.cc:1320-1345`。',
+  });
+  assert.equal(reportSignal(analytical), 'delivery');
+
+  // A delivery report that also has one remaining unknown counter must not be
+  // swallowed by the weak "仍为 unknown" marker (#101614).
+  const deliveryWithUnknown = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative:
+      'MR !1466 已合入 `velox_stream`（merge commit `3dcb9b827839ec245b56878b28cad2112b38e0e3`），' +
+      '线上计数器值仍为 unknown。',
+  });
+  assert.equal(reportSignal(deliveryWithUnknown), 'delivery');
+
+  // A read-only review that reports findings is not a status line.
+  const readOnlyFinding = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative: '只读复核：发现 2 个未闭合项，详见下表。',
+  });
+  assert.equal(reportSignal(readOnlyFinding), 'delivery');
+
+  // A human-decision / authorization request is never suppressed as status,
+  // even when the same report says no code changed.
+  const decision = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative: '本轮无产品仓库改动；当前等待操作员授权后才能继续发布。',
+  });
+  assert.equal(reportSignal(decision), 'failure');
+  assert.equal(reportSignal('review #12 exceeded the 10m SLA; human decision required.'), 'failure');
+});
+
+test('reportSignal suppresses L1 review report shapes in JSON, relay-notes and plain summary forms', () => {
+  const shapes = [
+    JSON.stringify({ v: 1, status: 'ok', narrative: '## L1 review — report #106515 (task #106406)\n\nVERDICT: FAIL' }),
+    JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-notes\nL1 review — report #107647\n\nVERDICT: FAIL' }),
+    JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-notes\nreviewer: @opencode\nscope: report\nfindings: none' }),
+    JSON.stringify({ v: 1, status: 'ok', narrative: 'Review of report #107688 (task #103581)\n\nVerdict basis' }),
+    'L1 review — report #123 (task #45)',
+  ];
+  for (const body of shapes) {
+    assert.equal(reportSignal(body), 'status', `noise report must not notify: ${body.slice(0, 60)}`);
+  }
+  // A real delivery that merely mentions L1 review deep in the body stays news.
+  const real = JSON.stringify({
+    v: 1,
+    status: 'ok',
+    narrative: '已完成并推送 Frontier Cube 路由文档到 origin/main。\n\n' + 'x'.repeat(900) + ' L1 review note',
+  });
+  assert.equal(reportSignal(real), 'delivery');
+});
+
+test('planner delivers review_escalation (human decision required) and suppresses noise events', () => {
+  const msgs = [
+    { id: 950, kind: 'report', from: 'flowkit', reply_to: 40, ts: NOW - 2000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '## L1 review — report #106515\n\nVERDICT: FAIL' }) },
+    { id: 951, kind: 'review_escalation', from: 'system', reply_to: 41, ts: NOW - 1000,
+      body: 'review #41 exceeded the 10m SLA (700s waiting, state=queued, owner=unclaimed); human decision required.' },
+  ];
+  const plan = planOrderedNotifications(msgs, baseOpts({ highWater: 949 }));
+  assert.deepEqual(plan.toDeliver.map(x => x.id), [951], 'only the human-decision escalation notifies');
+  assert.ok(plan.suppressed.some(s => s.id === 950 && s.reason === 'status'));
+});
+
+test('planRaftEventSync gates noise events, keeps review_escalation, and fail-opens analytical reports', () => {
+  const events = [
+    { seq: 302, msg_id: 302, reply_to: 42, root_id: 200, from: 'flowkit', kind: 'report', status: 'ok',
+      summary: '## L1 review — report #301 (task #106406)\n\nVERDICT: FAIL' },
+    { seq: 303, msg_id: 303, reply_to: 43, root_id: 201, from: 'flowkit', kind: 'report', status: 'ok',
+      summary: '**1. 元数据 miss 是什么** 这是每个 block 目录下的 metadata 文件。' },
+    { seq: 304, msg_id: 304, reply_to: 44, root_id: 202, from: 'system', kind: 'review_escalation', status: 'decision',
+      summary: 'review #44 exceeded the 10m SLA; human decision required.' },
+  ];
+  const plan = planRaftEventSync(events, {
+    clientCursor: 301,
+    present: false,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+  });
+  assert.deepEqual(plan.toNotify.map(e => e.msg_id), [303, 304], 'noise suppressed, analytical + escalation delivered');
+  assert.deepEqual(plan.suppressed.map(s => [s.ev.msg_id, s.reason]), [[302, 'status']]);
+  assert.deepEqual(plan.unreadRootIds.sort((a, b) => a - b), [201, 202], 'noise root must not become unread');
+  assert.equal(plan.shouldServerAck, false);
+});

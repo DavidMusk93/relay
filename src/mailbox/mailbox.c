@@ -376,7 +376,9 @@ static void completion_event_free(completion_event_t *ev) {
 static long long msg_root(mailbox *m, long long id);
 
 static void record_completion_event_locked(mailbox *m, const message_t *msg) {
-    if (!msg || !msg->from || is_human_identity(msg->from)) return;
+    if (!msg || !msg->from) return;
+    int is_escalation = msg->kind && !strcmp(msg->kind, "review_escalation");
+    if (is_human_identity(msg->from) && !(is_escalation && !strcmp(msg->from, "system"))) return;
     completion_event_t *ev = xcalloc(1, sizeof(*ev));
     ev->seq = msg->id;
     ev->msg_id = msg->id;
@@ -389,12 +391,16 @@ static void record_completion_event_locked(mailbox *m, const message_t *msg) {
     const char *body = msg->body ? msg->body : "";
     /* Fast bounded scan of JSON report head for status & narrative preview. */
     char status_buf[32] = "ok";
-    const char *sp = strstr(body, "\"status\":\"");
-    if (sp && (size_t)(sp - body) < 512) {
-        sp += 10;
-        size_t si = 0;
-        while (sp[si] && sp[si] != '"' && si + 1 < sizeof(status_buf)) { status_buf[si] = sp[si]; si++; }
-        status_buf[si] = 0;
+    if (msg->kind && !strcmp(msg->kind, "review_escalation")) {
+        snprintf(status_buf, sizeof(status_buf), "decision");
+    } else {
+        const char *sp = strstr(body, "\"status\":\"");
+        if (sp && (size_t)(sp - body) < 512) {
+            sp += 10;
+            size_t si = 0;
+            while (sp[si] && sp[si] != '"' && si + 1 < sizeof(status_buf)) { status_buf[si] = sp[si]; si++; }
+            status_buf[si] = 0;
+        }
     }
     ev->status = xstrdup(status_buf);
     const char *src = body;
@@ -910,6 +916,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
                 m->msgs = xrealloc(m->msgs, sizeof(message_t *) * (size_t)m->cap_msgs);
             }
             m->msgs[m->n_msgs++] = msg;
+            record_completion_event_locked(m, msg);
         }
     } else if (!strcmp(op, "feedback")) {
         feedback_t *fb = xcalloc(1, sizeof(*fb));
@@ -1987,6 +1994,99 @@ static void handle_pulse(hctx *x) {
     send_json(x->c, 200, out.s); sb_free(&out);
 }
 
+typedef struct {
+    mailbox *m;
+    int n;
+    int *sel;
+    unsigned char *picked;
+    int nsel;
+    size_t used;
+    size_t budget;
+    int cap;
+} state_window;
+
+static int msg_index_by_id(const mailbox *m, long long id) {
+    int lo = 0, hi = m->n_msgs - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        long long mid_id = m->msgs[mid]->id;
+        if (mid_id == id) return mid;
+        if (mid_id < id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* Case-insensitive substring search over the head of a message only: the
+ * operator's attention classification is about what a message opens with, not
+ * an incidental mention of "L1 review" deep inside a real delivery report. */
+static int head_contains_ci(const char *body, const char *needle) {
+    if (!body || !needle || !*needle) return 0;
+    char head[768];
+    size_t n = strlen(body);
+    if (n >= sizeof(head)) n = sizeof(head) - 1;
+    memcpy(head, body, n);
+    head[n] = 0;
+    return strcasestr(head, needle) != NULL;
+}
+
+static int msg_status_is_failure(const message_t *msg) {
+    if (!msg || !msg->body) return 0;
+    const char *sp = strstr(msg->body, "\"status\":\"");
+    if (!sp || (size_t)(sp - msg->body) >= 512) return 0;
+    sp += 10;
+    return !strncmp(sp, "error", 5) || !strncmp(sp, "stopped", 7) || !strncmp(sp, "timeout", 7);
+}
+
+/* Internal automated chatter that must not crowd out operator-facing events.
+ * Mirrors `isInternalNoiseMessage` in web/src/lib/view.ts. */
+static int msg_is_internal_noise(const message_t *msg) {
+    if (!msg) return 1;
+    const char *kind = msg->kind ? msg->kind : "";
+    const char *body = msg->body ? msg->body : "";
+    if (!strcmp(kind, "progress") || !strcmp(kind, "control") || !strcmp(kind, "shutdown")) return 1;
+    if (!strcmp(kind, "task") && strstr(body, "[relay-todo-scheduler")) return 1;
+    if (!strcmp(kind, "review")) {
+        if (strstr(body, "[todo-confirmation review]") || head_contains_ci(body, "l1 fast review")
+            || head_contains_ci(body, "l1 review") || head_contains_ci(body, "review packet for report #")) return 1;
+    }
+    if (!strcmp(kind, "report")) {
+        if (head_contains_ci(body, "l1 review") || head_contains_ci(body, "l1 fast review")
+            || head_contains_ci(body, "review of report #") || head_contains_ci(body, "reviewer: @")
+            || head_contains_ci(body, "todo-confirmation review")
+            || head_contains_ci(body, "contains no reviewable change")) return 1;
+    }
+    if (!strcmp(kind, "msg")) {
+        if (head_contains_ci(body, "[relay-wait ") || head_contains_ci(body, "delegated subtask #")
+            || head_contains_ci(body, "[coalesced ")) return 1;
+    }
+    return 0;
+}
+
+/* Admission priority: 0 = active work / human escalation / failure, 1 = normal
+ * operator-facing traffic, 2 = internal noise (admitted only in leftover room). */
+static int msg_window_class(const message_t *msg) {
+    if (msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"))) return 0;
+    const char *kind = msg->kind ? msg->kind : "";
+    if (!strcmp(kind, "review_escalation")) return 0;
+    if (!strcmp(kind, "report") && msg_status_is_failure(msg)) return 0;
+    if (msg_is_internal_noise(msg)) return 2;
+    return 1;
+}
+
+static int state_admit_index(state_window *sw, int i) {
+    if (!sw || i < 0 || i >= sw->n || sw->picked[i]) return 0;
+    if (sw->nsel >= sw->cap) return 0;
+    const char *body = sw->m->msgs[i]->body ? sw->m->msgs[i]->body : "";
+    size_t blen = strlen(body);
+    size_t sz = (blen > STATE_BODY_PREVIEW ? STATE_BODY_PREVIEW : blen) + 300;
+    if (sw->nsel >= 60 && sw->used + sz > sw->budget) return 0;
+    sw->picked[i] = 1;
+    sw->sel[sw->nsel++] = i;
+    sw->used += sz;
+    return 1;
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -2067,76 +2167,61 @@ static void handle_state(hctx *x) {
        backwards supersedes older heartbeats in O(window) instead of O(n^2)
        and stops as soon as the window is full. */
     int n = m->n_msgs;
-    int win[300];
-    int nwin = 0;
+    state_window sw;
+    memset(&sw, 0, sizeof(sw));
+    sw.m = m;
+    sw.n = n;
+    sw.sel = xcalloc((size_t)(n > 0 ? n : 1), sizeof(int));
+    sw.picked = xcalloc((size_t)(n > 0 ? n : 1), 1);
+    sw.budget = 256 * 1024;
+    sw.cap = 300;
     long long seen_reply[300];
     const char *seen_from[300];
     int nseen = 0;
-    size_t used = 0;
-    const size_t budget = 256 * 1024;
-    for (int i = n - 1; i >= 0 && nwin < 300; i--) {
-        message_t *msg = m->msgs[i];
-        int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
-        if (delta && !is_active && msg->id <= since) continue;
-        if (!strcmp(msg->kind, "progress")) {
-            int dup = 0;
-            for (int j = 0; j < nseen; j++) {
-                if (seen_reply[j] == msg->reply_to && !strcmp(seen_from[j], msg->from)) {
-                    dup = 1;
-                    break;
+    /* Three priority passes (class 0, 1, 2) newest-first within each class.
+     * The old newest-first scan let a flood of L1 reviews / scheduler tasks /
+     * relay-wait lines consume the whole 300-message / 256 KiB window and
+     * evict older lead tasks, active work and substantive reports. */
+    for (int pass = 0; pass < 3; pass++) {
+        int want = pass;
+        for (int i = n - 1; i >= 0 && sw.nsel < sw.cap; i--) {
+            message_t *msg = m->msgs[i];
+            int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
+            if (delta && !is_active && msg->id <= since) continue;
+            if (msg_window_class(msg) != want) continue;
+            if (!strcmp(msg->kind, "progress")) {
+                int dup = 0;
+                const char *from = msg->from ? msg->from : "";
+                for (int j = 0; j < nseen; j++) {
+                    if (seen_reply[j] == msg->reply_to && !strcmp(seen_from[j], from)) { dup = 1; break; }
+                }
+                if (dup) continue;
+                if (nseen < 300) { seen_reply[nseen] = msg->reply_to; seen_from[nseen] = from; nseen++; }
+            }
+            if (!state_admit_index(&sw, i)) {
+                if (sw.nsel >= 60) break;
+            } else if (!delta && want != 2) {
+                long long root_id = msg_root(m, msg->id);
+                if (root_id > 0 && root_id != msg->id) {
+                    int ridx = msg_index_by_id(m, root_id);
+                    if (ridx >= 0 && !sw.picked[ridx]) state_admit_index(&sw, ridx);
                 }
             }
-            if (dup) continue;
-            if (nseen < 300) {
-                seen_reply[nseen] = msg->reply_to;
-                seen_from[nseen] = msg->from;
-                nseen++;
-            }
         }
-        size_t blen = strlen(msg->body);
-        size_t pcap = STATE_BODY_PREVIEW;
-        size_t sz = (blen > pcap ? pcap : blen) + 300;
-        if (nwin >= 60 && used + sz > budget) break;
-        used += sz;
-        win[nwin++] = i;
     }
-    for (int a = 0, b = nwin - 1; a < b; a++, b--) {
-        int tmp = win[a]; win[a] = win[b]; win[b] = tmp;
-    }
-    int roots[300];
-    int nroots = 0;
-    for (int k = 0; k < nwin && !delta; k++) {
-        message_t *msg = m->msgs[win[k]];
-        if (msg->reply_to <= 0) continue;
-        long long root_id = msg_root(m, msg->id);
-        if (root_id == msg->id) continue;
-        int lo = 0, hi = n - 1, ridx = -1;
-        while (lo <= hi) {
-            int mid = lo + (hi - lo) / 2;
-            if (m->msgs[mid]->id == root_id) { ridx = mid; break; }
-            if (m->msgs[mid]->id < root_id) lo = mid + 1;
-            else hi = mid - 1;
-        }
-        if (ridx < 0) continue;
-        int already = 0;
-        for (int j = 0; j < nwin && !already; j++) if (win[j] == ridx) already = 1;
-        for (int j = 0; j < nroots && !already; j++) if (roots[j] == ridx) already = 1;
-        if (!already && nroots < 300) roots[nroots++] = ridx;
-    }
-    for (int a = 1; a < nroots; a++) {
-        int v = roots[a], b = a - 1;
-        while (b >= 0 && roots[b] > v) { roots[b + 1] = roots[b]; b--; }
-        roots[b + 1] = v;
+    /* Emit ascending Raft message id. */
+    for (int a = 1; a < sw.nsel; a++) {
+        int v = sw.sel[a], b = a - 1;
+        while (b >= 0 && sw.sel[b] > v) { sw.sel[b + 1] = sw.sel[b]; b--; }
+        sw.sel[b + 1] = v;
     }
     int emitted = 0;
-    for (int k = 0; k < nroots; k++) {
+    for (int k = 0; k < sw.nsel; k++) {
         if (emitted++) sb_putc(&out, ',');
-        sb_message_preview(&out, m->msgs[roots[k]]);
+        sb_message_preview(&out, m->msgs[sw.sel[k]]);
     }
-    for (int k = 0; k < nwin; k++) {
-        if (emitted++) sb_putc(&out, ',');
-        sb_message_preview(&out, m->msgs[win[k]]);
-    }
+    free(sw.sel);
+    free(sw.picked);
     sb_puts(&out, "],\"live_progress\":[");
     int lp_emitted = 0;
     long long lp_now = wall_ms();

@@ -10,6 +10,7 @@ export type MsgLike = {
   depth?: number;
   chain?: string[];
   reply_to?: number;
+  body?: string;
 };
 
 export type SubjectInfo = {
@@ -652,10 +653,10 @@ export function isRoutingLine(m: MsgLike | null | undefined): boolean {
   );
 }
 
-/** Replies that can carry news for the operator (routing lines removed). */
+/** Replies that can carry news for the operator (routing and internal noise removed). */
 export function newsReplies<T extends { id?: number; from?: string }>(
   replies: readonly T[] | null | undefined,
-  isRouting: (m: T) => boolean = (m) => isRoutingLine(m as any),
+  isRouting: (m: T) => boolean = (m) => isInternalNoiseMessage(m as any),
 ): T[] {
   const out: T[] = [];
   for (const r of Array.isArray(replies) ? replies : []) {
@@ -786,12 +787,20 @@ export function isInternalNoiseMessage(m: MsgLike | null | undefined): boolean {
   const kind = String(m.kind || '');
   const body = String((m as any).body || '');
   if (!body) return false;
+  const head = body.trim().slice(0, 768);
   if (kind === 'task' && body.includes('[relay-todo-scheduler')) return true;
-  if (kind === 'review' && (/\[todo-confirmation review\]/i.test(body) || /\bL1 fast review\b/i.test(body))) {
-    return true;
+  if (kind === 'review') {
+    if (/\[todo-confirmation review\]/i.test(body) || /\bL1 (?:fast )?review\b/i.test(head)) return true;
+    if (/^Review packet for report #\d+/i.test(head)) return true;
   }
   if (kind === 'report') {
-    if (/"narrative"\s*:\s*"(?:\s*##?\s*)?L1 (?:fast )?review of report #\d+/i.test(body)) return true;
+    // L1 fast reviews and todo-confirmation reviews arrive as `kind=report`
+    // in several shapes: JSON narrative headings, relay-notes blocks, and
+    // plain review summaries. None of them is operator news; the review's
+    // executor is the consumer.
+    if (/"narrative"\s*:\s*"(?:\\n|\s)*(?:```relay-notes\\n)?(?:##?\s*)?(?:L1 (?:fast )?review\b|Review of report #\d+|reviewer:\s*@)/i.test(head)) return true;
+    if (/^(?:```relay-notes\s*)?(?:##?\s*)?(?:L1 (?:fast )?review\b|Review of report #\d+|reviewer:\s*@)/i.test(head)) return true;
+    if (/todo-confirmation review/i.test(head)) return true;
     if (/Review packet for report #\d+[^\n]*contains no reviewable change/i.test(body)) return true;
   }
   return false;

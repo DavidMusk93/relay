@@ -114,12 +114,14 @@ int main(void) {
           && strstr(sa, "\"recipients\":[\"alice\"]") != NULL,
           "@lead must not narrow or receive a broadcast; only @alice is addressed");
     int esc_count = 0;
-    for (const char *q = sa; (q = strstr(q, "\"kind\":\"review_escalation\"")) != NULL; q++) esc_count++;
+    for (const char *q = sa; (q = strstr(q, "\"kind\":\"review_escalation\",\"to\":[]")) != NULL; q++) esc_count++;
     CHECK(esc_count == 1, "review escalation must be recorded exactly once (dedupe by reply_to), got %d", esc_count);
     CHECK(strstr(sa, "exceeded the 10m SLA") != NULL, "review escalation body missing");
     CHECK(strstr(sa, "\"title\":\"poll latency\"") != NULL && strstr(sa, "\"status\":\"accepted\"") != NULL && strstr(sa, "\"note\":\"scheduled for v2.3\"") != NULL, "feedback and triage status missing in snapshot");
     CHECK(strstr(sa, "\"completion_events\":[") != NULL && strstr(sa, "kache sharded index shipped") != NULL,
           "report must emit Raft-backed completion event");
+    CHECK(strstr(sa, "\"kind\":\"review_escalation\",\"status\":\"decision\"") != NULL,
+          "review_escalation must emit a human-decision completion event");
     CHECK(strstr(sa, "\"event_ack_seq\":26") != NULL,
           "events_ack must advance monotonically and ignore stale ack seq 10");
     /* restore snapshot into b then snapshot again: byte-identical */
