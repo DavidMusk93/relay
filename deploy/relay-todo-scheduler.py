@@ -232,7 +232,10 @@ def plan_todo_dispatches(
         if len(planned) >= max_per_tick:
             break
         lifecycle = str(todo.get("lifecycle") or "open").lower()
-        if lifecycle != "open":
+        # A settled failure (timeout / non-ok report) is still unfinished work:
+        # retry it within the same per-todo cap and cooldown instead of leaving
+        # it visible in the UI forever while the scheduler skips it.
+        if lifecycle not in ("open", "failed"):
             continue
         category = str(todo.get("category") or "")
         if category in SKIP_CATEGORIES:

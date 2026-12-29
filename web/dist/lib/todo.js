@@ -161,6 +161,59 @@ export function detectPendingContinuation(narrative) {
     }
     return { pending: false, evidence: '' };
 }
+/**
+ * Restrict the local (cache/delta-merged) message set to the canonical recent
+ * window that `/v1/state` reports via `window_from`. Threads with no message
+ * inside that window are historical sediment: the server-side scheduler and
+ * completion gate cannot see or act on them, so the UI must not keep counting
+ * them as open Todos. Every message of a kept thread (including its older root
+ * and reply chain) stays so root titles and relay-contract ledgers resolve.
+ * A missing/zero windowFrom keeps the legacy all-messages behavior.
+ */
+export function selectTodoMessages(messages, liveProgress, windowFrom) {
+    const list = Array.isArray(messages) ? messages : [];
+    const floor = Number(windowFrom || 0);
+    if (!(floor > 0) || !list.length)
+        return list;
+    const byId = new Map();
+    for (const m of list)
+        if (m && m.id)
+            byId.set(Number(m.id), m);
+    const rootOf = (m) => {
+        let cur = m;
+        let guard = 0;
+        while (cur && cur.reply_to && byId.has(Number(cur.reply_to)) && guard++ < 16) {
+            cur = byId.get(Number(cur.reply_to));
+        }
+        return Number(cur?.id || m?.id || 0);
+    };
+    const activeIds = new Set();
+    for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
+        const tid = Number(lp?.task_id || 0);
+        if (tid)
+            activeIds.add(tid);
+    }
+    for (const m of list) {
+        if (!m || !m.id)
+            continue;
+        const st = String(m.state || '');
+        if (st === 'queued' || st === 'running')
+            activeIds.add(Number(m.id));
+    }
+    const keepRoots = new Set();
+    for (const m of list) {
+        if (!m || !m.id)
+            continue;
+        const id = Number(m.id);
+        if (id >= floor || activeIds.has(id))
+            keepRoots.add(rootOf(m));
+    }
+    return list.filter((m) => {
+        if (!m || !m.id)
+            return false;
+        return keepRoots.has(rootOf(m)) || activeIds.has(Number(m.id));
+    });
+}
 export function extractAutoTodos(messages, liveProgress = [], dismissed = new Set()) {
     const list = Array.isArray(messages) ? messages : [];
     if (!list.length)
@@ -698,10 +751,58 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         knowledge: /复盘\s*#\d+|沉淀到\s*nmem|flowkit\s*harness/i,
         continuation: /\[relay-todo\b|接力待续|继续\s*#\d+/i,
     };
+    // Resolve `[relay-todo-scheduler id=<rootId>:<category>]` chains transitively:
+    // the pre-5e43d25 scheduler nested one Todo hop per dispatch (88078 -> 94601 ->
+    // 95895 -> 97455); every hop must collapse onto the top non-scheduler root.
+    const schedOriginByTaskId = new Map();
+    for (const m of list) {
+        if (!m || m.kind !== 'task' || !Number(m.id))
+            continue;
+        const sm = /\[relay-todo-scheduler\s+id=(\d+):([a-z_]+)/i.exec(String(m.body || ''));
+        if (!sm)
+            continue;
+        const category = sm[2].toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(CAT_META, category))
+            continue;
+        schedOriginByTaskId.set(Number(m.id), { rootId: Number(sm[1]), category });
+    }
+    const resolveSchedulerRoot = (startId, startCat) => {
+        let rootId = startId;
+        let category = startCat;
+        const seen = new Set();
+        for (let hop = 0; hop < 16 && rootId > 0 && !seen.has(rootId); hop++) {
+            seen.add(rootId);
+            const up = schedOriginByTaskId.get(rootId);
+            if (!up)
+                break;
+            rootId = up.rootId;
+            category = up.category;
+        }
+        return { rootId, category };
+    };
     const classifyFollowupTask = (m) => {
         if (!m || m.kind !== 'task' || !Number(m.reply_to) || m.state === 'abandoned')
             return null;
         const body = String(m.body || '');
+        // Scheduler-dispatched follow-ups carry their canonical origin in the
+        // `[relay-todo-scheduler id=<rootId>:<category>]` marker. Trust the marker
+        // instead of prompt prose so a scheduler task that was itself chained from
+        // another scheduler task (historical Todo mitosis, e.g. 88078 -> 94601 ->
+        // 95895 -> 97455) collapses back onto the original root instead of minting
+        // a new Todo per hop.
+        if (/\[relay-todo-scheduler\b/i.test(body)) {
+            const sm = /\[relay-todo-scheduler\s+id=(\d+):([a-z_]+)/i.exec(body);
+            if (!sm)
+                return null;
+            const originId = Number(sm[1]);
+            const originCat = sm[2].toLowerCase();
+            if (!originId || !Object.prototype.hasOwnProperty.call(CAT_META, originCat))
+                return null;
+            const resolved = resolveSchedulerRoot(originId, originCat);
+            if (!resolved.rootId || resolved.rootId === Number(m.id))
+                return null;
+            return { rootId: resolved.rootId, category: resolved.category };
+        }
         const from = String(m.from || '').trim();
         const isFollowupPrompt = /(?:检查|针对|跟进|对照|复盘)\s*#\d+|SOTA Review & 并行派发|SOTA Guard/.test(body);
         const isOrchestrator = from === 'lead' || from === 'agy-dev' || from === 'gpt' || from === 'opencode';
