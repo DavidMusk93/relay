@@ -7765,3 +7765,30 @@ fn context_fit_vetoes_cross_topic_pollution_and_reuses_high_fit_continuations() 
     assert_eq!(d_low.action, context::ContextAction::Fresh);
     assert_eq!(d_low.reason, "low_fit_score");
 }
+
+#[test]
+fn prompt_materializes_inline_image_data_urls_to_scratch_files() {
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mut cfg = Config::default();
+    cfg.task_token_cap = 0;
+    cfg.name = format!("img-{}", std::process::id());
+    cfg.session_dir = std::env::temp_dir()
+        .join(format!("relay-inline-prompt-{}", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = fs::remove_dir_all(&cfg.session_dir);
+    let body = format!("look at this screenshot\n\n![shot.png](data:image/png;base64,{})", PNG_1X1);
+    let t = Task {
+        id: 5150, from: "lead".into(), kind: "msg".into(), body,
+        reply_to: 0, depth: 0, chain: vec![], cancel: Arc::new(CancelHandle::new()),
+    };
+    let p = prompt_for(&cfg, &t, None);
+    assert!(!p.contains(PNG_1X1), "raw base64 must not enter the prompt");
+    assert!(p.contains("look at this screenshot"), "typed text must stay: {}", p);
+    let expected = std::path::PathBuf::from(&cfg.session_dir)
+        .join("relay-images")
+        .join(format!("msg-5150-img-{}-0.png", std::process::id()));
+    assert!(p.contains(&format!("[image #1: shot.png · 1 KB · saved to {}", expected.display())), "{}", p);
+    assert_eq!(fs::read(&expected).unwrap().len(), 70);
+    let _ = fs::remove_dir_all(&cfg.session_dir);
+}
