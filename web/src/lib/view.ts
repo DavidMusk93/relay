@@ -829,6 +829,16 @@ export function filterSignalThreads<T extends { root: any; replies?: any[] }>(
   return { visible, hiddenCount };
 }
 
+/**
+ * Header pill label for the Signal display filter: show how many noise
+ * threads the filter is actually hiding so the toggle's value is observable
+ * instead of a bare "Signal" word.
+ */
+export function signalToggleLabel(signalOnly: boolean, hiddenCount: number): string {
+  const n = Number(hiddenCount) || 0;
+  return signalOnly && n > 0 ? `Signal · ${n}` : 'Signal';
+}
+
 export interface BoardSubtaskSummary {
   id: number;
   agent: string;

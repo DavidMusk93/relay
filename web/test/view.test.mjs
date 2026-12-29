@@ -19,6 +19,7 @@ import {
   isRoutingLine,
   isInternalNoiseMessage,
   filterSignalThreads,
+  signalToggleLabel,
   summarizeTaskBoardCard,
   computeAgentWorkingSlots,
   newsReplies,
@@ -387,6 +388,12 @@ test('isInternalNoiseMessage and filterSignalThreads suppress scheduler/L1 noise
   const filtered = filterSignalThreads([{ root: realRoot, replies: [realRep] }, { root: schedRoot, replies: [] }], true);
   assert.equal(filtered.hiddenCount, 1);
   assert.deepEqual(filtered.visible.map(t => t.root.id), [100]);
+});
+
+test('signalToggleLabel exposes how many noise threads the Signal filter hides', () => {
+  assert.equal(signalToggleLabel(true, 0), 'Signal');
+  assert.equal(signalToggleLabel(true, 12), 'Signal · 12');
+  assert.equal(signalToggleLabel(false, 12), 'Signal');
 });
 
 test('summarizeTaskBoardCard builds subtask status chips and latest verdict/blocker', () => {

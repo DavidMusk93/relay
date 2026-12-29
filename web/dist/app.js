@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=dac06550';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=33e4afd1';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js?v=e33e5bcb';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=58b654f1';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=fc63655f';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=9c2b2e45';
@@ -1756,10 +1756,12 @@ if ($('signalToggle')) {
         store.set('signal_only', signalOnly);
         $('signalToggle').classList.toggle('off', !signalOnly);
         $('signalToggle').classList.toggle('on', signalOnly);
+        paintSignalToggle();
         withAnchor(() => { lastStructKey = ''; renderTimeline(true); });
     };
     $('signalToggle').classList.toggle('off', !signalOnly);
     $('signalToggle').classList.toggle('on', signalOnly);
+    paintSignalToggle();
 }
 $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
     const v = b.getAttribute('data-view');
@@ -2504,6 +2506,18 @@ function threadLastActivity(th) {
     return last;
 }
 let hiddenSignalThreads = 0;
+/* The Signal pill is a display filter only (it never touches notifications);
+ * render the hidden-thread count so the toggle's effect is observable. */
+function paintSignalToggle() {
+    const btn = $('signalToggle');
+    if (!btn)
+        return;
+    btn.textContent = signalToggleLabel(signalOnly, hiddenSignalThreads);
+    const n = hiddenSignalThreads;
+    btn.title = signalOnly
+        ? `Signal mode on: hiding ${n} internal scheduler / L1 review ${n === 1 ? 'thread' : 'threads'} (display filter only — notifications are unchanged)`
+        : 'Signal mode off: showing internal scheduler / L1 review noise (display filter only — notifications are unchanged)';
+}
 function buildThreads() {
     if (focusRoot) {
         hiddenSignalThreads = 0;
@@ -3726,7 +3740,9 @@ function markAllRead() {
 const BOARD_COLUMNS = [['running', 'Running'], ['review', 'Review'], ['open', 'Open'], ['done', 'Done']];
 function boardBuckets(unreadNow) {
     const roomThreads = collectThreads().filter(th => activeRoom === 'all' || matches(th.root, activeRoom) || th.replies.some(r => matches(r, activeRoom)));
-    const threads = filterSignalThreads(roomThreads, signalOnly).visible;
+    const filtered = filterSignalThreads(roomThreads, signalOnly);
+    hiddenSignalThreads = filtered.hiddenCount;
+    const threads = filtered.visible;
     const buckets = { running: [], review: [], open: [], done: [] };
     threads.forEach(th => { const st = statusOf(th); buckets[buckets[st] ? st : 'open'].push(th); });
     Object.keys(buckets).forEach(k => buckets[k].sort((a, b) => threadLastActivity(b) - threadLastActivity(a)));
@@ -3734,6 +3750,7 @@ function boardBuckets(unreadNow) {
 }
 function renderBoard(unreadNow, force) {
     const buckets = boardBuckets(unreadNow);
+    paintSignalToggle();
     const key = 'board|' + activeRoom + '|' + signalOnly + '|' + BOARD_COLUMNS.map(([k]) => buckets[k].map(th => `${th.root.id}:${statusOf(th)}:${latestReplyId(th)}:${th.progress.size}:${unreadNow.has(th.root.id) ? 1 : 0}`).join(',')).join('|');
     if (!force && key === lastStructKey)
         return;
@@ -4389,6 +4406,7 @@ function renderTimeline(force) {
         return;
     }
     const fullList = buildThreads();
+    paintSignalToggle();
     rebuildTraces();
     const list = (showProbes ? fullList : fullList.filter(th => th.root.kind !== 'probe')).slice(-threadWindow);
     const structKey = activeRoom + '|' + focusRoot + '|' + threadWindow + '|' + signalOnly + '|' + list.map(th => `${th.root.id}:${th.replies.length}:${th.replies.length ? th.replies[th.replies.length - 1].id : 0}:${progressStructKey(th.progressByTarget, traces)}`).join(';');
