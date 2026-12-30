@@ -3,7 +3,7 @@ import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
-import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases } from './auto-ui-visual.js?v=ae55a802';
+import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE } from './auto-ui-visual.js?v=7873c34b';
 import { classifyLangByCode } from './code-policies.js?v=33d76d1e';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
@@ -826,7 +826,8 @@ function terminalHitOnLine(line) {
     const clean = line.replace(/^[-*+>]\s*/, '').replace(/\*\*|__|~~/g, '').trim();
     if (!clean)
         return null;
-    const scrubbed = stripNegatedFailurePhrases(clean);
+    const inProg = IN_PROGRESS_OR_PARTIAL_RE.exec(clean);
+    const scrubbed = stripSubstepCompletionPhrases(stripNegatedFailurePhrases(clean));
     const hits = [];
     for (const m of scrubbed.matchAll(TERMINAL_OK_RE)) {
         if (m.index !== undefined)
@@ -840,8 +841,9 @@ function terminalHitOnLine(line) {
         if (m.index !== undefined)
             hits.push({ start: m.index, end: m.index + m[0].length, kind: 'err', token: m[0] });
     }
-    if (!hits.length)
-        return null;
+    if (!hits.length) {
+        return inProg ? { kind: 'warn', token: inProg[0], line: clean.slice(0, 180) } : null;
+    }
     hits.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || (a.kind === 'err' ? -1 : 1));
     const chosen = [];
     for (const hit of hits) {
@@ -852,13 +854,17 @@ function terminalHitOnLine(line) {
     if (!chosen.length)
         return null;
     const last = chosen[chosen.length - 1];
+    // Never paint an explicitly in-progress/partial line green (`ok`).
+    if (last.kind === 'ok' && inProg) {
+        return { kind: 'warn', token: inProg[0], line: clean.slice(0, 180) };
+    }
     return { kind: last.kind, token: last.token, line: clean.slice(0, 180) };
 }
 /**
- * Sense the terminal state at the very end of a block/output. Only the final
- * content line is considered (or the line just before a short metadata closing
- * line such as `successor_id: none`), so mid-body failures do not colour the
- * ending. Returns green (`ok`) / red (`err`) only for a real terminal marker.
+ * Sense the semantic terminal state of a block/output. Checks both the closing
+ * line AND the block's opening head so an unclosed / in-progress section
+ * (e.g. "3. stream-engine-tests — 未闭环，外部执行中 ... 完成干净 configure 并开始编译")
+ * can NEVER be falsely painted green (`ok`) by a sub-step phrase.
  */
 export function detectTerminalOutcome(raw) {
     const text = sanitizeAutoUiText(raw);
@@ -868,17 +874,25 @@ export function detectTerminalOutcome(raw) {
         .filter(l => l && !/^`{3,}|^~{3,}/.test(l) && !/^\|?[\s:|-]+\|?$/.test(l));
     if (!lines.length)
         return null;
+    const first = lines[0];
     const last = lines[lines.length - 1];
-    const direct = terminalHitOnLine(last);
-    if (direct)
-        return direct;
-    const closingMeta = /^(?:successor_id|session|notes?|todo_gate|followup|contract|diff|tools?)\b|^[-—]{3,}$|^\*\*?(?:report|generated|报告|生成时间)/i.test(last);
-    if (closingMeta && lines.length >= 2)
-        return terminalHitOnLine(lines[lines.length - 2]);
-    return null;
+    const headInProg = IN_PROGRESS_OR_PARTIAL_RE.exec(first);
+    let res = terminalHitOnLine(last);
+    if (!res) {
+        const closingMeta = /^(?:successor_id|session|notes?|todo_gate|followup|contract|diff|tools?)\b|^[-—]{3,}$|^\*\*?(?:report|generated|报告|生成时间)/i.test(last);
+        if (closingMeta && lines.length >= 2)
+            res = terminalHitOnLine(lines[lines.length - 2]);
+    }
+    // Whole-block semantic guard: if the block head declares 未闭环 / 外部执行中 /
+    // 仍在执行中, veto any misleading `ok` from a sub-step and surface calm `warn`.
+    if (res && res.kind === 'ok' && headInProg) {
+        return { kind: 'warn', token: headInProg[0], line: first.slice(0, 180) };
+    }
+    return res;
 }
 function wrapTerminalBlock(html, terminal) {
-    return `<div class="aui-terminal-block" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}" tabindex="0" role="group" aria-label="Terminal outcome ${terminal.kind === 'ok' ? 'success' : 'failure'}: ${esc(terminal.token)}" title="Terminal outcome · ${esc(terminal.token)}">${html}</div>`;
+    const ariaState = terminal.kind === 'ok' ? 'success' : terminal.kind === 'warn' ? 'in progress' : 'failure';
+    return `<div class="aui-terminal-block" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}" tabindex="0" role="group" aria-label="Terminal outcome ${ariaState}: ${esc(terminal.token)}" title="Terminal outcome · ${esc(terminal.token)}">${html}</div>`;
 }
 function splitLongSentenceGroups(line, maxChars = 260, maxSentences = 3) {
     const trimmed = line.trim();

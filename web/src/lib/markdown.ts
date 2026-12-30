@@ -3,7 +3,7 @@ import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
-import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, Tone } from './auto-ui-visual.js';
+import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE, Tone } from './auto-ui-visual.js';
 import { classifyLangByCode } from './code-policies.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
@@ -769,7 +769,7 @@ function renderAutoUiStructured(code: string, label: string, id?: string): strin
   }
 }
 
-export type TerminalOutcome = { kind: 'ok' | 'err'; token: string; line: string };
+export type TerminalOutcome = { kind: 'ok' | 'err' | 'warn'; token: string; line: string };
 
 const TERMINAL_OK_RE = /\b(?:ALL[_-]?PASSED|SUCCEEDED|SUCCESS(?:FUL)?|VERIFIED|HEALTHY|MERGED|LGTM|PASS(?:ED)?|GREEN|DONE|OK)\b|(?:已完成|已合并|已闭环|已修复|已解决|全部通过|完成验收|通过|成功|完成|正常|健康|就绪|无问题)/gi;
 const TERMINAL_ERR_RE = /\b(?:ROLLED[_-]?BACK|ROLLBACK|UNHEALTHY|BLOCKED|REJECTED|TIMEOUT|ABORTED|BROKEN|FAIL(?:ED|URE)?|ERROR|RED|NOT\s+(?:OK|PASS(?:ED)?|GREEN|READY|MERGED|DONE))\b|(?:未通过|不通过|未完成|不合格|失败|阻塞|回滚|错误|异常|超时|拒绝|阻断|掉线)/gi;
@@ -784,7 +784,8 @@ const TERMINAL_ERR_UPPER_RE = /\bREVIEW\b/g;
 function terminalHitOnLine(line: string): TerminalOutcome | null {
   const clean = line.replace(/^[-*+>]\s*/, '').replace(/\*\*|__|~~/g, '').trim();
   if (!clean) return null;
-  const scrubbed = stripNegatedFailurePhrases(clean);
+  const inProg = IN_PROGRESS_OR_PARTIAL_RE.exec(clean);
+  const scrubbed = stripSubstepCompletionPhrases(stripNegatedFailurePhrases(clean));
   type Hit = { start: number; end: number; kind: 'ok' | 'err'; token: string };
   const hits: Hit[] = [];
   for (const m of scrubbed.matchAll(TERMINAL_OK_RE)) {
@@ -796,7 +797,9 @@ function terminalHitOnLine(line: string): TerminalOutcome | null {
   for (const m of scrubbed.matchAll(TERMINAL_ERR_UPPER_RE)) {
     if (m.index !== undefined) hits.push({ start: m.index, end: m.index + m[0].length, kind: 'err', token: m[0] });
   }
-  if (!hits.length) return null;
+  if (!hits.length) {
+    return inProg ? { kind: 'warn', token: inProg[0], line: clean.slice(0, 180) } : null;
+  }
   hits.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || (a.kind === 'err' ? -1 : 1));
   const chosen: Hit[] = [];
   for (const hit of hits) {
@@ -805,14 +808,18 @@ function terminalHitOnLine(line: string): TerminalOutcome | null {
   }
   if (!chosen.length) return null;
   const last = chosen[chosen.length - 1];
+  // Never paint an explicitly in-progress/partial line green (`ok`).
+  if (last.kind === 'ok' && inProg) {
+    return { kind: 'warn', token: inProg[0], line: clean.slice(0, 180) };
+  }
   return { kind: last.kind, token: last.token, line: clean.slice(0, 180) };
 }
 
 /**
- * Sense the terminal state at the very end of a block/output. Only the final
- * content line is considered (or the line just before a short metadata closing
- * line such as `successor_id: none`), so mid-body failures do not colour the
- * ending. Returns green (`ok`) / red (`err`) only for a real terminal marker.
+ * Sense the semantic terminal state of a block/output. Checks both the closing
+ * line AND the block's opening head so an unclosed / in-progress section
+ * (e.g. "3. stream-engine-tests — 未闭环，外部执行中 ... 完成干净 configure 并开始编译")
+ * can NEVER be falsely painted green (`ok`) by a sub-step phrase.
  */
 export function detectTerminalOutcome(raw: unknown): TerminalOutcome | null {
   const text = sanitizeAutoUiText(raw);
@@ -820,16 +827,25 @@ export function detectTerminalOutcome(raw: unknown): TerminalOutcome | null {
   const lines = text.split('\n').map(l => l.trim())
     .filter(l => l && !/^`{3,}|^~{3,}/.test(l) && !/^\|?[\s:|-]+\|?$/.test(l));
   if (!lines.length) return null;
+  const first = lines[0];
   const last = lines[lines.length - 1];
-  const direct = terminalHitOnLine(last);
-  if (direct) return direct;
-  const closingMeta = /^(?:successor_id|session|notes?|todo_gate|followup|contract|diff|tools?)\b|^[-—]{3,}$|^\*\*?(?:report|generated|报告|生成时间)/i.test(last);
-  if (closingMeta && lines.length >= 2) return terminalHitOnLine(lines[lines.length - 2]);
-  return null;
+  const headInProg = IN_PROGRESS_OR_PARTIAL_RE.exec(first);
+  let res = terminalHitOnLine(last);
+  if (!res) {
+    const closingMeta = /^(?:successor_id|session|notes?|todo_gate|followup|contract|diff|tools?)\b|^[-—]{3,}$|^\*\*?(?:report|generated|报告|生成时间)/i.test(last);
+    if (closingMeta && lines.length >= 2) res = terminalHitOnLine(lines[lines.length - 2]);
+  }
+  // Whole-block semantic guard: if the block head declares 未闭环 / 外部执行中 /
+  // 仍在执行中, veto any misleading `ok` from a sub-step and surface calm `warn`.
+  if (res && res.kind === 'ok' && headInProg) {
+    return { kind: 'warn', token: headInProg[0], line: first.slice(0, 180) };
+  }
+  return res;
 }
 
 function wrapTerminalBlock(html: string, terminal: TerminalOutcome): string {
-  return `<div class="aui-terminal-block" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}" tabindex="0" role="group" aria-label="Terminal outcome ${terminal.kind === 'ok' ? 'success' : 'failure'}: ${esc(terminal.token)}" title="Terminal outcome · ${esc(terminal.token)}">${html}</div>`;
+  const ariaState = terminal.kind === 'ok' ? 'success' : terminal.kind === 'warn' ? 'in progress' : 'failure';
+  return `<div class="aui-terminal-block" data-terminal="${terminal.kind}" data-terminal-token="${esc(terminal.token)}" tabindex="0" role="group" aria-label="Terminal outcome ${ariaState}: ${esc(terminal.token)}" title="Terminal outcome · ${esc(terminal.token)}">${html}</div>`;
 }
 
 function splitLongSentenceGroups(line: string, maxChars = 260, maxSentences = 3): string[] {

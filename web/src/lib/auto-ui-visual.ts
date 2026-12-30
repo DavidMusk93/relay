@@ -229,15 +229,38 @@ function hasAnyTerm(text: string, terms: readonly string[]): boolean {
   return false;
 }
 
+export const IN_PROGRESS_OR_PARTIAL_RE = /(?:未闭环|仍在执行中|外部执行中|执行中|进行中|等待中|已注册\s*`?relay-wait`?|waiting\s+via\s+`?relay-wait`?|并开始(?:编译|运行|构建|重跑|执行)|完成后再|尚未(?:提交|通过|闭环|完成)|in\s+progress|still\s+running)/i;
+
+const FATAL_CRITICAL_RE = /\b(?:fatal|panic|crash|corrupt|outage|data\s+loss)\b|致命|崩溃|数据丢失|坏账|不可用/i;
+
+/**
+ * Strip sub-step completion phrases (e.g. "完成干净 configure 并开始编译",
+ * "完成后再逐项标记") so sub-step progress is never mistaken for final `ok`.
+ */
+export function stripSubstepCompletionPhrases(text: string): string {
+  return String(text || '')
+    .replace(/完成(?:干净|本地|初步)?\s*(?:configure|配置|编译|构建|采样|核对|探测|初始化|准备)/gi, ' ')
+    .replace(/完成后再[^，。；;\n]*/g, ' ')
+    .replace(/并开始(?:编译|运行|构建|重跑|执行)/g, ' ');
+}
+
 /**
  * Classify text into a semantic tone (`critical > positive > warning > info > neutral`),
  * stripping inline code, explicit negations ("no errors", "无剩余 FAIL", "没有 fail"),
  * and historical/superseded mentions ("旧 FAIL") first.
+ * Reports explicitly marked as in-progress / partial / waiting via `relay-wait`
+ * (like #117816) route to calm `warning` rather than panic `critical` unless a
+ * fatal/outage marker is present.
  */
 export function classifyTone(text: string): Tone {
   const raw = String(text || '');
   const scrubbed = stripNegatedFailurePhrases(raw);
   const lowered = scrubbed.toLowerCase();
+  const head = raw.slice(0, 260);
+  // Explicit partial / in-progress / waiting report (e.g. #117816: "1 项闭环，2 项仍在执行中并已注册 relay-wait")
+  if (IN_PROGRESS_OR_PARTIAL_RE.test(head) && !FATAL_CRITICAL_RE.test(lowered)) {
+    return 'warning';
+  }
   // Explicit leading PASS verdict (e.g. "**PASS** — ...") takes precedence unless
   // an un-negated critical failure remains after stripping negations/history.
   const leadingPass = /^\s*(?:\*\*|__)?(?:verdict\s*[:：]\s*)?(?:PASS|PASSED|ALL[_-]?PASSED|OK|LGTM)\b/i.test(raw);

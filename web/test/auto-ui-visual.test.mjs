@@ -95,3 +95,18 @@ test('#113205 regression: negated and historical FAIL phrases never render red b
   assert.doesNotMatch(html, /lint-err/, 'negated/historical FAIL mentions must not get red lint-err pills');
   assert.match(html, /data-terminal="ok"/, '#113205 conclusion should highlight as calm ok');
 });
+
+test('#117816 regression: unclosed/in-progress section with sub-step "完成干净 configure 并开始编译" never renders green ok', () => {
+  const body117816 = [
+    '**结论：3 项契约中 1 项闭环（`report-commit-push`），2 项仍在执行中并已注册 `relay-wait`，完成后再逐项标记。** 本轮为只读核对与等待，无仓库改动。',
+    '',
+    '3. `stream-engine-tests` — **未闭环，外部执行中**。',
+    '   - 该 revision 的 `ctest-stream-engine` 记录仍有 3 个失败。',
+    '   - 已派发 `@velox`（task `#117121`，state=running）。19:11 CST 已在 `/tmp/task-117121` 完成干净 configure（`configure rc 0`）并开始编译。',
+  ].join('\n');
+
+  assert.equal(classifyTone(body117816), 'warning', '#117816 partial/in-progress report must classify as warning, not critical or positive');
+  const html = fmtBody(body117816);
+  assert.doesNotMatch(html, /aui-terminal-ok|data-terminal="ok"/, 'unclosed in-progress section must never get green terminal-ok background');
+  assert.match(html, /data-terminal="warn"/, 'unclosed in-progress section should surface calm amber warn');
+});
