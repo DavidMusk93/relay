@@ -163,18 +163,34 @@ const POSITIVE_TERMS = [
     '优化', '降低', '下降', '减少', '已修复', '变快',
     'gain', 'benefit', 'improved', 'improve', 'success', 'succeeded',
     'completed', 'passed', 'recovered', 'resolved', 'healthy', 'faster',
-    'reduced', 'saved', 'win', 'wins',
+    'reduced', 'saved', 'win', 'wins', 'green',
 ];
 const INFO_TERMS = [
     '方案', '背景', '说明', '详情', '指标', '计划', '变更', '进展', '摘要', '配置',
     'info', 'summary', 'details', 'context', 'plan', 'config', 'note',
 ];
-const NEGATIONS = [
-    '无异常', '无错误', '无失败', '无风险', '无告警',
-    '没有错误', '没有异常', '没有失败', '未失败', '未报错',
-    'no error', 'no errors', 'no failure', 'no failures',
-    '0 errors', '0 failures', 'not failed', 'zero errors',
-];
+const NEGATED_OR_HISTORICAL_RE = new RegExp([
+    // English negations & zero counts (including "no remaining FAIL", "not failed")
+    String.raw `\b(?:0|zero|no|without|not|never|non)\s+(?:remaining\s+|open\s+|new\s+|residual\s+|known\s+)?(?:fail(?:ed|ures?)?|errors?|errs?|blocks?|blocked|broken|issues?|problems?|incidents?|outages?|crashes?|panics?|losses?|warnings?|risks?)\b`,
+    String.raw `\b(?:fail(?:ed|ures?)?|errors?|blocks?|issues?|problems?)\s*[:=]\s*0\b`,
+    // Historical / superseded English failure mentions ("old FAIL", "prior failure")
+    String.raw `\b(?:old|prior|previous|stale|historical|fixed|resolved|cleared)\s+(?:fail(?:ed|ures?)?|errors?|broken|blocked|issues?|bugs?)\b`,
+    // Mixed Chinese + English negations ("无剩余 FAIL", "没有 fail", "无失败", "无异常")
+    String.raw `(?:0|零|无|没有|没|无任何|不再有|未发现|未见|不存在|非|并非|不是)\s*(?:剩余|残留|新增|遗留|未闭环|未解决|任何|个|项|的)?\s*(?:个|项)?\s*(?:fail(?:ed|ures?)?|errors?|err|blocked|broken|timeout|critical|失败|错误|异常|阻塞|问题|告警|风险|报错)`,
+    String.raw `(?:失败|错误|异常|阻塞|fail(?:ed|ures?)?|errors?)\s*[:=：]\s*0\b`,
+    // Historical / already-fixed Chinese + English mentions ("之前的旧 FAIL", "已修复的失败")
+    String.raw `(?:旧|历史|之前|先前|此前|原来|原有|已修复|已解决)(?:的)?\s*(?:旧|历史)?\s*(?:fail(?:ed|ures?)?|errors?|blocked|broken|失败|报错|异常|阻塞)`,
+].join('|'), 'gi');
+/**
+ * Strip inline code literals and negated/historical failure phrases so
+ * tone and terminal-outcome classifiers never paint "PASS — 旧 FAIL 已修复，
+ * 当前无剩余 FAIL 项" red.
+ */
+export function stripNegatedFailurePhrases(text) {
+    return String(text || '')
+        .replace(/`[^`\n]+`/g, ' ')
+        .replace(NEGATED_OR_HISTORICAL_RE, ' ');
+}
 function hasAnyTerm(text, terms) {
     for (const term of terms) {
         if (text.includes(term))
@@ -184,17 +200,19 @@ function hasAnyTerm(text, terms) {
 }
 /**
  * Classify text into a semantic tone (`critical > positive > warning > info > neutral`),
- * stripping explicit negations ("no errors", "无异常") first.
+ * stripping inline code, explicit negations ("no errors", "无剩余 FAIL", "没有 fail"),
+ * and historical/superseded mentions ("旧 FAIL") first.
  */
 export function classifyTone(text) {
-    let lowered = String(text || '').toLowerCase();
-    for (const neg of NEGATIONS) {
-        if (lowered.includes(neg))
-            lowered = lowered.split(neg).join(' ');
-    }
+    const raw = String(text || '');
+    const scrubbed = stripNegatedFailurePhrases(raw);
+    const lowered = scrubbed.toLowerCase();
+    // Explicit leading PASS verdict (e.g. "**PASS** — ...") takes precedence unless
+    // an un-negated critical failure remains after stripping negations/history.
+    const leadingPass = /^\s*(?:\*\*|__)?(?:verdict\s*[:：]\s*)?(?:PASS|PASSED|ALL[_-]?PASSED|OK|LGTM)\b/i.test(raw);
     if (hasAnyTerm(lowered, CRITICAL_TERMS))
         return 'critical';
-    if (hasAnyTerm(lowered, POSITIVE_TERMS))
+    if (leadingPass || hasAnyTerm(lowered, POSITIVE_TERMS))
         return 'positive';
     if (hasAnyTerm(lowered, WARNING_TERMS))
         return 'warning';

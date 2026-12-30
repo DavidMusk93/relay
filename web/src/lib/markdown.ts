@@ -3,7 +3,7 @@ import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
-import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, Tone } from './auto-ui-visual.js';
+import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, Tone } from './auto-ui-visual.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 
@@ -37,6 +37,8 @@ function lintClassFor(token: string): string {
   return 'lint-info';
 }
 
+const NEGATED_ERR_PREFIX_RE = /(?:(?:0|zero|no|without|not|never|old|prior|previous|stale|fixed|resolved)\s+(?:remaining\s+|open\s+|new\s+)?|(?:0|零|无|没有|没|无任何|不再有|未发现|非|并非|不是|旧|历史|之前|先前|此前)\s*(?:的)?\s*(?:剩余|残留|新增|遗留|未闭环|任何|旧|历史|个|项)?\s*)$/i;
+
 function applyLintBadges(html: string): string {
   // Only transform plain text segments outside HTML tags and placeholders.
   return html.split(/(<[^>]+>|\u0000\d+\u0000|\u0001\d+\u0001)/g).map((part, idx) => {
@@ -47,9 +49,17 @@ function applyLintBadges(html: string): string {
       (_m, tok) => `<span class="md-lint ${lintClassFor(tok)}">${tok.toUpperCase()}</span>`
     );
     // 2. Standalone ALL-CAPS engineering verdict/severity tokens at safe boundaries.
+    //    Never paint negated or historical error mentions ("无剩余 FAIL", "没有 FAIL", "旧 FAIL", "no FAIL") red.
     s = s.replace(
       /(^|[\s(,:;|/—–-])(PASS|PASSED|VERIFIED|FAIL|FAILED|ERROR|BLOCKED|CRITICAL|WARN|WARNING|SKIPPED|FLAKY|TODO|FIXME|LINT|P0|P1|P2)(?=$|[\s),.:;!?|/—–-])/g,
-      (_m, pre, tok) => `${pre}<span class="md-lint ${lintClassFor(tok)}">${tok}</span>`
+      (full, pre, tok, offset, whole) => {
+        const cls = lintClassFor(tok);
+        if (cls === 'lint-err') {
+          const before = String(whole).slice(Math.max(0, offset - 28), offset + pre.length);
+          if (NEGATED_ERR_PREFIX_RE.test(before)) return full;
+        }
+        return `${pre}<span class="md-lint ${cls}">${tok}</span>`;
+      }
     );
     return s;
   }).join('');
@@ -758,7 +768,7 @@ function renderAutoUiStructured(code: string, label: string, id?: string): strin
 
 export type TerminalOutcome = { kind: 'ok' | 'err'; token: string; line: string };
 
-const TERMINAL_OK_RE = /\b(?:ALL[_-]?PASSED|SUCCEEDED|SUCCESS(?:FUL)?|VERIFIED|HEALTHY|MERGED|LGTM|PASS(?:ED)?|GREEN|DONE|OK)\b|(?:已完成|已合并|已闭环|全部通过|完成验收|通过|成功|完成|正常|健康|就绪|无问题)/gi;
+const TERMINAL_OK_RE = /\b(?:ALL[_-]?PASSED|SUCCEEDED|SUCCESS(?:FUL)?|VERIFIED|HEALTHY|MERGED|LGTM|PASS(?:ED)?|GREEN|DONE|OK)\b|(?:已完成|已合并|已闭环|已修复|已解决|全部通过|完成验收|通过|成功|完成|正常|健康|就绪|无问题)/gi;
 const TERMINAL_ERR_RE = /\b(?:ROLLED[_-]?BACK|ROLLBACK|UNHEALTHY|BLOCKED|REJECTED|TIMEOUT|ABORTED|BROKEN|FAIL(?:ED|URE)?|ERROR|RED|NOT\s+(?:OK|PASS(?:ED)?|GREEN|READY|MERGED|DONE))\b|(?:未通过|不通过|未完成|不合格|失败|阻塞|回滚|错误|异常|超时|拒绝|阻断|掉线)/gi;
 const TERMINAL_ERR_UPPER_RE = /\bREVIEW\b/g;
 
@@ -771,11 +781,7 @@ const TERMINAL_ERR_UPPER_RE = /\bREVIEW\b/g;
 function terminalHitOnLine(line: string): TerminalOutcome | null {
   const clean = line.replace(/^[-*+>]\s*/, '').replace(/\*\*|__|~~/g, '').trim();
   if (!clean) return null;
-  const scrubbed = clean
-    .replace(/\b(?:0|zero|no|without)\s+(?:fail(?:ed|ures?)?|errors?|blocks?|issues?|problems?)\b/gi, ' ')
-    .replace(/\b(?:fail(?:ed|ures?)?|errors?|blocks?|issues?|problems?)\s*[:=]\s*0\b/gi, ' ')
-    .replace(/(?:0|零|无|没有|无任何)\s*(?:个|项)?\s*(?:失败|错误|异常|阻塞|问题)/g, ' ')
-    .replace(/(?:失败|错误|异常|阻塞)\s*[:=：]\s*0\b/g, ' ');
+  const scrubbed = stripNegatedFailurePhrases(clean);
   type Hit = { start: number; end: number; kind: 'ok' | 'err'; token: string };
   const hits: Hit[] = [];
   for (const m of scrubbed.matchAll(TERMINAL_OK_RE)) {

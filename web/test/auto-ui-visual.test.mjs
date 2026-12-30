@@ -76,3 +76,22 @@ test('Relay FE callout, KV, and checklist renderers apply auto-ui semantic tones
   const chkDone = fmtBody('- [x] build\n- [x] deploy');
   assert.match(chkDone, /data-tone="positive"/);
 });
+
+test('#113205 regression: negated and historical FAIL phrases never render red background or error badges', () => {
+  const body113205 = [
+    '**PASS** — 这条 scheduler narrative 是 6bf1b8fd 之前的旧 FAIL 看法，当前 `origin/main` 已包含修复；worktree 干净。',
+    '',
+    '- F1 复现：`F1 checkout+symlink: ["docs/designs/example.md: broken local link"]`',
+    '',
+    '结论：F1/F2/F3 及后续 symlink parent traversal、escaped gitlink 路径问题均已修复并有回归测试，当前无剩余 FAIL 项，无需新增提交或记忆。',
+  ].join('\n');
+
+  assert.equal(classifyTone(body113205), 'positive', '#113205 must classify as positive, never critical');
+  assert.equal(classifyTone('没有 FAIL，所有测试均已通过'), 'positive');
+  assert.equal(classifyTone('No remaining FAIL items; build is green'), 'positive');
+
+  const html = fmtBody(body113205);
+  assert.doesNotMatch(html, /aui-terminal-err|data-terminal="err"/, '#113205 conclusion must never get a red terminal error background');
+  assert.doesNotMatch(html, /lint-err/, 'negated/historical FAIL mentions must not get red lint-err pills');
+  assert.match(html, /data-terminal="ok"/, '#113205 conclusion should highlight as calm ok');
+});
