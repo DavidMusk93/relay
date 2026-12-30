@@ -3,6 +3,7 @@ import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
+import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, Tone } from './auto-ui-visual.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 
@@ -511,6 +512,17 @@ function autoNoiseFigure(code: string): string {
   return `<details class="md-details aui-noise"><summary><span class="aui-noise-badge">trace</span><span>${n} progress line${n === 1 ? '' : 's'} folded</span><span class="aui-noise-meta">${stamps ? `${stamps} timestamped · ` : ''}click to inspect raw</span></summary><div class="md-details-body"><pre class="aui-noise-raw">${esc(code)}</pre></div></details>`;
 }
 
+const KV_TONE_KEY_RE = /^(?:status|state|verdict|result|health|severity|outcome|gate|ci|check|conclusion|结论|状态|结果)$/i;
+
+function renderInlineSparkline(nums: readonly number[]): string {
+  const cells = sparklineCells(nums, Math.min(16, Math.max(6, nums.length)));
+  if (!cells.length) return '';
+  const spans = cells
+    .map(c => `<span style="color:${gradientHex('timeseries', c.t)}">${c.glyph}</span>`)
+    .join('');
+  return ` <span class="aui-spark" aria-hidden="true">${spans}</span>`;
+}
+
 function renderKvBlock(code: string): string | null {
   const rows: string[] = [];
   let kvCount = 0, rawCount = 0;
@@ -520,10 +532,23 @@ function renderKvBlock(code: string): string | null {
     const sec = t.match(/^\[([^\]\n]+)\]$/);
     if (sec) { rows.push(`<div class="aui-kv-sec">${mdInline(esc(t))}</div>`); continue; }
     if (/^[#;]/.test(t)) { rows.push(`<div class="aui-kv-com">${esc(t)}</div>`); continue; }
-    const kv = t.match(/^(?:[-*]\s+)?([A-Za-z_][A-Za-z0-9_.-]{0,40})\s*([:=])\s*(.*)$/);
+    const kv = t.match(/^(?:[-*]\s+)?([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{0,40})\s*([:=：])\s*(.*)$/);
     if (kv && kv[3].length) {
       kvCount++;
-      rows.push(`<div class="aui-kv-row"><dt>${esc(kv[1])}</dt><dd>${mdInline(esc(kv[3]))}</dd></div>`);
+      const key = kv[1];
+      const val = kv[3];
+      const renderedVal = mdInline(esc(val));
+      const series = parseInlineSeries(val);
+      let ddHtml = renderedVal;
+      if (series) {
+        ddHtml = `${renderedVal}${renderInlineSparkline(series)}`;
+      } else if (KV_TONE_KEY_RE.test(key)) {
+        const tone = classifyTone(val);
+        if (tone !== 'neutral') {
+          ddHtml = `<span class="aui-kv-pill aui-tone-${tone}" data-tone="${tone}">${renderedVal}</span>`;
+        }
+      }
+      rows.push(`<div class="aui-kv-row"><dt>${esc(key)}</dt><dd>${ddHtml}</dd></div>`);
     } else {
       rawCount++;
       rows.push(`<div class="aui-kv-row aui-kv-raw"><dt>·</dt><dd>${mdInline(esc(t))}</dd></div>`);
@@ -557,8 +582,9 @@ function renderChecklistBlock(code: string): string | null {
   if (matched < 2 || raw > matched) return null;
   const pct = matched ? Math.round((doneCount / matched) * 100) : 0;
   const allDone = matched > 0 && doneCount === matched;
-  const hd = `<div class="aui-checklist-hd"><span class="aui-tag">checklist</span><span class="md-lint ${allDone ? 'lint-ok' : 'lint-warn'}">${doneCount}/${matched} done</span><div class="aui-check-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div><button type="button" class="aui-check-toggle" data-aui-check-toggle aria-pressed="false">Hide done</button></div>`;
-  return `<section class="aui-checklist-wrap" aria-label="Checklist">${hd}<ul class="aui-checklist">${items.join('')}</ul></section>`;
+  const barTone: Tone = allDone ? 'positive' : 'info';
+  const hd = `<div class="aui-checklist-hd"><span class="aui-tag">checklist</span><span class="md-lint ${allDone ? 'lint-ok' : 'lint-warn'}">${doneCount}/${matched} done</span><div class="aui-check-bar aui-tone-${barTone}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div><button type="button" class="aui-check-toggle" data-aui-check-toggle aria-pressed="false">Hide done</button></div>`;
+  return `<section class="aui-checklist-wrap" data-tone="${barTone}" aria-label="Checklist">${hd}<ul class="aui-checklist">${items.join('')}</ul></section>`;
 }
 
 function renderPipeTableBlock(code: string): string | null {
@@ -598,12 +624,29 @@ const AUTO_CALLOUTS: Record<string, { label: string; icon: string }> = {
   caution: { label: 'Caution', icon: '✕' },
 };
 
+const CALLOUT_TONE_MAP: Record<string, Tone> = {
+  note: 'info',
+  tip: 'positive',
+  important: 'info',
+  warning: 'warning',
+  caution: 'critical',
+};
+
+const TONE_TO_CALLOUT: Record<Tone, string> = {
+  neutral: 'note',
+  info: 'note',
+  positive: 'tip',
+  warning: 'warning',
+  critical: 'caution',
+};
+
 /** Dedicated callout card for blockquotes/alerts (never raw quote prose). */
 function renderCalloutCard(code: string): string | null {
   const rawLines = nonBlankLines(code);
   if (!rawLines.length || !rawLines.every(l => /^\s*>/.test(l))) return null;
   const lines = rawLines.map(l => l.replace(/^\s*>\s?/, ''));
   let kind = 'note';
+  let explicitKind = false;
   let rest = lines.slice();
   const first = lines[0] || '';
   const alert = first.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i)
@@ -611,13 +654,16 @@ function renderCalloutCard(code: string): string | null {
     || first.match(/^(Note|Tip|Important|Warning|Caution)\s*[:：]\s*(.*)$/);
   if (alert) {
     kind = alert[1].toLowerCase();
+    explicitKind = true;
     rest = [alert[2], ...lines.slice(1)].filter((l, i) => i === 0 ? l.trim().length > 0 : true);
     if (!alert[2].trim()) rest = lines.slice(1);
   }
-  const meta = AUTO_CALLOUTS[kind] || AUTO_CALLOUTS.note;
   const body = rest.join('\n').trim();
   if (!body) return null;
-  return `<aside class="aui-callout aui-callout-${kind}" role="note">
+  const tone: Tone = explicitKind ? (CALLOUT_TONE_MAP[kind] || 'info') : classifyTone(body);
+  if (!explicitKind) kind = TONE_TO_CALLOUT[tone] || 'note';
+  const meta = AUTO_CALLOUTS[kind] || AUTO_CALLOUTS.note;
+  return `<aside class="aui-callout aui-callout-${kind}" data-tone="${tone}" role="note">
     <div class="aui-callout-hd"><span class="aui-callout-icon" aria-hidden="true">${meta.icon}</span><span class="aui-callout-title">${meta.label}</span></div>
     <div class="aui-callout-body">${mdBlock(body)}</div>
   </aside>`;
