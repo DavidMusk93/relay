@@ -5,9 +5,9 @@
 export const TODO_VALUE_MODEL = {
     version: 1,
     threshold: 0.5,
-    bias: 0.4634,
-    features: ["is_p0", "is_p1", "is_p2", "has_hard_blocker", "has_explicit_closure", "has_active_wait", "is_readonly_recheck", "has_merged_mr", "has_scheduler_loop", "has_nmem_sedimented", "has_real_pending_action", "high_report_churn"],
-    weights: [-0.0399, 0.0921, -0.0374, 1.038, -1.9504, -0.9224, -0.8099, -0.7853, -1.0048, -0.3385, 1.4011, -0.6619],
+    bias: 0.92,
+    features: ["is_p0", "is_p1", "is_p2", "has_hard_blocker", "has_explicit_closure", "has_active_wait", "is_readonly_recheck", "has_merged_mr", "has_scheduler_loop", "has_nmem_sedimented", "has_real_pending_action", "high_report_churn", "is_past_or_quoted_evidence"],
+    weights: [0.041, 0.1474, 0.1154, 1.5212, -3.0988, -1.4954, -1.1982, -1.1468, -1.5583, -0.5129, 1.3302, -0.9138, -3.0759],
 };
 export function extractTodoFeatures(ctx) {
     const nar = String(ctx.latestNarrative || '').toLowerCase();
@@ -18,14 +18,15 @@ export function extractTodoFeatures(ctx) {
     const isP2 = ctx.priority === 'P2' ? 1 : 0;
     const hasLivePendingCi = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:仍在运行|still running|failed|red|未通过|失败)|(?:仍在运行|still running)/.test(nar);
     const hasHardBlocker = /(403\b|permission denied|authority_owner|build_failed|execution gate failed|code-lint fail|pre-merge[^.\n]{0,30}(?:fail|red)|失败|无权限|权限阻塞)/.test(combined) ? 1 : 0;
-    const hasExplicitClosure = !hasLivePendingCi && /(已合并|已合入|merged into|status:\s*merged|已闭环|已完成收口|待办已完成|已验收收口|all[_ ]passed|全部通过)/.test(nar) ? 1 : 0;
+    const hasExplicitClosure = !hasLivePendingCi && /(已合并|已合入|merged into|merged and deployed|is merged\b|merged as\b|status:\s*merged|已闭环|已完成收口|待办已完成|已验收收口|all[_ ]passed|全部通过|deployed and verified)/.test(nar) ? 1 : 0;
     const hasActiveWait = ctx.hasActiveRelayWait ? 1 : 0;
     const isReadonlyRecheck = /(只读复核|只读读回|只读探测|无代码改动|无\s*commit|read-only\s+recheck)/.test(nar) ? 1 : 0;
-    const hasMergedMr = !hasLivePendingCi && /(?:mr\s*!?\d+[^。\n]{0,20}(?:已合并|已合入|merged)|(?:已合并|已合入)\s*mr\s*!?\d+)/i.test(nar) ? 1 : 0;
+    const hasMergedMr = !hasLivePendingCi && /(?:(?:mr|pr)\s*[!#]?\d+[^。\n]{0,40}(?:已合并|已合入|merged)|(?:已合并|已合入|merged)\s*(?:mr|pr)\s*[!#]?\d+)/i.test(nar) ? 1 : 0;
     const hasSchedulerLoop = ctx.hasSchedulerLoop ? 1 : 0;
     const hasNmemSedimented = (ctx.category === 'knowledge' && /(?:已写入\s*nmem|nmem\s+memory\s+[0-9a-f]{8}|已沉淀到\s*nmem|memory\s*`[0-9a-f]{8})/i.test(nar)) ? 1 : 0;
     const hasRealPendingAction = /(待跟进|待补齐|未通过|待合入|待批|下一步|继续|missing|pending|未执行|暂缓|未部署|nmem=0|门禁失败)/.test(ev) ? 1 : 0;
     const highReportChurn = ctx.reportCount >= 4 ? 1 : 0;
+    const isPastOrQuotedEvidence = /(?:previous\s+session|report\s+ended|went\s+idle|was\s+interrupted|why\s+execution\s+was\s+interrupted|previously\b|ended\s+["“「]|["“「][^"”」]{0,120}(?:awaiting|waiting|pending)|上轮|此前|复盘)/.test(ev) ? 1 : 0;
     return [
         isP0,
         isP1,
@@ -39,6 +40,7 @@ export function extractTodoFeatures(ctx) {
         hasNmemSedimented,
         hasRealPendingAction,
         highReportChurn,
+        isPastOrQuotedEvidence,
     ];
 }
 export function scoreTodoValue(ctx) {
@@ -63,6 +65,8 @@ export function scoreTodoValue(ctx) {
     if (!actionable) {
         if (x[5])
             reason = 'active_relay_wait';
+        else if (x[12])
+            reason = 'past_or_quoted_evidence';
         else if (x[7])
             reason = 'mr_already_merged';
         else if (x[9])

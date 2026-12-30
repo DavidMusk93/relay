@@ -32,6 +32,7 @@ export const FEATURE_NAMES = [
   'has_nmem_sedimented',
   'has_real_pending_action',
   'high_report_churn',
+  'is_past_or_quoted_evidence',
 ];
 
 /**
@@ -41,39 +42,44 @@ export const FEATURE_NAMES = [
  */
 const DATASET = [
   // --- Actionable (label = 1) ---
-  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P0 403 permission denied blocker' },
-  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], note: 'P0 authority_owner pending approval' },
-  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P0 pre-merge CI red / failed' },
-  { label: 1, x: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P0 CI pending acceptance, MR open' },
-  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P1 E2E requested in prompt, not run yet' },
-  { label: 1, x: [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P1 seed rollout not deployed, no wait' },
-  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P1 continuation prose wait without relay-wait' },
-  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P1 context_drift multi-requirement Lark thread' },
-  { label: 1, x: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P2 knowledge nmem=0 on complete uncut reports' },
-  { label: 1, x: [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0], note: 'P2 repeated gate failures -> harness feedback' },
-  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1], note: 'P0 persistent permission blocker across turns' },
-  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], note: 'P1 clean unclosed e2e/seed/drift item' },
+  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P0 403 permission denied blocker' },
+  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], note: 'P0 authority_owner pending approval' },
+  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P0 pre-merge CI red / failed' },
+  { label: 1, x: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P0 CI pending acceptance, MR open' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P1 E2E requested in prompt, not run yet' },
+  { label: 1, x: [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P1 seed rollout not deployed, no wait' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P1 continuation prose wait without relay-wait' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P1 context_drift multi-requirement Lark thread' },
+  { label: 1, x: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P2 knowledge nmem=0 on complete uncut reports' },
+  { label: 1, x: [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P2 repeated gate failures -> harness feedback' },
+  { label: 1, x: [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0], note: 'P0 persistent permission blocker across turns' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], note: 'P1 clean unclosed e2e/seed/drift item' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], note: 'P1 clean pending continuation without closure or quote' },
+  { label: 1, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], note: 'P1 live present-tense waiting for CI/deploy' },
 
   // --- Noise / Already Closed / Loop (label = 0) ---
-  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0], note: '#95398 MR !1695 already merged -> false ci_mr' },
-  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], note: 'MR merged with post-merge note -> false ci_mr' },
-  { label: 0, x: [0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1], note: '#88078 seed_rollout read-only recheck + relay-wait loop' },
-  { label: 0, x: [0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1], note: '#94601 seed_rollout parked on relay-wait' },
-  { label: 0, x: [0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0], note: 'Scheduler loop while relay-wait active' },
-  { label: 0, x: [0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1], note: '#93861 duplicate knowledge todo after nmem written' },
-  { label: 0, x: [0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0], note: 'Knowledge todo when narrative cites nmem memory id' },
-  { label: 0, x: [0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1], note: 'Read-only recheck already closed with no code diff' },
-  { label: 0, x: [0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], note: 'Explicitly closed/completed report' },
-  { label: 0, x: [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1], note: 'High-churn scheduler re-dispatch of read-only check' },
-  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], note: 'Closed permission/CI report' },
-  { label: 0, x: [0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1], note: 'Knowledge noise on wait-loop thread' },
+  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0], note: '#95398 MR !1695 already merged -> false ci_mr' },
+  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0], note: 'MR merged with post-merge note -> false ci_mr' },
+  { label: 0, x: [0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0], note: '#88078 seed_rollout read-only recheck + relay-wait loop' },
+  { label: 0, x: [0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0], note: '#94601 seed_rollout parked on relay-wait' },
+  { label: 0, x: [0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0], note: 'Scheduler loop while relay-wait active' },
+  { label: 0, x: [0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0], note: '#93861 duplicate knowledge todo after nmem written' },
+  { label: 0, x: [0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0], note: 'Knowledge todo when narrative cites nmem memory id' },
+  { label: 0, x: [0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0], note: 'Read-only recheck already closed with no code diff' },
+  { label: 0, x: [0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], note: 'Explicitly closed/completed report' },
+  { label: 0, x: [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0], note: 'High-churn scheduler re-dispatch of read-only check' },
+  { label: 0, x: [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], note: 'Closed permission/CI report' },
+  { label: 0, x: [0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0], note: 'Knowledge noise on wait-loop thread' },
+  { label: 0, x: [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1], note: '#112346/#113248 PR merged+deployed with quoted historical awaiting' },
+  { label: 0, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], note: 'Retrospective past-tense/quoted wait sentence without real blocker' },
+  { label: 0, x: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1], note: 'Retrospective quoted pending phrase in postmortem section' },
 ];
 
 function sigmoid(z) {
   return 1 / (1 + Math.exp(-z));
 }
 
-function trainLogistic(data, epochs = 1200, lr = 0.25, l2 = 0.02) {
+function trainLogistic(data, epochs = 1500, lr = 0.25, l2 = 0.005) {
   const dim = FEATURE_NAMES.length;
   const w = new Array(dim).fill(0);
   let b = 0;
@@ -117,8 +123,8 @@ for (const row of DATASET) {
 const acc = (tp + tn) / DATASET.length;
 console.log(`todo-value model: acc=${(acc * 100).toFixed(1)}% (tp=${tp} fp=${fp} tn=${tn} fn=${fn}) bias=${model.bias}`);
 
-if (acc < 0.95 || fp > 0) {
-  console.error('todo-value model failed quality gate (require acc>=95% and fp==0)');
+if (acc < 0.95 || fp > 0 || fn > 0) {
+  console.error('todo-value model failed quality gate (require acc>=95%, fp==0, fn==0)');
   process.exit(1);
 }
 
@@ -162,14 +168,15 @@ export function extractTodoFeatures(ctx: TodoValueContext): number[] {
 
   const hasLivePendingCi = /(?:pre-merge|java_ut|jenkins|coverage gate|\\bci\\b|\\bcheck\\b)[^\\n。；;]{0,50}(?:仍在运行|still running|failed|red|未通过|失败)|(?:仍在运行|still running)/.test(nar);
   const hasHardBlocker = /(403\\b|permission denied|authority_owner|build_failed|execution gate failed|code-lint fail|pre-merge[^.\\n]{0,30}(?:fail|red)|失败|无权限|权限阻塞)/.test(combined) ? 1 : 0;
-  const hasExplicitClosure = !hasLivePendingCi && /(已合并|已合入|merged into|status:\\s*merged|已闭环|已完成收口|待办已完成|已验收收口|all[_ ]passed|全部通过)/.test(nar) ? 1 : 0;
+  const hasExplicitClosure = !hasLivePendingCi && /(已合并|已合入|merged into|merged and deployed|is merged\\b|merged as\\b|status:\\s*merged|已闭环|已完成收口|待办已完成|已验收收口|all[_ ]passed|全部通过|deployed and verified)/.test(nar) ? 1 : 0;
   const hasActiveWait = ctx.hasActiveRelayWait ? 1 : 0;
   const isReadonlyRecheck = /(只读复核|只读读回|只读探测|无代码改动|无\\s*commit|read-only\\s+recheck)/.test(nar) ? 1 : 0;
-  const hasMergedMr = !hasLivePendingCi && /(?:mr\\s*!?\\d+[^。\\n]{0,20}(?:已合并|已合入|merged)|(?:已合并|已合入)\\s*mr\\s*!?\\d+)/i.test(nar) ? 1 : 0;
+  const hasMergedMr = !hasLivePendingCi && /(?:(?:mr|pr)\\s*[!#]?\\d+[^。\\n]{0,40}(?:已合并|已合入|merged)|(?:已合并|已合入|merged)\\s*(?:mr|pr)\\s*[!#]?\\d+)/i.test(nar) ? 1 : 0;
   const hasSchedulerLoop = ctx.hasSchedulerLoop ? 1 : 0;
   const hasNmemSedimented = (ctx.category === 'knowledge' && /(?:已写入\\s*nmem|nmem\\s+memory\\s+[0-9a-f]{8}|已沉淀到\\s*nmem|memory\\s*\`[0-9a-f]{8})/i.test(nar)) ? 1 : 0;
   const hasRealPendingAction = /(待跟进|待补齐|未通过|待合入|待批|下一步|继续|missing|pending|未执行|暂缓|未部署|nmem=0|门禁失败)/.test(ev) ? 1 : 0;
   const highReportChurn = ctx.reportCount >= 4 ? 1 : 0;
+  const isPastOrQuotedEvidence = /(?:previous\\s+session|report\\s+ended|went\\s+idle|was\\s+interrupted|why\\s+execution\\s+was\\s+interrupted|previously\\b|ended\\s+["“「]|["“「][^"”」]{0,120}(?:awaiting|waiting|pending)|上轮|此前|复盘)/.test(ev) ? 1 : 0;
 
   return [
     isP0,
@@ -184,6 +191,7 @@ export function extractTodoFeatures(ctx: TodoValueContext): number[] {
     hasNmemSedimented,
     hasRealPendingAction,
     highReportChurn,
+    isPastOrQuotedEvidence,
   ];
 }
 
@@ -193,6 +201,12 @@ export function scoreTodoValue(ctx: TodoValueContext): TodoValueVerdict {
     return { prob: 1.0, actionable: true, reason: 'authoritative_category' };
   }
   const x = extractTodoFeatures(ctx);
+  // Convergence guard: read-only rechecks without a hard blocker that are already
+  // part of a scheduler loop, high report churn, or seed_rollout observation never
+  // converge if re-dispatched as new Todos.
+  if (x[6] && !x[3] && (ctx.category === 'seed_rollout' || x[8] || x[11])) {
+    return { prob: 0.12, actionable: false, reason: 'readonly_recheck_converged' };
+  }
   let z: number = TODO_VALUE_MODEL.bias;
   for (let i = 0; i < TODO_VALUE_MODEL.weights.length; i++) {
     z += TODO_VALUE_MODEL.weights[i] * x[i];
@@ -202,6 +216,7 @@ export function scoreTodoValue(ctx: TodoValueContext): TodoValueVerdict {
   let reason = actionable ? 'model_accept' : 'model_suppress';
   if (!actionable) {
     if (x[5]) reason = 'active_relay_wait';
+    else if (x[12]) reason = 'past_or_quoted_evidence';
     else if (x[7]) reason = 'mr_already_merged';
     else if (x[9]) reason = 'nmem_already_sedimented';
     else if (x[8] && x[6]) reason = 'readonly_scheduler_loop';

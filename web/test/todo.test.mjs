@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from '../dist/lib/todo.js';
+import { scoreTodoValue } from '../dist/lib/todo-model.js';
 
 test('extractAutoTodos infers permission, CI/MR, E2E, context drift, and nmem/harness todos', () => {
   const msgs = [
@@ -659,4 +660,46 @@ test('mergeTrackedTodos collapses chained scheduler todos onto the original root
   assert.deepEqual(merged.map(t => t.id), ['88078:seed_rollout']);
   assert.equal(merged[0].rootId, 88078);
   assert.notEqual(merged[0].lifecycle, 'done');
+});
+
+test('quoted historical awaiting in completed report #112346/#113248 never triggers continuation todo', () => {
+  const narrative112346 =
+    'Merged and deployed. PR #28 (`fe-image-input` @ `32dcadf`) is merged as `50e2744` on `origin/master`; web dist is live on cc/cc2/racknerd.\n\n' +
+    '## Why execution was interrupted\n\n' +
+    '- After #110353, the previous session\'s report ended "awaiting round-2 review before opening the MR/merge" with no `relay-wait`/successor binding, so the thread went idle.\n\n' +
+    '## What I did\n\n' +
+    '1. Merged PR #28 and deployed web/dist.';
+
+  // 1. Continuation detector ignores retrospective section + quoted past-tense awaiting.
+  assert.equal(detectPendingContinuation(narrative112346).pending, false);
+
+  // 2. Quoted awaiting even outside a retrospective heading is ignored.
+  assert.equal(
+    detectPendingContinuation('Summary: the previous session ended "awaiting round-2 review" and is now merged.').pending,
+    false,
+  );
+
+  // 3. Trained todo-value small model ALSO suppresses it even if fed the quoted evidence directly.
+  const verdict = scoreTodoValue({
+    category: 'continuation',
+    priority: 'P1',
+    evidence: 'The previous session\'s report ended "awaiting round-2 review before opening the MR/merge"',
+    latestNarrative: narrative112346,
+    reportCount: 3,
+    hasActiveRelayWait: false,
+    hasSchedulerLoop: false,
+  });
+  assert.equal(verdict.actionable, false, `expected model suppress, got ${JSON.stringify(verdict)}`);
+
+  // 4. End-to-end extractAutoTodos emits zero continuation todo for #112346.
+  const now = Date.now();
+  const msgs = [
+    { id: 109384, kind: 'task', from: 'lead', to: ['@opendesign'], reply_to: 0, state: 'done', ts: now - 10000, body: '@opendesign add image input' },
+    { id: 112346, kind: 'report', from: 'opendesign', reply_to: 109384, state: 'done', ts: now - 5000, body: JSON.stringify({ v: 1, status: 'ok', narrative: narrative112346, notes: [] }) },
+  ];
+  const todos = extractAutoTodos(msgs, [], new Set());
+  assert.equal(todos.filter(t => t.category === 'continuation').length, 0, JSON.stringify(todos));
+
+  // 5. Real present-tense pending continuation still fires.
+  assert.equal(detectPendingContinuation('Waiting for pre-merge CI to turn green, then will merge and deploy.').pending, true);
 });

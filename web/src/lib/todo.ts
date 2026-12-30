@@ -182,6 +182,15 @@ export function detectPendingContinuation(narrative: string): { pending: boolean
   if (!text.trim()) return { pending: false, evidence: '' };
   const prose = stripTodoMeta(text);
   const negative = /(post-merge|after\s+merge|\[Pipeline\]\[after merge\]|按策略不轮询|按团队规则记录一次|待办已完成|待办已闭环|已验收收口|已闭环|完成收口|不再(?:等待|轮询|触发|跟进|派发|重跑|执行|继续|需要|为|处理)|不等待|未等待|未\s*emit\s*relay-wait|未触发|未执行|不重试|不重复派发|不轮询|不重跑|不阻塞|不阻断|未重挂|无需|不需要|无下一步|没有下一步|无后续|无待|没有待|无部署|无\s*open\s*MR|无评审阻塞|并非|尚未|仍未|也未|尚无|未达到|由触发方|本报告发布后|本会话|旧进程|旧二进制|旧\s*inode|自然切换|自然重启|自动切到新二进制|任务结束后自动|platform-owned|再只读读回|人工请求时|merged directly|per team policy|watcher|nothing\s+(?:pending|remaining)|no\s+(?:further|remaining|next)\s+(?:steps?|actions?|work)|without\s+waiting|will\s+not|won't)/i;
+  // Retrospective / past-tense reporting of a prior session or interruption is
+  // never a live pending continuation (regression: #112346 / #113248).
+  const retrospectiveHeadingRe = /^\s*#{1,6}\s*(?:why\s+.*interrupted|background|context|postmortem|root\s+cause|复盘|中断原因|背景|根因)/i;
+  const anyHeadingRe = /^\s*#{1,6}\s+\S/;
+  const retrospectiveSentenceRe = /\b(?:previous\s+session|report\s+ended|went\s+idle|was\s+interrupted|previously)\b/i;
+  const stripQuoted = (s: string) => s
+    .replace(/"[^"\n]*"/g, ' ')
+    .replace(/“[^”\n]*”/g, ' ')
+    .replace(/「[^」\n]*」/g, ' ');
   const headingRe = /^\s*#{1,6}\s*(?:(?:下一步|后续)(?:动作|计划|步骤|工作|安排)?|next\s+(?:steps?|actions?)|remaining(?:\s+(?:work|items?|tasks?))?|follow[- ]?ups?|todo(?:\s+(?:list|items?))?|to[- ]?do\s+list|待办(?:事项|清单)?|待办工作)\s*(?:[:：].*)?$/i;
   const strongRe = /(?:下一动作|下一步动作|下一步计划|下一步行动|后续动作|后续计划|next\s+actions?|next\s+steps?|follow[- ]?up\s+actions?)\s*[:：]?/i;
   const zhWaitRe = /(?:等待|待(?!办))\s*[^。；;\n]{0,50}?(?:完成|结束|通过|合入|就绪|返回|结果|构建|CI|ci|MR|merge|审批|授权|通知|窗口|终态)/;
@@ -190,19 +199,30 @@ export function detectPendingContinuation(narrative: string): { pending: boolean
   const zhContinueRe = /(?:继续等待|等待下一步|稍后继续|届时继续|继续完成|继续跟进|继续观测|继续监控|继续部署|继续验证|自动继续|自动合并|自动部署|完成后再|结束后再)/;
   const enWaitRe = /\b(?:waiting\s+(?:for|on|until)|awaiting|pending\s+(?:build|ci|merge|deploy|completion|verification|result|response|approval)|wait\s+until)\b/i;
   const enFutureRe = /\b(?:once\s+[^.\n]{0,80}(?:green|complete|passes?|finishes?|merges?|lands?)|will\s+(?:merge|deploy|verify|continue|check|report|rerun|retry)\b[^.\n]{0,100}\b(?:once|after|when))\b/i;
-  const units = prose.split(/\n|(?<=[。！？!?])/);
-  for (const raw of units) {
-    const s = raw.trim();
-    if (!s || s.length < 4) continue;
-    if (negative.test(s)) continue;
-    let hit = '';
-    if (headingRe.test(s)) hit = s;
-    else if (strongRe.test(s)) hit = s;
-    else if (zhContinueRe.test(s)) hit = s;
-    else if ((zhWaitRe.test(s) || zhAfterRe.test(s)) && zhActionRe.test(s)) hit = s;
-    else if (enWaitRe.test(s)) hit = s;
-    else if (enFutureRe.test(s)) hit = s;
-    if (hit) return { pending: true, evidence: hit.replace(/\s+/g, ' ').trim().slice(0, 220) };
+  let inRetrospectiveSection = false;
+  for (const rawLine of prose.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (anyHeadingRe.test(line)) {
+      inRetrospectiveSection = retrospectiveHeadingRe.test(line);
+      if (inRetrospectiveSection) continue;
+    }
+    if (inRetrospectiveSection) continue;
+    const units = line.split(/(?<=[。！？!?])/);
+    for (const raw of units) {
+      const s = raw.trim();
+      if (!s || s.length < 4) continue;
+      if (negative.test(s) || retrospectiveSentenceRe.test(s)) continue;
+      const unquoted = stripQuoted(s);
+      let hit = '';
+      if (headingRe.test(s)) hit = s;
+      else if (strongRe.test(unquoted)) hit = s;
+      else if (zhContinueRe.test(unquoted)) hit = s;
+      else if ((zhWaitRe.test(unquoted) || zhAfterRe.test(unquoted)) && zhActionRe.test(unquoted)) hit = s;
+      else if (enWaitRe.test(unquoted)) hit = s;
+      else if (enFutureRe.test(unquoted)) hit = s;
+      if (hit) return { pending: true, evidence: hit.replace(/\s+/g, ' ').trim().slice(0, 220) };
+    }
   }
   return { pending: false, evidence: '' };
 }
