@@ -50,6 +50,65 @@ function collectContractLedger(reports) {
     }
     return ledger;
 }
+function extractTruncatedJsonString(src, key) {
+    const re = new RegExp(`"${key}"\\s*:\\s*"`);
+    const m = re.exec(src);
+    if (!m)
+        return null;
+    let i = m.index + m[0].length;
+    let out = '';
+    while (i < src.length) {
+        const ch = src[i++];
+        if (ch === '"')
+            return out;
+        if (ch === '\\') {
+            if (i >= src.length)
+                break;
+            const esc = src[i++];
+            switch (esc) {
+                case '"':
+                    out += '"';
+                    break;
+                case '\\':
+                    out += '\\';
+                    break;
+                case '/':
+                    out += '/';
+                    break;
+                case 'n':
+                    out += '\n';
+                    break;
+                case 'r':
+                    out += '\r';
+                    break;
+                case 't':
+                    out += '\t';
+                    break;
+                case 'b':
+                    out += '\b';
+                    break;
+                case 'f':
+                    out += '\f';
+                    break;
+                case 'u': {
+                    const hex = src.slice(i, i + 4);
+                    if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+                        out += String.fromCharCode(parseInt(hex, 16));
+                        i += 4;
+                    }
+                    break;
+                }
+                default:
+                    out += esc;
+                    break;
+            }
+        }
+        else {
+            out += ch;
+        }
+    }
+    return out;
+}
 function parseReportPayload(body) {
     const s = String(body || '').trim();
     if (s.startsWith('{')) {
@@ -61,9 +120,46 @@ function parseReportPayload(body) {
                 notes: Array.isArray(j.notes) ? j.notes.map((x) => String(x)) : [],
                 chip: String(j.chip || ''),
             };
-            // code-lint: allow(taste.swallowed-failure) - truncated or non-JSON report body falls back to plain narrative
+            // code-lint: allow(taste.swallowed-failure) - truncated JSON or JSON+trailing-markdown fallback
         }
-        catch { }
+        catch {
+            // Case 1: complete JSON object followed by trailing markdown (e.g. appended ```relay-contract).
+            const nlIdx = s.indexOf('\n');
+            if (nlIdx > 0 && s[nlIdx - 1] === '}') {
+                try {
+                    const j = JSON.parse(s.slice(0, nlIdx));
+                    const trailing = s.slice(nlIdx);
+                    return {
+                        narrative: String(j.narrative || '') + trailing,
+                        status: String(j.status || 'ok'),
+                        notes: Array.isArray(j.notes) ? j.notes.map((x) => String(x)) : [],
+                        chip: String(j.chip || ''),
+                    };
+                    // code-lint: allow(taste.swallowed-failure) - fall through to truncated JSON extractor
+                }
+                catch { }
+            }
+            // Case 2: JSON report truncated mid-payload by /v1/state preview cap.
+            const nar = extractTruncatedJsonString(s, 'narrative');
+            if (nar !== null) {
+                const status = extractTruncatedJsonString(s, 'status') || 'ok';
+                const chip = extractTruncatedJsonString(s, 'chip') || '';
+                const notes = [];
+                const nm = /"notes"\s*:\s*(\[[\s\S]*?\])/.exec(s);
+                if (nm) {
+                    try {
+                        const arr = JSON.parse(nm[1]);
+                        if (Array.isArray(arr)) {
+                            for (const x of arr)
+                                notes.push(String(x));
+                        }
+                        // code-lint: allow(taste.swallowed-failure) - truncated notes array ignored
+                    }
+                    catch { }
+                }
+                return { narrative: nar, status, notes, chip };
+            }
+        }
     }
     return { narrative: s, status: 'ok', notes: [], chip: '' };
 }
@@ -875,7 +971,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
     // Reconstruct historical/in-flight follow-up todos directly from server messages
     // even when localStorage is empty or the original trigger closed in latest report.
     const now = Date.now();
-    const DONE_RETENTION_MS = 7 * 24 * 3600000;
+    const DONE_RETENTION_MS = 4 * 3600000;
     for (const [id, info] of serverFollowups.entries()) {
         if (dismissed.has(id) || outMap.has(id))
             continue;
@@ -883,8 +979,11 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         const res = resolveTreeState(tid, info.category);
         const body = String(info.task.body || '');
         // Never resurrect a settled `[relay-todo-scheduler` task back into an `open` Todo
-        // when `extractAutoTodos` + `scoreTodoValue` already suppressed or converged it.
+        // when `extractAutoTodos` + `scoreTodoValue` already suppressed or converged it,
+        // nor an orphaned `done` scheduler clone whose origin root already rolled out of `/v1/state`.
         if (body.includes('[relay-todo-scheduler') && res.lifecycle === 'open')
+            continue;
+        if (body.includes('[relay-todo-scheduler') && res.lifecycle === 'done' && !byId.has(info.rootId))
             continue;
         const tsMs = Number(info.task.ts || 0) > 1e12 ? Number(info.task.ts) : Number(info.task.ts || 0) * 1000;
         if (res.lifecycle === 'done' && tsMs && (now - tsMs) > DONE_RETENTION_MS)

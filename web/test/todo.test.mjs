@@ -779,3 +779,52 @@ test('mergeTrackedTodos does not mark FAIL checklist audit report (#113207) as d
   assert.ok(item, 'FAIL audit must remain visible');
   assert.equal(item.lifecycle, 'open', 'FAIL checklist audit must not be marked done');
 });
+
+test('truncated JSON report never leaks trace into continuation closure and preserves timeout status', () => {
+  const now = Date.now();
+  // Mirrors live #113257: /v1/state truncated mid-trace; trace contains an older
+  // future-tense phrase ("本地测试通过后，发布cdn 种子机器。"), while narrative is cleanly closed.
+  const truncOk = '{"v":1,"status":"ok","narrative":"结论：`#107638` 的第 3 项已在当前 `origin/main` 上完成并推送，不需要新提交，也不需要 `relay-wait`。","trace":["+12s | 本地测试通过后，发布cdn 种子机器。","+14s | truncated';
+  const msgsOk = [
+    { id: 107638, kind: 'task', from: 'lead', to: ['@flowkit'], state: 'done', reply_to: 0, ts: now - 60_000, body: '@flowkit check 8558' },
+    { id: 113157, kind: 'task', from: 'ops', to: ['@flowkit'], state: 'done', reply_to: 107638, ts: now - 30_000, body: '@flowkit 继续 #107638\n\n[relay-todo-scheduler id=107638:continuation ref=#107638 priority=P1]' },
+    { id: 113257, kind: 'report', from: 'flowkit', reply_to: 113157, state: 'done', ts: now - 10_000, body: truncOk },
+  ];
+  const mergedOk = mergeTrackedTodos([], {}, msgsOk, [], new Set());
+  const itemOk = mergedOk.find(t => t.id === '107638:continuation');
+  assert.ok(itemOk, 'recent done continuation should be present');
+  assert.equal(itemOk.lifecycle, 'done', 'truncated trace must not reopen a cleanly closed continuation');
+
+  // Truncated JSON with status=timeout must preserve failed lifecycle instead of defaulting to ok.
+  const truncTimeout = '{"v":1,"status":"timeout","chip":"timed out","narrative":"partial work","trace":["+3300s | cut';
+  const msgsTimeout = [
+    { id: 109384, kind: 'task', from: 'lead', to: ['@opendesign'], state: 'done', reply_to: 0, ts: now - 60_000, body: '@opendesign fix ui' },
+    { id: 110100, kind: 'task', from: 'ops', to: ['@opendesign'], state: 'done', reply_to: 109384, ts: now - 30_000, body: '@opendesign 继续 #109384\n\n[relay-todo-scheduler id=109384:continuation ref=#109384 priority=P1]' },
+    { id: 110141, kind: 'report', from: 'opendesign', reply_to: 110100, state: 'done', ts: now - 10_000, body: truncTimeout },
+  ];
+  const mergedTimeout = mergeTrackedTodos([], {}, msgsTimeout, [], new Set());
+  const itemTimeout = mergedTimeout.find(t => t.id === '109384:continuation');
+  assert.ok(itemTimeout);
+  assert.equal(itemTimeout.lifecycle, 'failed', 'truncated timeout report must preserve failed lifecycle');
+});
+
+test('mergeTrackedTodos drops orphaned done scheduler clones and enforces 4h done retention', () => {
+  const now = Date.now();
+  const msgs = [
+    // Orphaned Dec 28 seed_rollout mitosis clone: root #97453 is NOT in window
+    {
+      id: 98742, kind: 'task', from: 'ops', to: ['@e2e'], state: 'done', reply_to: 98397, ts: now - 30 * 60_000,
+      body: '@e2e 跟进 #97453 的种子节点部署与持续消费观测。\n\n[relay-todo-scheduler id=97453:seed_rollout ref=#98397 priority=P1]',
+    },
+    { id: 98750, kind: 'report', from: 'e2e', reply_to: 98742, state: 'done', ts: now - 25 * 60_000, body: JSON.stringify({ v: 1, status: 'ok', narrative: '全量验收通过' }) },
+    // In-window done follow-up older than 4h should expire
+    { id: 108580, kind: 'task', from: 'lead', to: ['@opendesign'], state: 'done', reply_to: 0, ts: now - 10 * 3600_000, body: '@opendesign check perms' },
+    {
+      id: 110191, kind: 'task', from: 'ops', to: ['@opendesign'], state: 'done', reply_to: 108580, ts: now - 5 * 3600_000,
+      body: '@opendesign 检查 #108580 权限阻塞\n\n[relay-todo-scheduler id=108580:permission ref=#108580 priority=P0]',
+    },
+    { id: 110264, kind: 'report', from: 'opendesign', reply_to: 110191, state: 'done', ts: now - 5 * 3600_000, body: JSON.stringify({ v: 1, status: 'ok', narrative: '权限已获批' }) },
+  ];
+  const merged = mergeTrackedTodos([], {}, msgs, [], new Set());
+  assert.deepEqual(merged, [], 'orphaned done scheduler clones and >4h done todos must be dropped');
+});

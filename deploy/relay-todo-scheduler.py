@@ -45,6 +45,7 @@ CATEGORY_RANK = {
 }
 SKIP_CATEGORIES = {"review_sla"}
 SPILLOVER_CATEGORIES = {"context_drift", "knowledge"}
+SINGLE_SHOT_OPEN_CATEGORIES = {"seed_rollout", "continuation", "context_drift", "knowledge"}
 GENERALIST_POOL = ("opencode", "flowkit")
 RESERVED_AGENTS = {"gpt", "opendesign", "agy-dev", "pi-go", "pi-od"}
 
@@ -262,7 +263,12 @@ def plan_todo_dispatches(
             continue
         dkey = todo_dedup_key(todo)
         last_ts, count = _seen_entry(seen, dkey)
-        cat_cap = 1 if category == "seed_rollout" else max_dispatches_per_todo
+        if category == "seed_rollout" or (
+            lifecycle == "open" and category in SINGLE_SHOT_OPEN_CATEGORIES
+        ):
+            cat_cap = 1
+        else:
+            cat_cap = max_dispatches_per_todo
         if cat_cap > 0 and count >= cat_cap:
             note_skip("cap_reached")
             continue

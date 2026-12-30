@@ -258,6 +258,44 @@ class TodoSchedulerTest(unittest.TestCase):
         seen = {"88078:e2e": {"last_ts": 9500.0, "count": 1}}
         self.assertEqual(MOD.plan_todo_dispatches(todos, idle, set(), seen, now_ts=10000.0), [])
 
+    def test_single_shot_cap_for_open_continuation_and_context_drift_allows_failed_retry(self) -> None:
+        open_todos = [
+            {
+                "id": "107638:continuation",
+                "rootId": 107638,
+                "refMsgId": 107771,
+                "category": "continuation",
+                "priority": "P1",
+                "agent": "flowkit",
+                "suggestedPrompt": "@flowkit continue 107638",
+                "lifecycle": "open",
+                "ts": 100,
+            },
+            {
+                "id": "103753:context_drift",
+                "rootId": 103753,
+                "refMsgId": 106023,
+                "category": "context_drift",
+                "priority": "P1",
+                "agent": "opencode",
+                "suggestedPrompt": "@opencode check drift 103753",
+                "lifecycle": "open",
+                "ts": 100,
+            },
+        ]
+        idle = {"flowkit": 3, "opencode": 3}
+        seen = {
+            "107638:continuation": {"last_ts": 100.0, "count": 1},
+            "103753:context_drift": {"last_ts": 100.0, "count": 1},
+        }
+        # Open continuation/context_drift already dispatched once -> do not spam a 2nd time.
+        self.assertEqual(MOD.plan_todo_dispatches(open_todos, idle, set(), seen, now_ts=10000.0), [])
+
+        # If a continuation genuinely failed (timeout/error), allow 1 retry up to cap=2.
+        failed_todo = [{**open_todos[0], "lifecycle": "failed"}]
+        plan = MOD.plan_todo_dispatches(failed_todo, idle, set(), seen, now_ts=10000.0)
+        self.assertEqual([p["todo"]["id"] for p in plan], ["107638:continuation"])
+
 
 if __name__ == "__main__":
     unittest.main()
