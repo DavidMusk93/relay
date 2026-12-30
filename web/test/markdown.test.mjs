@@ -139,6 +139,29 @@ test('markdown renders safe details/summary, kbd, images with lightbox, and bloc
   assert.ok(html.includes('<span class="code-lines">2L</span>'), 'code blocks should show line count badge');
 });
 
+test('inline data-URL images render with the feed figure and truncate cleanly', () => {
+  const url = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const html = fmtBody(`see this\n\n![shot.png](${url})`);
+  assert.ok(html.includes('<figure class="md-img-wrap"><img class="md-img" src="' + url + '" alt="shot.png" loading="lazy"/>'), 'data image renders as the same feed figure');
+  assert.ok(html.includes('<figcaption class="md-img-cap">shot.png</figcaption>'));
+  assert.ok(!html.includes('data-lightbox="data:'), 'inline data URL is not duplicated into the lightbox attribute');
+
+  // `/v1/state` body_cut previews mid data URL must show a placeholder, never raw base64 text.
+  const cut = fmtBody('see this\n\n![shot.png](data:image/png;base64,iVBORw0KGgoAAAANSUhEUg');
+  assert.ok(cut.includes('md-img-pending'));
+  assert.ok(!cut.includes('iVBORw0KGgo'), 'truncated base64 must not leak into rendered text');
+
+  // Only raster data URLs are images; SVG data URLs, HTML and attribute breakouts stay text.
+  for (const unsafe of [
+    '![x](data:image/svg+xml;base64,PHN2Zz4=)',
+    '![x](data:text/html;base64,PHNjcmlwdD4=)',
+    '![x](data:image/png;base64,AAAA")><img src=x onerror=alert(1)>)',
+  ]) {
+    const out = fmtBody(unsafe);
+    assert.ok(!out.includes('<img'), `unsafe image must not render: ${unsafe}`);
+  }
+});
+
 test('relay-ask blocks render interactive decision cards', () => {
   const html = fmtBody('```relay-ask\nquestion: Merge MR !42?\n- Approve and merge\n- Hold for review\n```');
   assert.match(html, /class="ask-card"/);

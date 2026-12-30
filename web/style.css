@@ -1631,6 +1631,7 @@
 .md-img-wrap{margin:10px 0;display:inline-flex;flex-direction:column;gap:4px;max-width:100%}
 .md-img{display:block;max-width:min(100%,560px);max-height:360px;height:auto;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);cursor:zoom-in;box-shadow:var(--shadow-1)}
 .md-img-cap{font-size:11.5px;color:var(--muted)}
+.md-img-pending{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;background:var(--hig-fill);color:var(--hig-label-3);font-size:11.5px;line-height:1.4}
 .img-lightbox{position:fixed;inset:0;z-index:950;background:rgba(0,0,0,.72);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
 .img-lightbox-fig{margin:0;max-width:94vw;max-height:90vh;display:flex;flex-direction:column;align-items:center;gap:8px}
 .img-lightbox-fig img{max-width:94vw;max-height:84vh;border-radius:10px;box-shadow:var(--shadow-3);background:var(--surface)}
@@ -2295,6 +2296,18 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
 
   /* Composer toolbar + live WYSIWYG preview */
   .composer-tools { display: flex; align-items: center; gap: 8px; padding: 4px 2px 6px; flex-wrap: wrap; }
+  /* Composer image attachments: pending thumbnails sit inside the input card, matching the HIG toolbar controls */
+  .attach-btn { min-width: 28px; height: 26px; padding: 0 7px; display: inline-grid; place-items: center; background: var(--surface-2); color: var(--hig-label-2); }
+  .attach-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+  .attach-btn:hover { background: var(--surface-3); color: var(--hig-label); }
+  .attach-input { display: none; }
+  .attach-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 1px 1px 6px; }
+  .attach-strip[hidden] { display: none; }
+  .attach-chip { position: relative; width: 56px; height: 56px; border-radius: 10px; overflow: hidden; background: var(--surface-2); box-shadow: inset 0 0 0 .5px var(--hig-sep), var(--hig-shadow-1); }
+  .attach-thumb { width: 100%; height: 100%; object-fit: cover; display: block; cursor: zoom-in; }
+  .attach-x { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; padding: 0; display: grid; place-items: center; border-radius: 999px; background: rgba(0, 0, 0, .62); color: #fff; font-size: 12px; line-height: 1; box-shadow: none; }
+  .attach-x:hover { background: rgba(0, 0, 0, .78); }
+  .composer.dropping .input-shell { box-shadow: 0 0 0 1.5px var(--hig-blue), 0 0 0 4px var(--hig-blue-soft); background: var(--hig-blue-soft); }
   .md-toolbar { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: var(--hig-r-sm); background: var(--hig-fill); border: 0; }
   .md-tool-btn { width: 28px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--hig-label-2); display: grid; place-items: center; cursor: pointer; }
   .md-tool-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }

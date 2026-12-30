@@ -19,6 +19,7 @@ mod audit;
 mod budget;
 mod context;
 mod explore;
+mod inline_images;
 mod preflight;
 mod prompt;
 mod runner;
@@ -8959,14 +8960,15 @@ fn json_string_array_field(text: &str, key: &str) -> Vec<String> {
 /// Built by the requesting loop so a reviewer on another repo/worktree can
 /// judge the change without rediscovering the diff or hand-rolling applet checks.
 fn render_forwarded_report_packet(rid: i64, raw_body: &str) -> Option<String> {
-    let body = raw_body.trim();
+    let stripped = inline_images::strip_inline_images(raw_body);
+    let body = stripped.trim();
     if body.is_empty() { return None; }
     if !body.starts_with('{') {
         return Some(format!("\n--- Auto-forwarded context from report #{} ---\n{}", rid, body));
     }
     let status = runner::json_str_field(body, "status").unwrap_or_default();
     let chip = runner::json_str_field(body, "chip").unwrap_or_default();
-    let narrative = runner::json_str_field(body, "narrative").unwrap_or_default();
+    let narrative = inline_images::strip_inline_images(&runner::json_str_field(body, "narrative").unwrap_or_default());
     let notes = json_string_array_field(body, "notes");
     let diff = json_object_field(body, "diff");
     let mut out = format!("\n--- Auto-forwarded context from report #{} ---", rid);
@@ -9115,6 +9117,16 @@ fn prompt_for(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>) -> String {
 /// - Resumed turn (`is_resume = true`): skip static boilerplate already in the
 ///   session cache; keep only the message, thread anchor, and live pulse tail.
 fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume: bool) -> String {
+    // Inline image data URLs from the web composer are decoded to scratch files
+    // so the agent prompt carries a readable path instead of megabytes of base64.
+    let image_dir = if cfg.session_dir.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(&cfg.session_dir).join("relay-images"))
+    };
+    let image_prefix = format!("msg-{}-{}", t.id, if cfg.name.is_empty() { "agent" } else { cfg.name.as_str() });
+    let materialized = inline_images::materialize_inline_images(image_dir.as_deref(), &image_prefix, &t.body);
+    let body = materialized.body.as_str();
     let thread = if t.reply_to > 0 { format!("\nThis message replies to #{}; keep the thread coherent.", t.reply_to) } else { String::new() };
     let handoff = if t.depth > 0 {
         format!("\nThis task was handed off by {} (depth {}{}). Treat the work above as context you inherited.",
@@ -9129,13 +9141,13 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         None => format!("Shared workdir: {}", cfg.workdir),
     };
     let pulse = preflight_team_pulse(cfg);
-    let forwarded_ctx = preflight_forwarded_reports(cfg, &t.body);
+    let forwarded_ctx = preflight_forwarded_reports(cfg, body);
     let thread_root = resolve_thread_root(cfg, t.id, t.reply_to);
     let lead_directives = preflight_thread_lead_directives(cfg, thread_root, t.id);
     if is_resume && t.kind != "review" {
         return format!(
             "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply to {}. {}.{}",
-            t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, pulse
+            t.id, t.from, t.kind, format!("{}{}", handoff, thread), body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, pulse
         );
     }
     let tools = if cfg.tools_hint.trim().is_empty() {
@@ -9179,10 +9191,10 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     } else {
         ""
     };
-    let nmem_ctx = preflight_nmem(&t.body);
+    let nmem_ctx = preflight_nmem(body);
     format!(
         "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), t.body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, role_hint, code_notes_hint, nmem_ctx, pulse
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, role_hint, code_notes_hint, nmem_ctx, pulse
     )
 }
 
