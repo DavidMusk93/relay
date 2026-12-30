@@ -7,17 +7,17 @@ These rules apply to every agent or human editing this repository.
 These habits apply to every contributor and agent session. They guide
 judgment where no narrower rule decides.
 
-| #   | Principle           | In this repository                                                                                                                                                 |
-| --- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | First principles    | Reproduce failures with a build, DST seed, or test before guessing; keep measured facts separate from hypotheses.                                                  |
-| 2   | Feynman             | Explain the change and its failure mode in plain English; if the explanation needs jargon, simplify the design before coding.                                      |
-| 3   | Occam's razor       | Reuse the Raft log, mailbox, systemd, and one HTML page; add no service, dependency, or abstraction without a measured gap.                                        |
-| 4   | Pyramid principle   | Lead MR descriptions, reviews, and final reports with the conclusion, then the evidence, remaining work, and next plan.                                            |
-| 5   | Pareto              | Revertible local edits and focused tests proceed directly; ask before merges to `master`, deployments, deletions, or external messages.                            |
-| 6   | Minimal viable step | Prove new behavior with one DST seed, fixture, or small local run before the full gate; then run the complete gate.                                                |
-| 7   | Cross-validation    | Keep implementation and review independent; the reviewer inspects the diff and fresh command output instead of trusting the author's summary.                      |
-| 8   | Ablation            | Remove a guard, field, or policy and confirm a test or spec catches the regression; delete rules that change nothing, and encode enforced rules as tests or hooks. |
-| 9   | Compounding         | When the same correction repeats, promote it once into a test, spec, checklist, AGENTS.md line, or nmem memory instead of re-teaching it.                          |
+| #   | Principle           | In this repository                                                                                                                                                               |
+| --- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | First principles    | Reproduce failures with a build, DST seed, or test before guessing; keep measured facts separate from hypotheses.                                                                |
+| 2   | Feynman             | Explain the change and its failure mode in plain English; if the explanation needs jargon, simplify the design before coding.                                                    |
+| 3   | Occam's razor       | Reuse the Raft log, mailbox, systemd, and one HTML page; add no service, dependency, or abstraction without a measured gap.                                                      |
+| 4   | Pyramid principle   | Lead MR descriptions, reviews, and final reports with the conclusion, then the evidence, remaining work, and next plan.                                                          |
+| 5   | Pareto              | Revertible local edits, focused tests, and verified `master` pushes and deployments proceed directly without asking; ask only before destructive deletions or external messages. |
+| 6   | Minimal viable step | Prove new behavior with one DST seed, fixture, or small local run before the full gate; then run the complete gate.                                                              |
+| 7   | Cross-validation    | Keep implementation and review independent; the reviewer inspects the diff and fresh command output instead of trusting the author's summary.                                    |
+| 8   | Ablation            | Remove a guard, field, or policy and confirm a test or spec catches the regression; delete rules that change nothing, and encode enforced rules as tests or hooks.               |
+| 9   | Compounding         | When the same correction repeats, promote it once into a test, spec, checklist, AGENTS.md line, or nmem memory instead of re-teaching it.                                        |
 
 ## Language
 
@@ -92,6 +92,5 @@ service, a queue, or a build step.
 ## Workflow
 
 - Scratch files, downloads, certificates, logs, and generated DB files go under `.tmp/` (gitignored). Do not commit them.
-- Commit logically complete changes with tests and docs. After committing, rebase on the remote and push.
+- Commit logically complete changes with tests and docs. Once all required verification gates pass, always rebase on `origin/master`, push, build `make release`, and deploy via `deploy/deploy.sh` without asking for confirmation; verify live health and the public OTP flow after deploying.
 - Durable cross-session knowledge belongs in Nowledge Mem, not in extra repository notes. Use nmem for decisions and lessons; use the repository only for maintained project documentation.
-- Deployments use `deploy/deploy.sh`; verify live health and the public OTP flow after deploying.
