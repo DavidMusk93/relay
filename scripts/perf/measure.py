@@ -706,6 +706,130 @@ def parallel_timing_demo(browser):
     return problems
 
 
+def phase_timeline_demo(browser):
+    """Demo fixture task 7600 proves the relay-phases block renders a
+    distributed phase timeline: two overlap lanes, parallel ctests aligned at
+    the same x start with the longer stream bar extending past fringedb, the
+    real outer/active/overlap meta line, nine nested compilation children
+    inside their parent span, and a zero-duration tick without mobile overflow."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto("http://127.0.0.1:18792/#task-7600", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    page.wait_for_timeout(900)
+    d = page.evaluate("""() => {
+        const host = document.querySelector('.entry[data-task="7600"]');
+        const ph = host && host.querySelector('.phase-timeline');
+        if (!ph) return null;
+        const bars = [...ph.querySelectorAll('[data-phase-id]')].map(b => {
+            const r = b.getBoundingClientRect();
+            return {
+                id: b.getAttribute('data-phase-id'),
+                lane: Number(b.getAttribute('data-phase-lane')),
+                start: Number(b.getAttribute('data-phase-start')),
+                end: Number(b.getAttribute('data-phase-end')),
+                wall: Number(b.getAttribute('data-phase-wall')),
+                parent: b.getAttribute('data-phase-parent'),
+                exit: Number(b.getAttribute('data-phase-exit')),
+                cls: b.className,
+                title: b.getAttribute('title') || '',
+                left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width),
+            };
+        });
+        const meta = ph.querySelector('.pt-meta, .phase-meta');
+        return {
+            lanes: Number(ph.getAttribute('data-phase-lanes')),
+            outer: ph.getAttribute('data-phase-outer-wall'),
+            active: ph.getAttribute('data-phase-active'),
+            overlap: ph.getAttribute('data-phase-overlap'),
+            meta: meta ? meta.textContent.trim() : '',
+            bars,
+        };
+    }""")
+    if not d:
+        problems.append("phase timeline demo must render a .phase-timeline card")
+    else:
+        if d["lanes"] != 2:
+            problems.append(f"phase timeline must render 2 lanes, saw {d['lanes']}")
+        if d["outer"] not in ("1304.3", "1304.3s"):
+            problems.append(f"phase timeline outer wall must be 1304.3s, saw {d['outer']!r}")
+        if d["overlap"] not in ("641.1", "641.0", "641"):
+            problems.append(f"phase timeline overlap must be 641.1s, saw {d['overlap']!r}")
+        if d["active"] not in ("1910.3", "1910.3s"):
+            problems.append(f"phase timeline active must be 1910.3s, saw {d['active']!r}")
+        for wanted in ("outer 1304.3s", "2 lanes", "active 1910.3s", "overlap 641.1s"):
+            if wanted not in d["meta"]:
+                problems.append(f"phase meta must show {wanted!r}, saw {d['meta']!r}")
+        bars = {b["id"]: b for b in d["bars"]}
+        for need in ("product-compilation", "ctest-fringedb", "ctest-stream-engine",
+                     "abi-fringedb", "abi-stream-engine", "product-verify"):
+            if need not in bars:
+                problems.append(f"missing phase bar {need}")
+        a, b = bars.get("ctest-fringedb"), bars.get("ctest-stream-engine")
+        if a and b:
+            if a["lane"] == b["lane"]:
+                problems.append("parallel ctests must use separate lanes")
+            if not (abs(a["start"] - 276.7) < 1e-6 and abs(b["start"] - 276.7) < 1e-6):
+                problems.append(f"parallel ctests must both start at 276.7s, saw {a['start']} {b['start']}")
+            if abs(a["left"] - b["left"]) > 2:
+                problems.append(f"parallel ctests must align at the same x start, saw {a['left']} vs {b['left']}")
+            if b["right"] <= a["right"]:
+                problems.append(f"longer ctest-stream-engine bar must extend past ctest-fringedb, saw {a['right']} vs {b['right']}")
+            if "[276.7->1194.9]" not in b["title"] or "918.2s" not in b["title"] or "exit 0" not in b["title"]:
+                problems.append(f"phase bar tooltip must carry span/wall/exit, saw {b['title']!r}")
+        nested = [x for x in d["bars"] if x["parent"] == "product-compilation"]
+        if len(nested) != 9:
+            problems.append(f"product-compilation must expose 9 nested children, saw {len(nested)}")
+        parent = bars.get("product-compilation")
+        if parent:
+            for child in nested:
+                if child["left"] < parent["left"] - 2 or child["right"] > parent["right"] + 2:
+                    problems.append(f"nested child {child['id']} must render inside parent x range: {child} vs {parent}")
+                    break
+                if "parent product-compilation" not in child["title"]:
+                    problems.append(f"nested child {child['id']} tooltip must name its parent, saw {child['title']!r}")
+                    break
+        zero = bars.get("image-inventory")
+        if not zero or "pt-zero" not in zero["cls"] or zero["width"] < 1:
+            problems.append(f"zero-duration phase must keep a visible tick/min width, saw {zero}")
+    if errors:
+        problems.append(f"phase timeline demo console errors: {errors[:2]}")
+    context.close()
+
+    # Mobile: the phase timeline stays inside the viewport without overflow.
+    context = browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto("http://127.0.0.1:18792/#task-7600", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    page.wait_for_timeout(700)
+    mob = page.evaluate("""() => {
+        const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const ph = document.querySelector('.entry[data-task="7600"] .phase-timeline');
+        if (!ph) return {missing: true};
+        const bars = [...ph.querySelectorAll('[data-phase-id]')].map(b => b.getBoundingClientRect());
+        const outside = bars.filter(r => r.left < -1 || r.right > window.innerWidth + 1).length;
+        const r = ph.getBoundingClientRect();
+        return {overflow, phLeft: Math.round(r.left), phRight: Math.round(r.right),
+                vw: window.innerWidth, phScroll: ph.scrollWidth - ph.clientWidth, outside};
+    }""")
+    if mob.get("missing"):
+        problems.append("mobile phase timeline must render")
+    else:
+        if mob["overflow"] > 1 or mob["outside"] > 0 or mob["phScroll"] > 1:
+            problems.append(f"mobile phase timeline overflows horizontally: {mob}")
+        if mob["phRight"] > mob["vw"] + 1 or mob["phLeft"] < -1:
+            problems.append(f"mobile phase timeline must stay inside the viewport: {mob}")
+    if errors:
+        problems.append(f"phase timeline mobile console errors: {errors[:2]}")
+    context.close()
+    return problems
+
+
 def update_nav_charts_and_cut_body(browser):
     """Focus view has a prev/next update chart; reports chart test counts;
     status tables offer a chart; cut previews expand full bodies on demand."""
@@ -828,6 +952,7 @@ def main():
         scope_problems += send_while_polling(browser)
         scope_problems += mobile_layout_and_features(browser)
         scope_problems += parallel_timing_demo(browser)
+        scope_problems += phase_timeline_demo(browser)
         scope_problems += update_nav_charts_and_cut_body(browser)
         shot_dir = os.environ.get("UI_SHOT_DIR", "")
         if shot_dir:
@@ -837,13 +962,14 @@ def main():
                 for kind, url, wait in (("feed", "http://127.0.0.1:18792/", 500),
                                         ("focus", "http://127.0.0.1:18792/#task-4039", 900),
                                         ("parallel", "http://127.0.0.1:18792/#task-7200", 900),
-                                        ("lineage", "http://127.0.0.1:18792/#task-7300", 900)):
+                                        ("lineage", "http://127.0.0.1:18792/#task-7300", 900),
+                                        ("phases", "http://127.0.0.1:18792/#task-7600", 900)):
                     ctx = browser.new_context(viewport=viewport)
                     shot = ctx.new_page()
                     shot.goto(url, wait_until="load")
                     shot.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
                     shot.wait_for_timeout(wait)
-                    if kind in ("feed", "parallel", "lineage"):
+                    if kind in ("feed", "parallel", "lineage", "phases"):
                         shot.evaluate("() => { const sc=document.getElementById('feedScroll'); sc.scrollTop=0; }")
                         shot.wait_for_timeout(150)
                     shot.screenshot(path=str(pathlib.Path(shot_dir) / f"{kind}-{name}.png"))

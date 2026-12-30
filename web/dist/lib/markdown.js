@@ -1,6 +1,7 @@
 import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
+import { renderPhaseTimeline } from './phase-timeline.js?v=287b1c1f';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE } from './auto-ui-visual.js?v=7873c34b';
@@ -1454,7 +1455,7 @@ function collapseIntermediateTurns(raw) {
     let mainIdx = nonEmpty.length - 1;
     for (let i = nonEmpty.length - 1; i >= 0; i--) {
         const s = nonEmpty[i];
-        if (s.length >= 350 || /```relay-chart|\*\*已完成\*\*|^#{1,3}\s+/m.test(s)) {
+        if (s.length >= 350 || /```(?:relay-chart|relay-phases)|\*\*已完成\*\*|^#{1,3}\s+/m.test(s)) {
             mainIdx = i;
             break;
         }
@@ -1535,7 +1536,7 @@ export function lintRenderedMarkdown(html) {
     const codeMatches = html.matchAll(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi);
     for (const cm of codeMatches) {
         const plain = cm[1].replace(/<[^>]+>/g, '').trim();
-        if (/^relay-(?:contract|dispatch|approve|ask|decision|chart)\s+/i.test(plain)) {
+        if (/^relay-(?:contract|dispatch|approve|ask|decision|chart|phases)\s+/i.test(plain)) {
             errs.push('flattened relay directive leaked into raw code block');
         }
     }
@@ -1646,7 +1647,7 @@ function normalizeFlattenedMarkdown(src) {
     // 0. Unwrap any embedded report JSON envelope line (e.g. after `Last output:\n{"v":1,...}` in review escalations).
     const unwrappedLines = src.split('\n').map(line => /^\s*\{"v"\s*:\s*1\b/.test(line) ? unwrapNestedReportJson(line) : line).join('\n');
     // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
-    let out = unwrappedLines.replace(/```(relay-(?:contract|dispatch|approve|ask|decision|chart))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim, (_m, lang, body) => {
+    let out = unwrappedLines.replace(/```(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim, (_m, lang, body) => {
         let inner = body.trim();
         // An inline prose mention like "```relay-contract 显式跟踪…" is not a
         // flattened directive block; only heal when the body has its structure.
@@ -1657,10 +1658,12 @@ function normalizeFlattenedMarkdown(src) {
             return _m;
         if (lc === 'relay-approve' && !/(?:^|\s)item\s*:/.test(inner))
             return _m;
+        if (lc === 'relay-phases' && !/^\s*\{/.test(inner))
+            return _m;
         if (/^relay-contract$/i.test(lang)) {
             inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
         }
-        else {
+        else if (lc !== 'relay-phases') {
             inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
         }
         return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
@@ -1900,6 +1903,13 @@ export function fmtBody(raw) {
             const chartHtml = renderChartCard(code);
             if (chartHtml) {
                 html += chartHtml;
+                continue;
+            }
+        }
+        if (/^relay-phases$/i.test(lang)) {
+            const phaseHtml = renderPhaseTimeline(code);
+            if (phaseHtml) {
+                html += phaseHtml;
                 continue;
             }
         }

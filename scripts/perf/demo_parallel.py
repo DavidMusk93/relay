@@ -4,8 +4,9 @@
 Serves the committed fixture and verifies, in Chromium, that a live trace with
 overlapping parallel tools renders as multi-lane gantt spans (#7200) and that
 overlapping downstream agents render as a distributed execution flow with
-parallel spans and handoff-gap edges (#7300). Saves desktop and mobile
-screenshots under .tmp/demo-parallel/ (override with DEMO_SHOT_DIR).
+parallel spans and handoff-gap edges (#7300), and that the real products CI
+relay-phases block renders a distributed phase timeline (#7600). Saves desktop
+and mobile screenshots under .tmp/demo-parallel/ (override with DEMO_SHOT_DIR).
 
     make demo-check
     DEMO_SHOT_DIR=.tmp/demo python3 scripts/perf/demo_parallel.py
@@ -37,9 +38,10 @@ def main():
             launch["executable_path"] = chrome
         browser = p.chromium.launch(**launch)
         problems += measure.parallel_timing_demo(browser)
+        problems += measure.phase_timeline_demo(browser)
         for name, viewport in (("desktop", {"width": 1440, "height": 900}),
                                ("mobile", {"width": 390, "height": 844})):
-            for kind, tid in (("parallel", 7200), ("lineage", 7300)):
+            for kind, tid in (("parallel", 7200), ("lineage", 7300), ("phases", 7600)):
                 ctx = browser.new_context(viewport=viewport)
                 shot = ctx.new_page()
                 shot.goto(f"http://127.0.0.1:{port}/#task-{tid}", wait_until="load")
@@ -52,7 +54,7 @@ def main():
                 ctx.close()
         browser.close()
     server.shutdown()
-    print(json.dumps({"demo": "parallel-timing", "shots": shot_dir,
+    print(json.dumps({"demo": "parallel-timing+phase-timeline", "shots": shot_dir,
                       "checks": problems, "ok": not problems}, indent=2))
     if problems:
         for problem in problems:

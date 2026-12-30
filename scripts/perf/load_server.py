@@ -60,6 +60,136 @@ def parallel_trace(tid, secs=20, agent='pi-od', compact=False):
     ])
 
 
+PHASE_TIMELINE_BLOCK = r'''
+{
+ "title": "products CI phase wall time",
+ "run": "products-c375cfcac8ab-Se2e1e14da02",
+ "outer_wall_s": 1304.3,
+ "phases": [
+  {
+   "id": "product-compilation",
+   "start_s": 24.2,
+   "end_s": 270.7,
+   "wall_s": 246.6,
+   "exit": 0,
+   "parent": null
+  },
+  {
+   "id": "image-inventory",
+   "start_s": 24.2,
+   "end_s": 24.2,
+   "wall_s": 0.0,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "tools-verify",
+   "start_s": 24.2,
+   "end_s": 76.7,
+   "wall_s": 52.4,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "sdk-verify",
+   "start_s": 76.7,
+   "end_s": 98.4,
+   "wall_s": 21.8,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "source-import",
+   "start_s": 98.4,
+   "end_s": 102.9,
+   "wall_s": 4.5,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "source-sync",
+   "start_s": 102.9,
+   "end_s": 119.5,
+   "wall_s": 16.6,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "source-checks",
+   "start_s": 119.5,
+   "end_s": 156.7,
+   "wall_s": 37.2,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "product-build",
+   "start_s": 156.8,
+   "end_s": 211.6,
+   "wall_s": 54.8,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "test-build-fringedb",
+   "start_s": 211.6,
+   "end_s": 238.3,
+   "wall_s": 26.7,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "test-build-stream-engine",
+   "start_s": 238.4,
+   "end_s": 270.6,
+   "wall_s": 32.2,
+   "exit": 0,
+   "parent": "product-compilation"
+  },
+  {
+   "id": "ctest-fringedb",
+   "start_s": 276.7,
+   "end_s": 874.3,
+   "wall_s": 597.7,
+   "exit": 0,
+   "parent": null
+  },
+  {
+   "id": "ctest-stream-engine",
+   "start_s": 276.7,
+   "end_s": 1194.9,
+   "wall_s": 918.2,
+   "exit": 0,
+   "parent": null
+  },
+  {
+   "id": "abi-fringedb",
+   "start_s": 874.3,
+   "end_s": 917.8,
+   "wall_s": 43.4,
+   "exit": 0,
+   "parent": null
+  },
+  {
+   "id": "abi-stream-engine",
+   "start_s": 1194.9,
+   "end_s": 1289.6,
+   "wall_s": 94.7,
+   "exit": 0,
+   "parent": null
+  },
+  {
+   "id": "product-verify",
+   "start_s": 1289.6,
+   "end_s": 1299.4,
+   "wall_s": 9.7,
+   "exit": 0,
+   "parent": null
+  }
+ ]
+}
+'''
+
 def build_state():
     now = int(time.time() * 1000)
     agents = ["pi-od", "pi-go", "agy-dev"]
@@ -163,6 +293,21 @@ def build_state():
                      "ts": now - 46_000, "reply_to": done_child,
                      "body": json.dumps({"v": 1, "status": "ok", "narrative": "done",
                                          "trace": ["+0s -> bash · make test", "+4s <- bash ok 4s · ok"]})})
+    # Phase timeline demo: the real products CI run block (#118491) with a
+    # zero-duration child, two parallel ctest lanes, and nested compilation
+    # children, so the distributed phase timeline has a stable browser fixture.
+    phase_tid = 7600
+    phase_narrative = ("## products CI phase wall time\n\n"
+                       "Distributed phase timing for `products-c375cfcac8ab-Se2e1e14da02` "
+                       "(outer wall 1304.3 s, two parallel test lanes).\n\n"
+                       "```relay-phases\n" + PHASE_TIMELINE_BLOCK + "\n```")
+    messages.append({"id": phase_tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 35_000, "reply_to": 0,
+                     "body": "products CI phase timing report"})
+    messages.append({"id": phase_tid + 1, "from": "e2e", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 34_000, "reply_to": phase_tid,
+                     "body": json.dumps({"v": 1, "status": "ok", "narrative": phase_narrative,
+                                         "trace": []})})
     probe_id = 7500
     messages.append({"id": probe_id, "from": "lead", "to": ["@pi-od"], "kind": "probe",
                      "ts": now - 40_000, "reply_to": 0, "body": "self-check: report your tool versions"})
