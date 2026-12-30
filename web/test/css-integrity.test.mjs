@@ -162,6 +162,16 @@ test('composer image input keeps the HIG control language and previews attachmen
   assert.match(app, /addImageFiles\(files\)/, 'composer drop and picker must share the same admission path');
 });
 
+test('markdown headings keep inline text and code in normal flow instead of flex-shrinking them', () => {
+  const mdHead = css.match(/\.md-h\s*\{([^}]*)\}/);
+  assert.ok(mdHead, 'missing .md-h heading rule');
+  assert.doesNotMatch(mdHead[1], /display:\s*flex/, '.md-h must not be a flex container: headings with inline code get squeezed into narrow columns on mobile');
+  assert.match(mdHead[1], /display:\s*block/, '.md-h should keep block flow so headings wrap naturally');
+  const anchor = css.match(/\.md-h-anchor\s*\{([^}]*)\}/);
+  assert.ok(anchor, 'missing .md-h-anchor rule');
+  assert.match(anchor[1], /display:\s*inline-block/, '.md-h-anchor should flow inline after the heading text');
+});
+
 test('key/value table label tracks are shared across rows so the left column aligns consistently', () => {
   for (const [name, container, row] of [
     ['receipt', '.receipt-dl', '.receipt-row'],
