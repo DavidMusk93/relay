@@ -243,8 +243,9 @@ const STATUS_ONLY_MARKERS = [
     /did not (?:change|modify|push|commit|dispatch)/i,
     /\bnot dispatched\b/i,
     /false escalation/i,
-    /本轮(?:无|没有|未)[^。；\n]{0,14}(?:改动|变更|提交|修改|推送|派发|产品|源码)/,
+    /本轮(?:无|没有|未)[^。；\n]{0,14}(?:改动|变更|提交|修改|推送|派发|产品|源码|重启|改写|部署)/,
     /本轮只(?:做|是|为)/,
+    /我?只做了只读(?:核验|复核|检查|读回)/,
     /未修改源码/,
     /未产生新提交/,
     /不重复实现/,
@@ -385,6 +386,9 @@ export function planRaftEventSync(events, opts) {
     const toNotify = [];
     const suppressed = [];
     const unreadSet = new Set();
+    const nowMs = Number(opts.now || 0);
+    const maxAgeMs = Number(opts.maxAgeMs || 0);
+    const readMarks = opts.readMarks || null;
     for (const ev of sorted) {
         const seq = Number(ev.seq) || 0;
         if (seq > nextClientCursor)
@@ -393,6 +397,19 @@ export function planRaftEventSync(events, opts) {
         if (raftEventSignal(ev) === 'status') {
             suppressed.push({ ev, reason: 'status' });
             continue;
+        }
+        const isEscalation = String(ev.kind || '') === 'review_escalation';
+        const evTs = Number(ev.ts || 0);
+        if (!isEscalation && nowMs > 0 && maxAgeMs > 0 && evTs > 0 && (nowMs - evTs) > maxAgeMs) {
+            suppressed.push({ ev, reason: 'stale' });
+            continue;
+        }
+        if (readMarks && rootId > 0) {
+            const rm = Number(readMarks[rootId] || readMarks[String(rootId)] || 0);
+            if (rm >= seq) {
+                suppressed.push({ ev, reason: 'read' });
+                continue;
+            }
         }
         if (rootId > 0)
             unreadSet.add(rootId);

@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=3e8080dd';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
-import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=5e8c2c30';
+import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=4035b30a';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
@@ -6156,6 +6156,9 @@ async function syncRaftCompletionEvents(s) {
                 alertsOn,
                 permissionGranted: permGranted,
                 notifiedIds,
+                now,
+                maxAgeMs: UNREAD_MAX_AGE_MS,
+                readMarks: readMark || {},
             });
             // Surface every unnotified/blocked/visible completion root in-app so
             // advancing clientEventCursor never silently drops an event.

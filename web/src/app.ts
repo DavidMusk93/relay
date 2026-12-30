@@ -5397,6 +5397,9 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
           alertsOn,
           permissionGranted: permGranted,
           notifiedIds,
+          now,
+          maxAgeMs: UNREAD_MAX_AGE_MS,
+          readMarks: readMark || {},
         });
         // Surface every unnotified/blocked/visible completion root in-app so
         // advancing clientEventCursor never silently drops an event.

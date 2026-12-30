@@ -564,3 +564,57 @@ test('computeCommittedEventCursor stops before failed Notification delivery so e
   // Failure on first event 401: cursor does not advance at all.
   assert.equal(computeCommittedEventCursor(events, 400, new Set([401])), 400);
 });
+
+test('planRaftEventSync suppresses stale events, already-read events, and #111743 read-only verification', () => {
+  const now = 1_798_612_000_000;
+  const maxAgeMs = 15 * 60_000;
+  const events = [
+    // #111743: read-only verification report (status-only even if fresh)
+    {
+      seq: 111743, msg_id: 111743, reply_to: 111618, root_id: 108615, from: 'opendesign', kind: 'report', status: 'ok',
+      summary: '**结论：`deploy-relay-todo-fix` 已在线上全部满足。核验时，三节点已运行当前版本，因此本轮没有重复重启或改写生产；我只做了只读核验。**',
+      ts: now - 10_000,
+    },
+    // Stale delivery (6.5 hours old): must advance cursor silently without waking operator
+    {
+      seq: 111744, msg_id: 111744, reply_to: 111619, root_id: 108616, from: 'flowkit', kind: 'report', status: 'ok',
+      summary: '已修复并合并 PR #29。',
+      ts: now - 6 * 3600_000,
+    },
+    // Fresh delivery already covered by readMark: must not re-trigger
+    {
+      seq: 111745, msg_id: 111745, reply_to: 111620, root_id: 108617, from: 'flowkit', kind: 'report', status: 'ok',
+      summary: '已修复并推送到 origin/main。',
+      ts: now - 30_000,
+    },
+    // Fresh unread delivery: MUST notify
+    {
+      seq: 111746, msg_id: 111746, reply_to: 111621, root_id: 108618, from: 'se', kind: 'report', status: 'ok',
+      summary: '已修复并合入 MR !3250。',
+      ts: now - 20_000,
+    },
+    // Old unresolved review_escalation: MUST still notify (human decision required)
+    {
+      seq: 111747, msg_id: 111747, reply_to: 111622, root_id: 108619, from: 'system', kind: 'review_escalation', status: 'decision',
+      summary: 'review #111622 exceeded the 10m SLA; human decision required.',
+      ts: now - 2 * 3600_000,
+    },
+  ];
+  const plan = planRaftEventSync(events, {
+    clientCursor: 111740,
+    present: false,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+    now,
+    maxAgeMs,
+    readMarks: { 108617: 111745 },
+  });
+  assert.equal(plan.nextClientCursor, 111747);
+  assert.deepEqual(plan.toNotify.map(e => e.seq), [111746, 111747]);
+  assert.deepEqual(plan.unreadRootIds.sort((a, b) => a - b), [108618, 108619]);
+  assert.deepEqual(
+    plan.suppressed.map(s => [s.ev.seq, s.reason]),
+    [[111743, 'status'], [111744, 'stale'], [111745, 'read']],
+  );
+});
