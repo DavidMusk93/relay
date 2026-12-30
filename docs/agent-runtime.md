@@ -220,6 +220,46 @@ Each target behavior:
 | Preamble          | Injected on the first turn of a session and again whenever the injected text changes (`preamble_mode = first`); `every` and `never` remain available                                              |
 | Capability growth | Skills, memory and tools live in the CLI and accumulate across turns because the session is reused, not rebuilt                                                                                   |
 
+## Obelisk session evidence
+
+`relay-loop` can query the local [Obelisk](https://github.com/tommy0103/obelisk)
+session-evidence index before starting a fresh (or context-fit rotated) session.
+The integration is opt-in and advisory: a missing binary, timeout, non-zero
+exit or malformed JSON never blocks a turn.
+
+| Harness key            | Default   | Effect                                                                                        |
+| ---------------------- | --------- | --------------------------------------------------------------------------------------------- |
+| `obelisk`              | `off`     | Enable Obelisk guidance and fresh-session pre-flight evidence                                 |
+| `obelisk_cmd`          | `obelisk` | Obelisk CLI executable/path                                                                   |
+| `obelisk_home`         | empty     | Optional `OBELISK_HOME` for a relay-owned index                                               |
+| `obelisk_pi_root`      | empty     | Optional `PI_CODING_AGENT_SESSION_DIR` (defaults to `session_dir` when `obelisk_home` is set) |
+| `obelisk_local`        | `on`      | Pass `--local`; set `off` when using an `obelisk remote` server                               |
+| `obelisk_timeout_secs` | `5`       | Bounded `timeout` ceiling for the pre-flight query (1..60)                                    |
+| `obelisk_max_chars`    | `1600`    | Maximum evidence characters injected into the first prompt                                    |
+
+When enabled, the preamble (and its revision hash) carries a concise scoped
+Obelisk query hint, and the first prompt of a new/rotated session receives up to
+four `[Obelisk evidence]` rows with `session_id`, `message_uuid`, role,
+timestamp, title and a bounded snippet. Resumed sessions do not re-run the
+pre-flight query, preserving prompt-cache reuse and keeping the evidence
+available through the earlier turn plus on-demand Obelisk queries.
+
+Recommended isolated setup for a Pi harness:
+
+```ini
+obelisk = on
+obelisk_cmd = obelisk
+obelisk_home = .tmp/relay-obelisk
+obelisk_pi_root = .tmp/sessions
+```
+
+With `obelisk_home` set and `obelisk_pi_root` omitted, relay passes its
+`session_dir` as `PI_CODING_AGENT_SESSION_DIR` to the Obelisk subprocess so the
+relay-owned index sees Relay's persisted Pi sessions without changing the
+operator's personal `~/.obelisk` roots. Pre-build the index once if needed
+(`OBELISK_HOME=... obelisk --build`); relay still starts normally if Obelisk is
+unavailable.
+
 ## Preamble revisions
 
 A session outlives the rules it was started with. Relay therefore keys the seed

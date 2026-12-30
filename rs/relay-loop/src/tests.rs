@@ -72,6 +72,27 @@ fn apply_kv_parses_and_overrides() {
 }
 
 #[test]
+fn apply_kv_parses_obelisk_policy_and_bounds() {
+    let mut cfg = Config::default();
+    apply_kv(&mut cfg, "obelisk", "on");
+    apply_kv(&mut cfg, "obelisk_cmd", "/opt/tools/obelisk");
+    apply_kv(&mut cfg, "obelisk_home", ".tmp/relay-obelisk");
+    apply_kv(&mut cfg, "obelisk_pi_root", ".tmp/sessions/pi-go");
+    apply_kv(&mut cfg, "obelisk_local", "0");
+    apply_kv(&mut cfg, "obelisk_timeout_secs", "999");
+    apply_kv(&mut cfg, "obelisk_max_chars", "50");
+    assert!(cfg.obelisk);
+    assert_eq!(cfg.obelisk_cmd, "/opt/tools/obelisk");
+    assert_eq!(cfg.obelisk_home, ".tmp/relay-obelisk");
+    assert_eq!(cfg.obelisk_pi_root, ".tmp/sessions/pi-go");
+    assert!(!cfg.obelisk_local);
+    assert_eq!(cfg.obelisk_timeout_secs, 60);
+    assert_eq!(cfg.obelisk_max_chars, 200);
+    assert!(obelisk::session_hint(&cfg).contains("--search"));
+    assert!(obelisk::session_hint(&cfg).contains("Obelisk session evidence"));
+}
+
+#[test]
 fn report_json_carries_status_narrative_trace_and_notes() {
     let base = |output: &str, timed_out: bool, err: &str, trace: &str| RunResult {
         output: output.into(), succeeded: false, timed_out, cancelled: false, spawn_error: None,

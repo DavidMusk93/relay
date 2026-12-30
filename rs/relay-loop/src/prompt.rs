@@ -56,17 +56,25 @@ pub(crate) fn progressive_preamble(cfg: &Config, task_kind: &str) -> String {
 }
 
 pub(crate) fn full_preamble(cfg: &Config) -> String {
-    if cfg.preamble_profile == "compact" {
-        return progressive_preamble(cfg, "task");
+    let mut out = if cfg.preamble_profile == "compact" {
+        progressive_preamble(cfg, "task")
+    } else {
+        let p = cfg.preamble.trim();
+        let h = cfg.nmem_hint.trim();
+        match (p.is_empty(), h.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => p.to_string(),
+            (true, false) => h.to_string(),
+            (false, false) => format!("{}\n{}", p, h),
+        }
+    };
+    if cfg.obelisk {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&crate::obelisk::session_hint(cfg));
     }
-    let p = cfg.preamble.trim();
-    let h = cfg.nmem_hint.trim();
-    match (p.is_empty(), h.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => p.to_string(),
-        (true, false) => h.to_string(),
-        (false, false) => format!("{}\n{}", p, h),
-    }
+    out
 }
 
 pub(crate) fn build_agy_prompt(cfg: &Config, prompt: &str) -> String {
@@ -199,6 +207,19 @@ mod tests {
         assert!(compact.contains("tla-ts"));
         assert!(compact.contains("mr-deliver"));
         assert!(compact.contains("nmem-lint"));
+    }
+
+    #[test]
+    fn obelisk_hint_is_opt_in_and_included_in_preamble_hash() {
+        let mut cfg = Config::default();
+        cfg.preamble = "Rule".into();
+        assert!(!full_preamble(&cfg).contains("Obelisk session evidence"));
+        let before = preamble_hash(&cfg);
+        cfg.obelisk = true;
+        let text = full_preamble(&cfg);
+        assert!(text.contains("Obelisk session evidence"), "{text}");
+        assert!(text.contains("--local --search"), "{text}");
+        assert_ne!(before, preamble_hash(&cfg));
     }
 
     #[test]

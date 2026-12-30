@@ -20,6 +20,7 @@ mod budget;
 mod context;
 mod explore;
 mod inline_images;
+mod obelisk;
 mod preflight;
 mod prompt;
 mod runner;
@@ -106,6 +107,13 @@ struct Config {
     tools_hint: String,
     post_lint: bool,
     session_dir: String,
+    obelisk: bool,
+    obelisk_cmd: String,
+    obelisk_home: String,
+    obelisk_pi_root: String,
+    obelisk_local: bool,
+    obelisk_timeout_secs: u64,
+    obelisk_max_chars: usize,
     preamble: String,
     nmem_hint: String,
     trigger_kinds: String,
@@ -155,7 +163,10 @@ impl Default for Config {
             workdir: String::new(), worktree_repo: String::new(), worktree_base: String::new(), worktree_root: String::new(),
             feedback_ledger: String::new(),
             sync_repos: String::new(), tools_hint: String::new(), post_lint: true,
-            session_dir: String::new(), preamble: String::new(),
+            session_dir: String::new(), obelisk: false, obelisk_cmd: "obelisk".into(),
+            obelisk_home: String::new(), obelisk_pi_root: String::new(), obelisk_local: true,
+            obelisk_timeout_secs: 5, obelisk_max_chars: 1600,
+            preamble: String::new(),
             nmem_hint: String::from(
                 "Knowledge & search routing: \
                  (1) prior decisions, rationale, architecture history -> nmem first (and record durable findings there); \
@@ -208,6 +219,7 @@ fn usage() -> ! {
          claude_permission_mode, claude_tools, add_dirs, preamble_mode, model, caps, groups, topics,\n\
          concurrency, allow_dispatch, max_dispatch_depth, max_dispatch_per_turn,\n\
          reply_to, workdir, worktree_repo, worktree_base, worktree_root, feedback_ledger, sync_repos, tools_hint, post_lint, session_dir, preamble_file, nmem_hint, max_turns,
+         obelisk, obelisk_cmd, obelisk_home, obelisk_pi_root, obelisk_local, obelisk_timeout_secs, obelisk_max_chars,
          max_session_turns, max_session_tokens, idle_exit,\n\
          wait_kickoff, wait_ms, turn_timeout, turn_silence_kill, turn_cap, progress_secs, log_file,\n\
          server, ca, cert, key, server_cn\n\
@@ -267,6 +279,21 @@ fn apply_kv(cfg: &mut Config, key: &str, val: &str) {
         }
         "preamble" => cfg.preamble = format!("{}\n{}", cfg.preamble, v),
         "nmem_hint" | "nmem-hint" => cfg.nmem_hint = v,
+        "obelisk" | "obelisk_enabled" | "obelisk-enabled" => {
+            cfg.obelisk = matches!(val.trim().trim_matches('"').to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        }
+        "obelisk_cmd" | "obelisk-cmd" => cfg.obelisk_cmd = v,
+        "obelisk_home" | "obelisk-home" => cfg.obelisk_home = v,
+        "obelisk_pi_root" | "obelisk-pi-root" => cfg.obelisk_pi_root = v,
+        "obelisk_local" | "obelisk-local" => {
+            cfg.obelisk_local = !matches!(val.trim().trim_matches('"').to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+        }
+        "obelisk_timeout_secs" | "obelisk-timeout-secs" | "obelisk_timeout" | "obelisk-timeout" => {
+            cfg.obelisk_timeout_secs = v.parse().unwrap_or(cfg.obelisk_timeout_secs).clamp(1, 60)
+        }
+        "obelisk_max_chars" | "obelisk-max-chars" => {
+            cfg.obelisk_max_chars = v.parse().unwrap_or(cfg.obelisk_max_chars).clamp(200, 8000)
+        }
         "trigger_kinds" | "trigger-kinds" => cfg.trigger_kinds = v,
         "server" => cfg.server = v,
         "ca" => cfg.ca = v,
@@ -376,6 +403,9 @@ fn parse_args() -> Config {
             "--session-dir" => "session-dir",
             "--system-file" | "--preamble-file" => "system-file", "--preamble" => "preamble",
             "--nmem-hint" => "nmem-hint", "--trigger-kinds" => "trigger-kinds", "--server" => "server", "--ca" => "ca", "--cert" => "cert",
+            "--obelisk" => "obelisk", "--obelisk-cmd" => "obelisk-cmd", "--obelisk-home" => "obelisk-home",
+            "--obelisk-pi-root" => "obelisk-pi-root", "--obelisk-local" => "obelisk-local",
+            "--obelisk-timeout" => "obelisk-timeout", "--obelisk-max-chars" => "obelisk-max-chars",
             "--key" => "key", "--server-cn" => "server-cn", "--max-turns" => "max-turns",
             "--idle-exit" => "idle-exit", "--wait-kickoff" => "wait-kickoff", "--wait-ms" => "wait-ms",
             "--turn-timeout" => "turn-timeout", "--turn-silence-kill" => "turn-silence-kill", "--turn-cap" => "turn-cap",
@@ -9215,9 +9245,10 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         ""
     };
     let nmem_ctx = preflight_nmem(body);
+    let obelisk_ctx = obelisk::preflight_obelisk(cfg, body);
     format!(
-        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}{}",
-        t.id, t.from, t.kind, format!("{}{}", handoff, thread), body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, role_hint, code_notes_hint, nmem_ctx, pulse
+        "[relay mailbox message #{} from {} · kind {}{}]\n{}{}{}\n\n---\nReply with your concrete result/status; your reply is posted to {}. {}. Agent '{}' (harness '{}'), group '{}'.{}{}{}{}{}{}{}{}{}",
+        t.id, t.from, t.kind, format!("{}{}", handoff, thread), body, forwarded_ctx, lead_directives, cfg.reply_to, workspace, cfg.name, cfg.harness_name, cfg.groups, tools, roster, capacity_board, orchestrate, role_hint, code_notes_hint, obelisk_ctx, nmem_ctx, pulse
     )
 }
 
@@ -9301,8 +9332,6 @@ fn process_task(
     };
 
     let f = flavor(&task_cfg);
-    let is_resume = supports_resume(f) && read_session_id(&task_cfg, &session_key).is_some();
-    let prompt = prompt_for_mode(&task_cfg, t, task_wt.as_ref(), is_resume);
     let t0 = Instant::now();
     if task_cfg.progress_secs > 0 {
         let note = format!("Started working on #{} ({}{})…", t.id, task_cfg.harness_name,
@@ -9314,7 +9343,6 @@ fn process_task(
     let mut gate_retries: u32 = 0;
     let mut gate_notes: Vec<String> = Vec::new();
     let mut primary_output = String::new();
-    let mut active_prompt = prompt.clone();
     let (mut active_tier, initial_model) = tier::select_initial_tier(&task_cfg, &t.kind, &t.body);
     if !initial_model.is_empty() && task_cfg.model != initial_model {
         log.log(&format!("task #{}: tier routing selected {} ({})", t.id, active_tier.label(), initial_model));
@@ -9346,6 +9374,12 @@ fn process_task(
             t.id, ctx_decision.prob, ctx_decision.reason, session_key
         ));
     }
+    // Build the prompt after context-fit rotation: a rotated session must get
+    // the full fresh-session prompt (including Obelisk evidence), not the
+    // resumed-session minimal tail.
+    let is_resume = supports_resume(f) && read_session_id(&task_cfg, &session_key).is_some();
+    let prompt = prompt_for_mode(&task_cfg, t, task_wt.as_ref(), is_resume);
+    let mut active_prompt = prompt.clone();
 
     let mut result = loop {
         // Align with any process-wide rate-limit cooldown triggered by sibling slots.
