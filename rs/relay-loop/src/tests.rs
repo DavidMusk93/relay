@@ -7795,6 +7795,27 @@ fn context_fit_vetoes_cross_topic_pollution_and_reuses_high_fit_continuations() 
     let d_low = context::evaluate_context_fit(Some(&prior_seed), "/repo/flowkit", "task", "refactor css button color in navbar", now);
     assert_eq!(d_low.action, context::ContextAction::Fresh);
     assert_eq!(d_low.reason, "low_fit_score");
+
+    // Terse continuation with one shared keyword but no entity anchors still
+    // reuses its thread session (trace E2E claude/codex/rotate continuations).
+    let prior_generic = context::build_next_record(
+        None,
+        false,
+        "/repo/flowkit",
+        "task",
+        "claude task one",
+        now - 30,
+        true,
+    );
+    let d_generic = context::evaluate_context_fit(
+        Some(&prior_generic),
+        "/repo/flowkit",
+        "task",
+        "claude task two",
+        now,
+    );
+    assert_eq!(d_generic.action, context::ContextAction::Reuse, "prob={:.2} reason={}", d_generic.prob, d_generic.reason);
+    assert!(d_generic.prob >= context::REUSE_THRESHOLD);
 }
 
 #[test]

@@ -189,8 +189,11 @@ fn score_context_fit(
         return (0.35 + 0.30 * kw_sim).min(0.65);
     }
     let bucket_bonus = if same_specialized_bucket { 0.22 } else { 0.06 };
-    let score = 0.08
-        + 0.48 * kw_sim
+    // A moderate shared-keyword continuation in the same workdir/thread
+    // (kw_sim ~ 1/3, fresh recency) must stay above REUSE_THRESHOLD so
+    // thread-bound sessions resume; a zero-overlap prompt stays below it.
+    let score = 0.26
+        + 0.72 * kw_sim
         + 0.36 * ent_sim
         + bucket_bonus
         + 0.16 * recency
