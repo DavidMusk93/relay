@@ -2,7 +2,7 @@ import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } fro
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
@@ -3084,6 +3084,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
       shown = keep;
     }
     const toolCount = events.filter(e => e.kind === 'tool').length;
+    const laneChip = traceLaneChip(events, { secs, live });
     const lastTool = [...events].reverse().find(e => e.kind === 'tool');
     const base = phaseOf(status);
     const phase = !live && base === 'working' ? 'done' : (base === 'working' && lastTool ? lastTool.name : base);
@@ -3116,6 +3117,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
         <span class="chips">
           ${secs ? `<span class="chip">${secs}s</span>` : ''}
           <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
+          ${laneChip ? `<span class="chip par" title="Parallel tool spans occupy separate gantt lanes">${esc(laneChip)}</span>` : ''}
         </span>
         ${live ? `<button type="button" class="stop-btn run-stop" data-stop-id="${esc(stopId || String(key).split(':')[0])}">Stop</button>` : ''}
         <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
@@ -3919,7 +3921,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
       const parTitle = lsp && lsp.parallelWith.length
         ? ` · parallel with ${lsp.parallelWith.map(id => '#' + id).join(', ')}`
         : '';
-      const spanHtml = lsp
+      const spanHtml = lsp && (lsp.durationSec > 0 || lsp.parallel)
         ? `<div class="dg-card-span" title="Execution span ${esc(spanText)}${esc(parTitle)}">
             <div class="dg-span-track"><i class="st-${esc(n.status)}" style="left:${lsp.leftPct}%;width:${Math.max(1.5, lsp.widthPct)}%"></i></div>
             <span class="dg-span-txt">${esc(spanText)}${lsp.parallel ? ' ∥' : ''}</span>
@@ -5058,6 +5060,9 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
           if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
           const toolCount = evs.filter(e => e.kind === 'tool').length;
           if (chips[1]) chips[1].textContent = `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`;
+          const laneChip = traceLaneChip(evs, { secs: tr.secs, live: true });
+          const parEl = sec.querySelector('.run-head .chip.par');
+          if ((parEl ? parEl.textContent : '') !== laneChip) { needFullRender = true; return; }
           if (!evs.length) return;
           const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
           if (rebuild) {
