@@ -703,6 +703,11 @@ export function mergeTrackedTodos(
     if (/followup:\s*incomplete/i.test(notesJoined)) return true;
     const cm = /contract:\s*(\d+)\/(\d+)\s+closed\s+\(open:/i.exec(notesJoined);
     if (cm && Number(cm[1]) < Number(cm[2])) return true;
+    const head = p.narrative.slice(0, 320);
+    if (/(?:VERDICT:\s*FAIL|本轮判定仍为\s*FAIL|总体[：:]\s*FAIL|评审结论[：:]\s*FAIL)/i.test(head)
+        && /^\s*FAIL\s+\S+/m.test(p.narrative)) {
+      return true;
+    }
     return false;
   };
 

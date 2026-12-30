@@ -759,3 +759,23 @@ test('mergeTrackedTodos evicts out-of-window historical trackedTodos instead of 
   const merged = mergeTrackedTodos([], tracked, windowMsgs, [], new Set());
   assert.deepEqual(merged.map(t => [t.id, t.lifecycle]), [['113500:e2e', 'queued']]);
 });
+
+test('mergeTrackedTodos does not mark FAIL checklist audit report (#113207) as done', () => {
+  const now = Date.now();
+  const msgs = [
+    { id: 103753, kind: 'task', from: 'lead', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 50000, body: '@e2e analyze SLA' },
+    { id: 113158, kind: 'task', from: 'lead', to: ['@opencode'], state: 'done', reply_to: 103753, ts: now - 20000, body: '@opencode 对照 #103753 原始需求做回归对比' },
+    {
+      id: 113207, kind: 'report', from: 'opencode', reply_to: 113158, state: 'done', ts: now - 10000,
+      body: JSON.stringify({
+        v: 1, status: 'ok',
+        narrative: '**结论：本轮判定仍为 FAIL。**\n```text\nPASS  r1-ok\nFAIL  r2-five-day-query-success — missing 12-24/25\n```',
+        notes: [],
+      }),
+    },
+  ];
+  const merged = mergeTrackedTodos([], {}, msgs, [], new Set());
+  const item = merged.find(t => t.id === '103753:context_drift');
+  assert.ok(item, 'FAIL audit must remain visible');
+  assert.equal(item.lifecycle, 'open', 'FAIL checklist audit must not be marked done');
+});

@@ -30,7 +30,7 @@ REPO_ROOT = Path(os.environ.get("RELAY_REPO_ROOT", str(Path(__file__).resolve().
 STATE_FILE = Path(os.environ.get("RELAY_TODO_STATE", str(REPO_ROOT / ".tmp" / "todo-scheduler-seen.json")))
 COOLDOWN_SECS = int(os.environ.get("RELAY_TODO_COOLDOWN_SECS", "900"))
 MAX_DISPATCHES_PER_TODO = int(os.environ.get("RELAY_TODO_MAX_DISPATCHES", "2"))
-MAX_PER_TICK = int(os.environ.get("RELAY_TODO_MAX_PER_TICK", "4"))
+MAX_PER_TICK = int(os.environ.get("RELAY_TODO_MAX_PER_TICK", "6"))
 STATE_LIMIT = int(os.environ.get("RELAY_TODO_STATE_LIMIT", "200"))
 
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
