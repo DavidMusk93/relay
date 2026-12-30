@@ -253,6 +253,7 @@ export type TaskGraphNode = {
   kind: string;
   status: 'live' | 'done' | 'failed' | 'open';
   summary: string;
+  ts: number;
   isCurrent: boolean;
   isRoot: boolean;
 };
@@ -333,6 +334,7 @@ export function buildTaskGraph(
       kind: String(m.kind || 'task'),
       status: statusOfNode(m),
       summary,
+      ts: Number(m.ts || 0),
       isCurrent,
       isRoot,
     };

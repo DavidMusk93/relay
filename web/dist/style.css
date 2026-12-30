@@ -3078,3 +3078,47 @@ button.ghost.danger:hover:not(:disabled) {
   .aui-terminal-block, .aui-layer-terminal, .report-status, .md-lint, figure.code.log[data-terminal] { transition: none; }
   .aui-terminal-block:active { transform: none; }
 }
+
+/* ---------- Trace span timeline (parallel gantt) ---------- */
+.trace-gantt{margin:5px 10px 7px;padding:6px 9px 7px;border:1px solid var(--rec-line);border-radius:8px;background:var(--rec-tools-bg);font-family:var(--mono);font-size:10px;color:var(--rec-dim)}
+.tg-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.tg-title{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--rec-ink)}
+.tg-meta{font-size:9.5px;color:var(--rec-dim)}
+.tg-axis{display:flex;justify-content:space-between;margin:0 0 2px 26px;font-size:9px;color:var(--rec-dim);opacity:.8;font-variant-numeric:tabular-nums}
+.tg-lane,.tg-marks{display:flex;align-items:center;gap:6px;min-height:15px}
+.tg-lane-lbl{flex:0 0 20px;text-align:right;font-size:9px;color:var(--rec-dim);opacity:.75}
+.tg-track{position:relative;flex:1 1 auto;height:11px;border-radius:4px;background:var(--rec-line-soft);overflow:hidden}
+.tg-bar{position:absolute;top:1px;bottom:1px;min-width:3px;border-radius:3px;background:var(--rec-cmd);color:var(--bg);font-size:8.5px;line-height:9px;padding:0 4px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.25)}
+.tg-bar.st-running{background:repeating-linear-gradient(45deg,var(--rec-warn),var(--rec-warn) 4px,var(--rec-warn-soft) 4px,var(--rec-warn-soft) 8px);color:var(--rec-ink)}
+.tg-bar.fallback{border:1px dashed var(--rec-warn)}
+.tg-mark{position:absolute;top:0;width:2px;height:11px;margin-left:-1px;border-radius:1px;background:var(--rec-ink);opacity:.55}
+.tg-mark.kind-warn{background:var(--rec-err);opacity:.9}
+.tg-mark.kind-text{background:var(--accent);opacity:.7}
+.tg-marks .tg-track{background:transparent}
+.ev-range{flex:0 0 auto;font-size:9.5px;color:var(--rec-dim);background:var(--rec-hover);padding:0 4px;border-radius:3px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ev-range.fallback{color:var(--rec-warn);background:var(--rec-warn-soft)}
+
+/* ---------- Lineage distributed span / parallel timing ---------- */
+.dg-flow{padding:7px 12px 8px;border-bottom:1px solid var(--line);background:var(--surface-2)}
+.dg-flow-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;font-family:var(--mono)}
+.dg-flow-title{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.dg-flow-meta{font-size:9.5px;color:var(--faint)}
+.dg-flow-lane{display:flex;align-items:center;gap:6px;min-height:16px}
+.dg-flow-lbl{flex:0 0 20px;text-align:right;font-family:var(--mono);font-size:9px;color:var(--faint)}
+.dg-flow-track{position:relative;flex:1 1 auto;height:13px;border-radius:4px;background:var(--line);overflow:hidden}
+.dg-flow-bar{position:absolute;top:1px;height:11px;min-width:4px;border-radius:3px;padding:0 4px;background:var(--accent);color:var(--surface);font-family:var(--mono);font-size:8.5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left;cursor:pointer;border:0}
+.dg-flow-bar.st-done{background:var(--ok)}
+.dg-flow-bar.st-failed{background:var(--danger)}
+.dg-flow-bar.st-open{background:var(--faint)}
+.dg-flow-bar.parallel{box-shadow:0 0 0 1.5px var(--signal-soft),inset 0 0 0 1px rgba(255,255,255,.35)}
+.dg-card-span{display:flex;align-items:center;gap:5px;margin-top:2px}
+.dg-span-track{position:relative;flex:1 1 auto;min-width:46px;height:5px;border-radius:3px;background:var(--line);overflow:hidden}
+.dg-span-track i{position:absolute;top:0;bottom:0;min-width:3px;border-radius:3px;background:var(--line-2)}
+.dg-span-track i.st-live{background:var(--accent)}
+.dg-span-track i.st-done{background:var(--ok)}
+.dg-span-track i.st-failed{background:var(--danger)}
+.dg-span-txt{font-family:var(--mono);font-size:8.5px;color:var(--muted);white-space:nowrap}
+.dg-pill.par{color:var(--accent);background:var(--accent-soft)}
+.dg-edge.par{stroke-dasharray:5 3}
+.dg-edge-lbl{font-family:var(--mono);font-size:9px;fill:var(--muted);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
+.dg-edge-lbl.par{fill:var(--accent);font-weight:700}
