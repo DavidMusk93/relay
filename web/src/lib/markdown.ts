@@ -1,6 +1,7 @@
 import { esc } from './text.js';
 import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
+import { renderPhaseTimeline } from './phase-timeline.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE, Tone } from './auto-ui-visual.js';
@@ -1359,7 +1360,7 @@ function collapseIntermediateTurns(raw: string): { preludeHtml: string; mainMd: 
   let mainIdx = nonEmpty.length - 1;
   for (let i = nonEmpty.length - 1; i >= 0; i--) {
     const s = nonEmpty[i];
-    if (s.length >= 350 || /```relay-chart|\*\*已完成\*\*|^#{1,3}\s+/m.test(s)) {
+    if (s.length >= 350 || /```(?:relay-chart|relay-phases)|\*\*已完成\*\*|^#{1,3}\s+/m.test(s)) {
       mainIdx = i;
       break;
     }
@@ -1433,7 +1434,7 @@ export function lintRenderedMarkdown(html: string): string[] {
   const codeMatches = html.matchAll(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi);
   for (const cm of codeMatches) {
     const plain = cm[1].replace(/<[^>]+>/g, '').trim();
-    if (/^relay-(?:contract|dispatch|approve|ask|decision|chart)\s+/i.test(plain)) {
+    if (/^relay-(?:contract|dispatch|approve|ask|decision|chart|phases)\s+/i.test(plain)) {
       errs.push('flattened relay directive leaked into raw code block');
     }
   }
@@ -1545,7 +1546,7 @@ function normalizeFlattenedMarkdown(src: string): string {
   ).join('\n');
   // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
   let out = unwrappedLines.replace(
-    /```(relay-(?:contract|dispatch|approve|ask|decision|chart))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim,
+    /```(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim,
     (_m, lang: string, body: string) => {
       let inner = body.trim();
       // An inline prose mention like "```relay-contract 显式跟踪…" is not a
@@ -1554,9 +1555,10 @@ function normalizeFlattenedMarkdown(src: string): string {
       if (lc === 'relay-contract' && !/-\s*\[[ xX]\]/.test(inner)) return _m;
       if (lc === 'relay-dispatch' && !/(?:^|\s)to\s*:/.test(inner)) return _m;
       if (lc === 'relay-approve' && !/(?:^|\s)item\s*:/.test(inner)) return _m;
+      if (lc === 'relay-phases' && !/^\s*\{/.test(inner)) return _m;
       if (/^relay-contract$/i.test(lang)) {
         inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
-      } else {
+      } else if (lc !== 'relay-phases') {
         inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
       }
       return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
@@ -1763,6 +1765,10 @@ export function fmtBody(raw: unknown): string {
     if (/^relay-chart$/i.test(lang)) {
       const chartHtml = renderChartCard(code);
       if (chartHtml) { html += chartHtml; continue; }
+    }
+    if (/^relay-phases$/i.test(lang)) {
+      const phaseHtml = renderPhaseTimeline(code);
+      if (phaseHtml) { html += phaseHtml; continue; }
     }
     const id = 'c' + (++codeSeq);
     codeStore.set(id, code);
