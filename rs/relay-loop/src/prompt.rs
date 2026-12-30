@@ -24,6 +24,10 @@ const REVIEWER_ADDENDUM: &str = "\
 Review rules: read-only verdict in one round from the provided diff and deterministic receipts; \
 never emit `relay-dispatch`; conclude with explicit `VERDICT: PASS` or `VERDICT: FAIL` plus concrete blockers.";
 
+const REVIEWER_TASK_ADDENDUM: &str = "\
+Reviewer task rules: audit requirements and reports read-only (do not edit product code directly); \
+emit a `relay-contract` checklist and fan out `relay-dispatch` blocks to the owning idle specialists for every uncovered finding.";
+
 const EXPLORE_ADDENDUM: &str = "\
 Explore rules: stay strictly within the branch micro-budget; test one clear hypothesis (prototype or `tla-ts` model); \
 report measurable metrics, trade-offs, and verification receipts so the oracle can compare branches.";
@@ -38,8 +42,10 @@ pub(crate) fn progressive_preamble(cfg: &Config, task_kind: &str) -> String {
     parts.push(COMPACT_CORE_PREAMBLE);
     let kind_low = task_kind.trim().to_ascii_lowercase();
     let role_low = cfg.role.trim().to_ascii_lowercase();
-    if role_low == "reviewer" || kind_low == "review" {
+    if kind_low == "review" {
         parts.push(REVIEWER_ADDENDUM);
+    } else if role_low == "reviewer" {
+        parts.push(REVIEWER_TASK_ADDENDUM);
     } else if kind_low == "explore" {
         parts.push(EXPLORE_ADDENDUM);
     } else {

@@ -4317,9 +4317,21 @@ fn check_dispatch(
     index: usize,
     cfg: &Config,
 ) -> Result<(), String> {
+    check_dispatch_for_kind(d, self_name, depth, chain, index, cfg, "review")
+}
+
+fn check_dispatch_for_kind(
+    d: &Dispatch,
+    self_name: &str,
+    depth: i32,
+    chain: &[String],
+    index: usize,
+    cfg: &Config,
+    task_kind: &str,
+) -> Result<(), String> {
     let to = d.to.trim();
-    if role_cannot_dispatch(cfg) {
-        return Err(format!("role {} cannot dispatch", cfg.role.trim()));
+    if role_cannot_dispatch_kind(cfg, task_kind) {
+        return Err(format!("role {} cannot dispatch on kind {}", cfg.role.trim(), task_kind.trim()));
     }
     if !dispatch_target_ok(to) {
         return Err(format!("invalid target {:?} (use @name)", to));
@@ -4353,12 +4365,21 @@ fn chain_csv(chain: &[String]) -> String {
     chain.join(",")
 }
 
-/// Role lock: the dedicated reviewer (`@opencode`) and the self-iteration agent
-/// (`@opendesign`) never hand work to another agent. Executors keep the existing
-/// delegation budget; a reviewer only produces a verdict, and self-iteration
-/// happens inside the agent's own turns.
+/// Role lock: the self-iteration agent (`@opendesign`) never delegates to
+/// another agent. The dedicated reviewer (`@opencode`) never dispatches during
+/// `kind == "review"` (read-only verdict only, FAIL bounces straight back to
+/// the requester), but CAN dispatch during `kind == "task"` (e.g., lead/ops
+/// audit & context-drift fan-out to owning specialists, #113207).
 fn role_cannot_dispatch(cfg: &Config) -> bool {
-    matches!(cfg.role.trim(), "reviewer" | "self_iterator" | "self-iterator")
+    role_cannot_dispatch_kind(cfg, "review")
+}
+
+fn role_cannot_dispatch_kind(cfg: &Config, task_kind: &str) -> bool {
+    let role = cfg.role.trim();
+    if matches!(role, "self_iterator" | "self-iterator") {
+        return true;
+    }
+    role == "reviewer" && task_kind.trim().eq_ignore_ascii_case("review")
 }
 
 /// Build a compact team roster from sibling `*.harness` files so every agent
@@ -9155,7 +9176,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     } else {
         format!("\nHarness tools for your role (prefer these over hand-rolled commands): {}.", cfg.tools_hint.trim())
     };
-    let orchestrate = if cfg.allow_dispatch && !role_cannot_dispatch(cfg) && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
+    let orchestrate = if cfg.allow_dispatch && !role_cannot_dispatch_kind(cfg, &t.kind) && (t.depth as u32) < cfg.max_dispatch_depth && cfg.max_dispatch_per_turn > 0 {
         let infra_rule = if cfg.name != "flowkit" {
             " If a harness tool (*-lint / *_ops) is missing, broken, or awkward, you may work around it to finish this task, but emit a ```relay-dispatch block to @flowkit with the repro and expected contract so the foundation improves."
         } else {
@@ -9174,7 +9195,7 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
         String::new()
     };
     let roster = preflight_team_roster(cfg);
-    let capacity_board = if cfg.allow_dispatch && !role_cannot_dispatch(cfg) {
+    let capacity_board = if cfg.allow_dispatch && !role_cannot_dispatch_kind(cfg, &t.kind) {
         scheduler::format_capacity_board(&fetch_squad_snapshot(cfg), &cfg.name)
     } else {
         String::new()
@@ -9184,9 +9205,11 @@ fn prompt_for_mode(cfg: &Config, t: &Task, wt: Option<&TaskWorktree>, is_resume:
     } else {
         "\nWhen you edit code, briefly annotate each changed file in a fenced ```relay-notes block (`path: why changed + risk/verification`). For benchmarks/comparisons, emit a fenced ```relay-chart JSON block (`{\"type\":\"bar\"|\"line\"|\"stat\",\"title\":\"...\",\"unit\":\"ms\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}`) for interactive visualization."
     };
-    let role_hint = if cfg.role.trim() == "reviewer" {
+    let role_hint = if cfg.role.trim() == "reviewer" && t.kind == "review" {
         "\nReviewer role: you are the dedicated reviewer. Read-only verdict only: do not edit code, do not dispatch other agents (no buck-passing) and do not ask the requester to re-review an unchanged diff; report findings with concrete `path:line` evidence and state PASS or FAIL in your final summary."
-    } else if role_cannot_dispatch(cfg) {
+    } else if cfg.role.trim() == "reviewer" {
+        "\nReviewer task mode: audit requirements and code/reports read-only (do not edit product code directly), build a `relay-contract` checklist, and emit parallel ```relay-dispatch blocks to the owning idle specialists for every uncovered finding so action closes instead of stalling."
+    } else if role_cannot_dispatch_kind(cfg, &t.kind) {
         "\nSelf-iteration role: propose changes, run the repository gates, self-repair bounded failures, then report concrete evidence. Do not dispatch other agents; review of your diff goes through the dedicated reviewer."
     } else {
         ""
@@ -9574,7 +9597,7 @@ fn process_task(
                     notes.push(format!("scheduler: {}", plan.reason));
                 }
             }
-            match check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, cfg) {
+            match check_dispatch_for_kind(&d, &cfg.name, t.depth, &next_chain, i, cfg, &t.kind) {
                 Ok(()) => {
                     let to = d.to.trim().to_string();
                     let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
@@ -9949,7 +9972,7 @@ fn process_task(
                         notes.push(format!("scheduler: {}", p.reason));
                     }
                 }
-                if check_dispatch(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg).is_ok() {
+                if check_dispatch_for_kind(&d, &cfg.name, t.depth, &next_chain, i, &task_cfg, &t.kind).is_ok() {
                     let to = d.to.trim().to_string();
                     let kind = if d.kind.trim().is_empty() { "task" } else { d.kind.trim() };
                     let next_depth = dispatch_next_depth(&task_cfg, t.depth);

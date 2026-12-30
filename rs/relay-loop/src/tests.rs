@@ -684,9 +684,19 @@ fn reviewer_and_self_iterator_roles_cannot_dispatch() {
     let chain = vec!["lead".to_string(), "opencode".to_string()];
     let d = Dispatch { to: "@pi-go".into(), kind: "task".into(), body: "x".into() };
     cfg.role = "reviewer".into();
+    // On automated L1 review turns, reviewer still cannot dispatch (no buck-passing).
+    assert!(check_dispatch_for_kind(&d, "opencode", 0, &chain, 0, &cfg, "review").unwrap_err().contains("cannot dispatch"));
     assert!(check_dispatch(&d, "opencode", 0, &chain, 0, &cfg).unwrap_err().contains("cannot dispatch"));
+    // On explicit task turns (e.g. context-drift audit & fan-out #113207), reviewer CAN dispatch to owning specialists.
+    assert!(check_dispatch_for_kind(&d, "opencode", 0, &chain, 0, &cfg, "task").is_ok());
+    assert!(!role_cannot_dispatch_kind(&cfg, "task"));
+    assert!(role_cannot_dispatch_kind(&cfg, "review"));
+    assert!(prompt::progressive_preamble(&cfg, "review").contains("never emit `relay-dispatch`"));
+    assert!(prompt::progressive_preamble(&cfg, "task").contains("fan out `relay-dispatch`"));
+    // Self-iterator never dispatches regardless of kind.
     cfg.role = "self_iterator".into();
-    assert!(check_dispatch(&d, "opendesign", 0, &chain, 0, &cfg).unwrap_err().contains("cannot dispatch"));
+    assert!(check_dispatch_for_kind(&d, "opendesign", 0, &chain, 0, &cfg, "task").unwrap_err().contains("cannot dispatch"));
+    assert!(check_dispatch_for_kind(&d, "opendesign", 0, &chain, 0, &cfg, "review").unwrap_err().contains("cannot dispatch"));
     cfg.role = "self-iterator".into();
     assert!(role_cannot_dispatch(&cfg));
     cfg.role = "executor".into();
