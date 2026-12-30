@@ -3123,6 +3123,9 @@ button.ghost.danger:hover:not(:disabled) {
 .dg-edge-lbl{font-family:var(--mono);font-size:9px;fill:var(--muted);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
 .dg-edge-lbl.par{fill:var(--accent);font-weight:700}
 
+/* Parallel timing chips in the run header */
+.run-head .chip.par{background:var(--accent-soft);color:var(--accent);font-weight:600}
+
 /* ---- N-level conversation flow & Emergent Agent Network ---- */
 .reply.is-nested {
   position: relative;

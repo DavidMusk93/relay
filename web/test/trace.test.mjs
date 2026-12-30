@@ -115,6 +115,7 @@ import {
   summarizeTraceSpan,
   traceGanttHtml,
   traceSpanLabel,
+  traceLaneChip,
   buildLineageTimeline,
   lineageFlowHtml,
   lineageEdgeRelation,
@@ -147,6 +148,43 @@ test('parallel overlapping tools render in separate gantt lanes with [t,endT] du
   assert.match(html, /data-start="10" data-end="15" data-duration="5" data-lane="1"/);
   assert.match(html, /left:62\.5%/);
   assert.match(html, /data-marks="1"/);
+});
+
+test('parallel gantt meta reports active time vs wall overlap and run header lane chip', () => {
+  const evs = parseEvents([
+    '+1s -> nowledge-mem.memory_search · query alpha',
+    '+1s -> nowledge-mem.memory_search · query beta',
+    '+2s -> bash · make test',
+    '+4s <- nowledge-mem.memory_search ok 3s · alpha hit',
+    '+6s <- nowledge-mem.memory_search ok 5s · beta hit',
+    '+8s <- bash ok 6s · 64/64 seeds passed',
+    '+12s >> done',
+  ]);
+  const tl = buildTraceTimeline(evs, { secs: 20, live: true });
+  assert.equal(tl.lanes, 3);
+  assert.equal(tl.busy, 14);
+  assert.equal(tl.wall, 20);
+  const html = traceGanttHtml(evs, { secs: 20, live: true });
+  assert.match(html, /data-gantt-lanes="3"/);
+  assert.match(html, /data-gantt-overlap="0"/);
+  assert.match(html, /3 lanes/);
+  assert.match(html, /active 14s/);
+  assert.ok(!/overlap \d/.test(html), 'tool time below wall has no overlap gain');
+
+  // Three parallel tools whose summed duration exceeds wall time.
+  const tight = parseEvents([
+    '+1s -> a · alpha',
+    '+1s -> b · beta',
+    '+2s -> c · gamma',
+    '+4s <- a ok 3s',
+    '+6s <- b ok 5s',
+    '+8s <- c ok 6s',
+  ]);
+  const tightHtml = traceGanttHtml(tight, { secs: 8 });
+  assert.match(tightHtml, /data-gantt-overlap="6"/);
+  assert.match(tightHtml, /overlap 6s/);
+  assert.equal(traceLaneChip(tight, { secs: 8 }), '∥ 3 lanes · active 14s');
+  assert.equal(traceLaneChip(parseEvents(['+0s -> bash · one', '+2s <- bash ok 2s']), { secs: 2 }), '');
 });
 
 test('missing endT falls back to run elapsed and is marked approximate', () => {

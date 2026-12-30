@@ -245,6 +245,13 @@ export function buildTraceTimeline(events, opts = {}) {
         spans,
     };
 }
+/** Compact run-header chip for parallel tool execution ('' when serial). */
+export function traceLaneChip(events, opts = {}) {
+    const tl = buildTraceTimeline(events, opts);
+    if (!tl.parallel)
+        return '';
+    return `∥ ${tl.lanes} lanes · active ${formatSpanDuration(tl.busy)}`;
+}
 export function traceSpanLabel(sp) {
     if (!sp || sp.start === null || sp.end === null)
         return '';
@@ -296,12 +303,14 @@ export function traceGanttHtml(events, opts = {}) {
         ? `<div class="tg-marks" data-marks="1"><span class="tg-lane-lbl">ev</span><div class="tg-track">${markers}</div></div>`
         : '';
     const axis = `<div class="tg-axis"><span>0s</span><span>${esc(formatSpanDuration(tl.end / 2))}</span><span>${esc(formatSpanDuration(tl.end))}</span></div>`;
+    const overlap = Math.max(0, tl.busy - tl.wall);
     const meta = [
         `0→${formatSpanDuration(tl.end)}`,
         tl.lanes > 1 ? `${tl.lanes} lanes` : (tl.lanes === 1 ? '1 lane' : ''),
         tl.busy > 0 ? `active ${formatSpanDuration(tl.busy)}` : '',
+        tl.parallel && overlap > 0 ? `overlap ${formatSpanDuration(overlap)}` : '',
     ].filter(Boolean).join(' · ');
-    return `<div class="trace-gantt${tl.parallel ? ' parallel' : ''}" data-gantt-lanes="${tl.lanes}" data-gantt-end="${tl.end}" data-gantt-busy="${tl.busy}">
+    return `<div class="trace-gantt${tl.parallel ? ' parallel' : ''}" data-gantt-lanes="${tl.lanes}" data-gantt-end="${tl.end}" data-gantt-busy="${tl.busy}" data-gantt-overlap="${overlap}">
     <div class="tg-head"><span class="tg-title">Span timeline</span><span class="tg-meta">${esc(meta)}</span></div>
     ${axis}
     ${laneRows}${marksRow}

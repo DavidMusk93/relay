@@ -32,6 +32,34 @@ def trace(task_id, tool):
     return "\n".join(lines)
 
 
+def parallel_trace(tid, secs=20, agent='pi-od', compact=False):
+    """A live trace with overlapping parallel tool calls and one open
+    fallback span (no matching result yet), so the demo shows gantt lanes."""
+    if compact:
+        return "\n".join([
+            f"#{tid} · {secs}s · turn 2 · parallel tools",
+            f"+0s runner pi (pi-json) started · agent {agent}",
+            "+1s -> nowledge-mem.memory_search · compact alpha",
+            "+1s -> bash · compact suite",
+            "+3s <- nowledge-mem.memory_search ok 2s · hit",
+            "+5s <- bash ok 4s · 32/32 passed",
+        ])
+    return "\n".join([
+        f"#{tid} · {secs}s · turn 3 · parallel tools",
+        f"+0s runner pi (pi-json) started · agent {agent}",
+        "+1s -> nowledge-mem.memory_search · query alpha",
+        "+1s -> nowledge-mem.memory_search · query beta",
+        "+2s -> bash · make test",
+        "+4s <- nowledge-mem.memory_search ok 3s · alpha hit",
+        "+6s <- nowledge-mem.memory_search ok 5s · beta hit",
+        "+8s <- bash ok 6s · 64/64 seeds passed",
+        "+9s -> edit · web/src/lib/trace.ts",
+        "+10s <- edit ok 1s · 3 files changed",
+        "+11s -> bash · long fallback job",
+        "+12s >> summarizing parallel spans",
+    ])
+
+
 def build_state():
     now = int(time.time() * 1000)
     agents = ["pi-od", "pi-go", "agy-dev"]
@@ -100,6 +128,41 @@ def build_state():
                          "ts": now - 50_000, "reply_to": tid, "body": trace(tid, "bash npm run build")})
         live_progress.append({"task_id": tid, "from": agents[i % 3], "ts": now - 50_000,
                               "seq": i + 1, "body": trace(tid, "bash npm run build")})
+    # Parallel timing demo: a live run with overlapping tool spans (3 gantt
+    # lanes plus a fallback span) and a fan-out lineage whose live children
+    # overlap in wall-clock time (2 flow lanes).
+    demo_tid = 7200
+    demo_trace = parallel_trace(demo_tid, 20, 'pi-od')
+    messages.append({"id": demo_tid, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 45_000, "reply_to": 0, "body": "parallel timing demo"})
+    messages.append({"id": demo_tid + 1, "from": "pi-od", "to": ["#chatroom"], "kind": "progress",
+                     "ts": now - 44_000, "reply_to": demo_tid, "body": demo_trace})
+    live_progress.append({"task_id": demo_tid, "from": "pi-od", "ts": now - 44_000,
+                          "seq": 7200, "body": demo_trace})
+
+    lin_root = 7300
+    messages.append({"id": lin_root, "from": "lead", "to": ["#chatroom"], "kind": "task",
+                     "ts": now - 60_000, "reply_to": 0, "body": "parallel lineage root"})
+    for i, (agent, ts_off, dur) in enumerate((("pi-od", 58_000, 12), ("pi-go", 56_000, 9))):
+        cid = lin_root + 1 + i
+        body = parallel_trace(cid, dur, agent, compact=(dur < 12))
+        messages.append({"id": cid, "from": "lead", "to": ["@" + agent], "kind": "task",
+                         "ts": now - ts_off, "reply_to": lin_root, "depth": 1,
+                         "body": f"parallel child {i}: spans and lanes"})
+        messages.append({"id": cid + 10, "from": agent, "to": ["#chatroom"], "kind": "progress",
+                         "ts": now - ts_off + 500, "reply_to": cid, "body": body})
+        live_progress.append({"task_id": cid, "from": agent, "ts": now - ts_off + 500,
+                              "seq": 7300 + i, "body": body})
+    # A serial finished downstream node so the lineage renders both live and done cards.
+    done_child = lin_root + 3
+    done_report = lin_root + 20
+    messages.append({"id": done_child, "from": "lead", "to": ["@agy-dev"], "kind": "task",
+                     "ts": now - 50_000, "reply_to": lin_root, "depth": 1,
+                     "body": "serial follow-up"})
+    messages.append({"id": done_report, "from": "agy-dev", "to": ["#chatroom"], "kind": "report",
+                     "ts": now - 46_000, "reply_to": done_child,
+                     "body": json.dumps({"v": 1, "status": "ok", "narrative": "done",
+                                         "trace": ["+0s -> bash · make test", "+4s <- bash ok 4s · ok"]})})
     probe_id = 7500
     messages.append({"id": probe_id, "from": "lead", "to": ["@pi-od"], "kind": "probe",
                      "ts": now - 40_000, "reply_to": 0, "body": "self-check: report your tool versions"})

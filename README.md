@@ -229,8 +229,10 @@ in Chromium at 1440x900 and 390x844:
 The budget is enforced by `make perf-check`, which starts a committed load
 fixture (`scripts/perf/load_server.py`), measures Chromium at 1440x900 and
 390x844, and fails against `scripts/perf/budget.json` (first paint, render,
-scroll p95, console errors). It needs Python Playwright and Chromium, so it is
-a local gate rather than part of the portable `make ci`.
+scroll p95, console errors). The same fixture carries the parallel timing demo
+(#7200 parallel tool spans, #7300 overlapping lineage) checked by
+`make demo-check` and `make perf-check`. Both need Python Playwright and
+Chromium, so they are local gates rather than part of the portable `make ci`.
 
 ## Parallel agents and self-organized handoff
 
@@ -303,7 +305,7 @@ it, and the report keeps the evidence.
 - **Command palette** — `Ctrl/⌘K` or the Search button opens one field that searches every task's root and replies, channels, agents and a few commands (`Show/Hide probes`, `Pause following`, `Mark all read`, `New channel`). Arrows move, Enter jumps to the task in focus mode.
 - **Probes are low priority** — a run whose kind is `probe` renders as one dim line (agent, verdict, one-line summary, `show`), is excluded when the header `Probes` toggle is off, and gets no recorder panel until opened.
 - **Compressed runs** — a finished recorder panel is a single header line until expanded; live runs keep their trace visible. Trace rows are one line each with a fixed time gutter, a tool call carries its first output line inline (`ok 12ms · line 27 of output`) and the rest stays behind the row's expand affordance.
-- **Parallel timing** — each run trace renders a run-relative span timeline (`0→Ns`): every tool row shows its `[t, endT]` interval and duration while the cumulative `+Ns` time gutter stays compatible, and overlapping parallel calls occupy separate lanes. A tool missing an `endT` falls back to the current run elapsed and is marked approximate (`~` and a dashed bar). Execution Lineage cards, its distributed execution flow lanes and SVG edges express the same spans, parallel overlap (`∥`) and handoff gaps (`+Ns`) across agents.
+- **Parallel timing** — each run trace renders a run-relative span timeline (`0→Ns`): every tool row shows its `[t, endT]` interval and duration while the cumulative `+Ns` time gutter stays compatible, and overlapping parallel calls occupy separate lanes. The run header shows `∥ N lanes · active Xs` and the timeline meta reports active time against wall overlap. A tool missing an `endT` falls back to the current run elapsed and is marked approximate (`~` and a dashed bar). Execution Lineage cards, its distributed execution flow lanes and SVG edges express the same spans, parallel overlap (`∥`) and handoff gaps (`+Ns`) across agents. `make demo-check` serves the fixture's parallel demo (#7200 multi-lane tools, #7300 overlapping fan-out) in Chromium, asserts lanes/overlap/edge labels on desktop and mobile, and saves screenshots.
 - **Structured reports** — a report body is JSON: `{"v":1,"status":"ok|stopped|timeout|error","chip":"…","narrative":"…","trace":["…"],"notes":["…"]}`. The loop writes the fields; the feed renders them — status as a chip, narrative as markdown (headings, lists, code, pipe tables), trace as a collapsed dark recorder block with typed event rows (`execution trace · N events`, open state per message), notes as their own block — and never parses markers out of text. The clamp for long replies applies to the narrative only. A plain-text report (written before this protocol) is split on its markers so it still renders as a status chip, narrative, collapsed trace and notes.
 - **Stable anchoring** — expanding a run, opening a thread or switching a filter keeps the entry you were reading where it was (the first on-screen entry's offset is restored after the mutation). Offscreen entries are laid out normally (no `content-visibility` placeholder), and the feed is not smooth-scrolled so programmatic positions are exact.
 - **Explicit navigation** — a plain load opens at the newest task, a `#task-N` deep link opens in focus mode, and nothing else moves the feed: local toggles keep the anchor and a poll only follows while you are already at the bottom.

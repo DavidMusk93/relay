@@ -1021,10 +1021,17 @@ records each item through the maintained numbered `feedback/` ledger:
 
 An unconfigured loop logs and notes `relay-feedback skipped: feedback_ledger not configured`; it never reports a false delivery receipt. Legacy Raft snapshot `feedback` arrays remain restore-only for backwards compatibility.
 
-`make perf-check` runs a committed fixture (300 messages, 40 tasks, 5 live runs,
-one 200-reply thread) in Chromium at two viewports and fails if first paint,
-render time, scroll p95 or console errors exceed `scripts/perf/budget.json`.
-It requires Python Playwright, so it stays a local gate next to `make ci`.
+Two local gates drive the committed fixture in Chromium and need Python
+Playwright (so they stay next to `make ci`):
+
+- `make perf-check` runs 300 messages, 40 tasks, 8 live runs, one 200-reply
+  thread at 1440x900 and 390x844 across two viewports. It fails if first
+  paint, render, scroll p95, console errors exceed `scripts/perf/budget.json`,
+  or any UI regression check fails.
+- `make demo-check` runs only the parallel timing demo: #7200 multi-lane tool
+  spans, #7300 overlapping lineage flow. It asserts lanes, overlap headings,
+  fallback marks and handoff-gap edges on desktop and mobile, and saves
+  screenshots.
 
 ## Verification
 
