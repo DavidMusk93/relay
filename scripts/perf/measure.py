@@ -74,6 +74,14 @@ def measure(browser, name, viewport):
     }
 
 
+def expand_composer(page):
+    """The composer starts collapsed behind #composerMini; expand it before typing."""
+    collapsed = page.evaluate("() => { const c = document.querySelector('.composer'); return !!c && !c.classList.contains('expanded'); }")
+    if collapsed:
+        page.eval_on_selector('#composerMini', 'el => el.click()')
+        page.wait_for_timeout(120)
+
+
 def scope(page, room, members, others):
     """Channel scope: a channel shows its own agents; the rest stay one click
     away. Returns a list of problems instead of raising, so one run reports all.
@@ -375,6 +383,7 @@ def mention_scope(browser):
                            ("#byte-devops", ["se", "velox", "fd", "e2e", "flowkit"])):
         page.eval_on_selector(f'button[data-room="{room}"]', "el => el.click()")
         page.wait_for_timeout(200)
+        expand_composer(page)
         page.eval_on_selector("#c-body", "el => { el.value = ''; el.focus(); }")
         page.keyboard.type("@")
         page.wait_for_timeout(150)
@@ -439,6 +448,7 @@ def send_while_polling(browser):
     page.on("request", lambda r: posted.append(r.url) if r.method == "POST" and r.url.endswith("/api/messages") else None)
     page.goto("http://127.0.0.1:18792/", wait_until="load")
     page.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    expand_composer(page)
     page.evaluate("() => { const el = document.getElementById('c-body'); el.value = ''; el.focus(); }")
     page.keyboard.type("poll lock test")
     page.wait_for_timeout(2050)
@@ -514,15 +524,19 @@ def mobile_layout_and_features(browser):
             const bar = document.getElementById('focusBar');
             const comp = document.querySelector('.composer-wrap');
             const sbar = document.getElementById('sessionBar');
+            const mini = document.getElementById('composerMini');
+            const miniTxt = document.getElementById('composerMiniText');
             const mnav = document.querySelector('.mobile-nav');
             const feed = document.getElementById('feedScroll');
             const br = bar.getBoundingClientRect();
             const cr = comp.getBoundingClientRect();
             const fr = feed.getBoundingClientRect();
+            const miniBound = !!(mini && getComputedStyle(mini).display !== 'none' && mini.classList.contains('bound') && miniTxt && /^Continue #\\d+/.test(miniTxt.textContent.trim()));
             return {mtab: document.body.getAttribute('data-mtab'),
                     barHidden: bar.hidden, barTop: Math.round(br.top),
                     compVis: getComputedStyle(comp).display !== 'none' && cr.height > 20,
-                    sessionVis: !!(sbar && getComputedStyle(sbar).display !== 'none' && sbar.classList.contains('bound')),
+                    sessionVis: !!(sbar && getComputedStyle(sbar).display !== 'none' && sbar.classList.contains('bound')) || miniBound,
+                    miniBound, miniText: miniTxt ? miniTxt.textContent.trim() : '',
                     navHidden: !!(mnav && getComputedStyle(mnav).display === 'none'),
                     feedHeight: Math.round(fr.height),
                     docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
@@ -556,6 +570,142 @@ def mobile_layout_and_features(browser):
     return problems
 
 
+def parallel_timing_demo(browser):
+    """Demo fixture tasks 7200 / 7300 prove parallel tool spans render as
+    gantt lanes and overlapping downstream agents render as a distributed
+    execution flow, on desktop and without mobile horizontal overflow."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto("http://127.0.0.1:18792/#task-7200", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    page.wait_for_timeout(700)
+    g = page.evaluate("""() => {
+        const host = document.querySelector('.entry[data-task="7200"]');
+        const gantt = host && host.querySelector('.trace-gantt');
+        if (!gantt) return null;
+        const bars = [...gantt.querySelectorAll('.tg-bar')].map(b => {
+            const r = b.getBoundingClientRect();
+            return {lane: Number(b.getAttribute('data-lane')), start: Number(b.getAttribute('data-start')),
+                    end: Number(b.getAttribute('data-end')), left: Math.round(r.left), right: Math.round(r.right),
+                    cls: b.className};
+        });
+        const chips = [...host.querySelectorAll('.run-head .chip')].map(c => c.textContent.trim());
+        const ranges = [...host.querySelectorAll('.run-body .ev-range')].map(e => e.textContent.trim());
+        return {parallel: gantt.classList.contains('parallel'),
+                lanes: Number(gantt.getAttribute('data-gantt-lanes')),
+                laneRows: gantt.querySelectorAll('.tg-lane').length,
+                busy: Number(gantt.getAttribute('data-gantt-busy')),
+                meta: gantt.querySelector('.tg-meta') ? gantt.querySelector('.tg-meta').textContent : '',
+                bars, chips, ranges, rows: host.querySelectorAll('.run-body .ev-tool').length};
+    }""")
+    if not g:
+        problems.append("parallel demo trace must render a span gantt")
+    else:
+        if not g["parallel"] or g["lanes"] != 3 or g["laneRows"] != 3:
+            problems.append(f"parallel trace must render 3 gantt lanes, saw {g['lanes']} ({g['laneRows']} rows)")
+        if g["rows"] != 5:
+            problems.append(f"parallel demo trace must keep all 5 tool rows, saw {g['rows']}")
+        by_lane = {}
+        for bar in g["bars"]:
+            by_lane.setdefault(bar["lane"], []).append(bar)
+        if sorted(by_lane) != [0, 1, 2]:
+            problems.append(f"expected bars on lanes 0/1/2, saw {sorted(by_lane)}")
+        else:
+            a = next((b for b in by_lane[0] if b["start"] == 1), None)
+            b1 = next((b for b in by_lane[1] if b["start"] == 1), None)
+            if not a or not b1 or abs(a["left"] - b1["left"]) > 2 or b1["right"] <= a["right"]:
+                problems.append(f"overlapping tools must share start x in separate lanes: {a} {b1}")
+        fb = [b for b in g["bars"] if "fallback" in b["cls"]]
+        if len(fb) != 1 or fb[0]["start"] != 11 or fb[0]["end"] != 20:
+            problems.append(f"open tool must render one fallback bar [11s→20s], saw {fb}")
+        if not any("3 lanes" in c for c in g["chips"]):
+            problems.append(f"run header must show the parallel lane chip, saw {g['chips']}")
+        if "overlap 4s" not in g["meta"]:
+            problems.append(f"gantt meta must report active-vs-wall overlap (4s), saw {g['meta']!r}")
+        if "[1s→4s] · 3s" not in g["ranges"] or not any(r.startswith("~[11s→20s]") for r in g["ranges"]):
+            problems.append(f"tool rows must keep span labels and fallback mark, saw {g['ranges']}")
+    if errors:
+        problems.append(f"parallel demo console errors: {errors[:2]}")
+    context.close()
+
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto("http://127.0.0.1:18792/#task-7300", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    page.wait_for_timeout(900)
+    lin = page.evaluate("""() => {
+        const nav = document.querySelector('.dep-graph[data-dep-graph="7300"]');
+        if (!nav) return null;
+        const flow = nav.querySelector('.dg-flow');
+        const bars = flow ? [...flow.querySelectorAll('.dg-flow-bar')].map(b => {
+            const r = b.getBoundingClientRect();
+            return {id: b.getAttribute('data-open'), lane: Number(b.getAttribute('data-dg-lane')),
+                    left: Math.round(r.left), right: Math.round(r.right)};
+        }) : [];
+        const cards = [...nav.querySelectorAll('.dg-card')].map(c => ({
+            id: c.getAttribute('data-dg-node'), par: c.getAttribute('data-dg-parallel'),
+            span: c.querySelector('.dg-span-txt') ? c.querySelector('.dg-span-txt').textContent.trim() : ''}));
+        return {lanes: Number(nav.getAttribute('data-lineage-lanes')), flow: !!flow,
+                flowLanes: flow ? flow.querySelectorAll('.dg-flow-lane').length : 0,
+                meta: flow && flow.querySelector('.dg-flow-meta') ? flow.querySelector('.dg-flow-meta').textContent : '',
+                bars, cards, edges: nav.querySelectorAll('.dg-edge').length,
+                edgeLbls: [...nav.querySelectorAll('.dg-edge-lbl')].map(t => t.textContent.trim())};
+    }""")
+    if not lin:
+        problems.append("lineage demo must render an Execution Lineage graph")
+    else:
+        if not lin["flow"] or lin["flowLanes"] < 2 or lin["lanes"] < 2:
+            problems.append(f"lineage must render a multi-lane distributed flow, saw {lin['lanes']} lanes / {lin['flowLanes']} rows")
+        if "parallel" not in lin["meta"]:
+            problems.append(f"lineage flow meta must report parallel overlap, saw {lin['meta']!r}")
+        bars = {b["id"]: b for b in lin["bars"]}
+        a, b1 = bars.get("7301"), bars.get("7302")
+        if not a or not b1 or a["lane"] == b1["lane"] or not (a["left"] < b1["right"] and b1["left"] < a["right"]):
+            problems.append(f"live children #7301/#7302 must overlap in separate flow lanes: {a} {b1}")
+        cards = {c["id"]: c for c in lin["cards"]}
+        for cid, dur in (("7301", "12s"), ("7302", "9s")):
+            c = cards.get(cid)
+            if not c or c["par"] != "1" or "∥" not in c["span"] or dur not in c["span"]:
+                problems.append(f"lineage card #{cid} must show a parallel span of {dur}, saw {c}")
+        root_card = cards.get("7300")
+        if root_card and root_card["span"]:
+            problems.append(f"a node without trace timing must not render a zero-length span, saw {root_card}")
+        if lin["edges"] < 2 or not any(lbl.startswith("+") for lbl in lin["edgeLbls"]):
+            problems.append(f"lineage edges must show handoff gap labels, saw {lin['edges']} edges {lin['edgeLbls']}")
+    if errors:
+        problems.append(f"parallel demo console errors: {errors[:2]}")
+    context.close()
+
+    # Mobile: gantt and flow stay inside the viewport with no horizontal overflow.
+    for tid in (7200, 7300):
+        context = browser.new_context(viewport={"width": 390, "height": 844})
+        page = context.new_page()
+        page.goto(f"http://127.0.0.1:18792/#task-{tid}", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+        page.wait_for_timeout(500)
+        mob = page.evaluate("""() => {
+            const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+            const gantt = document.querySelector('.trace-gantt');
+            const flow = document.querySelector('.dg-flow');
+            const outside = el => el ? [...el.querySelectorAll('.tg-bar, .dg-flow-bar')].filter(b => {
+                const r = b.getBoundingClientRect();
+                return r.left < -1 || r.right > window.innerWidth + 1;
+            }).length : 0;
+            return {overflow, outside: outside(gantt) + outside(flow),
+                    ganttScroll: gantt ? gantt.scrollWidth - gantt.clientWidth : 0,
+                    flowScroll: flow ? flow.scrollWidth - flow.clientWidth : 0};
+        }""")
+        if mob["overflow"] > 1 or mob["outside"] > 0 or mob["ganttScroll"] > 1 or mob["flowScroll"] > 1:
+            problems.append(f"mobile #{tid}: parallel timing overflows horizontally: {mob}")
+        context.close()
+    return problems
+
+
 def update_nav_charts_and_cut_body(browser):
     """Focus view has a prev/next update chart; reports chart test counts;
     status tables offer a chart; cut previews expand full bodies on demand."""
@@ -567,6 +717,8 @@ def update_nav_charts_and_cut_body(browser):
         page.goto("http://127.0.0.1:18792/#task-4039", wait_until="load")
         page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
         page.wait_for_timeout(500)
+        expand_composer(page)
+        page.wait_for_timeout(150)
         info = page.evaluate("""() => {
             const nav = document.getElementById('navHist');
             const sbar = document.getElementById('sessionBar');
@@ -675,6 +827,7 @@ def main():
         scope_problems += live_regressions(browser)
         scope_problems += send_while_polling(browser)
         scope_problems += mobile_layout_and_features(browser)
+        scope_problems += parallel_timing_demo(browser)
         scope_problems += update_nav_charts_and_cut_body(browser)
         shot_dir = os.environ.get("UI_SHOT_DIR", "")
         if shot_dir:
@@ -682,13 +835,15 @@ def main():
             for name, viewport in (("desktop", {"width": 1440, "height": 900}),
                                    ("mobile", {"width": 390, "height": 844})):
                 for kind, url, wait in (("feed", "http://127.0.0.1:18792/", 500),
-                                        ("focus", "http://127.0.0.1:18792/#task-4039", 900)):
+                                        ("focus", "http://127.0.0.1:18792/#task-4039", 900),
+                                        ("parallel", "http://127.0.0.1:18792/#task-7200", 900),
+                                        ("lineage", "http://127.0.0.1:18792/#task-7300", 900)):
                     ctx = browser.new_context(viewport=viewport)
                     shot = ctx.new_page()
                     shot.goto(url, wait_until="load")
                     shot.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
                     shot.wait_for_timeout(wait)
-                    if kind == "feed":
+                    if kind in ("feed", "parallel", "lineage"):
                         shot.evaluate("() => { const sc=document.getElementById('feedScroll'); sc.scrollTop=0; }")
                         shot.wait_for_timeout(150)
                     shot.screenshot(path=str(pathlib.Path(shot_dir) / f"{kind}-{name}.png"))

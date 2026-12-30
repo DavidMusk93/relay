@@ -223,6 +223,10 @@ spec-mutate:
 perf-check:
 	python3 scripts/perf/measure.py
 
+# ---- parallel timing demo test (needs python Playwright + Chromium) ----
+demo-check:
+	python3 scripts/perf/demo_parallel.py
+
 # ---- agent loop runtime identity: every relay-agent@* runs the on-disk binary ----
 # Proves sha256(/proc/<pid>/exe) == sha256(ExecStart binary), start time is not
 # older than that binary, and the capability marker is present. Needs the units,
@@ -246,4 +250,4 @@ ci: test verify-filc release docs-check web-build-check spec-check
 clean:
 	rm -rf $(B)
 
-.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-build auto-ui-train auto-ui-check spec-check spec-mutate perf-check toolchain verify-filc release docs-check docs-format runtime-check dev-gate diag ci clean
+.PHONY: all dst test test-agent web-build web-test web-build-check auto-ui-build auto-ui-train auto-ui-check spec-check spec-mutate perf-check demo-check toolchain verify-filc release docs-check docs-format runtime-check dev-gate diag ci clean
