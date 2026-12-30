@@ -13,6 +13,7 @@ import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js?v=14df72cb';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
+import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -3996,11 +3997,33 @@ function renderBoard(unreadNow, force) {
         <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${continuationBadge(r.body)}${statusChip(status)}</div>
       </div>`;
     };
+    const agGraph = inferAgentGraph(state.messages || []);
+    const graphHtml = agGraph.roles.length ? `
+      <section class="agent-graph-panel" aria-label="Emergent agent relationships">
+        <div class="agp-head">
+          <span>Emergent Agent Network</span>
+          <span class="agp-sub">${agGraph.roles.length} agents · ${agGraph.edges.length} inferred edges</span>
+        </div>
+        <div class="agp-roles">
+          ${agGraph.roles.slice(0, 8).map(r => `
+            <span class="agp-role-chip" title="in=${r.inDegree} out=${r.outDegree} dialogue=${Math.round(r.dialogueRatio * 100)}% reciprocity=${Math.round(r.reciprocity * 100)}%">
+              <span class="mono">@${esc(r.agent)}</span>
+              <span class="agp-role-lbl">${esc(r.inferredRole)}</span>
+            </span>`).join('')}
+        </div>
+        ${agGraph.edges.length ? `<div class="agp-edges">
+          ${agGraph.edges.slice(0, 8).map(e => `
+            <span class="agp-edge-chip">
+              <span class="mono">@${esc(e.from)} → @${esc(e.to)}</span>
+              <span class="agp-edge-meta">${e.dialogueCount ? `${e.dialogueCount} dlg` : ''}${e.dialogueCount && e.delegationCount ? ' · ' : ''}${e.delegationCount ? `${e.delegationCount} del` : ''}${e.reviewCount ? ` · ${e.reviewCount} rev` : ''}</span>
+            </span>`).join('')}
+        </div>` : ''}
+      </section>` : '';
     $('timeline').innerHTML = `<div class="board">${BOARD_COLUMNS.map(([k, label]) => `
       <section class="board-col" data-col="${k}">
         <h3>${label} <span class="cnt">${buckets[k].length}</span></h3>
         <div class="board-cards">${buckets[k].map(card).join('') || '<div class="board-empty">—</div>'}</div>
-      </section>`).join('')}</div>`;
+      </section>`).join('')}</div>${graphHtml}`;
     $('timeline').querySelectorAll('[data-board-sub]').forEach(el => el.onclick = (ev) => {
         ev.stopPropagation();
         const id = Number(el.getAttribute('data-board-sub'));
@@ -4800,20 +4823,30 @@ function renderTimeline(force) {
         };
         const expandAll = expandedReplies.has(r.id) || focusRoot === r.id;
         const visible = selectVisibleReplies(unique, isReplyLive, expandAll);
+        const replyNodes = buildConversationTree(r, visible);
         const hidden = unique.length - visible.length;
         const replies = th.replies.length ? `<div class="replies ${isCol ? 'collapsed' : ''}">
         ${hidden > 0 ? `<button type="button" class="act" data-show-earlier="${esc(r.id)}">Show ${hidden} earlier ${hidden === 1 ? 'reply' : 'replies'}</button>` : ''}
-        ${visible.map(c => {
+        ${replyNodes.map(node => {
+            const c = node.msg;
             const bad = c.kind === 'report' && isTimeout(c.body);
             const longC = false;
             const replyRuns = renderRunsFor(c.id);
             const replyLive = isReplyLive(c.id);
             const canFocusJob = replyLive || c.kind === 'task' || c.kind === 'review';
             const replyAgent = (c.kind === 'report' && c.from && c.from !== 'lead' && c.from !== 'system') ? c.from : '';
-            return `<div class="reply${replyLive ? ' is-live' : ''}" data-msg-id="${esc(c.id)}">
+            const parentRefHtml = (node.parentId && node.parentId !== r.id)
+                ? `<span class="reply-parent-ref" title="Replying to #${esc(node.parentId)}">↩ ${node.parentFrom ? '@' + esc(node.parentFrom) + ' ' : ''}#${esc(node.parentId)}</span>`
+                : '';
+            const discussPillHtml = node.meta.isDialogue
+                ? `<span class="dlg-move dlg-${esc(node.meta.move)}">${esc(node.meta.move.replace('_', ' '))}${node.meta.turn ? ` ${node.meta.turn}/${node.meta.maxTurns}` : ''}</span>`
+                : '';
+            return `<div class="reply${replyLive ? ' is-live' : ''}${node.depth > 1 ? ' is-nested' : ''}" data-msg-id="${esc(c.id)}" data-depth="${esc(node.depth)}">
           <div class="entry-head">
             ${headIdentity(c)}
             <span class="kind ${esc(c.kind)} ${bad ? 'bad' : ''}">${esc(c.kind)}${bad ? ' · timeout' : ''}</span>
+            ${discussPillHtml}
+            ${parentRefHtml}
             ${c.kind === 'task' ? continuationBadge(c.body) : ''}
             ${chainBadge(c)}
             <span class="id">${esc(relTime(c.ts))} · </span>${idBadge(c.id)}

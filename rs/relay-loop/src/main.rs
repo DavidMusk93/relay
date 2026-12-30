@@ -3121,6 +3121,93 @@ fn closure_gate_suppresses_escalation(added: usize, wait_registered: bool, cance
     added > 0 || wait_registered || cancelled
 }
 
+/// Maximum peer-to-peer dialogue turns per thread (mirrors MAX_TURNS in
+/// `web/spec/agent_dialogue.ts`, preventing unbounded chatter).
+const MAX_DIALOGUE_TURNS: u32 = 6;
+
+/// Extract current turn number from an incoming `[relay-discuss ... turn=N/M ...]` header.
+fn extract_dialogue_turn(body: &str) -> u32 {
+    let Some(pos) = body.find("[relay-discuss") else { return 0; };
+    let rest = &body[pos..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    let header = &rest[..end];
+    let Some(tpos) = header.find("turn=") else { return 1; };
+    let after = &header[tpos + 5..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().unwrap_or(1)
+}
+
+/// Parse `relay-discuss` fenced blocks into bounded peer-to-peer `msg` dispatches.
+/// Enforces TLA+ `invBoundedTurns` (drops any reply once `incoming_turn >= MAX_DIALOGUE_TURNS`)
+/// and attaches `[relay-discuss topic=... turn=N/6 move=...]` so Relay FE renders
+/// multi-level conversation flow and `relay-context.mjs` indexes peer edges.
+fn parse_discussions(output: &str, incoming_turn: u32) -> Vec<Dispatch> {
+    if incoming_turn >= MAX_DIALOGUE_TURNS {
+        return Vec::new();
+    }
+    let next_turn = incoming_turn.saturating_add(1).min(MAX_DIALOGUE_TURNS);
+    let mut out = Vec::new();
+    let mut cur: Option<(Vec<String>, String, String, String)> = None;
+    let flush = |cur: Option<(Vec<String>, String, String, String)>, out: &mut Vec<Dispatch>| {
+        if let Some((targets, topic, mv, body)) = cur {
+            let trimmed = body.trim();
+            if trimmed.is_empty() || targets.is_empty() { return; }
+            let clean_topic = if topic.trim().is_empty() {
+                "open-discussion".to_string()
+            } else {
+                topic.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
+            };
+            let clean_move = match mv.trim().to_ascii_lowercase().as_str() {
+                "propose" | "build_on" | "challenge" | "question" | "spark" | "synthesize" => mv.trim().to_ascii_lowercase(),
+                _ => if incoming_turn == 0 { "propose".to_string() } else { "build_on".to_string() },
+            };
+            for to in targets {
+                let msg_body = format!(
+                    "{} [relay-discuss topic={} turn={}/{} move={}]\n{}",
+                    to, clean_topic, next_turn, MAX_DIALOGUE_TURNS, clean_move, trimmed
+                );
+                out.push(Dispatch { to, kind: "msg".to_string(), body: msg_body });
+            }
+        }
+    };
+    for line in output.lines() {
+        let t = line.trim();
+        if cur.is_none() {
+            if t == "```relay-discuss" || t == "``` relay-discuss" {
+                cur = Some((Vec::new(), String::new(), String::new(), String::new()));
+            }
+            continue;
+        }
+        if t == "```" {
+            flush(cur.take(), &mut out);
+            continue;
+        }
+        let (targets, topic, mv, body) = cur.as_mut().unwrap();
+        if let Some(rest) = t.strip_prefix("to:") {
+            for tgt in parse_dispatch_targets(rest) {
+                if !targets.iter().any(|x| x == &tgt) { targets.push(tgt); }
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("topic:") {
+            *topic = rest.trim().trim_matches(|c: char| matches!(c, '`' | '"' | '\'')).to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("move:") {
+            *mv = rest.trim().trim_matches(|c: char| matches!(c, '`' | '"' | '\'')).to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("body:") {
+            *body = rest.trim().to_string();
+        } else if !body.is_empty() || !t.is_empty() {
+            if !body.is_empty() { body.push('\n'); }
+            body.push_str(line);
+        }
+    }
+    flush(cur, &mut out);
+    out
+}
+
 /// Parse every `relay-dispatch` fenced block in the agent's final text.
 /// Supports multi-target `to: @a, @b`, strips markdown backticks around targets,
 /// and strictly excludes `to:`/`kind:` header lines from `d.body`.
@@ -4439,7 +4526,7 @@ fn preflight_team_roster(cfg: &Config) -> String {
     }
     if rows.is_empty() { return String::new(); }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::from("\nTeam roster (delegate cross-repo work via ```relay-dispatch):");
+    let mut out = String::from("\nTeam roster (delegate cross-repo work via ```relay-dispatch, or hold bounded peer dialogues via ```relay-discuss with to:/topic:/move:/body:):");
     for (n, c) in rows {
         out.push_str(&format!("\n  @{}: {}", n, c));
     }
@@ -9592,8 +9679,11 @@ fn process_task(
     }
     let dispatch_budget_ok = can_dispatch(thread_usage_after.input_tokens, cfg.thread_token_cap);
     if cfg.allow_dispatch && output_side_effects_allowed(&result) {
+        let incoming_turn = extract_dialogue_turn(&t.body);
         let parsed_dispatches = if dispatch_budget_ok {
-            parse_dispatches(&result.output)
+            let mut ds = parse_dispatches(&result.output);
+            ds.extend(parse_discussions(&result.output, incoming_turn));
+            ds
         } else {
             let suppressed = parse_dispatches(&result.output);
             if !suppressed.is_empty() {

@@ -3125,3 +3125,90 @@ button.ghost.danger:hover:not(:disabled) {
 
 /* Parallel timing chips in the run header */
 .run-head .chip.par{background:var(--accent-soft);color:var(--accent);font-weight:600}
+
+/* ---- N-level conversation flow & Emergent Agent Network ---- */
+.reply.is-nested {
+  position: relative;
+  border-left: 2px solid color-mix(in srgb, var(--aui-tone-info-accent) 32%, transparent);
+  padding-left: 12px;
+}
+.reply[data-depth="2"] { margin-left: 16px; }
+.reply[data-depth="3"] { margin-left: 32px; }
+.reply[data-depth="4"] { margin-left: 48px; }
+@media (max-width: 640px) {
+  .reply[data-depth="2"] { margin-left: 10px; }
+  .reply[data-depth="3"] { margin-left: 20px; }
+  .reply[data-depth="4"] { margin-left: 28px; }
+}
+.reply-parent-ref {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.dlg-move {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--aui-tone-info-accent);
+  background: var(--aui-tone-info-paper);
+  border: 1px solid color-mix(in srgb, var(--aui-tone-info-accent) 26%, transparent);
+}
+.dlg-move.dlg-challenge {
+  color: var(--aui-tone-warning-accent);
+  background: var(--aui-tone-warning-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-warning-accent) 28%, transparent);
+}
+.dlg-move.dlg-spark, .dlg-move.dlg-synthesize {
+  color: var(--aui-tone-positive-accent);
+  background: var(--aui-tone-positive-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-positive-accent) 28%, transparent);
+}
+.agent-graph-panel {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agp-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.agp-sub {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--muted);
+}
+.agp-roles, .agp-edges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agp-role-chip, .agp-edge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--line);
+  background: var(--aui-tone-neutral-paper);
+  color: var(--ink);
+}
+.agp-role-lbl, .agp-edge-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
