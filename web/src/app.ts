@@ -3555,6 +3555,21 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     // cache/delta history: out-of-window threads cannot be acted on and used to
     // pile up as never-closing Todos in the UI.
     const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number((state as any).window_from || 0));
+    if (todoMessages.length) {
+      const todoIdSet = new Set(todoMessages.map((m: any) => Number(m.id)));
+      const lpIdSet = new Set((state.live_progress || []).map((lp: any) => Number(lp?.task_id || 0)));
+      const nowMs = Date.now();
+      let prunedTracked = false;
+      for (const [tid, rec] of Object.entries(trackedTodos)) {
+        const taskId = Number(rec?.taskId || 0);
+        const ageMs = rec?.ts ? nowMs - Number(rec.ts) : Infinity;
+        if (!todoIdSet.has(taskId) && !lpIdSet.has(taskId) && ageMs > 60_000) {
+          delete trackedTodos[tid];
+          prunedTracked = true;
+        }
+      }
+      if (prunedTracked) saveTrackedTodos();
+    }
     const rawAutoTodos = extractAutoTodos(todoMessages, state.live_progress || [], dismissedTodos);
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;

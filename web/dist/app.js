@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=3c33bb3d';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=debc778f';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=3e8080dd';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=5e8c2c30';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
@@ -4065,6 +4065,22 @@ function renderQueueRail(unreadNow) {
     // cache/delta history: out-of-window threads cannot be acted on and used to
     // pile up as never-closing Todos in the UI.
     const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number(state.window_from || 0));
+    if (todoMessages.length) {
+        const todoIdSet = new Set(todoMessages.map((m) => Number(m.id)));
+        const lpIdSet = new Set((state.live_progress || []).map((lp) => Number(lp?.task_id || 0)));
+        const nowMs = Date.now();
+        let prunedTracked = false;
+        for (const [tid, rec] of Object.entries(trackedTodos)) {
+            const taskId = Number(rec?.taskId || 0);
+            const ageMs = rec?.ts ? nowMs - Number(rec.ts) : Infinity;
+            if (!todoIdSet.has(taskId) && !lpIdSet.has(taskId) && ageMs > 60000) {
+                delete trackedTodos[tid];
+                prunedTracked = true;
+            }
+        }
+        if (prunedTracked)
+            saveTrackedTodos();
+    }
     const rawAutoTodos = extractAutoTodos(todoMessages, state.live_progress || [], dismissedTodos);
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;

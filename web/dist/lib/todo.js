@@ -909,12 +909,22 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             dispatchedTaskId: res.activeTaskId || tid,
         });
     }
+    const OPTIMISTIC_TRACK_MS = 60000;
     for (const [id, rec] of Object.entries(tracked || {})) {
         if (!rec || dismissed.has(id))
             continue;
         // Prefer newer server-side follow-up task if one superseded the locally tracked taskId
         const serverTaskId = Number(serverFollowups.get(id)?.task?.id || 0);
         const effectiveTaskId = serverTaskId > Number(rec.taskId || 0) ? serverTaskId : Number(rec.taskId || 0);
+        const inWindow = byId.has(effectiveTaskId) || lps.some(lp => Number(lp?.task_id) === effectiveTaskId);
+        if (!inWindow) {
+            // Every genuinely queued/running task is Class 0 and always present in /v1/state.
+            // An older locally tracked taskId absent from the canonical state window has
+            // already settled and rolled out — never synthesize a ghost `queued` Todo.
+            const recTs = Number(rec.ts || 0);
+            if (!recTs || (now - recTs) > OPTIMISTIC_TRACK_MS)
+                continue;
+        }
         const res = resolveTreeState(effectiveTaskId, rec.category);
         if (res.lifecycle === 'done' && rec.ts && (now - rec.ts) > DONE_RETENTION_MS)
             continue;

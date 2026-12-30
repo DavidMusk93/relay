@@ -736,3 +736,26 @@ test('harvest-todo-feedback classifies settled scheduler outcomes into anonymize
   assert.equal(rows[0].category, 'continuation');
   assert.equal(rows[0].x.length, 13);
 });
+
+test('mergeTrackedTodos evicts out-of-window historical trackedTodos instead of showing ghost queued items', () => {
+  const now = Date.now();
+  const tracked = {
+    // Old historical follow-up whose taskId rolled out of /v1/state window: must NOT show as queued.
+    '65000:continuation': {
+      id: '65000:continuation', rootId: 65000, category: 'continuation', label: '待续跑',
+      priority: 'P1', agent: 'flowkit', title: '#65000 old todo', evidence: 'old',
+      suggestedPrompt: '@flowkit old', taskId: 65001, ts: now - 3600_000,
+    },
+    // Freshly clicked (<60s) optimistic follow-up before next poll arrives: stays queued.
+    '113500:e2e': {
+      id: '113500:e2e', rootId: 113500, category: 'e2e', label: 'E2E',
+      priority: 'P1', agent: 'e2e', title: '#113500 fresh todo', evidence: 'fresh',
+      suggestedPrompt: '@e2e fresh', taskId: 113501, ts: now - 5_000,
+    },
+  };
+  const windowMsgs = [
+    { id: 113400, kind: 'task', from: 'lead', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 20_000, body: '@e2e check' },
+  ];
+  const merged = mergeTrackedTodos([], tracked, windowMsgs, [], new Set());
+  assert.deepEqual(merged.map(t => [t.id, t.lifecycle]), [['113500:e2e', 'queued']]);
+});
