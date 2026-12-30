@@ -174,6 +174,22 @@ kept_noise = [n for n in noise_ids if n in ids]
 assert len(kept_noise) < len(noise_ids), 'noise flood must be capped by the priority window budget'
 assert noise_ids[0] not in ids, 'oldest noise must yield to the important message'
 print('state priority window ok: important', iid, 'noise kept', len(kept_noise), '/', len(noise_ids))
+
+# Historical failure reports must NOT starve newer lead tasks or status:ok reports
+# out of /api/state (production #111532 / #112153 regression).
+for i in range(70):
+    err_body = json.dumps({'v': 1, 'status': 'error', 'narrative': f'historical failure #{i} ' + 'E' * 4200})
+    st, _ = call('POST', '/api/messages', {'from': 'alice', 'to': ['#chatroom'], 'kind': 'report', 'body': err_body})
+    assert st == 200, st
+st, fresh_task = call('POST', '/api/messages', {'from': 'lead', 'to': ['#chatroom'], 'kind': 'task', 'body': 'fresh lead task after historical failures'})
+assert st == 200, (st, fresh_task)
+st, fresh_ok = call('POST', '/api/messages', {'from': 'alice', 'to': ['#chatroom'], 'kind': 'report', 'reply_to': fresh_task['id'], 'body': json.dumps({'v': 1, 'status': 'ok', 'narrative': 'fresh completed report'})})
+assert st == 200, (st, fresh_ok)
+st, state2 = call('GET', '/api/state')
+ids2 = {m['id'] for m in state2['messages']}
+assert fresh_task['id'] in ids2, 'recent lead task must not be starved by historical error reports'
+assert fresh_ok['id'] in ids2, 'recent status:ok report must not be starved by historical error reports'
+print('state failure starvation regression ok: task', fresh_task['id'], 'ok_report', fresh_ok['id'])
 PY
 # web send as lead
 curl -s -m 5 -b "$JAR" -X POST -d '{"from":"lead","to":["#chatroom"],"kind":"task","body":"web control message"}' "$WEB/api/messages" | grep -q '"ok":true' || { echo "FAIL: web send"; exit 1; }

@@ -2047,14 +2047,6 @@ static int head_contains_ci(const char *body, const char *needle) {
     return strcasestr(head, needle) != NULL;
 }
 
-static int msg_status_is_failure(const message_t *msg) {
-    if (!msg || !msg->body) return 0;
-    const char *sp = strstr(msg->body, "\"status\":\"");
-    if (!sp || (size_t)(sp - msg->body) >= 512) return 0;
-    sp += 10;
-    return !strncmp(sp, "error", 5) || !strncmp(sp, "stopped", 7) || !strncmp(sp, "timeout", 7);
-}
-
 /* Internal automated chatter that must not crowd out operator-facing events.
  * Mirrors `isInternalNoiseMessage` in web/src/lib/view.ts. */
 static int msg_is_internal_noise(const message_t *msg) {
@@ -2080,13 +2072,39 @@ static int msg_is_internal_noise(const message_t *msg) {
     return 0;
 }
 
-/* Admission priority: 0 = active work / human escalation / failure, 1 = normal
- * operator-facing traffic, 2 = internal noise (admitted only in leftover room). */
-static int msg_window_class(const message_t *msg) {
-    if (msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"))) return 0;
+/* True only for genuinely live work: queued or running task/review not
+ * stranded on a closed agent or human mailbox. Ancient @lead queued msgs
+ * and closed-agent reviews must not stay pinned in Class 0 forever. */
+static int msg_is_live_active(const mailbox *m, const message_t *msg) {
+    if (!msg || !msg->state) return 0;
+    if (strcmp(msg->state, "queued") && strcmp(msg->state, "running")) return 0;
     const char *kind = msg->kind ? msg->kind : "";
-    if (!strcmp(kind, "review_escalation")) return 0;
-    if (!strcmp(kind, "report") && msg_status_is_failure(msg)) return 0;
+    if (strcmp(kind, "task") && strcmp(kind, "review")) return 0;
+    if (msg->owner && *msg->owner) {
+        agent_t *oa = find_agent((mailbox *)m, msg->owner);
+        if (oa && oa->closed) return 0;
+    }
+    if (msg->recipients.n > 0) {
+        int any_open_agent = 0;
+        for (int i = 0; i < msg->recipients.n; i++) {
+            const char *r = msg->recipients.v[i];
+            if (is_human_identity(r)) continue;
+            agent_t *ra = find_agent((mailbox *)m, r);
+            if (!ra || !ra->closed) { any_open_agent = 1; break; }
+        }
+        if (!any_open_agent) return 0;
+    }
+    return 1;
+}
+
+/* Admission priority:
+ *   0 = genuinely live active work (queued/running task or review on open agent)
+ *   1 = all operator-facing signal (lead tasks, ok reports, failures, escalations)
+ *       in strict newest-first chronological order so ancient historical failures
+ *       never starve recent completed tasks/reports (#111532 / #112153)
+ *   2 = internal automated noise (admitted only in leftover budget). */
+static int msg_window_class(const mailbox *m, const message_t *msg) {
+    if (msg_is_live_active(m, msg)) return 0;
     if (msg_is_internal_noise(msg)) return 2;
     return 1;
 }
@@ -2125,7 +2143,7 @@ static void state_select_window(mailbox *m, int delta, long long since, state_wi
             message_t *msg = m->msgs[i];
             int is_active = msg->state && (!strcmp(msg->state, "queued") || !strcmp(msg->state, "running"));
             if (delta && !is_active && msg->id <= since) continue;
-            if (msg_window_class(msg) != want) continue;
+            if (msg_window_class(m, msg) != want) continue;
             if (!strcmp(msg->kind, "progress")) {
                 int dup = 0;
                 const char *from = msg->from ? msg->from : "";
@@ -2223,8 +2241,11 @@ static void handle_state(hctx *x) {
             delta = new_count <= 120;
         }
     }
+    state_window sw;
+    state_select_window(m, delta, since, &sw);
+    long long window_from = delta ? state_window_from(m) : (sw.nsel > 0 ? m->msgs[sw.sel[0]]->id : 0);
     if (delta) sb_puts(&out, ",\"delta\":true");
-    sb_printf(&out, ",\"window_from\":%lld", state_window_from(m));
+    sb_printf(&out, ",\"window_from\":%lld", window_from);
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
     long long wnow = wall_ms();
@@ -2244,12 +2265,6 @@ static void handle_state(hctx *x) {
     sb_puts(&out, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
     sb_puts(&out, "],\"messages\":[");
-    /* Scan newest-first up to 300 real messages and the 96 KiB body budget.
-       Tracking already-seen (reply_to, from) progress streams while scanning
-       backwards supersedes older heartbeats in O(window) instead of O(n^2)
-       and stops as soon as the window is full. */
-    state_window sw;
-    state_select_window(m, delta, since, &sw);
     int emitted = 0;
     for (int k = 0; k < sw.nsel; k++) {
         if (emitted++) sb_putc(&out, ',');
