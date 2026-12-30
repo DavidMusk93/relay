@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
-import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
+import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, shouldToastInAppCompletion, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
@@ -1452,7 +1452,10 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
   const trackedTodos: Record<string, TrackedTodoRecord> = { ...(store.get('trackedTodos', {}) || {}) };
   const saveTrackedTodos = () => store.set('trackedTodos', trackedTodos);
   let latestAutoTodos: AutoTodoItem[] = [];
-  alertsOn = store.get('alerts', false);
+  const savedAlerts = store.get('alerts', null);
+  alertsOn = savedAlerts === null
+    ? (typeof Notification !== 'undefined' && Notification.permission === 'granted')
+    : !!savedAlerts;
   view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
   activeRoom = store.get('room', '') || '';
 
@@ -2710,7 +2713,15 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
         $('focusTitle').innerHTML = `<button type="button" class="crumb-parent" data-crumb-open="${esc(sub.parentRootId)}" title="Return to full parent thread #${esc(sub.parentRootId)}">Thread #${esc(sub.parentRootId)}</button><span class="crumb-sep">›</span><span>Job #${esc(focusRoot)}</span>`;
         const cb = $('focusTitle').querySelector('[data-crumb-open]') as HTMLButtonElement | null;
         if (cb) cb.onclick = () => openTask(Number(cb.getAttribute('data-crumb-open')));
-        markTaskRead(sub.parentRootId);
+        // Mark only this sub-job read (not the entire parent thread), so unread
+        // sibling subtask completions under the same parentRootId are never wiped.
+        if (!readMark) readMark = {};
+        const subLast = latestNewsId(sub.replies || []);
+        if (subLast > (readMark[focusRoot] || 0)) {
+          readMark[focusRoot] = subLast;
+          store.set('read', readMark);
+        }
+        refreshUnread(collectThreads());
       } else {
         $('focusTitle').textContent = `Task #${focusRoot}`;
         markTaskRead(focusRoot);
@@ -3291,6 +3302,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
       highWater: effectiveHigh,
       now,
       jobCooldownMs: NOTIFY_JOB_COOLDOWN_MS,
+      maxBurst: 12,
       notifiedIds,
       notifiedJobs,
       notifiedContent,
@@ -5419,10 +5431,12 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
             }
           }
         }
-        const blockedEvents: any[] = [];
+        const inAppToastEvents: any[] = [];
         for (const sup of plan.suppressed) {
-          const { taskId } = raftEventNotificationTarget(sup.ev);
-          if (sup.reason === 'blocked') blockedEvents.push(sup.ev);
+          const { taskId, rootId } = raftEventNotificationTarget(sup.ev);
+          if (shouldToastInAppCompletion(sup.reason, taskId, rootId, focusRoot)) {
+            inAppToastEvents.push(sup.ev);
+          }
           recordNotifyDebug([{
             ts: now,
             id: sup.ev.msg_id,
@@ -5433,21 +5447,32 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
             present,
           }]);
         }
-        if (blockedEvents.length) {
-          const lastEv = blockedEvents[blockedEvents.length - 1];
+        if (inAppToastEvents.length) {
+          const lastEv = inAppToastEvents[inAppToastEvents.length - 1];
           const { taskId } = raftEventNotificationTarget(lastEv);
-          const extra = blockedEvents.length > 1 ? ` (+${blockedEvents.length - 1} more)` : '';
+          const extra = inAppToastEvents.length > 1 ? ` (+${inAppToastEvents.length - 1} more)` : '';
           toast(`✓ @${lastEv.from} · #${taskId} finished${extra}`);
         }
         const failedSeqs = new Set<number>();
-        let deliveredIdx = 0;
-        for (const ev of plan.toNotify) {
-          const { taskId, rootId, tag, jobKey } = raftEventNotificationTarget(ev);
-          const contentKey = notificationContentKey(String(ev.from), taskId, String(ev.summary || ''));
-          if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
-            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: taskId, action: 'suppressed', reason: 'duplicate', present }]);
-            continue;
+        const claimAll = () => {
+          const out: { ev: any; taskId: number; rootId: number; tag: string }[] = [];
+          for (const ev of plan.toNotify) {
+            const { taskId, rootId, tag, jobKey } = raftEventNotificationTarget(ev);
+            const contentKey = notificationContentKey(String(ev.from), taskId, String(ev.summary || ''));
+            if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
+              recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: taskId, action: 'suppressed', reason: 'duplicate', present }]);
+              continue;
+            }
+            out.push({ ev, taskId, rootId, tag });
           }
+          return out;
+        };
+        const locks = (typeof navigator !== 'undefined' && (navigator as any).locks) ? (navigator as any).locks : null;
+        const toDeliver = (locks && typeof locks.request === 'function')
+          ? await locks.request('relay-notify-lock', async () => claimAll()).catch(() => claimAll())
+          : claimAll();
+        let deliveredIdx = 0;
+        for (const { ev, taskId, rootId, tag } of toDeliver) {
           if (deliveredIdx > 0) await new Promise(r => setTimeout(r, 120));
           deliveredIdx++;
           try {

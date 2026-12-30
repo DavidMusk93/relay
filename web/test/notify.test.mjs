@@ -5,6 +5,7 @@ import {
   planRaftEventSync,
   computeCommittedEventCursor,
   raftEventNotificationTarget,
+  shouldToastInAppCompletion,
   notificationContentKey,
   notificationTag,
   NOTIFY_JOB_COOLDOWN_MS,
@@ -651,4 +652,16 @@ test('raftEventNotificationTarget isolates sibling subtasks under the same root_
     'jobKey must scope to the subtask rather than the shared root_id',
   );
   assert.ok(targets.every(t => t.rootId === 103753), 'rootId stays anchored for thread-level unread');
+});
+
+test('shouldToastInAppCompletion surfaces blocked and off-thread visible completions without spamming', () => {
+  assert.equal(shouldToastInAppCompletion('blocked', 114098, 103753, 0), true);
+  assert.equal(shouldToastInAppCompletion('blocked', 114098, 103753, 103753), true);
+  assert.equal(shouldToastInAppCompletion('visible', 114098, 103753, 0), true);
+  assert.equal(shouldToastInAppCompletion('visible', 114098, 103753, 113866), true);
+  assert.equal(shouldToastInAppCompletion('visible', 114098, 103753, 114098), false);
+  assert.equal(shouldToastInAppCompletion('visible', 114098, 103753, 103753), false);
+  for (const r of ['duplicate', 'status', 'stale', 'read']) {
+    assert.equal(shouldToastInAppCompletion(r, 114098, 103753, 0), false);
+  }
 });

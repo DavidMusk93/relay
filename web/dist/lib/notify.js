@@ -111,6 +111,25 @@ export function raftEventNotificationTarget(ev) {
     };
 }
 /**
+ * Whether a Raft completion event suppressed from OS notification delivery
+ * should still surface an in-app completion toast so it is never silently missed.
+ * - `blocked` (OS alerts off / permission denied): always toast.
+ * - `visible` (tab focused): toast unless the operator is already focused on
+ *   this exact task or its parent thread.
+ * - `duplicate` / `status` / `stale` / `read`: never toast.
+ */
+export function shouldToastInAppCompletion(reason, taskId, rootId, focusRoot) {
+    if (reason === 'blocked')
+        return true;
+    if (reason === 'visible') {
+        const f = Number(focusRoot) || 0;
+        if (!f)
+            return true;
+        return f !== Number(taskId) && f !== Number(rootId);
+    }
+    return false;
+}
+/**
  * Whether the operator is actually in front of Relay right now.
  * `document.hidden` alone is not presence: a desktop browser window that sits
  * behind another application or on a second monitor still reports the tab as
