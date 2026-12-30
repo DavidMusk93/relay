@@ -1,3 +1,4 @@
+import { esc } from './text.js?v=6600c36b';
 /* ---------- trace parsing ---------- */
 export function parseProgress(body) {
     const rows = String(body || '').split('\n');
@@ -122,6 +123,342 @@ export function signalBars(lines) {
     secs.forEach(s => { buckets[Math.min(23, Math.floor((s / span) * 24))] += 1; });
     const max = Math.max(1, ...buckets);
     return buckets.map((n, i) => `<i class="${n ? 'on' : ''}${i >= 20 ? ' hot' : ''}" style="height:${3 + Math.round((n / max) * 9)}px"></i>`).join('');
+}
+export function formatSpanDuration(secs) {
+    const s = Number(secs);
+    if (!Number.isFinite(s) || s <= 0)
+        return '0s';
+    if (s >= 3600)
+        return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    if (s >= 60) {
+        const m = Math.floor(s / 60);
+        const rem = Math.round((s % 60) * 10) / 10;
+        return rem ? `${m}m ${rem}s` : `${m}m`;
+    }
+    if (s >= 10)
+        return `${Math.round(s)}s`;
+    return `${Math.round(s * 10) / 10}s`;
+}
+function pctNum(v) {
+    return String(Math.round(v * 100) / 100);
+}
+function eventTitle(e, fallbackKind) {
+    if (!e)
+        return fallbackKind;
+    if (e.kind === 'tool')
+        return `${e.name || 'tool'}${e.detail ? ' · ' + e.detail : ''}`;
+    if (e.kind === 'text')
+        return `text · ${oneLineText((e.lines || []).join(' '))}`;
+    if (e.kind === 'warn' || e.kind === 'meta' || e.kind === 'raw')
+        return `${e.kind} · ${oneLineText(e.text || '')}`;
+    if (e.kind === 'out' || e.kind === 'diff')
+        return `${e.kind} · ${oneLineText((e.lines || []).join(' '))}`;
+    return e.kind || fallbackKind;
+}
+function oneLineText(s) {
+    const flat = String(s || '').replace(/\s+/g, ' ').trim();
+    return flat.length > 56 ? flat.slice(0, 55) + '…' : flat;
+}
+/**
+ * Build a run-relative Gantt timeline from parsed trace events.
+ * Timestamps are the trace's cumulative `+Ns` (run origin 0). Overlapping tool
+ * intervals are assigned to separate lanes; touching serial intervals reuse a
+ * lane. A tool without `endT` falls back to the run elapsed/per-metric end and
+ * is marked `fallback` so the UI can show it as approximate.
+ */
+export function buildTraceTimeline(events, opts = {}) {
+    const list = Array.isArray(events) ? events : [];
+    let maxT = 0;
+    let maxEnd = 0;
+    for (const e of list) {
+        if (!e)
+            continue;
+        if (typeof e.t === 'number' && Number.isFinite(e.t))
+            maxT = Math.max(maxT, e.t);
+        if (typeof e.endT === 'number' && Number.isFinite(e.endT))
+            maxEnd = Math.max(maxEnd, e.endT);
+    }
+    const secsOpt = Number(opts.secs);
+    const baseEnd = Math.max(0, maxT, maxEnd, Number.isFinite(secsOpt) && secsOpt > 0 ? secsOpt : 0);
+    const spans = [];
+    const tools = [];
+    for (let i = 0; i < list.length; i++) {
+        const e = list[i] || {};
+        const kind = String(e.kind || 'raw');
+        const name = String(e.name || '');
+        const detail = String(e.detail || '');
+        const hasT = typeof e.t === 'number' && Number.isFinite(e.t);
+        if (!hasT) {
+            spans.push({ index: i, kind, name, detail, start: null, end: null, duration: 0, lane: -1, state: 'untimed', fallback: false });
+            continue;
+        }
+        const start = Math.max(0, Number(e.t));
+        if (kind === 'tool') {
+            const hasEnd = typeof e.endT === 'number' && Number.isFinite(e.endT);
+            const fallback = !hasEnd;
+            const end = hasEnd ? Math.max(start, Number(e.endT)) : Math.max(start, baseEnd);
+            const sp = {
+                index: i, kind, name, detail, start, end,
+                duration: Math.max(0, end - start),
+                lane: 0,
+                state: hasEnd ? 'done' : 'running',
+                fallback,
+            };
+            spans.push(sp);
+            tools.push(sp);
+        }
+        else {
+            spans.push({ index: i, kind, name, detail, start, end: start, duration: 0, lane: -1, state: 'point', fallback: false });
+        }
+    }
+    const ordered = [...tools].sort((a, b) => (Number(a.start) - Number(b.start)) || (a.index - b.index));
+    const laneEnds = [];
+    for (const sp of ordered) {
+        const start = Number(sp.start);
+        const end = Number(sp.end);
+        let lane = -1;
+        for (let l = 0; l < laneEnds.length; l++) {
+            if (start >= laneEnds[l]) {
+                lane = l;
+                break;
+            }
+        }
+        if (lane < 0) {
+            lane = laneEnds.length;
+            laneEnds.push(end);
+        }
+        else {
+            laneEnds[lane] = Math.max(laneEnds[lane], end);
+        }
+        sp.lane = lane;
+    }
+    const busy = tools.reduce((n, sp) => n + sp.duration, 0);
+    const lanes = laneEnds.length;
+    return {
+        start: 0,
+        end: baseEnd,
+        span: Math.max(1, baseEnd),
+        lanes,
+        busy,
+        wall: baseEnd,
+        parallel: lanes > 1,
+        spans,
+    };
+}
+export function traceSpanLabel(sp) {
+    if (!sp || sp.start === null || sp.end === null)
+        return '';
+    if (sp.kind !== 'tool')
+        return `[${sp.start}s, ${sp.end}s] · 0s`;
+    const approx = sp.fallback ? '~' : '';
+    return `${approx}[${sp.start}s→${sp.end}s] · ${formatSpanDuration(sp.duration)}`;
+}
+export function summarizeTraceSpan(events, opts = {}) {
+    const timeline = buildTraceTimeline(events, opts);
+    const secs = Math.max(Number(opts.secs) || 0, timeline.end);
+    return { timeline, secs, dur: secs > 0 ? formatSpanDuration(secs) : '' };
+}
+/** HTML gantt for one run trace: lane rows for overlapping tools, point markers for other events. */
+export function traceGanttHtml(events, opts = {}) {
+    const list = Array.isArray(events) ? events : [];
+    const tl = buildTraceTimeline(list, opts);
+    const timed = tl.spans.filter(s => s.start !== null);
+    const tools = tl.spans.filter(s => s.kind === 'tool' && s.start !== null);
+    if (!timed.length)
+        return '';
+    if (!tools.length && timed.length < 2)
+        return '';
+    const span = tl.span;
+    const leftPct = (v) => Math.max(0, Math.min(100, (v / span) * 100));
+    const barHtml = (sp) => {
+        const start = Number(sp.start);
+        const end = Number(sp.end);
+        const left = leftPct(start);
+        const width = Math.max(0, Math.min(100 - left, ((end - start) / span) * 100));
+        const ev = list[sp.index];
+        const label = sp.name || 'tool';
+        const title = `${eventTitle(ev, 'tool')} · [${start}s→${end}s] · ${formatSpanDuration(sp.duration)}${sp.fallback ? ' · endT missing → run end' : ''} · lane ${sp.lane + 1}`;
+        return `<span class="tg-bar st-${esc(sp.state)}${sp.fallback ? ' fallback' : ''}" style="left:${pctNum(left)}%;width:${pctNum(width)}%" title="${esc(title)}" data-span-index="${sp.index}" data-start="${start}" data-end="${end}" data-duration="${sp.duration}" data-lane="${sp.lane}">${esc(label)}</span>`;
+    };
+    const markers = timed.filter(sp => sp.kind !== 'tool').map(sp => {
+        const start = Number(sp.start);
+        const ev = list[sp.index];
+        const title = `${eventTitle(ev, sp.kind)} · [${start}s, ${start}s] · 0s`;
+        return `<i class="tg-mark kind-${esc(sp.kind)}" style="left:${pctNum(leftPct(start))}%" title="${esc(title)}" data-span-index="${sp.index}" data-start="${start}" data-end="${start}" data-duration="0"></i>`;
+    }).join('');
+    const laneRows = tools.length
+        ? Array.from({ length: Math.max(1, tl.lanes) }, (_, lane) => {
+            const bars = tools.filter(sp => sp.lane === lane).map(barHtml).join('');
+            return `<div class="tg-lane" data-lane="${lane}"><span class="tg-lane-lbl">L${lane + 1}</span><div class="tg-track">${bars}</div></div>`;
+        }).join('')
+        : '';
+    const marksRow = markers
+        ? `<div class="tg-marks" data-marks="1"><span class="tg-lane-lbl">ev</span><div class="tg-track">${markers}</div></div>`
+        : '';
+    const axis = `<div class="tg-axis"><span>0s</span><span>${esc(formatSpanDuration(tl.end / 2))}</span><span>${esc(formatSpanDuration(tl.end))}</span></div>`;
+    const meta = [
+        `0→${formatSpanDuration(tl.end)}`,
+        tl.lanes > 1 ? `${tl.lanes} lanes` : (tl.lanes === 1 ? '1 lane' : ''),
+        tl.busy > 0 ? `active ${formatSpanDuration(tl.busy)}` : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="trace-gantt${tl.parallel ? ' parallel' : ''}" data-gantt-lanes="${tl.lanes}" data-gantt-end="${tl.end}" data-gantt-busy="${tl.busy}">
+    <div class="tg-head"><span class="tg-title">Span timeline</span><span class="tg-meta">${esc(meta)}</span></div>
+    ${axis}
+    ${laneRows}${marksRow}
+  </div>`;
+}
+/** Build absolute/relative spans for lineage nodes (upstream/current/siblings/downstream). */
+export function buildLineageTimeline(nodes) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const staged = list.map(n => {
+        const events = Array.isArray(n.events) ? n.events : [];
+        const live = n.live !== undefined ? !!n.live : n.status === 'live';
+        const timeline = events.length ? buildTraceTimeline(events, { secs: Number(n.secs) || 0, live }) : null;
+        const durationSec = Math.max(Number(n.secs) || 0, timeline ? timeline.end : 0);
+        const ts = Number(n.ts);
+        const hasTs = Number.isFinite(ts) && ts > 0;
+        return { n, durationSec, hasTs, ts: hasTs ? ts : 0 };
+    });
+    const knownTs = staged.filter(x => x.hasTs).map(x => x.ts);
+    const tsBase = knownTs.length ? Math.min(...knownTs) : 0;
+    const spans = staged.map(({ n, durationSec, hasTs, ts }) => {
+        const startMs = hasTs ? ts : tsBase;
+        const endMs = startMs + Math.max(0, durationSec) * 1000;
+        return {
+            id: Number(n.id),
+            agent: String(n.agent || ''),
+            status: String(n.status || ''),
+            startMs,
+            endMs,
+            durationSec: Math.max(0, durationSec),
+            hasTs,
+            lane: 0,
+            group: 0,
+            parallel: false,
+            parallelWith: [],
+            offsetSec: 0,
+            endOffsetSec: 0,
+            leftPct: 0,
+            widthPct: 0,
+        };
+    });
+    if (!spans.length) {
+        return { startMs: 0, endMs: 0, spanMs: 1000, lanes: 0, maxParallel: 0, spans, byId: new Map() };
+    }
+    const ordered = [...spans].sort((a, b) => (a.startMs - b.startMs) || (a.id - b.id));
+    const laneEnds = [];
+    let group = -1;
+    let groupEnd = -Infinity;
+    for (const sp of ordered) {
+        let lane = -1;
+        for (let l = 0; l < laneEnds.length; l++) {
+            if (sp.startMs >= laneEnds[l]) {
+                lane = l;
+                break;
+            }
+        }
+        if (lane < 0) {
+            lane = laneEnds.length;
+            laneEnds.push(sp.endMs);
+        }
+        else {
+            laneEnds[lane] = Math.max(laneEnds[lane], sp.endMs);
+        }
+        sp.lane = lane;
+        if (sp.startMs < groupEnd) {
+            sp.group = group;
+            groupEnd = Math.max(groupEnd, sp.endMs);
+        }
+        else {
+            group++;
+            sp.group = group;
+            groupEnd = sp.endMs;
+        }
+    }
+    let maxConc = 0;
+    const sweep = [];
+    for (const sp of spans) {
+        if (sp.endMs <= sp.startMs)
+            continue;
+        sweep.push({ t: sp.startMs, d: 1 });
+        sweep.push({ t: sp.endMs, d: -1 });
+    }
+    sweep.sort((a, b) => (a.t - b.t) || (a.d - b.d));
+    let cur = 0;
+    for (const ev of sweep) {
+        cur += ev.d;
+        if (cur > maxConc)
+            maxConc = cur;
+    }
+    for (const a of spans) {
+        const withIds = [];
+        for (const b of spans) {
+            if (a.id === b.id)
+                continue;
+            if (a.startMs < b.endMs && b.startMs < a.endMs)
+                withIds.push(b.id);
+        }
+        a.parallelWith = withIds;
+        a.parallel = withIds.length > 0;
+    }
+    const winStart = Math.min(...spans.map(s => s.startMs));
+    let winEnd = Math.max(...spans.map(s => s.endMs));
+    if (winEnd <= winStart)
+        winEnd = winStart + 1000;
+    const spanMs = Math.max(1000, winEnd - winStart);
+    for (const sp of spans) {
+        sp.offsetSec = (sp.startMs - winStart) / 1000;
+        sp.endOffsetSec = (sp.endMs - winStart) / 1000;
+        sp.leftPct = Math.round(((sp.startMs - winStart) / spanMs) * 10000) / 100;
+        sp.widthPct = Math.round(((sp.endMs - sp.startMs) / spanMs) * 10000) / 100;
+    }
+    const lanes = Math.max(1, laneEnds.length);
+    return {
+        startMs: winStart,
+        endMs: winStart + spanMs,
+        spanMs,
+        lanes,
+        maxParallel: maxConc,
+        spans,
+        byId: new Map(spans.map(s => [s.id, s])),
+    };
+}
+export function lineageFlowHtml(tl) {
+    if (!tl || !tl.spans.length)
+        return '';
+    const lanes = Math.max(1, tl.lanes);
+    const ordered = [...tl.spans].sort((a, b) => (a.startMs - b.startMs) || (a.id - b.id));
+    const bar = (sp) => {
+        const left = Math.max(0, Math.min(100, sp.leftPct));
+        const width = Math.max(0, Math.min(100 - left, sp.widthPct));
+        const par = sp.parallelWith.length ? ` ∥ ${sp.parallelWith.map(id => '#' + id).join(', ')}` : '';
+        const title = `#${sp.id} @${sp.agent} · [${formatSpanDuration(sp.offsetSec)}→${formatSpanDuration(sp.endOffsetSec)}] · ${formatSpanDuration(sp.durationSec)}${par}`;
+        return `<button type="button" class="dg-flow-bar st-${esc(sp.status)}${sp.parallel ? ' parallel' : ''}" data-open="${esc(sp.id)}" data-dg-node="${esc(sp.id)}" data-dg-lane="${sp.lane}" data-start-ms="${sp.startMs}" data-end-ms="${sp.endMs}" style="left:${pctNum(left)}%;width:${Math.max(1.5, width)}%" title="${esc(title)}">#${esc(sp.id)} @${esc(sp.agent)}</button>`;
+    };
+    const laneRows = Array.from({ length: lanes }, (_, lane) => {
+        const bars = ordered.filter(sp => sp.lane === lane).map(bar).join('');
+        return `<div class="dg-flow-lane" data-lane="${lane}"><span class="dg-flow-lbl">L${lane + 1}</span><div class="dg-flow-track">${bars}</div></div>`;
+    }).join('');
+    const span = tl.spanMs / 1000;
+    const parallel = tl.spans.filter(sp => sp.parallel).length;
+    const meta = [`0→${formatSpanDuration(span)}`, `${lanes} ${lanes === 1 ? 'lane' : 'lanes'}`, parallel ? `${parallel} parallel` : ''].filter(Boolean).join(' · ');
+    return `<div class="dg-flow" data-dg-flow="1" data-dg-lanes="${tl.lanes}" data-dg-span-ms="${tl.spanMs}">
+    <div class="dg-flow-hd"><span class="dg-flow-title">Distributed execution flow</span><span class="dg-flow-meta">${esc(meta)}</span></div>
+    ${laneRows}
+  </div>`;
+}
+/** Timing relation rendered on a lineage edge: overlap (`parallel`) or handoff gap. */
+export function lineageEdgeRelation(parent, child) {
+    if (!parent || !child)
+        return { text: '', parallel: false, overlapSec: 0, gapSec: 0 };
+    if (child.startMs < parent.endMs) {
+        const overlapMs = Math.max(0, Math.min(parent.endMs, child.endMs) - child.startMs);
+        const overlapSec = Math.round((overlapMs / 1000) * 10) / 10;
+        return { text: `∥ ${formatSpanDuration(overlapSec)}`, parallel: true, overlapSec, gapSec: 0 };
+    }
+    const gapMs = Math.max(0, child.startMs - parent.endMs);
+    const gapSec = Math.round((gapMs / 1000) * 10) / 10;
+    return { text: `+${formatSpanDuration(gapSec)}`, parallel: false, overlapSec: 0, gapSec };
 }
 const TEST_CMD_RE = /\b(test|pytest|unittest|cargo\s+test|make\s+test|make\s+verify|make\s+perf|make\s+docs|code-lint|md-lint|mr-lint|nmem-lint|vitest|jest|node\s+--test)\b/i;
 export function summarizeActivity(events) {

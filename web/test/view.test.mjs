@@ -482,3 +482,16 @@ test('computeAgentWorkingSlots releases ghost slots when a running task lease ha
   assert.deepEqual((slots.get('se') || []).map(s => s.stopId), [801], 'expired lease #802 must not hold a ghost working slot');
   assert.deepEqual((slots.get('velox') || []).map(s => s.stopId), [803], 'legacy running task with lease_until_ms=0 remains active');
 });
+
+test('buildTaskGraph preserves node timestamps for distributed lineage spans', () => {
+  const msgs = [
+    { id: 2001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: 1000, body: 'root' },
+    { id: 2002, kind: 'task', from: 'fd', to: ['@velox'], reply_to: 2001, ts: 2000, body: 'child' },
+    { id: 2003, kind: 'task', from: 'fd', to: ['@e2e'], reply_to: 2001, ts: 3000, body: 'sibling' },
+  ];
+  const g = buildTaskGraph(msgs, [], 2002);
+  assert.ok(g);
+  assert.equal(g.current.ts, 2000);
+  assert.equal(g.upstream[0].ts, 1000);
+  assert.equal(g.siblings[0].ts, 3000);
+});

@@ -299,6 +299,7 @@ export function buildTaskGraph(allMsgs, liveList, currentId) {
             kind: String(m.kind || 'task'),
             status: statusOfNode(m),
             summary,
+            ts: Number(m.ts || 0),
             isCurrent,
             isRoot,
         };

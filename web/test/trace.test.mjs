@@ -107,3 +107,157 @@ test('parseEvents matches parallel tool calls to their own results in order', ()
   assert.deepEqual(evs[2].lines, ['Next step commentary']);
   assert.equal(evs[3].name, 'bash');
 });
+
+// --- live UI parallel timing: spans, lanes, fallback, lineage -----------------
+
+import {
+  buildTraceTimeline,
+  summarizeTraceSpan,
+  traceGanttHtml,
+  traceSpanLabel,
+  buildLineageTimeline,
+  lineageFlowHtml,
+  lineageEdgeRelation,
+  formatSpanDuration,
+} from '../dist/lib/trace.js';
+
+test('parallel overlapping tools render in separate gantt lanes with [t,endT] durations', () => {
+  const evs = parseEvents([
+    '+10s -> nowledge-mem.memory_search · query A',
+    '+10s -> nowledge-mem.memory_search · query B',
+    '+12s <- nowledge-mem.memory_search ok 2.0s · res A',
+    '+15s <- nowledge-mem.memory_search ok 5.0s · res B',
+    '+16s >> done',
+  ]);
+  const tl = buildTraceTimeline(evs, { secs: 16 });
+  assert.equal(tl.lanes, 2);
+  assert.equal(tl.parallel, true);
+  assert.equal(tl.end, 16);
+  assert.equal(tl.busy, 7);
+  const tools = tl.spans.filter(s => s.kind === 'tool');
+  assert.deepEqual(tools.map(s => [s.start, s.end, s.duration, s.lane]), [[10, 12, 2, 0], [10, 15, 5, 1]]);
+  assert.equal(traceSpanLabel(tools[0]), '[10s→12s] · 2s');
+  assert.equal(traceSpanLabel(tools[1]), '[10s→15s] · 5s');
+
+  const html = traceGanttHtml(evs, { secs: 16 });
+  assert.match(html, /class="trace-gantt parallel"/);
+  assert.match(html, /data-gantt-lanes="2"/);
+  assert.match(html, /class="tg-lane" data-lane="0"/);
+  assert.match(html, /class="tg-lane" data-lane="1"/);
+  assert.match(html, /data-start="10" data-end="15" data-duration="5" data-lane="1"/);
+  assert.match(html, /left:62\.5%/);
+  assert.match(html, /data-marks="1"/);
+});
+
+test('missing endT falls back to run elapsed and is marked approximate', () => {
+  const live = parseEvents(['+2s -> bash · long job', '+4s | partial output']);
+  const tl = buildTraceTimeline(live, { secs: 20, live: true });
+  const tool = tl.spans[0];
+  assert.equal(tool.start, 2);
+  assert.equal(tool.end, 20);
+  assert.equal(tool.duration, 18);
+  assert.equal(tool.fallback, true);
+  assert.equal(tool.state, 'running');
+  const html = traceGanttHtml(live, { secs: 20, live: true });
+  assert.match(html, /st-running fallback/);
+  assert.match(html, /data-endT missing|endT missing/);
+
+  // Without an explicit run secs, fallback still anchors to the newest observed trace timestamp.
+  const finished = parseEvents(['+2s -> bash · long job', '+6s >> note']);
+  const tl2 = buildTraceTimeline(finished);
+  assert.equal(tl2.spans[0].end, 6);
+  assert.equal(tl2.spans[0].duration, 4);
+  assert.equal(tl2.spans[0].fallback, true);
+});
+
+test('single-thread serial tools keep one lane and non-zero completed span telemetry', () => {
+  const evs = parseEvents([
+    '+0s -> bash · one',
+    '+2s <- bash ok 1ms',
+    '+2s -> read · file',
+    '+5s <- read ok 1ms',
+    '+6s >> done',
+  ]);
+  const tl = buildTraceTimeline(evs, { secs: 6 });
+  assert.equal(tl.lanes, 1);
+  assert.equal(tl.parallel, false);
+  assert.equal(tl.busy, 5);
+  const tools = tl.spans.filter(s => s.kind === 'tool');
+  assert.deepEqual(tools.map(s => [s.start, s.end, s.lane]), [[0, 2, 0], [2, 5, 0]]);
+  const html = traceGanttHtml(evs, { secs: 6 });
+  assert.match(html, /data-gantt-lanes="1"/);
+  assert.ok(!/data-lane="1"/.test(html), 'serial trace must not emit a second lane');
+
+  // Completed lineage nodes derive duration from trace events instead of returning 0/''.
+  const done = summarizeTraceSpan(evs, { secs: 0, live: false });
+  assert.equal(done.secs, 6);
+  assert.equal(done.dur, '6s');
+});
+
+test('lineage timeline expresses distributed spans, parallel lanes, and edge timing relations', () => {
+  const lt = buildLineageTimeline([
+    { id: 1, agent: 'lead', status: 'done', ts: 1_000_000, secs: 4 },
+    { id: 2, agent: 'fd', status: 'done', ts: 1_004_000, secs: 6 },
+    { id: 3, agent: 'velox', status: 'done', ts: 1_005_000, secs: 3 },
+    { id: 4, agent: 'e2e', status: 'done', ts: 1_012_000, secs: 2 },
+  ]);
+  assert.equal(lt.lanes, 2);
+  assert.equal(lt.maxParallel, 2);
+  assert.equal(lt.spanMs, 14000);
+  const n2 = lt.byId.get(2);
+  const n3 = lt.byId.get(3);
+  const n4 = lt.byId.get(4);
+  assert.deepEqual(n2.parallelWith, [3]);
+  assert.equal(n2.parallel, true);
+  assert.equal(n3.parallel, true);
+  assert.equal(n4.parallel, false);
+  assert.equal(n2.lane, 0);
+  assert.equal(n3.lane, 1);
+  assert.equal(n2.offsetSec, 4);
+  assert.equal(n2.endOffsetSec, 10);
+  assert.equal(n2.leftPct, 28.57);
+  assert.equal(n2.widthPct, 42.86);
+  assert.equal(n4.offsetSec, 12);
+
+  const flow = lineageFlowHtml(lt);
+  assert.match(flow, /data-dg-flow="1"/);
+  assert.match(flow, /data-dg-lanes="2"/);
+  assert.match(flow, /data-open="2" data-dg-node="2" data-dg-lane="0"/);
+  assert.match(flow, /data-open="3" data-dg-node="3" data-dg-lane="1"/);
+  assert.match(flow, /parallel/);
+
+  const par = lineageEdgeRelation(n2, n3);
+  assert.equal(par.parallel, true);
+  assert.equal(par.overlapSec, 3);
+  assert.equal(par.text, '∥ 3s');
+  const seq = lineageEdgeRelation(n2, n4);
+  assert.equal(seq.parallel, false);
+  assert.equal(seq.gapSec, 2);
+  assert.equal(seq.text, '+2s');
+
+  // Missing message timestamps fall back to a shared origin without crashing.
+  const fallback = buildLineageTimeline([
+    { id: 10, agent: 'a', status: 'live', secs: 3 },
+    { id: 11, agent: 'b', status: 'live', secs: 4 },
+  ]);
+  assert.equal(fallback.byId.get(10).startMs, 0);
+  assert.equal(fallback.byId.get(11).endMs, 4000);
+  assert.equal(fallback.lanes, 2);
+});
+
+test('timing helpers handle minute durations, untimed events, and empty lineage', () => {
+  assert.equal(formatSpanDuration(125), '2m 5s');
+  assert.equal(formatSpanDuration(120), '2m');
+  assert.equal(formatSpanDuration(3725), '1h 2m');
+
+  const evs = parseEvents(['untimed line', '+1s -> bash · ok', '+2s <- bash ok']);
+  const tl = buildTraceTimeline(evs);
+  assert.equal(tl.spans[0].state, 'untimed');
+  assert.equal(tl.spans[0].start, null);
+  assert.match(traceGanttHtml(evs), /Span timeline/);
+
+  const empty = buildLineageTimeline([]);
+  assert.equal(empty.lanes, 0);
+  assert.equal(empty.spans.length, 0);
+  assert.equal(lineageFlowHtml(empty), '');
+});

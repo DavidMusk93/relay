@@ -2,7 +2,7 @@ import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } fro
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from './lib/trace.js';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
@@ -2969,12 +2969,20 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     return `<span class="who" data-at="${esc(s.name)}"><span class="sigil" style="background:${hue(s.name)}">${esc(initials(s.name))}</span>${esc(s.name)}</span>${extra}${by}`;
   }
 
-  function eventsHtml(key, events, cap = 0) {
+  function eventsHtml(key, events, cap = 0, secs = 0, live = false) {
     const start = cap > 0 ? computeRunWindowStart(events.length, cap, false) : 0;
+    const visible = events.slice(start);
+    const timeline = buildTraceTimeline(visible, { secs, live });
+    const spans = timeline.spans;
+    const gantt = traceGanttHtml(visible, { secs, live });
     const head = start > 0
       ? `<button type="button" class="ev-lazy" data-lazy-run="${esc(key)}">↑ ${start} earlier ${start === 1 ? 'event' : 'events'} · scroll up or click to load</button>` : '';
-    return head + events.slice(start).map((e, i) => {
-      i += start;
+    const spanAttr = (sp) => sp && sp.start !== null
+      ? ` title="interval [${sp.start}s, ${sp.end}s] · ${esc(formatSpanDuration(sp.duration))}${sp.fallback ? ' (endT missing → run end)' : ''}" data-start="${sp.start}" data-end="${sp.end}" data-duration="${sp.duration}"`
+      : '';
+    return head + gantt + visible.map((e, idx) => {
+      let i = idx + start;
+      const sp = spans[idx];
       if (e.kind === 'tool') {
         const openKey = key + '#' + i;
         const isOpen = evOpen.has(openKey);
@@ -2984,12 +2992,14 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
         const resPreview = e.result && e.result.includes(' · ') ? e.result.split(' · ').slice(1).join(' · ').trim() : '';
         const previewLine = e.out.length ? e.out[0] : resPreview;
         const extraCount = e.out.length > 1 ? e.out.length - 1 : 0;
+        const spanLabel = traceSpanLabel(sp);
         const statusBadge = e.result
           ? `<span class="status ${failed ? 'err' : 'ok'}">${failed ? 'failed' : 'ok'}</span>${dur ? `<span class="dur">${esc(dur)}</span>` : ''}`
           : `<span class="status running">running…</span>`;
         return `<div class="ev ev-tool ${isOpen ? 'open' : ''}" data-ev="${esc(openKey)}"${hasMore ? '' : ' data-static="1"'}>
           <div class="ev-row">
-            <span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span>
+            <span class="ev-t"${spanAttr(sp)}>${e.t !== null ? '+' + e.t + 's' : ''}</span>
+            ${spanLabel ? `<span class="ev-range${sp && sp.fallback ? ' fallback' : ''}" title="Run-relative span [t, endT]">${esc(spanLabel)}</span>` : ''}
             <span class="caret" style="opacity:${hasMore ? 1 : 0}">▸</span>
             <span class="ev-call"><span class="name">${esc(e.name || 'tool')}</span>${e.detail ? ` <span class="detail">${esc(e.detail)}</span>` : ''}</span>
             ${e.diff.length ? `<span class="dur">${e.diff.filter(l => l.startsWith('-')).length}−/${e.diff.filter(l => l.startsWith('+')).length}+</span>` : ''}
@@ -3000,12 +3010,12 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
           ${e.diff.length ? `<div class="ev-diff ${isOpen ? 'show' : ''}">${e.diff.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div>` : ''}
         </div>`;
       }
-      if (e.kind === 'text') return `<div class="ev ev-text-step"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><div class="ev-text">${mdBlock(e.lines.join('\n'))}</div></div>`;
-      if (e.kind === 'meta') return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
-      if (e.kind === 'warn') return `<div class="ev ev-warn"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'text') return `<div class="ev ev-text-step"><span class="ev-t"${spanAttr(sp)}>${e.t !== null ? '+' + e.t + 's' : ''}</span><div class="ev-text">${mdBlock(e.lines.join('\n'))}</div></div>`;
+      if (e.kind === 'meta') return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t"${spanAttr(sp)}>${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      if (e.kind === 'warn') return `<div class="ev ev-warn"><div class="ev-row"><span class="ev-t"${spanAttr(sp)}>${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
       if (e.kind === 'diff') return `<div class="ev"><div class="ev-diff show">${e.lines.map(l => `<div class="${l.startsWith('-') ? 'del' : 'add'}">${esc(l)}</div>`).join('')}</div></div>`;
       if (e.kind === 'out') return `<div class="ev ev-outline"><span class="ev-t"></span><pre>${e.lines.map(esc).join('\n')}</pre></div>`;
-      return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t">${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
+      return `<div class="ev ev-meta"><div class="ev-row"><span class="ev-t"${spanAttr(sp)}>${e.t !== null ? '+' + e.t + 's' : ''}</span><span>${esc(e.text)}</span></div></div>`;
     }).join('');
   }
 
@@ -3116,7 +3126,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, (expanded || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL)) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body">${eventsHtml(key, shown, (expanded || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL), secs, live) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
       ${runFootHtml(events, secs, live)}
     </section>`;
   }
@@ -3845,22 +3855,39 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     });
   }
 
-  function nodeTelemetry(n: any): { phase: string; secs: number; dur: string } {
+  function nodeTraceData(n: any): { events: any[]; secs: number; live: boolean } {
     const tr = traces.get(`${n.id}:${n.agent}`);
-    const secs = tr && tr.secs ? Number(tr.secs) : 0;
-    const dur = secs >= 3600
-      ? `${Math.floor(secs / 3600)}h${Math.floor((secs % 3600) / 60)}m`
-      : secs >= 60 ? `${Math.floor(secs / 60)}m${secs % 60 ? (secs % 60) + 's' : ''}` : secs > 0 ? `${secs}s` : '';
+    if (tr && tr.lines && tr.lines.length) {
+      return { events: parsedEvents(tr), secs: Number(tr.secs) || 0, live: n.status === 'live' || !!tr.live };
+    }
+    const msgs = state.messages || [];
+    let rep = null;
+    for (const m of msgs) {
+      if (!m || m.kind !== 'report' || Number(m.reply_to) !== Number(n.id)) continue;
+      if (!rep || (m.from === n.agent && rep.from !== n.agent)) rep = m;
+    }
+    if (rep) {
+      const events = parseEvents(reportParts(rep.body).trace);
+      return { events, secs: 0, live: n.status === 'live' };
+    }
+    return { events: [], secs: 0, live: n.status === 'live' };
+  }
+
+  function nodeTelemetry(n: any): { phase: string; secs: number; dur: string; events: any[]; live: boolean } {
+    const td = nodeTraceData(n);
+    const summary = summarizeTraceSpan(td.events, { secs: td.secs, live: td.live });
+    const tr = traces.get(`${n.id}:${n.agent}`);
     if (n.status === 'live') {
-      const evs = tr ? parsedEvents(tr) : [];
-      const sum = evs.length ? summarizeActivity(evs) : null;
+      const sum = td.events.length ? summarizeActivity(td.events) : null;
       const ph = String((sum && sum.stage) || (tr && tr.status ? phaseOf(tr.status) : 'running'));
-      return { phase: ph, secs, dur };
+      return { phase: ph, secs: summary.secs, dur: summary.dur, events: td.events, live: true };
     }
     return {
       phase: n.status === 'done' ? 'done' : n.status === 'failed' ? 'failed' : 'queued',
-      secs: 0,
-      dur: '',
+      secs: summary.secs,
+      dur: summary.dur,
+      events: td.events,
+      live: false,
     };
   }
 
@@ -3868,6 +3895,12 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     const g = buildTaskGraph(state.messages || [], state.live_progress || [], taskId);
     if (!g) return { html: '', sig: '' };
     const allNodes = [...g.upstream, g.current, ...g.siblings, ...g.downstream];
+    const telById = new Map<number, ReturnType<typeof nodeTelemetry>>();
+    for (const n of allNodes) telById.set(Number(n.id), nodeTelemetry(n));
+    const lineage = buildLineageTimeline(allNodes.map(n => {
+      const tel = telById.get(Number(n.id));
+      return { id: Number(n.id), agent: n.agent, status: n.status, ts: Number(n.ts || 0), secs: tel ? tel.secs : 0, live: tel ? tel.live : n.status === 'live', events: tel ? tel.events : [] };
+    }));
     let liveN = 0, doneN = 0, failN = 0, openN = 0;
     const sigParts: string[] = [];
     for (const n of allNodes) {
@@ -3875,25 +3908,41 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
       else if (n.status === 'done') doneN++;
       else if (n.status === 'failed') failN++;
       else openN++;
-      const tel = nodeTelemetry(n);
-      sigParts.push(`${n.id}:${n.status}:${tel.phase}:${tel.dur}`);
+      const tel = telById.get(Number(n.id)) || nodeTelemetry(n);
+      const lsp = lineage.byId.get(Number(n.id));
+      sigParts.push(`${n.id}:${n.status}:${tel.phase}:${tel.dur}:${lsp ? `${lsp.startMs}-${lsp.endMs}@${lsp.lane}` : ''}`);
     }
     const card = (n: any, role: 'up' | 'cur' | 'sib' | 'down') => {
-      const tel = nodeTelemetry(n);
+      const tel = telById.get(Number(n.id)) || nodeTelemetry(n);
+      const lsp = lineage.byId.get(Number(n.id));
+      const spanText = lsp ? `[${formatSpanDuration(lsp.offsetSec)}→${formatSpanDuration(lsp.endOffsetSec)}] · ${formatSpanDuration(lsp.durationSec)}` : '';
+      const parTitle = lsp && lsp.parallelWith.length
+        ? ` · parallel with ${lsp.parallelWith.map(id => '#' + id).join(', ')}`
+        : '';
+      const spanHtml = lsp
+        ? `<div class="dg-card-span" title="Execution span ${esc(spanText)}${esc(parTitle)}">
+            <div class="dg-span-track"><i class="st-${esc(n.status)}" style="left:${lsp.leftPct}%;width:${Math.max(1.5, lsp.widthPct)}%"></i></div>
+            <span class="dg-span-txt">${esc(spanText)}${lsp.parallel ? ' ∥' : ''}</span>
+          </div>`
+        : '';
       const badge = n.status === 'live'
         ? `<span class="dg-pill live"><span class="dot busy"></span>${esc(tel.phase)}${tel.dur ? ` · ${esc(tel.dur)}` : ''}</span>`
         : n.status === 'done'
-          ? `<span class="dg-pill ok">✓ done</span>`
+          ? `<span class="dg-pill ok">✓ done${tel.dur ? ` · ${esc(tel.dur)}` : ''}</span>`
           : n.status === 'failed'
-            ? `<span class="dg-pill err">✗ failed</span>`
-            : `<span class="dg-pill open">○ queued</span>`;
-      return `<button type="button" class="dg-card role-${role} st-${esc(n.status)}" data-open="${esc(n.id)}" data-dg-node="${esc(n.id)}" data-dg-role="${role}" data-dg-st="${esc(n.status)}" title="#${esc(n.id)} · @${esc(n.agent)} · ${esc(n.kind)} (${esc(n.status)}): ${esc(n.summary)}">
+            ? `<span class="dg-pill err">✗ failed${tel.dur ? ` · ${esc(tel.dur)}` : ''}</span>`
+            : `<span class="dg-pill open">○ queued${tel.dur ? ` · ${esc(tel.dur)}` : ''}</span>`;
+      const parBadge = lsp && lsp.parallel
+        ? `<span class="dg-pill par" title="Overlapping parallel execution${esc(parTitle)}">∥ parallel</span>`
+        : '';
+      return `<button type="button" class="dg-card role-${role} st-${esc(n.status)}" data-open="${esc(n.id)}" data-dg-node="${esc(n.id)}" data-dg-role="${role}" data-dg-st="${esc(n.status)}" data-dg-start-ms="${lsp ? lsp.startMs : ''}" data-dg-end-ms="${lsp ? lsp.endMs : ''}" data-dg-lane="${lsp ? lsp.lane : ''}" data-dg-parallel="${lsp && lsp.parallel ? '1' : '0'}" title="#${esc(n.id)} · @${esc(n.agent)} · ${esc(n.kind)} (${esc(n.status)}): ${esc(n.summary)}">
         <div class="dg-card-top">
           <span class="dg-sigil" style="background:${hue(n.agent)}">${esc(initials(n.agent))}</span>
           <span class="dg-id">#${esc(n.id)}</span>
           <span class="dg-ag">@${esc(n.agent)}</span>
         </div>
-        <div class="dg-card-foot">${badge}</div>
+        ${spanHtml}
+        <div class="dg-card-foot">${badge}${parBadge}</div>
       </button>`;
     };
 
@@ -3911,11 +3960,13 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
       openN ? `<span class="dg-stat open">○ ${openN} queued</span>` : '',
     ].filter(Boolean).join('');
 
-    const html = `<nav class="dep-graph" data-dep-graph="${esc(taskId)}" data-dep-sig="${esc(sigParts.join('|'))}" aria-label="Task dependency graph">
+    const flow = allNodes.length > 1 ? lineageFlowHtml(lineage) : '';
+    const html = `<nav class="dep-graph" data-dep-graph="${esc(taskId)}" data-dep-sig="${esc(sigParts.join('|'))}" data-lineage-lanes="${lineage.lanes}" data-lineage-span-ms="${lineage.spanMs}" aria-label="Task dependency graph">
       <div class="dg-head">
         <span class="dg-title">Execution Lineage</span>
         <div class="dg-stats">${stats}</div>
       </div>
+      ${flow}
       <div class="dg-stage">
         <svg class="dg-svg" aria-hidden="true"></svg>
         <div class="dg-tiers">${upTier}${midTier}${downTier}</div>
@@ -3951,23 +4002,39 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     };
 
     const paths: string[] = [];
+    const spanOf = (el: HTMLElement) => {
+      const rawS = el.getAttribute('data-dg-start-ms') || '';
+      const rawE = el.getAttribute('data-dg-end-ms') || '';
+      if (!rawS || !rawE) return null;
+      const startMs = Number(rawS);
+      const endMs = Number(rawE);
+      return Number.isFinite(startMs) && Number.isFinite(endMs) ? { startMs, endMs } : null;
+    };
+    const emitEdges = (parentEl: HTMLElement, targets: { el: HTMLElement; pt: { x: number; y: number }; cls: string }[]) => {
+      const parentSpan = spanOf(parentEl);
+      const specs = computeBusEdges(pt(parentEl, 'bottom'), targets.map(t => ({ pt: t.pt, cls: t.cls })));
+      targets.forEach((t, i) => {
+        const spec = specs[i];
+        if (!spec) return;
+        const rel = lineageEdgeRelation(parentSpan, spanOf(t.el));
+        const cls = `${t.cls}${rel.parallel ? ' par' : ''}`;
+        paths.push(`<path class="dg-edge ${cls}" d="${spec.d}" />`);
+        if (rel.text) {
+          paths.push(`<text class="dg-edge-lbl${rel.parallel ? ' par' : ''}" x="${t.pt.x}" y="${Math.max(10, spec.busY - 3)}" text-anchor="middle">${esc(rel.text)}</text>`);
+        }
+      });
+    };
     const parentEl = ups.length ? ups[ups.length - 1] : null;
     if (parentEl) {
-      const pOut = pt(parentEl, 'bottom');
       const midTargets = [
-        { pt: pt(cur, 'top'), cls: `st-${cur.getAttribute('data-dg-st') || 'open'} to-cur` },
-        ...sibs.map(s => ({ pt: pt(s, 'top'), cls: `st-${s.getAttribute('data-dg-st') || 'open'} to-sib` })),
+        { el: cur, pt: pt(cur, 'top'), cls: `st-${cur.getAttribute('data-dg-st') || 'open'} to-cur` },
+        ...sibs.map(s => ({ el: s, pt: pt(s, 'top'), cls: `st-${s.getAttribute('data-dg-st') || 'open'} to-sib` })),
       ];
-      for (const e of computeBusEdges(pOut, midTargets)) {
-        paths.push(`<path class="dg-edge ${e.cls}" d="${e.d}" />`);
-      }
+      emitEdges(parentEl, midTargets);
     }
     if (downs.length) {
-      const cOut = pt(cur, 'bottom');
-      const downTargets = downs.map(d => ({ pt: pt(d, 'top'), cls: `st-${d.getAttribute('data-dg-st') || 'open'} to-down` }));
-      for (const e of computeBusEdges(cOut, downTargets)) {
-        paths.push(`<path class="dg-edge ${e.cls}" d="${e.d}" />`);
-      }
+      const downTargets = downs.map(d => ({ el: d, pt: pt(d, 'top'), cls: `st-${d.getAttribute('data-dg-st') || 'open'} to-down` }));
+      emitEdges(cur, downTargets);
     }
     svg.innerHTML = paths.join('');
   }
@@ -4629,7 +4696,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     runLoaded.set(key, next);
     const prevHeight = body.scrollHeight;
     const prevTop = body.scrollTop;
-    body.innerHTML = eventsHtml(key, shown, next >= shown.length ? 0 : next);
+    body.innerHTML = eventsHtml(key, shown, next >= shown.length ? 0 : next, tr.secs, !tr.closed);
     bindRunEventToggles(body);
     const lazyBtn = body.querySelector('.ev-lazy') as HTMLElement | null;
     if (lazyBtn) lazyBtn.onclick = () => loadMoreRunEvents(sec, key, body);
@@ -4996,7 +5063,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
           if (rebuild) {
             const shown = filterEventsForRun(evs);
             const cap = (runOpen.has(key) || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL);
-            body.innerHTML = eventsHtml(key, shown, cap);
+            body.innerHTML = eventsHtml(key, shown, cap, tr.secs, true);
             bindRunEventToggles(body);
             bindRunLazy(sec, key, body as HTMLElement);
           }
