@@ -307,6 +307,23 @@ static message_t *find_msg(mailbox *m, long long id) {
     for (int i = m->n_msgs - 1; i >= 0; i--) if (m->msgs[i]->id == id) return m->msgs[i];
     return NULL;
 }
+/* Count genuinely waiting (claimable) entries in an agent's queue.
+ * a->q retains running tasks so expired leases can be re-delivered by poll,
+ * but a running task with an active lease is occupying a slot, not waiting
+ * for one. Reporting raw a->qn caused the UI to show "queued N" alongside
+ * idle slots and caused the todo-scheduler to double-subtract running slots. */
+static int agent_pending_count(mailbox *m, const agent_t *a, long long wnow) {
+    int n = 0;
+    for (int i = 0; i < a->qn; i++) {
+        message_t *msg = find_msg(m, a->q[i]);
+        if (!msg) continue;
+        if (a->closed && strcmp(msg->kind, "shutdown")) continue;
+        int deliverable = !msg->state || !strcmp(msg->state, "queued")
+            || (!strcmp(msg->state, "running") && msg->lease_until_ms < wnow);
+        if (deliverable) n++;
+    }
+    return n;
+}
 /* Poll priority: control/shutdown first, then the dedicated reviewer's
  * `review` work, then normal tasks, chat messages and low-priority probes.
  * Stable within a priority by ascending message id (queue/FIFO order). */
@@ -1957,7 +1974,7 @@ static void handle_pulse(hctx *x) {
         if (!online) continue;
         if (ae++) sb_putc(&out, ',');
         sb_puts(&out, "{\"name\":"); sb_json_str(&out, a->name, strlen(a->name));
-        sb_printf(&out, ",\"slots\":%d,\"pending\":%d,\"caps\":", a->slots, a->qn);
+        sb_printf(&out, ",\"slots\":%d,\"pending\":%d,\"caps\":", a->slots, agent_pending_count(m, a, lp_now));
         sb_strlist(&out, &a->caps);
         sb_putc(&out, '}');
     }
@@ -2210,6 +2227,7 @@ static void handle_state(hctx *x) {
     sb_printf(&out, ",\"window_from\":%lld", state_window_from(m));
     sb_puts(&out, ",\"agents\":[");
     int sae = 0;
+    long long wnow = wall_ms();
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
         if (is_human_identity(a->name)) continue;
@@ -2221,7 +2239,7 @@ static void handle_state(hctx *x) {
         sb_puts(&out, ",\"topics\":"); sb_strlist(&out, &a->topics);
         int online = !a->closed && a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS;
         sb_printf(&out, ",\"pending\":%d,\"closed\":%s,\"online\":%s,\"reg_idx\":%lld,\"slots\":%d}",
-                  a->qn, a->closed ? "true" : "false", online ? "true" : "false", a->reg_idx, a->slots);
+                  agent_pending_count(m, a, wnow), a->closed ? "true" : "false", online ? "true" : "false", a->reg_idx, a->slots);
     }
     sb_puts(&out, "],\"groups\":[");
     for (int i = 0; i < m->n_groups; i++) { if (i) sb_putc(&out, ','); sb_group(&out, &m->groups[i]); }
@@ -2369,15 +2387,17 @@ static void handle_metrics(hctx *x) {
     ev_latest = n_events > 0 ? m->events[n_events - 1]->seq : 0;
     for (int i = 0; i < n_events; i++) if (m->events[i]->seq > ev_ack) ev_unacked++;
     long long now = now_ms();
+    long long wnow = wall_ms();
     n_agents = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
         if (is_human_identity(a->name)) continue;
         n_agents++;
-        if (a->closed) { n_closed++; queued_closed += a->qn; }
+        int pend = agent_pending_count(m, a, wnow);
+        if (a->closed) { n_closed++; queued_closed += pend; }
         else {
             if (a->last_seen_ms > 0 && (now - a->last_seen_ms) < ONLINE_WINDOW_MS) n_online++;
-            queued_total += a->qn;
+            queued_total += pend;
         }
     }
     n_groups = m->n_groups;
@@ -2493,6 +2513,7 @@ static void handle_agents(hctx *x) {
     mailbox *m = x->m;
     sb out; sb_init(&out); sb_puts(&out, "{\"agents\":[");
     pthread_mutex_lock(&m->mu);
+    long long wnow = wall_ms();
     int ae = 0;
     for (int i = 0; i < m->n_agents; i++) {
         agent_t *a = &m->agents[i];
@@ -2503,7 +2524,7 @@ static void handle_agents(hctx *x) {
         sb_puts(&out, ",\"caps\":"); sb_strlist(&out, &a->caps);
         sb_puts(&out, ",\"groups\":"); sb_strlist(&out, &a->groups);
         sb_puts(&out, ",\"topics\":"); sb_strlist(&out, &a->topics);
-        sb_printf(&out, ",\"pending\":%d,\"closed\":%d}", a->qn, a->closed);
+        sb_printf(&out, ",\"pending\":%d,\"closed\":%d}", agent_pending_count(m, a, wnow), a->closed);
     }
     pthread_mutex_unlock(&m->mu);
     sb_puts(&out, "]}");

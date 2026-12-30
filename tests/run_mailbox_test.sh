@@ -316,6 +316,56 @@ grep -Fq 'support incremental state diffs' "$T/fb-readback.md" || { echo "FAIL: 
 grep -q '\[0001\](0001-' "$FB_LEDGER/README.md" || { echo "FAIL: ledger index missing record 0001"; exit 1; }
 METRICS=$(curl -s -m 4 -b "$JAR" "$WEB/api/metrics")
 case "$METRICS" in *'"message_body_bytes"'*'"feedback_total":0'*'"raft_propose"'*'"raft_read_index"'*) ;; *) echo "FAIL: metrics missing expected fields: $METRICS"; exit 1;; esac
+# pending count excludes actively running (leased) tasks so idle slots do not
+# show "queued N" for in-flight work or double-subtract in todo-scheduler.
+python3 - "$WEB" "$JAR" "$LEADER_API" "$T/ca" <<'PY'
+import sys, json, ssl, http.client, urllib.request
+from urllib.parse import urlsplit
+u = urlsplit(sys.argv[1]); base = u.path.rstrip('/')
+leader_api = sys.argv[3].rstrip('/')
+ca_dir = sys.argv[4]
+token = ''
+for line in open(sys.argv[2]):
+    parts = line.rstrip('\n').split('\t')
+    if len(parts) >= 7 and parts[5] == 'relay_sess':
+        token = parts[6]
+ctx = ssl.create_default_context(cafile=f"{ca_dir}/ca.crt")
+ctx.load_cert_chain(f"{ca_dir}/alice.crt", f"{ca_dir}/alice.key")
+ctx.check_hostname = False
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(leader_api + path, data=data, method=method)
+    if data is not None: req.add_header('Content-Type', 'application/json')
+    with opener.open(req, timeout=5) as r:
+        return json.loads(r.read().decode() or '{}')
+def web_get(path):
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+    conn.request('GET', base + path, headers={'Cookie': 'relay_sess=' + token})
+    r = conn.getresponse()
+    return json.loads(r.read().decode() or '{}')
+def pending_of(name):
+    s = next(a['pending'] for a in web_get('/api/state')['agents'] if a['name'] == name)
+    p = next(a['pending'] for a in api('GET', '/v1/pulse')['agents'] if a['name'] == name)
+    ag = next(a['pending'] for a in api('GET', '/v1/agents')['agents'] if a['name'] == name)
+    assert s == p == ag, (s, p, ag)
+    return s
+
+# Refresh alice presence so she appears in /v1/pulse
+api('GET', '/v1/agents/alice/poll?wait=0&max=0')
+base_p = pending_of('alice')
+sent = api('POST', '/v1/messages', {'from': 'alice', 'to': ['@alice'], 'kind': 'task', 'body': 'pending slot accounting probe'})
+tid = sent['id']
+assert pending_of('alice') == base_p + 1, f'queued task must increment pending: {pending_of("alice")} vs {base_p + 1}'
+api('POST', '/v1/agents/alice/claim', {'id': tid, 'lease_ms': 60000})
+assert pending_of('alice') == base_p, f'claimed running task must not count as pending: {pending_of("alice")} vs {base_p}'
+api('POST', '/v1/agents/alice/release', {'id': tid})
+assert pending_of('alice') == base_p + 1, f'released task must return to pending: {pending_of("alice")} vs {base_p + 1}'
+api('POST', '/v1/agents/alice/claim', {'id': tid, 'lease_ms': 60000})
+api('POST', '/v1/agents/alice/finish', {'id': tid, 'status': 'done'})
+assert pending_of('alice') == base_p, f'finished task must not count as pending: {pending_of("alice")} vs {base_p}'
+print('pending slot accounting ok: base', base_p, 'tid', tid)
+PY
 # logout invalidates session cookie
 rc=$(curl -s -m 3 -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$WEB/api/auth/logout")
 [ "$rc" = "200" ] || { echo "FAIL: logout expected 200 got $rc"; exit 1; }
