@@ -717,3 +717,22 @@ test('quoted historical awaiting in completed report #112346/#113248 never trigg
   assert.equal(seedVerdict.actionable, false, `expected readonly seed recheck suppressed, got ${JSON.stringify(seedVerdict)}`);
   assert.equal(seedVerdict.reason, 'readonly_recheck_converged');
 });
+
+test('harvest-todo-feedback classifies settled scheduler outcomes into anonymized training rows', async () => {
+  const { classifyOutcomePayload, harvestStateFeedback } = await import('../auto-ui/harvest-todo-feedback.mjs');
+  assert.equal(classifyOutcomePayload(JSON.stringify({ status: 'ok', narrative: '结论：本轮是一次假阳性续跑，没有新代码改动。' })).label, 0);
+  assert.equal(classifyOutcomePayload(JSON.stringify({ status: 'ok', narrative: '已修复并推送到 origin/main，测试全部通过。' })).label, 1);
+
+  const state = {
+    messages: [
+      { id: 100, kind: 'report', from: 'opendesign', body: JSON.stringify({ status: 'ok', narrative: 'Merged and deployed. PR #28 is merged.' }) },
+      { id: 200, kind: 'task', from: 'ops', to: ['@opendesign'], reply_to: 100, body: '@opendesign continue\n\n[relay-todo-scheduler id=100:continuation ref=#100 priority=P1]' },
+      { id: 201, kind: 'report', from: 'opendesign', reply_to: 200, body: JSON.stringify({ status: 'ok', narrative: '结论：假阳性续跑，无代码改动。' }) },
+    ],
+  };
+  const rows = harvestStateFeedback(state);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].label, 0);
+  assert.equal(rows[0].category, 'continuation');
+  assert.equal(rows[0].x.length, 13);
+});

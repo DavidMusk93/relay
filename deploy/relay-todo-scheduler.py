@@ -349,6 +349,25 @@ def save_seen(seen: dict[str, dict[str, Any]], path: Path = STATE_FILE) -> None:
     path.write_text(json.dumps(seen, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def harvest_todo_feedback(state: dict[str, Any], repo_root: Path = REPO_ROOT) -> None:
+    """Best-effort harvest of settled scheduler dispatch outcomes into .tmp/todo-feedback-dataset.jsonl."""
+    script = repo_root / "web" / "auto-ui" / "harvest-todo-feedback.mjs"
+    if not script.exists():
+        return
+    try:
+        payload = json.dumps({"messages": state.get("messages") or []}, ensure_ascii=False)
+        subprocess.run(
+            ["node", str(script)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Drain open Relay Todos onto idle agents.")
     ap.add_argument("--dry-run", action="store_true", help="Plan dispatches without posting to Relay")
@@ -357,6 +376,7 @@ def main() -> int:
 
     pulse = _http_json("GET", "/v1/pulse")
     state = _http_json("GET", f"/v1/state?limit={STATE_LIMIT}")
+    harvest_todo_feedback(state, REPO_ROOT)
     todos = evaluate_todos(state, REPO_ROOT)
     idle_slots = compute_idle_slots(pulse)
     active_roots = collect_active_roots(pulse, state)

@@ -185,6 +185,9 @@ auto-ui-check:
 auto-ui-harvest:
 	cd web && npm run build && node auto-ui/harvest.mjs
 
+todo-evolve:
+	cd web && npm run build && node auto-ui/train-todo.mjs --with-feedback && npm run build && node --test test/todo.test.mjs
+
 # ---- formal model gate (tla-ts) ----
 TLA ?=
 spec-check:
@@ -212,7 +215,8 @@ spec-mutate:
 	TLA="$$TLA_BIN" python3 web/spec/mutate_branch_race.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_event_attention.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_slot_event_integrity.py && \
-	TLA="$$TLA_BIN" python3 web/spec/mutate_state_window_starvation.py
+	TLA="$$TLA_BIN" python3 web/spec/mutate_state_window_starvation.py && \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_todo_self_evolution.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:

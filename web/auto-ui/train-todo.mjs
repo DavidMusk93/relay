@@ -18,6 +18,11 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const outPath = path.join(root, 'web', 'src', 'lib', 'todo-model.ts');
 const checkOnly = process.argv.includes('--check');
+const withFeedback = process.argv.includes('--with-feedback');
+const fbIdx = process.argv.indexOf('--feedback');
+const feedbackPath = fbIdx >= 0 && process.argv[fbIdx + 1]
+  ? path.resolve(process.argv[fbIdx + 1])
+  : path.join(root, '.tmp', 'todo-feedback-dataset.jsonl');
 
 export const FEATURE_NAMES = [
   'is_p0',
@@ -106,9 +111,28 @@ function trainLogistic(data, epochs = 1500, lr = 0.25, l2 = 0.005) {
   };
 }
 
-const model = trainLogistic(DATASET);
+function loadFeedbackDataset(filePath) {
+  if (!withFeedback || !fs.existsSync(filePath)) return [];
+  const rows = [];
+  for (const line of fs.readFileSync(filePath, 'utf8').split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const r = JSON.parse(t);
+      if (r && (r.label === 0 || r.label === 1) && Array.isArray(r.x) && r.x.length === FEATURE_NAMES.length) {
+        rows.push({ label: r.label, x: r.x.map(Number), note: `feedback:${r.category || 'unknown'}:${r.reason || ''}` });
+      }
+    } catch { /* ignore malformed feedback line */ }
+  }
+  return rows;
+}
+
+const feedbackRows = loadFeedbackDataset(feedbackPath);
+const trainData = [...DATASET, ...feedbackRows];
+const model = trainLogistic(trainData);
 const threshold = 0.50;
 
+// Evaluate curated invariants separately (TLA+ promotion gate: zero regressions on curated set).
 let tp = 0, fp = 0, tn = 0, fn = 0;
 for (const row of DATASET) {
   let z = model.bias;
@@ -120,11 +144,19 @@ for (const row of DATASET) {
   else if (pred === 0 && row.label === 0) tn++;
   else fn++;
 }
+let allCorrect = 0;
+for (const row of trainData) {
+  let z = model.bias;
+  for (let i = 0; i < FEATURE_NAMES.length; i++) z += model.weights[i] * row.x[i];
+  const pred = sigmoid(z) >= threshold ? 1 : 0;
+  if (pred === row.label) allCorrect++;
+}
 const acc = (tp + tn) / DATASET.length;
-console.log(`todo-value model: acc=${(acc * 100).toFixed(1)}% (tp=${tp} fp=${fp} tn=${tn} fn=${fn}) bias=${model.bias}`);
+const totalAcc = allCorrect / trainData.length;
+console.log(`todo-value model: curated_acc=${(acc * 100).toFixed(1)}% (tp=${tp} fp=${fp} tn=${tn} fn=${fn}) total_acc=${(totalAcc * 100).toFixed(1)}% (feedback=${feedbackRows.length}) bias=${model.bias}`);
 
-if (acc < 0.95 || fp > 0 || fn > 0) {
-  console.error('todo-value model failed quality gate (require acc>=95%, fp==0, fn==0)');
+if (acc < 0.95 || fp > 0 || fn > 0 || totalAcc < 0.92) {
+  console.error('todo-value model failed TLA+ promotion gate (require curated acc>=95%, fp==0, fn==0, total_acc>=92%); keeping previous model');
   process.exit(1);
 }
 
