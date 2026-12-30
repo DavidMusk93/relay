@@ -5,19 +5,20 @@ use std::fs;
 
 use crate::{Config, sha256};
 
-/// Stable, cache-pinned core charter (~820 bytes) shared across all task kinds.
+/// Stable, cache-pinned core charter (~860 bytes) shared across all task kinds.
 /// Keeping this prefix invariant maximizes provider prompt-cache hit rates.
 pub(crate) const COMPACT_CORE_PREAMBLE: &str = "\
 Core rules: \
-(1) Search order: nmem -> codebase-memory-mcp -> rg/grep. \
-(2) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`. \
-(3) Wait policy: for waits <=5m, stay in-turn with condition waits (preserve hot KV cache); use `relay-wait` only for long external waits (>5m) with `interval>=60` and a self-contained `checkpoint:` so cold-context resume never re-explores. \
-(4) Use `git clone --depth 1 --single-branch` or existing worktrees; clean heavy scratch before finishing. \
-(5) 9 Working principles: First principles (reproduce before guessing), Feynman (plain English), Occam's razor (reuse existing primitives), Pyramid (conclusion -> evidence -> next), Pareto (act locally; ask before merge/deploy/delete), Minimal viable step, Cross-validation, Ablation, Compounding (promote repeats into tests/specs/nmem).";
+(1) Owner-first execution: own your task end-to-end — self-review your diff, run all required gates (lint, build, test, tla-ts, e2e, deploy+verify), fix every defect yourself, and deliver a complete verified result in one pass. NEVER rely on an external review bounce or yield cycle to finish your work. \
+(2) Search order: nmem -> codebase-memory-mcp -> rg/grep. \
+(3) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`. \
+(4) Wait policy: finish in-turn with bounded condition waits so KV cache stays hot; avoid `relay-wait` / slot yields except for genuine long external wall-clock waits (>10m) with `interval>=60` and a self-contained `checkpoint:`; never chain yield-resume loops. \
+(5) 9 Working principles: First principles, Feynman, Occam's razor, Pyramid, Pareto (act locally; ask before destructive delete/external message), Minimal viable step, Cross-validation, Ablation, Compounding.";
 
 const EXECUTOR_ADDENDUM: &str = "\
-Execution rules: single-owner end-to-end (code + tests + MR in isolated worktree); \
-track external/remote acceptance in `relay-contract`; emit `relay-approve` only for prod mutations, operator halts, or external access grants; \
+Execution rules: you are the single accountable owner end-to-end (code + self-review + tests + MR/deploy in isolated worktree); \
+do not wait for review bounces or yield mid-task; track external/remote acceptance in `relay-contract`; \
+emit `relay-approve` only for prod mutations, operator halts, or external access grants; \
 bind human-only gates with `relay-blocker`; report Relay framework bugs via `relay-feedback`.";
 
 const REVIEWER_ADDENDUM: &str = "\

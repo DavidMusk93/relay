@@ -702,4 +702,18 @@ test('quoted historical awaiting in completed report #112346/#113248 never trigg
 
   // 5. Real present-tense pending continuation still fires.
   assert.equal(detectPendingContinuation('Waiting for pre-merge CI to turn green, then will merge and deploy.').pending, true);
+
+  // 6. Read-only seed_rollout recheck mentioning unrelated "失败" (#109713 / 88078)
+  //    must converge and be suppressed by the todo-value small model.
+  const seedVerdict = scoreTodoValue({
+    category: 'seed_rollout',
+    priority: 'P1',
+    evidence: '只读复核 #88078 host18 6510 种子节点：无新部署，同机生产 producer 29859 仍每约 5 分钟失败 24 个 task。',
+    latestNarrative: '**结论**：只读复核 #88078 host18 6510 种子节点：仍为 SCM 1.1.0.8519；无新部署、无 job 重提交；同机生产 producer 29859 仍每约 5 分钟失败 24 个 task。',
+    reportCount: 3,
+    hasActiveRelayWait: false,
+    hasSchedulerLoop: true,
+  });
+  assert.equal(seedVerdict.actionable, false, `expected readonly seed recheck suppressed, got ${JSON.stringify(seedVerdict)}`);
+  assert.equal(seedVerdict.reason, 'readonly_recheck_converged');
 });

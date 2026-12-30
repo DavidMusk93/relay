@@ -28,7 +28,7 @@ KEY = os.environ.get("RELAY_KEY", "/etc/relay/pki/ops.key")
 FROM_AGENT = os.environ.get("RELAY_TODO_FROM", "ops")
 REPO_ROOT = Path(os.environ.get("RELAY_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
 STATE_FILE = Path(os.environ.get("RELAY_TODO_STATE", str(REPO_ROOT / ".tmp" / "todo-scheduler-seen.json")))
-COOLDOWN_SECS = int(os.environ.get("RELAY_TODO_COOLDOWN_SECS", "3600"))
+COOLDOWN_SECS = int(os.environ.get("RELAY_TODO_COOLDOWN_SECS", "900"))
 MAX_DISPATCHES_PER_TODO = int(os.environ.get("RELAY_TODO_MAX_DISPATCHES", "2"))
 MAX_PER_TICK = int(os.environ.get("RELAY_TODO_MAX_PER_TICK", "4"))
 STATE_LIMIT = int(os.environ.get("RELAY_TODO_STATE_LIMIT", "200"))
@@ -76,6 +76,7 @@ def evaluate_todos(state: dict[str, Any], repo_root: Path = REPO_ROOT) -> list[d
         {
             "messages": state.get("messages") or [],
             "live_progress": state.get("live_progress") or [],
+            "window_from": int(state.get("window_from") or 0),
         },
         ensure_ascii=False,
     )
@@ -216,11 +217,16 @@ def plan_todo_dispatches(
     cooldown_secs: int = COOLDOWN_SECS,
     max_per_tick: int = MAX_PER_TICK,
     max_dispatches_per_todo: int = MAX_DISPATCHES_PER_TODO,
+    skip_reasons: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Select eligible open Todos and assign them to idle agents without oversubscription."""
     virtual_idle = dict(idle_slots)
     dispatched_roots: set[int] = set()
     planned: list[dict[str, Any]] = []
+
+    def note_skip(reason: str) -> None:
+        if skip_reasons is not None:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
 
     def sort_key(t: dict[str, Any]) -> tuple[int, int, int]:
         prio = PRIORITY_RANK.get(str(t.get("priority") or "P2"), 9)
@@ -236,9 +242,11 @@ def plan_todo_dispatches(
         # retry it within the same per-todo cap and cooldown instead of leaving
         # it visible in the UI forever while the scheduler skips it.
         if lifecycle not in ("open", "failed"):
+            note_skip(f"lifecycle:{lifecycle}")
             continue
         category = str(todo.get("category") or "")
         if category in SKIP_CATEGORIES:
+            note_skip(f"skip_category:{category}")
             continue
         # Defense in depth: never re-dispatch a todo that was itself generated from
         # a `[relay-todo-scheduler` task (prevents self-replicating Todo mitosis).
@@ -246,16 +254,20 @@ def plan_todo_dispatches(
             str(todo.get(k) or "") for k in ("title", "evidence", "suggestedPrompt")
         )
         if "[relay-todo-scheduler" in todo_text:
+            note_skip("mitosis_guard")
             continue
         root_id = int(todo.get("rootId") or 0)
         if root_id > 0 and (root_id in active_roots or root_id in dispatched_roots):
+            note_skip("active_root")
             continue
         dkey = todo_dedup_key(todo)
         last_ts, count = _seen_entry(seen, dkey)
         cat_cap = 1 if category == "seed_rollout" else max_dispatches_per_todo
         if cat_cap > 0 and count >= cat_cap:
+            note_skip("cap_reached")
             continue
         if last_ts > 0 and (now_ts - last_ts) < cooldown_secs:
+            note_skip("cooldown")
             continue
 
         req_agent = str(todo.get("agent") or "").lstrip("@").strip()
@@ -277,6 +289,7 @@ def plan_todo_dispatches(
                 rerouted = assigned != req_agent
 
         if not assigned:
+            note_skip(f"no_idle_slot:{req_agent or 'any'}")
             continue
 
         virtual_idle[assigned] = max(0, virtual_idle.get(assigned, 0) - 1)
@@ -354,6 +367,7 @@ def main() -> int:
     prune_after = max(COOLDOWN_SECS * 2, 86400)
     seen = {k: v for k, v in seen.items() if (now_ts - float(v.get("last_ts") or 0.0)) < prune_after}
 
+    skip_reasons: dict[str, int] = {}
     plan = plan_todo_dispatches(
         todos=todos,
         idle_slots=idle_slots,
@@ -362,11 +376,13 @@ def main() -> int:
         now_ts=now_ts,
         cooldown_secs=COOLDOWN_SECS,
         max_per_tick=max(1, args.max_per_tick),
+        skip_reasons=skip_reasons,
     )
 
     if not plan:
         total_idle = sum(v for k, v in idle_slots.items() if k not in RESERVED_AGENTS)
-        print(f"todo-scheduler: 0 dispatches (open_todos={len(todos)}, worker_idle_slots={total_idle})")
+        why = f", skipped={skip_reasons}" if skip_reasons else ""
+        print(f"todo-scheduler: 0 dispatches (open_todos={len(todos)}, worker_idle_slots={total_idle}{why})")
         save_seen(seen)
         return 0
 

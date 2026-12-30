@@ -28,8 +28,12 @@ try {
   console.error(`todo-eval: invalid JSON input: ${err?.message || err}`);
   process.exit(2);
 }
-const messages = Array.isArray(input.messages) ? input.messages : [];
+const rawMessages = Array.isArray(input.messages) ? input.messages : [];
 const liveProgress = Array.isArray(input.live_progress) ? input.live_progress : [];
+const windowFrom = Number(input.window_from || 0);
+const messages = (windowFrom > 0 && typeof mod.selectTodoMessages === 'function')
+  ? mod.selectTodoMessages(rawMessages, liveProgress, windowFrom)
+  : rawMessages;
 const extracted = mod.extractAutoTodos(messages, liveProgress, new Set());
 const merged = mod.mergeTrackedTodos(extracted, {}, messages, liveProgress, new Set());
 const todos = merged

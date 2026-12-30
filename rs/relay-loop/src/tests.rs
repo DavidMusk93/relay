@@ -7624,7 +7624,7 @@ fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
     assert!(warm_msg.contains("context_cache: warm (45s"), "{}", warm_msg);
     assert!(!warm_msg.contains("final yield"), "{}", warm_msg);
 
-    // Consecutive yield cap refuses to spawn a 4th watcher when max_consecutive_waits=3.
+    // Consecutive yield cap refuses to spawn a 2nd watcher when max_consecutive_waits=1 (owner-first).
     let (cfg, mut log, log_path) = wait_test_cfg("yield-cap");
     let watchers = Arc::new(AtomicUsize::new(0));
     let cancels = Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -7637,7 +7637,7 @@ fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
         7099,
         7099,
         1,
-        3,
+        1,
         "se".into(),
         std::env::temp_dir().to_string_lossy().into_owned(),
         &watchers,
@@ -7648,7 +7648,7 @@ fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
     );
     assert!(!refused, "must refuse yield once consecutive yield cap is reached");
     assert_eq!(watchers.load(Ordering::SeqCst), 0);
-    assert!(notes.iter().any(|n| n.contains("consecutive yield limit (3/3)")), "{:?}", notes);
+    assert!(notes.iter().any(|n| n.contains("consecutive yield limit (1/1)")), "{:?}", notes);
 
     // Short yield (<300s) emits a wait_policy note advising in-turn wait.
     let mut short_notes = Vec::new();
@@ -7670,7 +7670,7 @@ fn wait_policy_parses_checkpoint_tracks_yields_and_guards_thrashing() {
         &mut short_notes,
     );
     assert!(ok);
-    assert!(short_notes.iter().any(|n| n.contains("short yield (45s < 300s min_yield)")), "{:?}", short_notes);
+    assert!(short_notes.iter().any(|n| n.contains("short yield (45s < 600s min_yield)")), "{:?}", short_notes);
     stop_wait_watcher(&watchers, &cancels, 7100);
     let _ = fs::remove_file(&log_path);
 }

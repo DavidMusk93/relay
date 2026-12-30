@@ -17,10 +17,10 @@ export function extractTodoFeatures(ctx) {
     const isP1 = ctx.priority === 'P1' ? 1 : 0;
     const isP2 = ctx.priority === 'P2' ? 1 : 0;
     const hasLivePendingCi = /(?:pre-merge|java_ut|jenkins|coverage gate|\bci\b|\bcheck\b)[^\n。；;]{0,50}(?:仍在运行|still running|failed|red|未通过|失败)|(?:仍在运行|still running)/.test(nar);
-    const hasHardBlocker = /(403\b|permission denied|authority_owner|build_failed|execution gate failed|code-lint fail|pre-merge[^.\n]{0,30}(?:fail|red)|失败|无权限|权限阻塞)/.test(combined) ? 1 : 0;
+    const hasHardBlocker = /(403\b|permission denied|authority_owner|build_failed|execution gate failed|code-lint fail|pre-merge[^.\n]{0,30}(?:fail|red)|(?:门禁|构建|测试|编译|部署|ci|check)失败|无权限|权限阻塞)/.test(combined) ? 1 : 0;
     const hasExplicitClosure = !hasLivePendingCi && /(已合并|已合入|merged into|merged and deployed|is merged\b|merged as\b|status:\s*merged|已闭环|已完成收口|待办已完成|已验收收口|all[_ ]passed|全部通过|deployed and verified)/.test(nar) ? 1 : 0;
     const hasActiveWait = ctx.hasActiveRelayWait ? 1 : 0;
-    const isReadonlyRecheck = /(只读复核|只读读回|只读探测|无代码改动|无\s*commit|read-only\s+recheck)/.test(nar) ? 1 : 0;
+    const isReadonlyRecheck = /(只读复核|只读读回|只读探测|只读核对|无代码改动|无新部署|无\s*commit|read-only\s+(?:recheck|review))/.test(nar) ? 1 : 0;
     const hasMergedMr = !hasLivePendingCi && /(?:(?:mr|pr)\s*[!#]?\d+[^。\n]{0,40}(?:已合并|已合入|merged)|(?:已合并|已合入|merged)\s*(?:mr|pr)\s*[!#]?\d+)/i.test(nar) ? 1 : 0;
     const hasSchedulerLoop = ctx.hasSchedulerLoop ? 1 : 0;
     const hasNmemSedimented = (ctx.category === 'knowledge' && /(?:已写入\s*nmem|nmem\s+memory\s+[0-9a-f]{8}|已沉淀到\s*nmem|memory\s*`[0-9a-f]{8})/i.test(nar)) ? 1 : 0;

@@ -177,7 +177,7 @@ impl Default for Config {
             task_token_cap: 0, thread_token_cap: 0,
             idle_exit_secs: 180, wait_kickoff_secs: 240, wait_ms: 15000,
             turn_timeout_secs: 900, turn_silence_kill_secs: 1200, turn_cap_secs: 28800,
-            wait_min_yield_secs: 300, wait_kv_ttl_secs: 300, max_consecutive_waits: 3,
+            wait_min_yield_secs: 600, wait_kv_ttl_secs: 300, max_consecutive_waits: 1,
             rate_limit_retries: 6, rate_limit_max_wait_secs: 300,
             progress_secs: 15, log_file: None,
         }
