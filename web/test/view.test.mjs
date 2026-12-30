@@ -467,3 +467,18 @@ test('isInternalNoiseMessage recognises L1 review report shapes beyond JSON narr
   assert.equal(latestNewsId([{ id: 500, kind: 'report', from: 'flowkit', body: realDelivery.body }, flowkitHeading]), 500);
   assert.deepEqual(newsReplies([{ id: 500, kind: 'report', from: 'flowkit', body: realDelivery.body }, flowkitHeading]).map(r => r.id), [500]);
 });
+
+test('computeAgentWorkingSlots releases ghost slots when a running task lease has expired', () => {
+  const now = 1_798_500_000_000;
+  const msgs = [
+    { id: 801, kind: 'task', state: 'running', owner: 'se', reply_to: 0, lease_until_ms: now + 60_000 },
+    { id: 802, kind: 'task', state: 'running', owner: 'se', reply_to: 0, lease_until_ms: now - 5_000 },
+    { id: 803, kind: 'task', state: 'running', owner: 'velox', reply_to: 0, lease_until_ms: 0 },
+  ];
+  const live = [
+    { task_id: 802, from: 'se', ts: now - 10_000, body: '#802 · stale heartbeat' },
+  ];
+  const slots = computeAgentWorkingSlots(msgs, live, new Set(), now);
+  assert.deepEqual((slots.get('se') || []).map(s => s.stopId), [801], 'expired lease #802 must not hold a ghost working slot');
+  assert.deepEqual((slots.get('velox') || []).map(s => s.stopId), [803], 'legacy running task with lease_until_ms=0 remains active');
+});

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   planOrderedNotifications,
   planRaftEventSync,
+  computeCommittedEventCursor,
   notificationContentKey,
   notificationTag,
   NOTIFY_JOB_COOLDOWN_MS,
@@ -548,4 +549,18 @@ test('planRaftEventSync gates noise events, keeps review_escalation, and fail-op
   assert.deepEqual(plan.suppressed.map(s => [s.ev.msg_id, s.reason]), [[302, 'status']]);
   assert.deepEqual(plan.unreadRootIds.sort((a, b) => a - b), [201, 202], 'noise root must not become unread');
   assert.equal(plan.shouldServerAck, false);
+});
+
+test('computeCommittedEventCursor stops before failed Notification delivery so events are never skipped', () => {
+  const events = [
+    { seq: 401, msg_id: 401, root_id: 10, from: 'se', kind: 'report', status: 'ok', summary: 'done 1' },
+    { seq: 402, msg_id: 402, root_id: 11, from: 'se', kind: 'report', status: 'ok', summary: 'done 2' },
+    { seq: 403, msg_id: 403, root_id: 12, from: 'se', kind: 'report', status: 'ok', summary: 'done 3' },
+  ];
+  // No failures: advances to 403.
+  assert.equal(computeCommittedEventCursor(events, 400, new Set()), 403);
+  // Failure on 402: commits 401, halts before 402 so 402 and 403 retry on next sync.
+  assert.equal(computeCommittedEventCursor(events, 400, new Set([402])), 401);
+  // Failure on first event 401: cursor does not advance at all.
+  assert.equal(computeCommittedEventCursor(events, 400, new Set([401])), 400);
 });

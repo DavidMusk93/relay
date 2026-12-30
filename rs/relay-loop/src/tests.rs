@@ -7792,3 +7792,27 @@ fn prompt_materializes_inline_image_data_urls_to_scratch_files() {
     assert_eq!(fs::read(&expected).unwrap().len(), 70);
     let _ = fs::remove_dir_all(&cfg.session_dir);
 }
+
+#[test]
+fn slot_guard_releases_slot_and_maps_on_panic_unwind() {
+    let active = Arc::new(AtomicUsize::new(1));
+    let in_flight = Arc::new(Mutex::new(std::collections::HashSet::from([42i64])));
+    let threads = Arc::new(Mutex::new(std::collections::HashMap::from([(42i64, 10i64)])));
+    let cancels = Arc::new(Mutex::new(std::collections::HashMap::from([(42i64, Arc::new(CancelHandle::new()))])));
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = SlotGuard {
+            task_id: 42,
+            active: Arc::clone(&active),
+            in_flight: Arc::clone(&in_flight),
+            threads: Arc::clone(&threads),
+            cancels: Arc::clone(&cancels),
+        };
+        panic!("simulated worker panic");
+    }));
+    assert!(res.is_err());
+    assert_eq!(active.load(Ordering::SeqCst), 0, "SlotGuard must decrement active on panic");
+    assert!(!in_flight.lock().unwrap().contains(&42), "SlotGuard must clear in_flight on panic");
+    assert!(!threads.lock().unwrap().contains_key(&42), "SlotGuard must clear threads on panic");
+    assert!(!cancels.lock().unwrap().contains_key(&42), "SlotGuard must clear cancels on panic");
+}

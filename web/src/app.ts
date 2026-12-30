@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
-import { planOrderedNotifications, planRaftEventSync, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
+import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
@@ -1381,6 +1381,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
   let readMark = null; // loaded from storage after `store` is defined below
   let view = 'feed';
   let unreadByTask = new Map();
+  let raftUnreadRoots: Record<string, number> = {};
   let paletteItems = [];
   let paletteSel = 0;
   let alertsOn = false;
@@ -3172,6 +3173,21 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
         unread.set(th.root.id, { lastId: last, targetJobId, rootId: th.root.id });
       }
     }
+    let raftUnreadPruned = false;
+    for (const [k, seq] of Object.entries(raftUnreadRoots || {})) {
+      const rid = Number(k);
+      const evSeq = Number(seq) || 0;
+      if (!rid || !evSeq) continue;
+      if (readMark && Number(readMark[rid] || 0) >= evSeq) {
+        delete raftUnreadRoots[k];
+        raftUnreadPruned = true;
+        continue;
+      }
+      if (!unread.has(rid)) {
+        unread.set(rid, { lastId: evSeq, targetJobId: rid, rootId: rid });
+      }
+    }
+    if (raftUnreadPruned) store.set('raft_unread', raftUnreadRoots);
     notifyNewUnread(unread);
     unreadByTask = unread;
     const pill = $('unreadPill');
@@ -3372,11 +3388,24 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
   }
 
   function markTaskRead(id) {
+    const idKey = String(Number(id));
+    let clearedRaft = false;
+    if (raftUnreadRoots && raftUnreadRoots[idKey]) {
+      delete raftUnreadRoots[idKey];
+      store.set('raft_unread', raftUnreadRoots);
+      clearedRaft = true;
+    }
     const th = collectThreads().find(t => t.root.id === Number(id));
-    if (!th) return;
+    if (!th) {
+      if (clearedRaft) refreshUnread(collectThreads());
+      return;
+    }
     if (!readMark) readMark = {};
     const last = latestReplyId(th);
-    if ((readMark[id] || 0) >= last) return;
+    if ((readMark[id] || 0) >= last) {
+      if (clearedRaft) refreshUnread(collectThreads());
+      return;
+    }
     readMark[id] = last;
     store.set('read', readMark);
     refreshUnread(collectThreads());
@@ -3386,6 +3415,10 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     readMark = {};
     threads.forEach(th => { readMark[th.root.id] = latestReplyId(th); });
     store.set('read', readMark);
+    if (raftUnreadRoots && Object.keys(raftUnreadRoots).length) {
+      raftUnreadRoots = {};
+      store.set('raft_unread', raftUnreadRoots);
+    }
     if (latestServerEventSeq > 0) {
       if (latestServerEventSeq > clientEventCursor) {
         clientEventCursor = latestServerEventSeq;
@@ -5314,6 +5347,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     firstLoad = false;
   }
   let clientEventCursor = Number(store.get('event_cursor', 0)) || 0;
+  raftUnreadRoots = store.get('raft_unread', {}) || {};
   let latestServerEventSeq = 0;
   let raftEventSyncInFlight = false;
   async function syncRaftCompletionEvents(s: any) {
@@ -5334,58 +5368,94 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
     if (latestSeq <= clientEventCursor || raftEventSyncInFlight) return;
     raftEventSyncInFlight = true;
     try {
-      const data = await api(`/events?after=${clientEventCursor}&limit=64`);
-      const events = Array.isArray(data && data.events) ? data.events : [];
-      const present = operatorPresent(document.hidden, document.hasFocus());
-      const permGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
-      const now = Date.now();
-      const plan = planRaftEventSync(events, {
-        clientCursor: clientEventCursor,
-        present,
-        alertsOn,
-        permissionGranted: permGranted,
-        notifiedIds,
-      });
-      for (const sup of plan.suppressed) {
-        const target = sup.ev.root_id || sup.ev.reply_to || sup.ev.msg_id;
-        recordNotifyDebug([{
-          ts: now,
-          id: sup.ev.msg_id,
-          from: sup.ev.from,
-          targetId: target,
-          action: sup.reason === 'blocked' ? 'blocked' : 'suppressed',
-          reason: sup.reason,
+      let unreadAdded = false;
+      for (let page = 0; page < 8 && latestSeq > clientEventCursor; page++) {
+        const data = await api(`/events?after=${clientEventCursor}&limit=64`);
+        const events = Array.isArray(data && data.events) ? data.events : [];
+        if (!events.length) break;
+        const present = operatorPresent(document.hidden, document.hasFocus());
+        const permGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+        const now = Date.now();
+        const plan = planRaftEventSync(events, {
+          clientCursor: clientEventCursor,
           present,
-        }]);
+          alertsOn,
+          permissionGranted: permGranted,
+          notifiedIds,
+        });
+        // Surface every unnotified/blocked/visible completion root in-app so
+        // advancing clientEventCursor never silently drops an event.
+        if (plan.unreadRootIds.length) {
+          const seqByRoot = new Map<number, number>();
+          for (const ev of events) {
+            const rid = Number(ev && (ev.root_id || ev.reply_to || ev.msg_id)) || 0;
+            const sq = Number(ev && ev.seq) || 0;
+            if (rid > 0 && sq > (seqByRoot.get(rid) || 0)) seqByRoot.set(rid, sq);
+          }
+          for (const rid of plan.unreadRootIds) {
+            const sq = seqByRoot.get(rid) || plan.nextClientCursor || latestSeq;
+            const k = String(rid);
+            if ((raftUnreadRoots[k] || 0) < sq) {
+              raftUnreadRoots[k] = sq;
+              unreadAdded = true;
+            }
+          }
+        }
+        for (const sup of plan.suppressed) {
+          const target = sup.ev.root_id || sup.ev.reply_to || sup.ev.msg_id;
+          recordNotifyDebug([{
+            ts: now,
+            id: sup.ev.msg_id,
+            from: sup.ev.from,
+            targetId: target,
+            action: sup.reason === 'blocked' ? 'blocked' : 'suppressed',
+            reason: sup.reason,
+            present,
+          }]);
+        }
+        const failedSeqs = new Set<number>();
+        for (const ev of plan.toNotify) {
+          const target = ev.root_id || ev.reply_to || ev.msg_id;
+          const jobKey = `${ev.from}:${target}`;
+          const contentKey = notificationContentKey(String(ev.from), Number(target), String(ev.summary || ''));
+          if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
+            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'suppressed', reason: 'duplicate', present }]);
+            continue;
+          }
+          try {
+            const failed = ev.kind === 'review_escalation'
+              || ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped' || ev.status === 'decision';
+            const title = `${failed ? '✗' : '✓'} @${ev.from} · #${target}`;
+            const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
+            const tag = `relay-job-${target}`;
+            const n = new Notification(title, { body, tag, renotify: false } as NotificationOptions);
+            liveNotifications.set(tag, n);
+            n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
+            n.onclick = () => { window.focus(); openTask(target); n.close(); };
+            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'delivered', reason: 'raft-event', present }]);
+          }
+          // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug and hold the cursor
+          catch (e) {
+            failedSeqs.add(Number(ev.seq));
+            const k = String(target);
+            const sq = Number(ev.seq) || latestSeq;
+            if ((raftUnreadRoots[k] || 0) < sq) {
+              raftUnreadRoots[k] = sq;
+              unreadAdded = true;
+            }
+            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: target, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
+          }
+        }
+        const committedCursor = computeCommittedEventCursor(events, clientEventCursor, failedSeqs);
+        if (committedCursor > clientEventCursor) {
+          clientEventCursor = committedCursor;
+          store.set('event_cursor', clientEventCursor);
+        }
+        if (failedSeqs.size > 0 || events.length < 64) break;
       }
-      for (const ev of plan.toNotify) {
-        const target = ev.root_id || ev.reply_to || ev.msg_id;
-        const jobKey = `${ev.from}:${target}`;
-        const contentKey = notificationContentKey(String(ev.from), Number(target), String(ev.summary || ''));
-        if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
-          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'suppressed', reason: 'duplicate', present }]);
-          continue;
-        }
-        try {
-          const failed = ev.kind === 'review_escalation'
-            || ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped' || ev.status === 'decision';
-          const title = `${failed ? '✗' : '✓'} @${ev.from} · #${target}`;
-          const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
-          const tag = `relay-job-${target}`;
-          const n = new Notification(title, { body, tag, renotify: false } as NotificationOptions);
-          liveNotifications.set(tag, n);
-          n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
-          n.onclick = () => { window.focus(); openTask(target); n.close(); };
-          recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'delivered', reason: 'raft-event', present }]);
-        }
-        // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug
-        catch (e) {
-          recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: target, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
-        }
-      }
-      if (plan.nextClientCursor > clientEventCursor) {
-        clientEventCursor = plan.nextClientCursor;
-        store.set('event_cursor', clientEventCursor);
+      if (unreadAdded) {
+        store.set('raft_unread', raftUnreadRoots);
+        refreshUnread(collectThreads());
       }
     }
     // code-lint: allow(taste.swallowed-failure) - retry on next poll if Raft leader is transitioning

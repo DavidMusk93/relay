@@ -898,8 +898,13 @@ export function computeAgentWorkingSlots(messages, liveProgress, closedAgents = 
         out.set(agent, arr);
     };
     // 1. Authoritative Raft running tasks first (using `m.owner`, not just `claimed_by`).
+    //    An expired lease (`lease_until_ms < nowMs`) means the worker died and
+    //    mailbox.c treats the task as claimable/queued — do not hold a ghost slot.
+    const isLeaseExpired = (m) => Number(m?.lease_until_ms || 0) > 0 && Number(m.lease_until_ms) < nowMs;
     for (const m of Array.isArray(messages) ? messages : []) {
         if (!m || m.state !== 'running')
+            continue;
+        if (isLeaseExpired(m))
             continue;
         const stopId = Number(m.id || 0);
         if (!stopId)
@@ -908,8 +913,8 @@ export function computeAgentWorkingSlots(messages, liveProgress, closedAgents = 
         const r = rootOf(m);
         add(agent, stopId, Number(r?.id || stopId));
     }
-    // 2. Overlay fresh `live_progress` ONLY when Raft does not mark the task non-running
-    //    or owned by a different agent.
+    // 2. Overlay fresh `live_progress` ONLY when Raft does not mark the task non-running,
+    //    lease-expired, or owned by a different agent.
     for (const lp of Array.isArray(liveProgress) ? liveProgress : []) {
         if (!lp)
             continue;
@@ -922,6 +927,8 @@ export function computeAgentWorkingSlots(messages, liveProgress, closedAgents = 
         const msg = byId.get(stopId);
         if (msg) {
             if (msg.state && msg.state !== 'running')
+                continue;
+            if (isLeaseExpired(msg))
                 continue;
             const owner = String(msg.owner || msg.claimed_by || '').replace(/^@/, '').trim();
             if (owner && owner !== agent)

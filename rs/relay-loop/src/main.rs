@@ -10293,6 +10293,25 @@ fn process_task(
 struct SendClient(*mut MbpClient);
 unsafe impl Send for SendClient {}
 
+/// RAII slot accounting guard: guarantees `in_flight`, `threads`, `cancels`,
+/// and `active` are always released even if `process_task` panics.
+struct SlotGuard {
+    task_id: i64,
+    active: Arc<AtomicUsize>,
+    in_flight: Arc<Mutex<std::collections::HashSet<i64>>>,
+    threads: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
+    cancels: Arc<Mutex<std::collections::HashMap<i64, Arc<CancelHandle>>>>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.in_flight.lock() { g.remove(&self.task_id); }
+        if let Ok(mut g) = self.threads.lock() { g.remove(&self.task_id); }
+        if let Ok(mut g) = self.cancels.lock() { g.remove(&self.task_id); }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn worker_loop(
     cfg: Config,
     slot: u32,
@@ -10330,15 +10349,27 @@ fn worker_loop(
                 cur_idx = desired_idx;
             }
         }
-        let ok = process_task(&cfg, client.0, &task, slot, &join_barrier, &active_watchers, &cancels, &active_server_idx, &mut log);
-        // process_task finishes the task itself (done/failed/released); this is
-        // only the slot accounting.
+        let _slot_guard = SlotGuard {
+            task_id: task.id,
+            active: Arc::clone(&active),
+            in_flight: Arc::clone(&in_flight),
+            threads: Arc::clone(&threads),
+            cancels: Arc::clone(&cancels),
+        };
+        let ok = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_task(&cfg, client.0, &task, slot, &join_barrier, &active_watchers, &cancels, &active_server_idx, &mut log)
+        })) {
+            Ok(v) => v,
+            Err(_) => {
+                log.log(&format!("task #{} slot {}: worker caught panic; releasing slot cleanly", task.id, slot));
+                false
+            }
+        };
+        // process_task finishes the task itself (done/failed/released); _slot_guard
+        // guarantees slot accounting is released on normal return or panic.
         if ok { turns.fetch_add(1, Ordering::SeqCst); }
         *last_activity.lock().unwrap() = Instant::now();
-        in_flight.lock().unwrap().remove(&task.id);
-        threads.lock().unwrap().remove(&task.id);
-        cancels.lock().unwrap().remove(&task.id);
-        active.fetch_sub(1, Ordering::SeqCst);
+        drop(_slot_guard);
         if stop.load(Ordering::SeqCst) { break; }
     }
     unsafe { mbp_free(client.0) };
@@ -11290,6 +11321,8 @@ fn main() {
                 log.log(&format!("worker channel closed: {}", e));
                 active.fetch_sub(1, Ordering::SeqCst);
                 in_flight.lock().unwrap().remove(&id);
+                threads_map.lock().unwrap().remove(&id);
+                cancels.lock().unwrap().remove(&id);
                 break;
             }
             dispatched += 1;

@@ -1,5 +1,5 @@
 import { reportParts, parseReport } from './report.js?v=dac06550';
-import { isRoutingLine, isInternalNoiseMessage } from './view.js?v=fc63655f';
+import { isRoutingLine, isInternalNoiseMessage } from './view.js?v=3c33bb3d';
 /**
  * Notifications are a "you were away" signal, not a live ticker:
  *
@@ -417,4 +417,25 @@ export function planRaftEventSync(events, opts) {
         unreadRootIds: [...unreadSet],
         shouldServerAck: false,
     };
+}
+/**
+ * Compute the highest contiguous Raft event `seq` safe to commit to
+ * `clientEventCursor`. If any event in the batch threw a transient delivery
+ * error (`failedSeqs`), the cursor stops before the earliest failed sequence
+ * so the event is retried rather than permanently lost.
+ */
+export function computeCommittedEventCursor(events, currentCursor, failedSeqs) {
+    let cursor = Number(currentCursor) || 0;
+    const sorted = (Array.isArray(events) ? events : [])
+        .filter(ev => ev && Number(ev.seq) > cursor)
+        .slice()
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+    for (const ev of sorted) {
+        const seq = Number(ev.seq) || 0;
+        if (failedSeqs.has(seq))
+            break;
+        if (seq > cursor)
+            cursor = seq;
+    }
+    return cursor;
 }
