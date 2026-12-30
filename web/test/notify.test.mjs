@@ -4,6 +4,7 @@ import {
   planOrderedNotifications,
   planRaftEventSync,
   computeCommittedEventCursor,
+  raftEventNotificationTarget,
   notificationContentKey,
   notificationTag,
   NOTIFY_JOB_COOLDOWN_MS,
@@ -617,4 +618,37 @@ test('planRaftEventSync suppresses stale events, already-read events, and #11174
     plan.suppressed.map(s => [s.ev.seq, s.reason]),
     [[111743, 'status'], [111744, 'stale'], [111745, 'read']],
   );
+});
+
+test('raftEventNotificationTarget isolates sibling subtasks under the same root_id (#103753)', () => {
+  const now = Date.now();
+  const siblings = [
+    { seq: 114987, msg_id: 114987, reply_to: 114098, root_id: 103753, from: 'se', kind: 'report', status: 'ok', summary: 'r4 done', ts: now - 5000 },
+    { seq: 114996, msg_id: 114996, reply_to: 114097, root_id: 103753, from: 'e2e', kind: 'report', status: 'ok', summary: 'r5 done', ts: now - 4000 },
+    { seq: 115092, msg_id: 115092, reply_to: 114099, root_id: 103753, from: 'flowkit', kind: 'report', status: 'ok', summary: 'r7 done', ts: now - 3000 },
+    { seq: 115192, msg_id: 115192, reply_to: 114972, root_id: 103753, from: 'fd', kind: 'report', status: 'ok', summary: 'MR merged', ts: now - 2000 },
+  ];
+  const plan = planRaftEventSync(siblings, {
+    clientCursor: 114711,
+    present: false,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+    now,
+    maxAgeMs: 4 * 3600_000,
+    readMarks: {},
+  });
+  assert.equal(plan.toNotify.length, 4, 'all 4 sibling completions must be queued for delivery');
+  const targets = plan.toNotify.map(ev => raftEventNotificationTarget(ev));
+  assert.deepEqual(
+    targets.map(t => t.tag),
+    ['relay-job-114098', 'relay-job-114097', 'relay-job-114099', 'relay-job-114972'],
+    'each sibling subtask must get its own OS notification tag so completions never overwrite each other',
+  );
+  assert.deepEqual(
+    targets.map(t => t.jobKey),
+    ['se:114098', 'e2e:114097', 'flowkit:114099', 'fd:114972'],
+    'jobKey must scope to the subtask rather than the shared root_id',
+  );
+  assert.ok(targets.every(t => t.rootId === 103753), 'rootId stays anchored for thread-level unread');
 });

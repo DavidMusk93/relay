@@ -87,9 +87,28 @@ export function prunePersistedClaims(persisted, now, opts) {
         next[key] = ts;
     return next;
 }
-/** Stable OS notification identity: one slot per thread, replaced on update. */
+/** Stable OS notification identity: one slot per task, replaced on update. */
 export function notificationTag(targetId) {
     return 'relay-job-' + targetId;
+}
+/**
+ * Resolve per-subtask notification identity for a Raft completion event.
+ * Parallel sibling subtasks (e.g. #114097, #114098, #114099) share `root_id`
+ * (#103753) but have distinct `reply_to` task IDs. Keying OS `tag` and
+ * `jobKey` on `taskId = reply_to || root_id || msg_id` prevents sibling
+ * completions from overwriting each other or colliding on cooldown, while
+ * `rootId` preserves thread-level unread accounting.
+ */
+export function raftEventNotificationTarget(ev) {
+    const taskId = Number(ev && (ev.reply_to || ev.root_id || ev.msg_id)) || 0;
+    const rootId = Number(ev && (ev.root_id || ev.reply_to || ev.msg_id)) || 0;
+    const from = String((ev && ev.from) || '');
+    return {
+        taskId,
+        rootId,
+        tag: notificationTag(taskId),
+        jobKey: `${from}:${taskId}`,
+    };
 }
 /**
  * Whether the operator is actually in front of Relay right now.

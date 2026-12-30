@@ -8,7 +8,7 @@ import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './li
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js';
-import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
+import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js';
 import { foregroundResume, nextPollDelay } from './lib/poll.js';
 import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } from './lib/directives.js';
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
@@ -3344,7 +3344,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
             // code-lint: allow(taste.swallowed-failure) - closing the previous browser Notification is best-effort
             catch (e) {}
           }
-          const n = new Notification(title, { body, tag: item.tag, renotify: false } as NotificationOptions);
+          const n = new Notification(title, { body, tag: item.tag, renotify: true } as NotificationOptions);
           liveNotifications.set(item.tag, n);
           n.onclose = () => { if (liveNotifications.get(item.tag) === n) liveNotifications.delete(item.tag); };
           n.onclick = () => {
@@ -5419,49 +5419,64 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
             }
           }
         }
+        const blockedEvents: any[] = [];
         for (const sup of plan.suppressed) {
-          const target = sup.ev.root_id || sup.ev.reply_to || sup.ev.msg_id;
+          const { taskId } = raftEventNotificationTarget(sup.ev);
+          if (sup.reason === 'blocked') blockedEvents.push(sup.ev);
           recordNotifyDebug([{
             ts: now,
             id: sup.ev.msg_id,
             from: sup.ev.from,
-            targetId: target,
+            targetId: taskId,
             action: sup.reason === 'blocked' ? 'blocked' : 'suppressed',
             reason: sup.reason,
             present,
           }]);
         }
+        if (blockedEvents.length) {
+          const lastEv = blockedEvents[blockedEvents.length - 1];
+          const { taskId } = raftEventNotificationTarget(lastEv);
+          const extra = blockedEvents.length > 1 ? ` (+${blockedEvents.length - 1} more)` : '';
+          toast(`✓ @${lastEv.from} · #${taskId} finished${extra}`);
+        }
         const failedSeqs = new Set<number>();
+        let deliveredIdx = 0;
         for (const ev of plan.toNotify) {
-          const target = ev.root_id || ev.reply_to || ev.msg_id;
-          const jobKey = `${ev.from}:${target}`;
-          const contentKey = notificationContentKey(String(ev.from), Number(target), String(ev.summary || ''));
+          const { taskId, rootId, tag, jobKey } = raftEventNotificationTarget(ev);
+          const contentKey = notificationContentKey(String(ev.from), taskId, String(ev.summary || ''));
           if (!claimNotificationOnce(ev.msg_id, jobKey, contentKey, now)) {
-            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'suppressed', reason: 'duplicate', present }]);
+            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: taskId, action: 'suppressed', reason: 'duplicate', present }]);
             continue;
           }
+          if (deliveredIdx > 0) await new Promise(r => setTimeout(r, 120));
+          deliveredIdx++;
           try {
             const failed = ev.kind === 'review_escalation'
               || ev.status === 'error' || ev.status === 'timeout' || ev.status === 'stopped' || ev.status === 'decision';
-            const title = `${failed ? '✗' : '✓'} @${ev.from} · #${target}`;
+            const title = `${failed ? '✗' : '✓'} @${ev.from} · #${taskId}`;
             const body = oneLine(String(ev.summary || `Report #${ev.msg_id} ready`), 140);
-            const tag = `relay-job-${target}`;
-            const n = new Notification(title, { body, tag, renotify: false } as NotificationOptions);
+            const prev = liveNotifications.get(tag);
+            if (prev) {
+              try { prev.close(); }
+              // code-lint: allow(taste.swallowed-failure) - closing previous Notification is best-effort
+              catch (_) {}
+            }
+            const n = new Notification(title, { body, tag, renotify: true } as NotificationOptions);
             liveNotifications.set(tag, n);
             n.onclose = () => { if (liveNotifications.get(tag) === n) liveNotifications.delete(tag); };
-            n.onclick = () => { window.focus(); openTask(target); n.close(); };
-            recordNotifyDebug([{ ts: now, id: ev.msg_id, from: ev.from, targetId: target, action: 'delivered', reason: 'raft-event', present }]);
+            n.onclick = () => { window.focus(); openTask(taskId || rootId); n.close(); };
+            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: taskId, action: 'delivered', reason: 'raft-event', present }]);
           }
           // code-lint: allow(taste.swallowed-failure) - browser Notification errors are logged to notifyDebug and hold the cursor
           catch (e) {
             failedSeqs.add(Number(ev.seq));
-            const k = String(target);
+            const k = String(rootId || taskId);
             const sq = Number(ev.seq) || latestSeq;
             if ((raftUnreadRoots[k] || 0) < sq) {
               raftUnreadRoots[k] = sq;
               unreadAdded = true;
             }
-            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: target, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
+            recordNotifyDebug([{ ts: Date.now(), id: ev.msg_id, from: ev.from, targetId: taskId, action: 'error', reason: String((e && (e as any).message) || e).slice(0, 120), present }]);
           }
         }
         const committedCursor = computeCommittedEventCursor(events, clientEventCursor, failedSeqs);
