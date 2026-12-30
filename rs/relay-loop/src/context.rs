@@ -159,29 +159,43 @@ fn jaccard(a: &[String], b: &[String]) -> f64 {
     if union <= 0.0 { 0.0 } else { inter / union }
 }
 
-/// Lightweight logistic regression small model for context compatibility.
-/// Weights are calibrated for asymmetric cost: strong positive evidence
-/// (shared entities + high keyword overlap + recent same-bucket turn) is
-/// required to cross `REUSE_THRESHOLD` (0.80).
+/// Heuristic-Learning (HL) Pure-Code Policy for context compatibility
+/// ("Beating Neural Nets with Code").
+/// Replaces the 5-weight linear logistic regression with explicit non-linear
+/// structural gates:
+///   1. Disjoint-entity veto: if both turns reference concrete files/PRs/issues
+///      and share ZERO entities, never poison context even if generic words and
+///      recency are high (a linear model falsely scores >= 0.90 here).
+///   2. Strong entity anchor: shared concrete entities (`ent_sim >= 0.45`) with
+///      fresh recency allow reuse even on terse continuation prompts.
+///   3. Lexical + bucket + recency synergy with explicit turn-fatigue decay.
 fn score_context_fit(
     kw_sim: f64,
     ent_sim: f64,
+    both_have_entities: bool,
     same_specialized_bucket: bool,
     age_secs: u64,
     turn_count: u32,
 ) -> f64 {
+    if both_have_entities && ent_sim <= 0.0 {
+        return (0.15 + 0.20 * kw_sim).min(0.35);
+    }
     let recency = (-(age_secs as f64) / 1800.0).exp();
     let turn_freshness = 1.0 / (1.0 + (turn_count as f64) / 10.0);
-    let bucket_feat = if same_specialized_bucket { 1.0 } else { 0.35 };
-
-    // Logistic linear predictor z = b + w . x
-    let z = -2.10
-        + 4.20 * kw_sim
-        + 3.40 * ent_sim
-        + 1.35 * bucket_feat
-        + 1.25 * recency
-        + 0.70 * turn_freshness;
-    1.0 / (1.0 + (-z).exp())
+    if ent_sim >= 0.45 && age_secs <= 1800 && turn_count < 12 {
+        return (0.82 + 0.14 * ent_sim + 0.04 * kw_sim).min(0.99);
+    }
+    if turn_count >= 14 && ent_sim < 0.25 {
+        return (0.35 + 0.30 * kw_sim).min(0.65);
+    }
+    let bucket_bonus = if same_specialized_bucket { 0.22 } else { 0.06 };
+    let score = 0.08
+        + 0.48 * kw_sim
+        + 0.36 * ent_sim
+        + bucket_bonus
+        + 0.16 * recency
+        + 0.10 * turn_freshness;
+    score.clamp(0.0, 0.99)
 }
 
 /// Decide whether an incoming task on `(workdir, task_kind, prompt)` may reuse
@@ -241,8 +255,9 @@ pub(crate) fn evaluate_context_fit(
     let (kw, ent) = extract_signature(prompt);
     let kw_sim = jaccard(&rec.keywords, &kw);
     let ent_sim = jaccard(&rec.entities, &ent);
+    let both_have_entities = !rec.entities.is_empty() && !ent.is_empty();
     let same_spec = rec.topic_bucket != "general" && rec.topic_bucket == new_bucket;
-    let prob = score_context_fit(kw_sim, ent_sim, same_spec, age_secs, rec.turn_count);
+    let prob = score_context_fit(kw_sim, ent_sim, both_have_entities, same_spec, age_secs, rec.turn_count);
     if prob >= REUSE_THRESHOLD {
         ContextDecision {
             action: ContextAction::Reuse,

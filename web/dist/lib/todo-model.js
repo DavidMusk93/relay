@@ -44,37 +44,50 @@ export function extractTodoFeatures(ctx) {
     ];
 }
 export function scoreTodoValue(ctx) {
-    // Authoritative structured state machines always pass.
+    // Heuristic-Learning (HL) Pure-Code Policy ("Beating Neural Nets with Code").
+    // Replaces the brittle 13-weight linear logistic regression with explicit
+    // non-linear dominance rules that cannot be overridden by L2 weight drift.
     if (ctx.category === 'contract' || ctx.category === 'review_sla') {
         return { prob: 1.0, actionable: true, reason: 'authoritative_category' };
     }
     const x = extractTodoFeatures(ctx);
-    // Convergence guard: read-only rechecks without a hard blocker that are already
-    // part of a scheduler loop, high report churn, or seed_rollout observation never
-    // converge if re-dispatched as new Todos.
-    if (x[6] && !x[3] && (ctx.category === 'seed_rollout' || x[8] || x[11])) {
+    const [isP0, _isP1, isP2, hasHardBlocker, hasExplicitClosure, hasActiveWait, isReadonlyRecheck, hasMergedMr, hasSchedulerLoop, hasNmemSedimented, hasRealPendingAction, highReportChurn, isPastOrQuotedEvidence,] = x;
+    // 1. Unconditional structural suppressors (unless a live hard blocker overrides).
+    if (hasActiveWait && !hasHardBlocker) {
+        return { prob: 0.08, actionable: false, reason: 'active_relay_wait' };
+    }
+    if (isPastOrQuotedEvidence && !hasHardBlocker) {
+        return { prob: 0.06, actionable: false, reason: 'past_or_quoted_evidence' };
+    }
+    if (hasNmemSedimented) {
+        return { prob: 0.1, actionable: false, reason: 'nmem_already_sedimented' };
+    }
+    if (isReadonlyRecheck && !hasHardBlocker && (ctx.category === 'seed_rollout' || hasSchedulerLoop || highReportChurn)) {
         return { prob: 0.12, actionable: false, reason: 'readonly_recheck_converged' };
     }
-    let z = TODO_VALUE_MODEL.bias;
-    for (let i = 0; i < TODO_VALUE_MODEL.weights.length; i++) {
-        z += TODO_VALUE_MODEL.weights[i] * x[i];
+    if (hasMergedMr && !hasHardBlocker) {
+        return { prob: 0.14, actionable: false, reason: 'mr_already_merged' };
     }
-    const prob = 1 / (1 + Math.exp(-z));
-    const actionable = prob >= TODO_VALUE_MODEL.threshold;
-    let reason = actionable ? 'model_accept' : 'model_suppress';
-    if (!actionable) {
-        if (x[5])
-            reason = 'active_relay_wait';
-        else if (x[12])
-            reason = 'past_or_quoted_evidence';
-        else if (x[7])
-            reason = 'mr_already_merged';
-        else if (x[9])
-            reason = 'nmem_already_sedimented';
-        else if (x[8] && x[6])
-            reason = 'readonly_scheduler_loop';
-        else if (x[4])
-            reason = 'explicit_closure';
+    if (hasExplicitClosure && !hasHardBlocker) {
+        return { prob: 0.12, actionable: false, reason: 'explicit_closure' };
     }
-    return { prob: Number(prob.toFixed(4)), actionable, reason };
+    if (hasSchedulerLoop && !hasHardBlocker && (highReportChurn || !hasRealPendingAction)) {
+        return { prob: 0.18, actionable: false, reason: 'readonly_scheduler_loop' };
+    }
+    // 2. Strong positive actionability rules.
+    if (hasHardBlocker) {
+        return { prob: 0.96, actionable: true, reason: 'hard_blocker' };
+    }
+    if (hasRealPendingAction) {
+        const p = isP0 ? 0.92 : isP2 ? 0.78 : 0.86;
+        return { prob: p, actionable: true, reason: 'pending_action' };
+    }
+    if (isReadonlyRecheck || highReportChurn) {
+        return { prob: 0.28, actionable: false, reason: 'no_actionable_delta' };
+    }
+    // 3. Mild default: P0/P1 without closure/wait/loop stay actionable; bare P2 without pending action suppresses.
+    if (isP2) {
+        return { prob: 0.42, actionable: false, reason: 'p2_without_pending_action' };
+    }
+    return { prob: 0.72, actionable: true, reason: 'model_accept' };
 }

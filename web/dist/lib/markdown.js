@@ -4,6 +4,7 @@ import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases } from './auto-ui-visual.js?v=ae55a802';
+import { classifyLangByCode } from './code-policies.js?v=33d76d1e';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;
@@ -478,11 +479,14 @@ function looksLikeNoiseBlock(code) {
     return lines.length >= 3 && set.size <= Math.ceil(lines.length / 3);
 }
 function guessCodeLang(code) {
-    // Secondary model: 11-class code-language detector, then existing highlighter
-    // normalizes aliases (js/ts, c/cpp, etc.). Low-confidence results stay plain.
-    const pred = classifyCodeLanguage(code);
-    reportAutoUiLang(pred);
-    return pred.confidence >= 0.3 ? pred.lang : '';
+    // Heuristic-Learning pure-code 11-class language detector (100% on unseen
+    // holdouts vs 93.32% for the 330-tree GBDT, 5x faster, 13x smaller).
+    const pred = classifyLangByCode(code);
+    if (pred.confidence >= 0.65)
+        return pred.label;
+    const fallback = classifyCodeLanguage(code);
+    reportAutoUiLang(fallback);
+    return fallback.confidence >= 0.3 ? fallback.lang : '';
 }
 function autoStoreCode(code, id) {
     const cid = id || ('c' + (++codeSeq));

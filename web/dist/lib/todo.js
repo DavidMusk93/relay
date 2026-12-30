@@ -3,7 +3,7 @@
 // E2E verification, seed-node rollout, nmem/harness sedimentation, and Lark/chat
 // context drift) directly from Relay loop history, gated by the lightweight
 // `todo-value` small model (`todo-model.ts`).
-import { scoreTodoValue } from './todo-model.js?v=39f6fd07';
+import { scoreTodoValue } from './todo-model.js?v=c094e37b';
 const CAT_META = {
     permission: { label: '权限卡点', priority: 'P0' },
     ci_mr: { label: 'CI/MR验收', priority: 'P0' },
