@@ -616,6 +616,20 @@ export function runAutoStudy(db, topicQuery = '') {
       : 'observing (record hypotheses/decisions in topic_ledger for auto-study)';
 
   const dag = buildOptimizationDag(ledger);
+  const fbRows = db.prepare("SELECT id, reply_to, ts, from_agent, body FROM messages WHERE kind = 'feedback' ORDER BY id DESC LIMIT 60").all();
+  let fbUp = 0, fbDown = 0;
+  const fbComments = [];
+  for (const r of fbRows) {
+    try {
+      const j = JSON.parse(String(r.body || ''));
+      if (j.type === 'vote') {
+        if (j.vote === 'up') fbUp++;
+        else if (j.vote === 'down') fbDown++;
+      } else if (j.type === 'comment' && j.text) {
+        fbComments.push({ id: r.id, target: Number(j.target || r.reply_to || 0), from: r.from_agent, text: String(j.text) });
+      }
+    } catch { /* ignore non-JSON feedback */ }
+  }
 
   return {
     topic: cleanQ || 'all-recent',
@@ -630,6 +644,7 @@ export function runAutoStudy(db, topicQuery = '') {
     mrs_referenced: mrs.size,
     ledger_entries: ledger.length,
     decision_evolutions: dag.decision_evolution_count,
+    human_feedback: { up: fbUp, down: fbDown, comments: fbComments.slice(0, 15) },
     diagnosis,
     dag,
     recent_decisions: ledger.slice(-5).map(l => ({
@@ -774,6 +789,9 @@ async function main() {
         console.log(`  messages=${study.messages} threads=${study.threads} agents=${study.agents.join(',') || '-'}`);
         console.log(`  tasks=${study.tasks} reports=${study.reports} dialogues=${study.dialogues} (dialogue_ratio=${study.dialogue_ratio})`);
         console.log(`  commits=${study.commits_referenced} mrs=${study.mrs_referenced} ledger_entries=${study.ledger_entries} decision_evolutions=${study.decision_evolutions}`);
+        if (study.human_feedback) {
+          console.log(`  human_feedback: up=${study.human_feedback.up} down=${study.human_feedback.down} comments=${study.human_feedback.comments.length}`);
+        }
         console.log(`  diagnosis: ${study.diagnosis}`);
         if (study.dag && study.dag.ascii) {
           console.log('  Optimization Flow DAG:');

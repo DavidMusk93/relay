@@ -15,6 +15,7 @@ import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, step
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
 import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=0ce6171a';
+import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js?v=73f749a3';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -2729,7 +2730,7 @@ function collectThreads() {
         if (m.kind === 'status') {
             th.status = m.body.trim();
         }
-        else if (m.kind !== 'progress') {
+        else if (m.kind !== 'progress' && m.kind !== 'feedback') {
             th.replies.push(m);
         }
     });
@@ -3349,6 +3350,93 @@ async function compactSession(agent, taskId) {
         toast(e.message);
     }
 }
+async function postFeedback(targetId, payload) {
+    try {
+        await api('/messages', {
+            method: 'POST',
+            body: JSON.stringify({
+                from: 'lead',
+                to: ['#byte-devops'],
+                kind: 'feedback',
+                reply_to: targetId,
+                body: formatFeedbackPayload({ type: payload.type, target: targetId, vote: payload.vote, text: payload.text }),
+            }),
+        });
+        toast(payload.type === 'comment' ? `Reflection note saved on #${targetId} (no execution)` : `Feedback saved on #${targetId}`);
+        lastStructKey = '';
+        await load();
+    }
+    catch (e) {
+        toast(e?.message || String(e));
+    }
+}
+function openInterruptRestartBar(rootId, agent, stopId) {
+    const bar = $('interruptRestartBar');
+    if (!bar)
+        return;
+    const th = collectThreads().find(t => t.root.id === rootId);
+    const liveAgent = agent || (th ? [...th.progress.keys()][0] : '');
+    const pm = (th && liveAgent) ? th.progress.get(liveAgent) : null;
+    const effectiveStopId = stopId || (pm && pm.reply_to) || rootId;
+    const rootMsg = (state.messages || []).find(m => m.id === rootId);
+    const origGoal = rootMsg ? (parseTaskBrief(rootMsg.body).goal || plainTitle(rootMsg.body, 160)) : '';
+    bar.hidden = false;
+    bar.innerHTML = `
+      <div class="ir-hd"><span>⟳ Interrupt &amp; Restart #${esc(rootId)}${liveAgent ? ' (@' + esc(liveAgent) + ')' : ''}</span><span class="spacer"></span></div>
+      ${origGoal ? `<div class="ir-goal" title="${esc(origGoal)}">Original goal: ${esc(origGoal)}</div>` : ''}
+      <textarea class="ir-input" id="irInput" placeholder="Enter supplemental input or correction — will abort the running task and restart immediately…"></textarea>
+      <div class="ir-actions">
+        <button type="button" class="ghost sm" id="irCancel">Cancel</button>
+        <button type="button" class="ghost sm btn-primary-soft" id="irSubmit">⟳ Abort &amp; Restart</button>
+      </div>`;
+    const inp = $('irInput');
+    if (inp)
+        inp.focus();
+    const cancelBtn = $('irCancel');
+    if (cancelBtn)
+        cancelBtn.onclick = () => { bar.hidden = true; bar.innerHTML = ''; };
+    const submitBtn = $('irSubmit');
+    if (submitBtn)
+        submitBtn.onclick = async () => {
+            const instruction = String(inp?.value || '').trim();
+            if (!instruction) {
+                toast('Enter supplemental input before restarting');
+                inp?.focus();
+                return;
+            }
+            submitBtn.disabled = true;
+            try {
+                if (liveAgent) {
+                    await api('/messages', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            from: 'lead',
+                            to: ['@' + liveAgent],
+                            kind: 'control',
+                            body: `stop ${effectiveStopId}`,
+                            reply_to: effectiveStopId,
+                        }),
+                    });
+                }
+                const target = liveAgent ? ['@' + liveAgent] : [defaultTarget()];
+                const text = buildInterruptRestartBody({ rootId, originalGoal: origGoal, instruction, agent: liveAgent });
+                await api('/messages', {
+                    method: 'POST',
+                    body: JSON.stringify({ from: 'lead', to: target, kind: 'task', body: text, reply_to: rootId }),
+                });
+                bar.hidden = true;
+                bar.innerHTML = '';
+                toast(`Aborted #${effectiveStopId} & restarted #${rootId}`);
+                follow = true;
+                lastStructKey = '';
+                await load();
+            }
+            catch (e) {
+                submitBtn.disabled = false;
+                toast(e?.message || String(e));
+            }
+        };
+}
 async function steerTask(agent, rootId, instruction) {
     const th = collectThreads().find(t => t.root.id === rootId);
     const liveAgent = agent || (th ? [...th.progress.keys()][0] : '');
@@ -3391,6 +3479,7 @@ function updateFocusBar() {
     const isLive = th && th.progress.size > 0;
     const timedOut = th && th.replies.some(x => x.kind === 'report' && isTimeout(x.body));
     const steer = isLive ? `<button type="button" class="ghost sm btn-primary-soft" data-steer-focus="1" title="Stop current run and redirect in the same bound session">Steer</button>` : '';
+    const interruptRestart = isLive ? `<button type="button" class="ghost sm" data-ir-focus="1" title="Add supplemental input, abort current run, and restart task">⟳ Interrupt &amp; Restart</button>` : '';
     const contLabel = timedOut ? 'Resume' : 'Continue';
     const cont = (!isLive && agent) ? `<button type="button" class="ghost sm btn-primary-soft ${timedOut ? 'cont-hi' : ''}" data-continue-focus="1" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${contLabel}</button>` : '';
     const compact = agent ? `<button type="button" class="ghost" data-compact-focus="1" title="Compress @${esc(agent)}'s bound session context">Compact session</button>` : '';
@@ -3424,7 +3513,7 @@ function updateFocusBar() {
             pinEl.innerHTML = '';
         }
     }
-    $('focusActions').innerHTML = steer + cont + primaryStatus + moreBtn;
+    $('focusActions').innerHTML = interruptRestart + steer + cont + primaryStatus + moreBtn;
     const moreList = $('focusMoreList');
     if (moreList)
         moreList.innerHTML = overflowItems;
@@ -3435,6 +3524,12 @@ function updateFocusBar() {
             $('focusMoreSheet')?.classList.remove('show');
             postStatus(focusRoot, b.getAttribute('data-set-status'), agent);
         });
+        const irBtn = root.querySelector('[data-ir-focus]');
+        if (irBtn)
+            irBtn.onclick = () => {
+                const liveAg = (th ? [...th.progress.keys()][0] : '') || agent || '';
+                openInterruptRestartBar(focusRoot, liveAg);
+            };
         const stBtn = root.querySelector('[data-steer-focus]');
         if (stBtn)
             stBtn.onclick = () => {
@@ -3733,6 +3828,7 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '',
           <button type="button" class="run-open" data-focus-root="${esc(focusTarget)}" title="Open #${esc(focusTarget)} in its own dedicated job view">#${esc(String(key).split(':')[0])}</button>
           <div class="spacer"></div>
           <span class="chips">${secs ? `<span class="chip">${secs}s</span>` : ''}</span>
+          <button type="button" class="run-restart" data-ir-run="${esc(stopId || String(key).split(':')[0])}" data-ir-root="${esc(rootId)}" data-ir-agent="${esc(agent)}" title="Add supplemental input, abort this run, and restart">⟳ Restart</button>
           <button type="button" class="run-stop stop-btn" data-stop-id="${esc(stopId || String(key).split(':')[0])}" title="Interrupt this runner">Stop</button>
         </header>
       </section>`;
@@ -3751,6 +3847,7 @@ function runPanel(key, agent, live, status, secs, events, expanded, stopId = '',
           <span class="chip">${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span>
           ${laneChip ? `<span class="chip par" title="Parallel tool spans occupy separate gantt lanes">${esc(laneChip)}</span>` : ''}
         </span>
+        ${live ? `<button type="button" class="run-restart" data-ir-run="${esc(stopId || String(key).split(':')[0])}" data-ir-root="${esc(rootId)}" data-ir-agent="${esc(agent)}" title="Add supplemental input, abort this run, and restart">⟳ Restart</button>` : ''}
         ${live ? `<button type="button" class="stop-btn run-stop" data-stop-id="${esc(stopId || String(key).split(':')[0])}">Stop</button>` : ''}
         <button type="button" class="run-toggle">${expanded ? 'Shrink' : 'Expand'}</button>
         <button type="button" class="run-copy">Copy</button>
@@ -5018,6 +5115,25 @@ function renderTimeline(force) {
     const moreThreads = fullList.length > list.length
         ? `<div class="entry"><div class="entry-main"><button type="button" class="act" id="earlierThreads">Show ${fullList.length - list.length} earlier tasks</button></div></div>`
         : '';
+    const feedbackMap = aggregateFeedback(state.messages || [], 'lead');
+    const feedbackButtonsHtml = (msgId) => {
+        const fb = feedbackMap.get(msgId);
+        const up = fb ? fb.up : 0;
+        const down = fb ? fb.down : 0;
+        const uv = fb ? fb.userVote : '';
+        const cnt = fb ? fb.comments.length : 0;
+        return `<button type="button" class="act fb-btn${uv === 'up' ? ' active-up' : ''}" data-fb-vote="${esc(msgId)}" data-vote="up" title="Upvote execution result for agent reflection">👍${up ? ' ' + up : ''}</button>`
+            + `<button type="button" class="act fb-btn${uv === 'down' ? ' active-down' : ''}" data-fb-vote="${esc(msgId)}" data-vote="down" title="Downvote execution result for agent reflection">👎${down ? ' ' + down : ''}</button>`
+            + `<button type="button" class="act fb-btn" data-fb-comment-toggle="${esc(msgId)}" title="Add a non-executing reflection comment">💬${cnt ? ' ' + cnt : ''}</button>`;
+    };
+    const feedbackPanelHtml = (msgId) => {
+        const fb = feedbackMap.get(msgId);
+        const list = (fb && fb.comments.length)
+            ? `<div class="fb-comments"><div class="fb-comments-hd">Reflection notes · no execution (${fb.comments.length})</div>${fb.comments.map(cm => `<div class="fb-comment-item"><span class="fb-comment-meta">@${esc(cm.from)} · ${esc(relTime(cm.ts))}</span><span class="fb-comment-text">${esc(cm.text)}</span></div>`).join('')}</div>`
+            : '';
+        const form = `<form class="fb-form" data-fb-form="${esc(msgId)}" hidden><input type="text" class="fb-input" placeholder="Comment on result for future reflection (will NOT execute)…" maxlength="1000" /><button type="submit" class="act foot-primary">Save note</button></form>`;
+        return list + form;
+    };
     $('timeline').innerHTML = filterBanner + moreThreads + list.map(th => {
         const r = th.root;
         const isCol = collapsed.has(r.id);
@@ -5105,12 +5221,14 @@ function renderTimeline(force) {
               ${canFocusJob ? `<button type="button" class="act focus-job-btn" data-open="${esc(c.id)}" title="Open #${esc(c.id)} in its own dedicated job view">Focus job</button>` : ''}
               ${focusRoot !== r.id ? `<button type="button" class="act" data-session-input="${esc(r.id)}" title="Compose directly in session #${esc(r.id)}">Session input</button>` : ''}
               ${replyAgent ? `<button type="button" class="act" data-forward="${esc(c.id)}" title="Quote this report to another @agent">Forward</button>` : ''}
+              ${c.kind === 'report' ? feedbackButtonsHtml(c.id) : ''}
               <button type="button" class="act" data-reply="${esc(c.id)}" title="Reply to #${esc(c.id)}">Reply</button>
               ${canReadDoc(c) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(c.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
               <button type="button" class="act" data-copy="${esc(c.id)}" title="Copy message text">Copy</button>
               ${longC ? `<button type="button" class="act" data-body-toggle="body-${esc(c.id)}" data-expand-label="Full report">Full report</button>` : ''}
             </div>
           </div>
+          ${c.kind === 'report' ? feedbackPanelHtml(c.id) : ''}
         </div>`;
         }).join('')}</div>` : '';
         if (r.kind === 'probe' && !probeOpen.has(r.id)) {
@@ -5203,12 +5321,14 @@ function renderTimeline(force) {
               ${focusRoot !== r.id ? `<button type="button" class="act" data-open="${esc(r.id)}">Open</button>` : ''}
               ${(!focusRoot && hasReport && agent && !th.progress.size) ? `<button type="button" class="act foot-primary ${timedOut ? 'cont-hi' : ''}" data-continue="${esc(r.id)}" data-agent="${esc(agent)}" data-timed-out="${timedOut ? '1' : '0'}" title="${esc(timedOut ? `Resume interrupted task in @${agent}'s bound session` : `Follow up in @${agent}'s bound session`)}">${timedOut ? 'Resume' : 'Continue'}</button>` : ''}
               ${(!focusRoot && hasReport) ? `<button type="button" class="act" data-rerun="${esc(r.id)}" data-agent="${esc(agent)}" title="Start a new task with the previous report and trace tail attached">Rerun</button>` : ''}
+              ${feedbackButtonsHtml(r.id)}
               ${focusRoot !== r.id ? `<button type="button" class="act" data-reply="${esc(r.id)}" title="Reply to #${esc(r.id)}">Reply</button>` : ''}
               ${canReadDoc(r) ? `<button type="button" class="act doc-read-btn" data-open-doc="${esc(r.id)}" title="Open interactive Markdown reader">Read</button>` : ''}
               <button type="button" class="act" data-copy="${esc(r.id)}" title="Copy message text">Copy</button>
               ${long ? `<button type="button" class="act" data-body-toggle="body-${esc(r.id)}" data-expand-label="Expand">Expand</button>` : ''}
             </div>
           </div>
+          ${feedbackPanelHtml(r.id)}
           ${replies}
         </div>
       </article>`;
@@ -5362,6 +5482,41 @@ function bindTimeline() {
     });
     tl.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { const m = byId.get(Number(b.getAttribute('data-reply'))); if (m)
         setReply(m); });
+    tl.querySelectorAll('[data-fb-vote]').forEach((b) => b.onclick = () => {
+        const targetId = Number(b.getAttribute('data-fb-vote') || 0);
+        const v = b.getAttribute('data-vote') === 'down' ? 'down' : 'up';
+        const cur = aggregateFeedback(state.messages || [], 'lead').get(targetId)?.userVote || '';
+        const next = cur === v ? '' : v;
+        postFeedback(targetId, { type: 'vote', vote: next });
+    });
+    tl.querySelectorAll('[data-fb-comment-toggle]').forEach((b) => b.onclick = () => {
+        const targetId = b.getAttribute('data-fb-comment-toggle');
+        const form = tl.querySelector(`[data-fb-form="${CSS.escape(String(targetId))}"]`);
+        if (!form)
+            return;
+        form.hidden = !form.hidden;
+        if (!form.hidden)
+            form.querySelector('.fb-input')?.focus();
+    });
+    tl.querySelectorAll('[data-fb-form]').forEach((f) => f.onsubmit = async (e) => {
+        e.preventDefault();
+        const targetId = Number(f.getAttribute('data-fb-form') || 0);
+        const inp = f.querySelector('.fb-input');
+        const text = String(inp?.value || '').trim();
+        if (!text || !targetId)
+            return;
+        if (inp)
+            inp.value = '';
+        f.hidden = true;
+        await postFeedback(targetId, { type: 'comment', text });
+    });
+    tl.querySelectorAll('[data-ir-run]').forEach((b) => b.onclick = (e) => {
+        e.stopPropagation();
+        const stopId = Number(b.getAttribute('data-ir-run') || 0);
+        const rootId = Number(b.getAttribute('data-ir-root') || stopId);
+        const ag = b.getAttribute('data-ir-agent') || '';
+        openInterruptRestartBar(rootId, ag, stopId);
+    });
     tl.querySelectorAll('[data-ask-reply]').forEach(b => {
         // Handled with lock + persistence in mountApprovalGates().
         if (b.dataset.askWired === '1')
