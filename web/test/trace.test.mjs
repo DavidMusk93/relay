@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity } from '../dist/lib/trace.js';
 
 test('parseProgress reads the header and returns the trace lines', () => {
@@ -148,6 +151,37 @@ test('parallel overlapping tools render in separate gantt lanes with [t,endT] du
   assert.match(html, /data-start="10" data-end="15" data-duration="5" data-lane="1"/);
   assert.match(html, /left:62\.5%/);
   assert.match(html, /data-marks="1"/);
+  assert.match(html, /<span class="tg-bar-txt">nowledge-mem\.memory_search<\/span>/);
+});
+
+test('narrow gantt/flow bars keep exact time geometry instead of padding-inflated overlap', () => {
+  const events = [
+    { kind: 'tool', t: 0, endT: 0.05, name: 'tiny' },
+    { kind: 'tool', t: 0.05, endT: 5, name: 'long' },
+  ];
+  const gantt = traceGanttHtml(events, { secs: 5 });
+  assert.match(gantt, /class="tg-bar st-done tg-narrow"/);
+  assert.match(gantt, /<span class="tg-bar-txt">tiny<\/span>/);
+  assert.match(gantt, /class="tg-bar st-done tg-narrow" style="left:min\(0%, calc\(100% - 2px\)\);width:1%"/);
+  assert.match(gantt, /class="tg-bar st-done tg-narrow"[^>]*aria-label="tiny · \[0s→0\.05s\]/);
+  assert.match(gantt, /class="tg-bar st-done tg-narrow"[^>]*tabindex="0" role="img"/);
+  const lt = buildLineageTimeline([
+    { id: 1, agent: 'a', status: 'done', ts: 1_000_000, secs: 5 },
+    { id: 2, agent: 'b', status: 'done', ts: 1_005_000, secs: 0.01 },
+  ]);
+  const flow = lineageFlowHtml(lt);
+  assert.match(flow, /class="dg-flow-txt">#1 @a<\/span>/);
+  assert.match(flow, /class="dg-flow-bar st-done dg-narrow"[^>]*data-open="2"[^>]*style="left:min\(99\.8%, calc\(100% - 2px\)\);width:0\.2%"/);
+  assert.match(flow, /data-open="2"[^>]*aria-label="#2 @b/);
+  const css = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'style.css'), 'utf8');
+  assert.match(css, /\.tg-bar\{[^}]*padding:0[;}]/);
+  assert.match(css, /\.tg-bar-txt\{[^}]*padding:0 4px/);
+  assert.match(css, /\.tg-bar\.tg-narrow\{[^}]*min-width:2px/);
+  assert.match(css, /\.tg-bar\.tg-narrow \.tg-bar-txt\{display:none\}/);
+  assert.match(css, /\.dg-flow-bar\{[^}]*padding:0[;}]/);
+  assert.match(css, /\.dg-flow-txt\{[^}]*padding:0 4px/);
+  assert.match(css, /\.dg-flow-bar\.dg-narrow\{[^}]*min-width:2px/);
+  assert.match(css, /\.dg-flow-bar\.dg-narrow \.dg-flow-txt\{display:none\}/);
 });
 
 test('parallel gantt meta reports active time vs wall overlap and run header lane chip', () => {
@@ -263,6 +297,7 @@ test('lineage timeline expresses distributed spans, parallel lanes, and edge tim
   assert.match(flow, /data-open="2" data-dg-node="2" data-dg-lane="0"/);
   assert.match(flow, /data-open="3" data-dg-node="3" data-dg-lane="1"/);
   assert.match(flow, /parallel/);
+  assert.match(flow, /class="dg-flow-txt">#2 @fd<\/span>/);
 
   const par = lineageEdgeRelation(n2, n3);
   assert.equal(par.parallel, true);

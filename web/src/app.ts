@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js';
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js';
-import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
+import { parseReport, reportParts, reportPreviewText, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
@@ -3455,12 +3455,11 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     claimed.forEach((item, idx) => {
       const fire = () => {
         try {
-          const f = reportParts(item.body);
           const parsed = parseReport(item.body);
           const failed = reportSignal(item.body) === 'failure' || isTimeout(item.body)
             || (parsed && (parsed.status === 'error' || parsed.status === 'stopped' || parsed.status === 'timeout'));
           const title = `${failed ? '✗' : '✓'} @${item.from} · #${item.targetId}`;
-          const summary = plainTitle(f.narrative || f.chip || item.body, 140);
+          const summary = plainTitle(reportPreviewText(item.body), 140);
           const body = oneLine(summary, 140) || `Report #${item.id} ready`;
           const prev = liveNotifications.get(item.tag);
           if (prev) {
@@ -3594,7 +3593,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       const subProgress = sum.totalSubtasks ? `<span class="bc-ratio">${sum.doneCount}/${sum.totalSubtasks}</span>` : '';
       return `<div class="board-card ${unread ? 'unread' : ''}" role="button" tabindex="0" data-board-open="${esc(r.id)}">
         <div class="bc-top">${idBadge(r.id)}${unread ? '<span class="kind new">new</span>' : ''}${subProgress}<span class="bc-age">${esc(relTime(last.ts))}</span></div>
-        <div class="bc-title">${esc(plainTitle(r.body, 200))}</div>
+        <div class="bc-title">${esc(plainTitle(reportPreviewText(r.body), 200))}</div>
         ${verdictHtml}
         ${subsHtml}
         <div class="bc-foot">${agent ? `<span class="mono">@${esc(agent)}</span>` : ''}${chainBadge(r)}${continuationBadge(r.body)}${statusChip(status)}</div>
@@ -3818,7 +3817,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
           ${freqChip}
           ${dismissBtn}
         </div>
-        <div class="qr-text">${esc(plainTitle(r.body, 220))}</div>
+        <div class="qr-text">${esc(plainTitle(reportPreviewText(r.body), 220))}</div>
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
@@ -3851,7 +3850,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
           <div class="spacer"></div>
           <span class="qr-chip time tone-fresh">${esc(relTime(workMsg.ts))}</span>
         </div>
-        <div class="qr-text">${esc(plainTitle(workMsg.body, 220))}</div>
+        <div class="qr-text">${esc(plainTitle(reportPreviewText(workMsg.body), 220))}</div>
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
@@ -5543,13 +5542,13 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     const threads = collectThreads();
     for (let i = threads.length - 1; i >= 0 && rows.length < 24; i--) {
       const th = threads[i];
-      const texts = [th.root.body, ...th.replies.map(r => r.body)].map(t => String(t || ''));
+      const texts = [th.root.body, ...th.replies.map(r => r.body)].map(t => reportPreviewText(t));
       const idMatch = query && ('#' + th.root.id) === query;
       const bodyMatch = query && texts.some(t => t.toLowerCase().includes(query));
       if (query && !idMatch && !bodyMatch) continue;
       const last = th.replies[th.replies.length - 1];
       const agent = [...th.progress.keys()][0] || (last ? last.from : '') || th.root.from || '';
-      let snip = oneLine(th.root.body, 240);
+      let snip = oneLine(reportPreviewText(th.root.body), 240);
       if (bodyMatch) {
         const hit = texts.find(t => t.toLowerCase().includes(query));
         const at = hit.toLowerCase().indexOf(query);

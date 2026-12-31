@@ -244,14 +244,38 @@ into independent-scale subplots. As with all Auto-UI blocks, unsupported kinds
 fall back safely and generated SVGs are healed/linted for zero clipping, zero
 label overlap, and zero rotated X labels.
 
+## Phase timeline and multi-lane bars
+
+`relay-phases` payloads render as a `.phase-timeline` card with one row per concurrent lane.
+
+- Lane assignment is deterministic: top-level phases take the first lane free before their start, then re-pack in display-lane priority so serial phases return to L1.
+- Display lanes are ordered so the earliest lane (longest on a start tie) is L1.
+- Bars use exact time geometry: horizontal padding lives on the inner label span, not the bar. Bars under 5% width render as a 2px minimum marker and hide their inline label, so padding never inflates them into neighbors.
+- Narrow phase bars rely on the hover/focus card and the phase list instead of an inline label; their hover target is a transparent track-relative hit span clamped to the midpoint between neighbors, and each list row exposes the same card.
+- An "All phases" `<details>` list carries every id, lane, span, wall time, exit, and parent, with full-value tooltips for truncated ids and parents.
+- The span timeline and distributed execution flow share the bar contract (inner label padding; narrow bars hide inline labels below 2% width versus 5% in the phase card), and their bars stay keyboard-focusable and expose the full label through `aria-label` and native `title`.
+
+Auto-UI routing recognizes a phase-timeline JSON payload in a plain `text`/untagged fence or a standalone bare-prose line block, not only an explicit `relay-phases` fence.
+
+- It routes to the same renderer instead of the JSON tree, including in mixed prose segments.
+- Detection is strict: every key and value must match the relay-phases schema, so unrelated JSON keeps its lossless JSON tree.
+
+## Structured report previews
+
+`reportPreviewText()` unwraps `{"v":1,...}` report envelopes so raw JSON never appears in previews.
+
+- Mission queue, task board, and command palette previews show the report narrative.
+- Plain text passes through untouched, and non-report JSON falls back to raw text.
+- Sidebars therefore show narrative text instead of raw JSON.
+
 ## Integration
 
 `web/src/lib/markdown.ts` calls the block classifier in two places:
 
-| Input                             | Route                                                                                 |
-| --------------------------------- | ------------------------------------------------------------------------------------- |
-| Unlabeled or `text` fenced blocks | Receipt check, then classifier; explicit `relay-*` directives stay protocol-handled   |
-| Free prose segments               | Sanitize, classify whole segment, then per-block for mixed prose + structured content |
+| Input                             | Route                                                                                                            |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Unlabeled or `text` fenced blocks | Receipt check, phase-timeline detection, then classifier; explicit `relay-*` directives stay protocol-handled    |
+| Free prose segments               | Sanitize, route bare phase payloads, classify whole segment, then per-block for mixed prose + structured content |
 
 Explicit language tags (`diff`, `lint`, `rust`, `json`, etc.) keep their
 existing syntax-highlighted code path; the block model routes ambiguous and

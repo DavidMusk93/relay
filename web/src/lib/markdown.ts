@@ -1,7 +1,7 @@
 import { esc } from './text.js';
 import { unwrapNestedReportJson } from './report.js';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js';
-import { renderPhaseTimeline } from './phase-timeline.js';
+import { renderPhaseTimeline, isPhaseTimelinePayload } from './phase-timeline.js';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE, Tone } from './auto-ui-visual.js';
@@ -921,9 +921,65 @@ function renderLayeredProse(text: string, headings?: HeadingRef[]): string {
   return `<section class="aui-prose-layered" data-aui-layers="${layers.length}" aria-label="Layered prose">${layers.join('')}</section>`;
 }
 
+/** Find a standalone relay-phases JSON object in prose (brace at a line start,
+ * closing brace at a line end) and return the surrounding text. */
+function extractBarePhasePayload(text: string): { before: string; json: string; after: string } | null {
+  const lineStartRe = /(^|\n)[ \t]*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = lineStartRe.exec(text))) {
+    const braceIdx = m.index + m[0].length - 1;
+    const beforeLine = text.slice(0, m.index + m[1].length).trimEnd();
+    const prevNl = beforeLine.lastIndexOf('\n');
+    const prevLine = (prevNl >= 0 ? beforeLine.slice(prevNl + 1) : beforeLine).trim();
+    if (prevLine && /(?:[\[{,]$|^\{?\s*"[^"]+"\s*:\s*$)/.test(prevLine)) continue;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = braceIdx; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (escaped) { escaped = false; continue; }
+        if (ch === '\\') { escaped = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    if (end < 0) continue;
+    const nl = text.indexOf('\n', end + 1);
+    const lineEnd = nl < 0 ? text.length : nl;
+    if (text.slice(end + 1, lineEnd).trim() !== '') continue;
+    const json = text.slice(braceIdx, end + 1);
+    if (isPhaseTimelinePayload(json)) {
+      return { before: text.slice(0, braceIdx), json, after: text.slice(end + 1) };
+    }
+  }
+  return null;
+}
+
 function renderProseSegment(seg: string, headings?: HeadingRef[]): string {
   const text = String(seg ?? '').trim();
   if (!text) return '';
+  // Auto-UI enhancement: a bare relay-phases JSON payload (no fence) routes to
+  // the phase timeline instead of the generic JSON tree, splitting surrounding
+  // prose recursively so multiple payloads and long prose both render.
+  const embedded = extractBarePhasePayload(text);
+  if (embedded) {
+    const phaseHtml = renderPhaseTimeline(embedded.json);
+    if (phaseHtml) {
+      reportAutoUiBlock(classifyAutoUiBlock(embedded.json), false);
+      const before = embedded.before.trim();
+      const after = embedded.after.trim();
+      return (before ? renderProseSegment(before, headings) : '') + phaseHtml +
+        (after ? renderProseSegment(after, headings) : '');
+    }
+  }
   const lineCount = nonBlankLines(text).length;
   const chunks = text.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
   const whole = classifyAutoUiBlock(text);
@@ -1539,11 +1595,51 @@ function renderContractCard(code: string): string | null {
  * escalations (e.g. #18661 where `one_line()` collapsed newlines inside
  * ```relay-contract ...``` blocks and pipe tables `| a | b | | --- | --- |`).
  */
+function isCompleteObjectLine(line: string): boolean {
+  const start = line.indexOf('{');
+  if (start < 0) return false;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = start; i < line.length; i++) {
+    const ch = line[i];
+    if (inStr) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return line.slice(i + 1).trim() === '';
+    }
+  }
+  return false;
+}
+
+function fenceOpenMatch(line: string): RegExpMatchArray | null {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  if (m[1][0] === '`' && m[2].includes('`')) return null;
+  return m;
+}
+
 function normalizeFlattenedMarkdown(src: string): string {
   // 0. Unwrap any embedded report JSON envelope line (e.g. after `Last output:\n{"v":1,...}` in review escalations).
-  const unwrappedLines = src.split('\n').map(line =>
-    /^\s*\{"v"\s*:\s*1\b/.test(line) ? unwrapNestedReportJson(line) : line
-  ).join('\n');
+  // Only outside fenced code blocks and only for complete single-line objects.
+  let inFence0 = false, fenceChar0 = '`', fenceLen0 = 3;
+  const unwrappedLines = src.split('\n').map(line => {
+    if (inFence0) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fenceChar0 && close[1].length >= fenceLen0) inFence0 = false;
+      return line;
+    }
+    const open = fenceOpenMatch(line);
+    if (open) { inFence0 = true; fenceChar0 = open[1][0]; fenceLen0 = open[1].length; return line; }
+    return /^\s*\{"v"\s*:\s*1\b/.test(line) && isCompleteObjectLine(line) ? unwrapNestedReportJson(line) : line;
+  }).join('\n');
   // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
   let out = unwrappedLines.replace(
     /```(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim,
@@ -1570,7 +1666,7 @@ function normalizeFlattenedMarkdown(src: string): string {
   let inFence = false, fenceChar = '`', fenceLen = 3;
   const repairedLines = out.split('\n').map((line) => {
     if (!inFence) {
-      const open = line.match(/^ {0,3}(`{3,}|~{3,})([^`]*)$/);
+      const open = fenceOpenMatch(line);
       if (open) { inFence = true; fenceChar = open[1][0]; fenceLen = open[1].length; return line; }
       let l = line;
       if (/\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|/.test(l)) {
@@ -1652,7 +1748,7 @@ function repairMalformedInlineFences(src: string): string {
   let inFence = false, fenceChar = '`', fenceLen = 3;
   return src.split('\n').map((line) => {
     if (!inFence) {
-      const open = line.match(/^ {0,3}(`{3,}|~{3,})([^`]*)$/);
+      const open = fenceOpenMatch(line);
       if (open) { inFence = true; fenceChar = open[1][0]; fenceLen = open[1].length; return line; }
       return repairInlineFenceMarks(line);
     }
@@ -1780,6 +1876,10 @@ export function fmtBody(raw: unknown): string {
     if (plainFence) {
       const receiptHtml = renderReceiptCard(code, id);
       if (receiptHtml) { html += receiptHtml; continue; }
+      if (code.trimStart().startsWith('{') && isPhaseTimelinePayload(code)) {
+        const phaseHtml = renderPhaseTimeline(code);
+        if (phaseHtml) { html += phaseHtml; continue; }
+      }
       const pred = classifyAutoUiBlock(code);
       if (pred.confidence >= (AUTO_UI_FENCE_MIN[pred.label] ?? 0.6)) {
         const autoHtml = renderAutoUiStructured(code, pred.label, id);

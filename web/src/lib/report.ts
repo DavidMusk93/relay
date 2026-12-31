@@ -76,10 +76,10 @@ function extractJsonStringField(src: string, key: string): string | null {
 function recoverTruncatedReport(s: string): ReportData | null {
   if (!/"v"\s*:\s*1\b/.test(s.slice(0, 64))) return null;
   const narrative = extractJsonStringField(s, 'narrative');
-  if (narrative === null) return null;
-  const status = extractJsonStringField(s, 'status') || 'ok';
-  const chip = extractJsonStringField(s, 'chip') || '';
-  return { v: 1, status, chip, narrative, trace: [], notes: [] };
+  const status = extractJsonStringField(s, 'status');
+  const chip = extractJsonStringField(s, 'chip');
+  if (narrative === null && status === null && chip === null) return null;
+  return { v: 1, status: status || 'ok', chip: chip || '', narrative: narrative ?? '', trace: [], notes: [] };
 }
 
 export function unwrapNestedReportJson(raw: string): string {
@@ -112,7 +112,7 @@ export function unwrapNestedReportJson(raw: string): string {
     }
     if (end < 0) {
       const rec = recoverTruncatedReport(trimmed);
-      if (rec && typeof rec.narrative === 'string') {
+      if (rec && rec.narrative) {
         cur = rec.narrative;
         continue;
       }
@@ -129,7 +129,7 @@ export function unwrapNestedReportJson(raw: string): string {
       }
     } catch {
       const rec = recoverTruncatedReport(head);
-      if (rec && typeof rec.narrative === 'string') {
+      if (rec && rec.narrative) {
         const inner = rec.narrative.trimEnd();
         cur = tail ? (inner ? `${inner}\n\n${tail}` : tail) : inner;
         continue;
@@ -140,13 +140,30 @@ export function unwrapNestedReportJson(raw: string): string {
   return cur;
 }
 
+const REPORT_KEYS = new Set(['v', 'status', 'chip', 'narrative', 'trace', 'notes', 'diff', 'docs']);
+
+/** Shared report-envelope shape check used by parseReport and previews. */
+function isReportEnvelopeObject(v: any): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  if (Object.keys(v).some(k => !REPORT_KEYS.has(k))) return false;
+  if (v.v !== undefined && v.v !== 1) return false;
+  const hasNarrative = typeof v.narrative === 'string';
+  const hasStatus = typeof v.status === 'string';
+  const hasChip = typeof v.chip === 'string';
+  if (hasNarrative && (v.v === 1 || hasStatus || hasChip)) return true;
+  if (v.v === 1 && (hasStatus || hasChip)) return true;
+  return Array.isArray(v.trace) || Array.isArray(v.notes)
+    || (!!v.diff && typeof v.diff === 'object') || Array.isArray(v.docs);
+}
+
 export function parseReport(raw: unknown): ReportData | null {
   const s = String(raw ?? '').trim();
   if (!s.startsWith('{')) return null;
   try {
     const v = JSON.parse(s);
-    if (v && typeof v === 'object' && typeof v.narrative === 'string') {
-      return { ...(v as ReportData), narrative: unwrapNestedReportJson(v.narrative) };
+    if (isReportEnvelopeObject(v)) {
+      const narrative = typeof v.narrative === 'string' ? v.narrative : '';
+      return { ...(v as ReportData), narrative: unwrapNestedReportJson(narrative) };
     }
   } catch (e) {
     const recovered = recoverTruncatedReport(s);
@@ -186,6 +203,29 @@ export function reportParts(raw: unknown): ReportParts {
   }
   out.narrative = s.trim();
   return out;
+}
+
+/** Plain preview text for a thread root or board card: unwrap a structured
+ * report JSON envelope so sidebars never show raw `{"v":1,...}`. Plain text
+ * and non-report JSON pass through untouched so legacy chips/brackets are not
+ * stripped. */
+export function reportPreviewText(raw: unknown): string {
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  const s = String(raw ?? '');
+  const trimmed = s.trim();
+  if (!trimmed.startsWith('{')) return s;
+  let obj: any = null;
+  try { obj = JSON.parse(trimmed); } catch {}
+  if (obj) {
+    if (!isReportEnvelopeObject(obj)) return s;
+    const r = parseReport(trimmed);
+    if (r) return str(r.narrative) || str(r.chip) || str(r.status) || s;
+    return str(obj.narrative) || str(obj.chip) || str(obj.status) || s;
+  }
+  // Truncated JSON: parseReport recovery only accepts a v:1 report envelope.
+  const r = parseReport(trimmed);
+  if (r) return str(r.narrative) || str(r.chip) || str(r.status) || s;
+  return s;
 }
 
 export const isTimeout = (b: unknown): boolean => {

@@ -282,10 +282,12 @@ export function traceGanttHtml(events, opts = {}) {
         const end = Number(sp.end);
         const left = leftPct(start);
         const width = Math.max(0, Math.min(100 - left, ((end - start) / span) * 100));
+        const narrow = width < 2;
+        const leftCss = narrow ? `min(${pctNum(left)}%, calc(100% - 2px))` : `${pctNum(left)}%`;
         const ev = list[sp.index];
         const label = sp.name || 'tool';
         const title = `${eventTitle(ev, 'tool')} · [${start}s→${end}s] · ${formatSpanDuration(sp.duration)}${sp.fallback ? ' · endT missing → run end' : ''} · lane ${sp.lane + 1}`;
-        return `<span class="tg-bar st-${esc(sp.state)}${sp.fallback ? ' fallback' : ''}" style="left:${pctNum(left)}%;width:${pctNum(width)}%" title="${esc(title)}" data-span-index="${sp.index}" data-start="${start}" data-end="${end}" data-duration="${sp.duration}" data-lane="${sp.lane}">${esc(label)}</span>`;
+        return `<span class="tg-bar st-${esc(sp.state)}${sp.fallback ? ' fallback' : ''}${narrow ? ' tg-narrow' : ''}" style="left:${leftCss};width:${pctNum(width)}%" title="${esc(title)}" aria-label="${esc(title)}" tabindex="0" role="img" data-span-index="${sp.index}" data-start="${start}" data-end="${end}" data-duration="${sp.duration}" data-lane="${sp.lane}"><span class="tg-bar-txt">${esc(label)}</span></span>`;
     };
     const markers = timed.filter(sp => sp.kind !== 'tool').map(sp => {
         const start = Number(sp.start);
@@ -440,9 +442,11 @@ export function lineageFlowHtml(tl) {
     const bar = (sp) => {
         const left = Math.max(0, Math.min(100, sp.leftPct));
         const width = Math.max(0, Math.min(100 - left, sp.widthPct));
+        const narrow = width < 2;
+        const leftCss = narrow ? `min(${pctNum(left)}%, calc(100% - 2px))` : `${pctNum(left)}%`;
         const par = sp.parallelWith.length ? ` ∥ ${sp.parallelWith.map(id => '#' + id).join(', ')}` : '';
         const title = `#${sp.id} @${sp.agent} · [${formatSpanDuration(sp.offsetSec)}→${formatSpanDuration(sp.endOffsetSec)}] · ${formatSpanDuration(sp.durationSec)}${par}`;
-        return `<button type="button" class="dg-flow-bar st-${esc(sp.status)}${sp.parallel ? ' parallel' : ''}" data-open="${esc(sp.id)}" data-dg-node="${esc(sp.id)}" data-dg-lane="${sp.lane}" data-start-ms="${sp.startMs}" data-end-ms="${sp.endMs}" style="left:${pctNum(left)}%;width:${Math.max(1.5, width)}%" title="${esc(title)}">#${esc(sp.id)} @${esc(sp.agent)}</button>`;
+        return `<button type="button" class="dg-flow-bar st-${esc(sp.status)}${sp.parallel ? ' parallel' : ''}${narrow ? ' dg-narrow' : ''}" data-open="${esc(sp.id)}" data-dg-node="${esc(sp.id)}" data-dg-lane="${sp.lane}" data-start-ms="${sp.startMs}" data-end-ms="${sp.endMs}" style="left:${leftCss};width:${pctNum(width)}%" title="${esc(title)}" aria-label="${esc(title)}"><span class="dg-flow-txt">#${esc(sp.id)} @${esc(sp.agent)}</span></button>`;
     };
     const laneRows = Array.from({ length: lanes }, (_, lane) => {
         const bars = ordered.filter(sp => sp.lane === lane).map(bar).join('');
