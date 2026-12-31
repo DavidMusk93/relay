@@ -520,6 +520,31 @@ export function computeAdaptiveRunBodyHeight(input: RunBodyFitInput): number {
   return base;
 }
 
+export interface RunRenderVisibilityInput {
+  hidden?: boolean;
+  occluded?: boolean;
+  panelTop: number;
+  panelBottom: number;
+  feedTop: number;
+  feedBottom: number;
+  margin?: number;
+}
+
+/**
+ * Decide whether an agent execution output panel should be rendered or patched
+ * right now. Hidden tabs, an open result reader/diff overlay, and panels outside
+ * the feed viewport (plus a small prefetch margin) are deferred until the
+ * operator can actually see them, so background live output never churns DOM
+ * or shifts layout while a result is being read.
+ */
+export function shouldRenderRunOutput(input: RunRenderVisibilityInput): boolean {
+  if (input.hidden || input.occluded) return false;
+  const margin = input.margin ?? 240;
+  if (input.panelBottom < input.feedTop - margin) return false;
+  if (input.panelTop > input.feedBottom + margin) return false;
+  return true;
+}
+
 export const RUN_LAZY_INITIAL = 16;
 export const RUN_LAZY_STEP = 32;
 

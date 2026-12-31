@@ -240,6 +240,19 @@ def report_structure(page):
         problems.append("the trace appendix must start collapsed")
     elif not details[0]["text"].startswith("execution trace ·"):
         problems.append(f"trace summary must name the block, saw {details[0]['text']!r}")
+    hidden_rows = page.eval_on_selector_all(
+        "details.report-trace:not([open]) .report-trace-body [data-ev]", "els => els.length")
+    if hidden_rows:
+        problems.append(f"closed report trace must not render hidden output rows, saw {hidden_rows}")
+    # Opening the collapsed trace hydrates its event rows lazily.
+    page.eval_on_selector("details.report-trace summary", "el => el.click()")
+    page.wait_for_timeout(180)
+    opened_rows = page.eval_on_selector_all(
+        "details.report-trace[open] .report-trace-body [data-ev]", "els => els.length")
+    opened_tools = page.eval_on_selector_all(
+        "details.report-trace[open] .report-trace-body .ev-tool", "els => els.length")
+    if opened_rows < 2 or opened_tools < 1:
+        problems.append(f"opening a report trace must hydrate its event rows, saw rows={opened_rows} tools={opened_tools}")
     chips = page.eval_on_selector_all(".report-status", "els => els.map(e => e.textContent.trim())")
     if not any(c.startswith("stopped by operator") for c in chips):
         problems.append(f"a report status line must render as a chip, saw {chips}")
@@ -1026,6 +1039,80 @@ def update_nav_charts_and_cut_body(browser):
     return problems
 
 
+def lazy_run_output(browser):
+    """Agent execution output renders lazily: offscreen live panels keep no event
+    DOM, scrolling one into view hydrates it, and an open result reader suspends
+    all timeline DOM work behind it."""
+    problems = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto("http://127.0.0.1:18792/", wait_until="load")
+    page.wait_for_function("() => document.querySelectorAll('.entry[data-task]').length > 0", timeout=20000)
+    page.wait_for_timeout(500)
+    page.evaluate("() => { const sc = document.getElementById('feedScroll'); sc.scrollTop = 0; }")
+    page.wait_for_timeout(300)
+    panels = page.evaluate("""() => {
+        const f = document.getElementById('feedScroll').getBoundingClientRect();
+        return {
+            feedTop: Math.round(f.top), feedBottom: Math.round(f.bottom),
+            panels: [...document.querySelectorAll('#timeline section.run[data-run]')].map(s => {
+                const r = s.getBoundingClientRect();
+                return {key: s.getAttribute('data-run'),
+                        hydrated: s.getAttribute('data-run-hydrated') === '1',
+                        events: s.querySelectorAll('.run-body [data-ev]').length,
+                        top: Math.round(r.top), bottom: Math.round(r.bottom)};
+            }),
+        };
+    }""")
+    offscreen = [p for p in panels["panels"] if p["top"] > panels["feedBottom"] + 300]
+    if not offscreen:
+        problems.append(f"feed-at-top fixture must have live run panels below the fold, saw {panels['panels']}")
+    eager = [p for p in offscreen if p["hydrated"] or p["events"]]
+    if eager:
+        problems.append(f"offscreen live run output must stay lazy (no events DOM), saw {eager[:2]}")
+    visible = [p for p in panels["panels"]
+               if p["bottom"] > panels["feedTop"] - 240 and p["top"] < panels["feedBottom"] + 240]
+    if visible and not any(p["hydrated"] and p["events"] for p in visible):
+        problems.append(f"onscreen live run output must hydrate on first paint, saw {visible}")
+    # Scrolling an offscreen live run into view hydrates it on demand.
+    page.evaluate("() => document.querySelector('.entry[data-task=\"7000\"]')?.scrollIntoView({block: 'start'})")
+    page.wait_for_timeout(450)
+    live = page.evaluate("""() => {
+        const e = document.querySelector('.entry[data-task="7000"]');
+        const s = e && e.querySelector('section.run[data-run^="7000:"]');
+        return s ? {hydrated: s.getAttribute('data-run-hydrated') === '1',
+                    events: s.querySelectorAll('.run-body [data-ev]').length} : null;
+    }""")
+    if not live or not live["hydrated"] or live["events"] < 1:
+        problems.append(f"scrolling live task #7000 into view must hydrate its output, saw {live}")
+    # Opening the result reader suspends timeline DOM updates while it covers the feed.
+    page.evaluate("() => document.querySelector('[data-open-doc]')?.click()")
+    page.wait_for_timeout(200)
+    if not page.evaluate("() => document.body.classList.contains('doc-open')"):
+        problems.append("clicking Read must open the result reader")
+    else:
+        mutations = page.evaluate("""() => new Promise(resolve => {
+            const tl = document.getElementById('timeline');
+            let n = 0;
+            const obs = new MutationObserver(ms => { n += ms.length; });
+            obs.observe(tl, {subtree: true, childList: true, attributes: true, characterData: true});
+            window.__relay.render();
+            setTimeout(() => { obs.disconnect(); resolve(n); }, 180);
+        })""")
+        if mutations:
+            problems.append(f"open result reader must suspend timeline DOM updates, saw {mutations} mutations")
+        page.eval_on_selector("#docCloseBtn", "el => el.click()")
+        page.wait_for_timeout(250)
+        if page.evaluate("() => document.body.classList.contains('doc-open')"):
+            problems.append("closing the result reader must remove the doc-open state")
+    if errors:
+        problems.append(f"lazy run output console errors: {errors[:2]}")
+    context.close()
+    return problems
+
+
 def main():
     server = load_server.serve(18792)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1058,6 +1145,7 @@ def main():
         scope_problems += parallel_timing_demo(browser)
         scope_problems += phase_timeline_demo(browser)
         scope_problems += update_nav_charts_and_cut_body(browser)
+        scope_problems += lazy_run_output(browser)
         shot_dir = os.environ.get("UI_SHOT_DIR", "")
         if shot_dir:
             os.makedirs(shot_dir, exist_ok=True)
