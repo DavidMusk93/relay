@@ -14,7 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
-import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js';
+import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -3847,7 +3847,23 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done' && t.lifecycle !== 'waiting').length;
     const pendingApprovals = collectPendingApprovals(state.messages || [], apLocks);
+    const asyncWakeups = collectAsyncWakeups(state.messages || [], state.live_progress || []);
     renderAttentionBar(autoTodos);
+    const allCount = activeJobs.length + recent.length;
+    const allBadge = $('qrAllBadge');
+    if (allBadge) {
+      allBadge.textContent = String(allCount);
+      allBadge.hidden = allCount === 0;
+    }
+    const activeTotal = activeJobs.length + asyncWakeups.length;
+    const actBadge = $('qrActiveBadge');
+    if (actBadge) {
+      actBadge.textContent = asyncWakeups.length
+        ? `${activeJobs.length}+${asyncWakeups.length}`
+        : String(activeJobs.length);
+      actBadge.title = `${activeJobs.length} running · ${asyncWakeups.length} async wakeups waiting`;
+      actBadge.hidden = activeTotal === 0;
+    }
     const tBadge = $('qrTodoBadge');
     if (tBadge) {
       tBadge.textContent = String(openTodoCount);
@@ -3862,11 +3878,12 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     if (briefEl) {
       const pushOff = typeof Notification !== 'undefined' && (!alertsOn || Notification.permission !== 'granted');
       const liveNames = [...new Set(activeJobs.flatMap(j => j.agents || []))].slice(0, 4);
-      const showBrief = activeJobs.length > 0 || pendingApprovals.length > 0 || openTodoCount > 0 || pushOff;
+      const showBrief = activeJobs.length > 0 || asyncWakeups.length > 0 || pendingApprovals.length > 0 || openTodoCount > 0 || pushOff;
       briefEl.hidden = !showBrief;
       if (showBrief) {
         briefEl.innerHTML = `<div class="ob-row">
           <span class="ob-chip ${activeJobs.length ? 'is-live' : ''}">${activeJobs.length ? `● ${activeJobs.length} running` : '○ idle'}${liveNames.length ? ` (${esc(liveNames.map(a => '@' + a).join(', '))})` : ''}</span>
+          ${asyncWakeups.length ? `<button type="button" class="ob-chip is-warn" data-ob-tab="active" title="Parked relay-wait / fan-in async wakeups">⏳ ${asyncWakeups.length} async waiting</button>` : ''}
           ${pendingApprovals.length ? `<button type="button" class="ob-chip is-warn" data-ob-tab="approvals">⚠ ${pendingApprovals.length} approval${pendingApprovals.length === 1 ? '' : 's'} waiting</button>` : ''}
           ${openTodoCount ? `<button type="button" class="ob-chip" data-ob-tab="todos">${openTodoCount} open todo${openTodoCount === 1 ? '' : 's'}</button>` : ''}
           ${pushOff ? `<button type="button" class="ob-chip is-info" data-ob-alerts>🔔 Enable push alerts</button>` : ''}
@@ -4058,12 +4075,26 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
         <button type="button" class="todo-btn" data-approve-act="reject" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
       </div>
     </div>`;
+    const wakeupItem = (w: any) => `<button type="button" class="qr-item wakeup${focusRoot === w.taskId ? ' sel' : ''}" data-qr-open="${esc(w.taskId)}" data-qr-scroll-msg="${esc(w.msgId)}">
+      <div class="qr-row">
+        <span class="qr-wakeup-tag">⏳ ${esc(w.kind)}</span>
+        <span class="mono qr-agent">@${esc(w.agent)}</span>
+        ${idBadge(w.taskId, `Async wakeup on #${w.taskId}`)}
+        <div class="spacer"></div>
+        <span class="qr-chip time">${esc(relTime(w.ts))}</span>
+      </div>
+      <div class="qr-text">${esc(w.condition)}</div>
+      ${w.schedule ? `<div class="qr-sub">${esc(w.schedule)}</div>` : ''}
+    </button>`;
     let html = '';
     if (queueTab === 'all') {
       if (activeJobs.length) html += `<div class="qr-sec"><span>Active</span><span>${activeJobs.length}</span></div>` + activeJobs.map(activeItem).join('');
+      if (asyncWakeups.length) html += `<div class="qr-sec"><span>⏳ Async Wakeups</span><span>${asyncWakeups.length}</span></div>` + asyncWakeups.map(wakeupItem).join('');
       if (recent.length) html += `<div class="qr-sec"><span>Recent</span><span>${recent.length}</span></div>` + recent.slice(0, 30).map(t => item(t, 'recent')).join('');
     } else if (queueTab === 'active') {
-      html = activeJobs.length ? activeJobs.map(activeItem).join('') : '<div class="qr-empty">No active slots right now.</div>';
+      if (activeJobs.length) html += `<div class="qr-sec"><span>Running</span><span>${activeJobs.length}</span></div>` + activeJobs.map(activeItem).join('');
+      if (asyncWakeups.length) html += `<div class="qr-sec"><span>⏳ Async Wakeups</span><span>${asyncWakeups.length}</span></div>` + asyncWakeups.map(wakeupItem).join('');
+      if (!html) html = '<div class="qr-empty">No active slots or async wakeups right now.</div>';
     } else if (queueTab === 'todos') {
       html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No unconfirmed Todo candidates — structured contracts and live status are authoritative.</div>';
     } else if (queueTab === 'approvals') {

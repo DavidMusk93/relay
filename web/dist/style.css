@@ -3523,3 +3523,21 @@ span.ob-chip { cursor: default; }
   background: var(--warn);
   color: var(--surface);
 }
+
+/* ---------- Queue All/Active badges & Async Wakeup rows ---------- */
+.qr-tbadge.live {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.qr-item.wakeup {
+  border-left: 2px solid var(--warn);
+}
+.qr-wakeup-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}

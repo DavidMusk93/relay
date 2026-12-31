@@ -263,3 +263,110 @@ export function parseSessionContextHealth(notes, maxTokensK = 400) {
         summary: parts.join(' · '),
     };
 }
+/**
+ * Collect currently parked asynchronous wakeups (`relay-wait` watchers and
+ * `fan-in` / `barrier` waits) that have not yet settled or resumed running.
+ */
+export function collectAsyncWakeups(messages, liveProgress = [], nowMs = Date.now(), maxAgeMs = 12 * 3600 * 1000) {
+    const list = Array.isArray(messages) ? messages : [];
+    const byId = new Map();
+    for (const m of list)
+        if (m && Number(m.id) > 0)
+            byId.set(Number(m.id), m);
+    const rootOf = (m) => {
+        let cur = m;
+        let guard = 0;
+        while (cur && Number(cur.reply_to) > 0 && byId.has(Number(cur.reply_to)) && guard++ < 20) {
+            cur = byId.get(Number(cur.reply_to));
+        }
+        return Number(cur?.id || m?.reply_to || m?.id || 0);
+    };
+    const liveKeys = new Set();
+    for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
+        const tid = Number(lp?.task_id || 0);
+        const ag = String(lp?.from || '').replace(/^@/, '').trim();
+        if (tid > 0 && ag)
+            liveKeys.add(`${tid}:${ag}`);
+    }
+    const settledByTask = new Map();
+    const latestReportByTaskAgent = new Map();
+    for (const m of list) {
+        if (!m || !Number(m.id))
+            continue;
+        const mid = Number(m.id);
+        const body = String(m.body || '');
+        const sm = /\[relay-wait (?:settled|expired|timed out) for #(\d+)\]/i.exec(body);
+        if (sm) {
+            const tid = Number(sm[1] || 0);
+            if (tid > 0 && mid > (settledByTask.get(tid) || 0))
+                settledByTask.set(tid, mid);
+        }
+        if (m.kind === 'report') {
+            const tid = Number(m.reply_to || m.id || 0);
+            const ag = String(m.from || '').replace(/^@/, '').trim();
+            const k = `${tid}:${ag}`;
+            if (mid > (latestReportByTaskAgent.get(k) || 0))
+                latestReportByTaskAgent.set(k, mid);
+        }
+    }
+    const byTaskAgent = new Map();
+    for (const m of list) {
+        if (!m || !Number(m.id))
+            continue;
+        const mid = Number(m.id);
+        const ts = Number(m.ts || 0);
+        if (nowMs > 0 && maxAgeMs > 0 && ts > 0 && (nowMs - ts) > maxAgeMs)
+            continue;
+        const raw = String(m.body || '');
+        const nar = unwrapNarrative(raw);
+        const combined = raw + '\n' + nar;
+        const hasWaitBlock = /```relay-wait\b/i.test(combined);
+        const armedMatch = /\[relay-wait armed for #(\d+)\]/i.exec(combined);
+        const proseWait = /已(?:重)?注册\s*`?relay-wait`?/i.test(nar);
+        const hasFanIn = /\bfan-in\b.*(?:barrier|等待|waiting)|barrier\s+waiting/i.test(nar) && !/settled|已结束|均已结束|超时/i.test(nar);
+        if (!hasWaitBlock && !armedMatch && !proseWait && !hasFanIn)
+            continue;
+        const agent = String(m.from || '').replace(/^@/, '').trim() || 'agent';
+        const taskId = armedMatch
+            ? Number(armedMatch[1])
+            : (m.kind === 'report' && Number(m.reply_to || 0) > 0 ? Number(m.reply_to) : mid);
+        const rootId = rootOf(m);
+        if ((settledByTask.get(taskId) || 0) > mid)
+            continue;
+        if ((latestReportByTaskAgent.get(`${taskId}:${agent}`) || 0) > mid)
+            continue;
+        if (liveKeys.has(`${taskId}:${agent}`))
+            continue;
+        let condition = '';
+        let schedule = '';
+        const wb = /```relay-wait\s*\n([\s\S]*?)```/i.exec(combined);
+        if (wb) {
+            const blk = wb[1] || '';
+            const grab = (k) => {
+                const mm = new RegExp(`^\\s*${k}\\s*:\\s*(.+)$`, 'im').exec(blk);
+                return mm ? mm[1].trim() : '';
+            };
+            const chk = grab('check') || grab('watch_cmd') || grab('resume');
+            const after = grab('after') || grab('after_secs');
+            const interval = grab('interval') || grab('interval_secs');
+            const timeout = grab('timeout') || grab('timeout_secs');
+            condition = chk.slice(0, 120);
+            schedule = [
+                after ? `after ${after}` : '',
+                interval ? `every ${interval}` : '',
+                timeout ? `max ${timeout}` : '',
+            ].filter(Boolean).join(' · ');
+        }
+        if (!condition) {
+            const firstLine = nar.split('\n').map(l => l.trim()).find(Boolean) || raw.slice(0, 120);
+            condition = firstLine.replace(/^#+\s*/, '').replace(/\*\*/g, '').slice(0, 120);
+        }
+        const kind = (hasWaitBlock || armedMatch || proseWait) ? 'relay-wait' : 'fan-in';
+        const key = `${taskId}:${agent}`;
+        const prev = byTaskAgent.get(key);
+        if (!prev || mid > prev.msgId) {
+            byTaskAgent.set(key, { id: `${kind}:${taskId}:${agent}`, kind, msgId: mid, taskId, rootId, agent, condition, schedule, ts });
+        }
+    }
+    return [...byTaskAgent.values()].sort((a, b) => b.ts - a.ts || b.msgId - a.msgId);
+}

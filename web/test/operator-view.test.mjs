@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   collectPendingApprovals,
+  collectAsyncWakeups,
   parseTaskBrief,
   parseSessionContextHealth,
 } from '../dist/lib/operator-view.js';
@@ -90,4 +91,36 @@ test('collectPendingApprovals syncs with in-task [APPROVED #msgId] tags and opti
   assert.equal(pending[0].msgId, 701);
   assert.equal(pending[0].taskId, 70, 'taskId must bind to the owning task (reply_to) even when parent #70 is outside state window');
   assert.equal(pending[0].item, 'mirror-reset');
+});
+
+test('collectAsyncWakeups surfaces active relay-wait and fan-in watchers and clears settled or running ones', () => {
+  const now = 1_798_720_000_000;
+  const msgs = [
+    // Active relay-wait watcher
+    {
+      id: 901, kind: 'report', from: 'se', reply_to: 900, ts: now - 60_000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: 'Blocked on @fd; armed watcher.\n```relay-wait\ncheck: git ls-remote origin release-0.0.3\nafter: 120s\ninterval: 60s\ntimeout: 3600s\n```' }),
+    },
+    // Settled relay-wait watcher (must be excluded)
+    {
+      id: 911, kind: 'report', from: 'e2e', reply_to: 910, ts: now - 120_000,
+      body: '[relay-wait armed for #910] waiting for mirror soak',
+    },
+    {
+      id: 912, kind: 'msg', from: 'system', reply_to: 910, ts: now - 30_000,
+      body: '[relay-wait settled for #910] condition met',
+    },
+    // Active runner supersedes parked wait (must be excluded)
+    {
+      id: 921, kind: 'report', from: 'fd', reply_to: 920, ts: now - 50_000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '已注册 `relay-wait` 等待 CI' }),
+    },
+  ];
+  const live = [{ task_id: 920, from: 'fd', body: 'running' }];
+  const wakeups = collectAsyncWakeups(msgs, live, now);
+  assert.equal(wakeups.length, 1);
+  assert.equal(wakeups[0].taskId, 900);
+  assert.equal(wakeups[0].agent, 'se');
+  assert.equal(wakeups[0].kind, 'relay-wait');
+  assert.match(wakeups[0].schedule, /after 120s/);
 });
