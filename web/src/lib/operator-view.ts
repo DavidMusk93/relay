@@ -57,7 +57,11 @@ function unwrapNarrative(body: unknown): string {
  * decisions across the canonical state window into one centralized list
  * (enforces TLA+ `invApprovalsCentralized`).
  */
-export function collectPendingApprovals(messages: readonly any[]): PendingApproval[] {
+export function collectPendingApprovals(
+  messages: readonly any[],
+  apLocks?: Record<string, { mode?: string; ts?: number }> | null,
+  nowMs = Date.now(),
+): PendingApproval[] {
   const list = Array.isArray(messages) ? messages : [];
   const byId = new Map<number, any>();
   for (const m of list) if (m && Number(m.id) > 0) byId.set(Number(m.id), m);
@@ -71,20 +75,57 @@ export function collectPendingApprovals(messages: readonly any[]): PendingApprov
     return Number(cur?.id || m?.reply_to || m?.id || 0);
   };
 
-  // Track latest explicit human decision (`lead` reply) per root thread.
+  // Track explicit human decisions (`lead` replies) by root thread, direct
+  // reply target, and explicit `[APPROVED #<id>]` / `[REJECTED #<id>]` tags
+  // so Approvals list and in-task approval gates stay 100% synchronized even
+  // when parent ancestors fall outside the state window.
   const latestHumanDecisionByRoot = new Map<number, number>();
+  const latestHumanDecisionByTarget = new Map<number, number>();
   const latestReportByRoot = new Map<number, number>();
+  const leadMessages: any[] = [];
   for (const m of list) {
     if (!m || !Number(m.id)) continue;
     const rid = rootOf(m);
     const mid = Number(m.id);
-    if (String(m.from || '') === 'lead' && Number(m.reply_to || 0) > 0) {
-      if (mid > (latestHumanDecisionByRoot.get(rid) || 0)) latestHumanDecisionByRoot.set(rid, mid);
+    const rt = Number(m.reply_to || 0);
+    if (String(m.from || '') === 'lead') {
+      leadMessages.push(m);
+      if (rt > 0) {
+        if (mid > (latestHumanDecisionByRoot.get(rid) || 0)) latestHumanDecisionByRoot.set(rid, mid);
+        if (mid > (latestHumanDecisionByTarget.get(rt) || 0)) latestHumanDecisionByTarget.set(rt, mid);
+      }
+      const b = String(m.body || '');
+      for (const tm of b.matchAll(/\[(?:APPROVED|REJECTED)\s+#(\d+)\b/gi)) {
+        const refId = Number(tm[1] || 0);
+        if (refId > 0 && mid > (latestHumanDecisionByTarget.get(refId) || 0)) {
+          latestHumanDecisionByTarget.set(refId, mid);
+        }
+      }
     }
     if (m.kind === 'report' && mid > (latestReportByRoot.get(rid) || 0)) {
       latestReportByRoot.set(rid, mid);
     }
   }
+
+  const isItemResolved = (mid: number, rid: number, item: string): boolean => {
+    if ((latestHumanDecisionByTarget.get(mid) || 0) > mid) return true;
+    if ((latestHumanDecisionByRoot.get(rid) || 0) > mid) return true;
+    if (apLocks) {
+      const lock = apLocks[`${mid}:${item}`] || apLocks[`${mid}:approval`];
+      if (lock && (!lock.ts || nowMs - Number(lock.ts) < 24 * 3600 * 1000)) return true;
+    }
+    for (const lm of leadMessages) {
+      if (Number(lm.id) <= mid) continue;
+      const lb = String(lm.body || '');
+      if (new RegExp(`\\[(?:APPROVED|REJECTED)\\s+#${mid}\\b`, 'i').test(lb)) {
+        if (!lb.includes('· ') || lb.includes(`· ${item}]`)) return true;
+      }
+      if ((Number(lm.reply_to || 0) === mid || Number(lm.reply_to || 0) === rid) && item && lb.includes(`(${item})`) && /\b(?:Approved|Rejected)\b/i.test(lb)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const out: PendingApproval[] = [];
   for (const m of list) {
@@ -92,7 +133,8 @@ export function collectPendingApprovals(messages: readonly any[]): PendingApprov
     const mid = Number(m.id);
     const rid = rootOf(m);
     const ts = Number(m.ts || 0);
-    const decidedAfter = (latestHumanDecisionByRoot.get(rid) || 0) > mid;
+    const decidedAfter = (latestHumanDecisionByRoot.get(rid) || 0) > mid
+      || (latestHumanDecisionByTarget.get(mid) || 0) > mid;
 
     if (m.kind === 'review_escalation') {
       const closedByReport = (latestReportByRoot.get(rid) || 0) > mid;
@@ -115,7 +157,6 @@ export function collectPendingApprovals(messages: readonly any[]): PendingApprov
 
     const nar = unwrapNarrative(m.body);
     if (!/```relay-approve\b/i.test(nar)) continue;
-    if (decidedAfter) continue;
 
     let idx = 0;
     for (const bm of nar.matchAll(/```relay-approve\s*\n([\s\S]*?)```/gi)) {
@@ -126,6 +167,7 @@ export function collectPendingApprovals(messages: readonly any[]): PendingApprov
         return mm ? mm[1].trim() : '';
       };
       const item = field('item') || field('action') || `Approval request #${mid}`;
+      if (isItemResolved(mid, rid, item)) { idx++; continue; }
       out.push({
         id: `approve:${mid}:${idx++}`,
         kind: 'approve',

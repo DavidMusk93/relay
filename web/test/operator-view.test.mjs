@@ -60,3 +60,33 @@ test('parseSessionContextHealth classifies healthy, warm, heavy, and cold sessio
   assert.equal(heavy?.tier, 'heavy');
   assert.equal(heavy?.budgetPct, 80);
 });
+
+test('collectPendingApprovals syncs with in-task [APPROVED #msgId] tags and optimistic apLocks even across truncated parents', () => {
+  const now = 1_798_720_000_000;
+  const msgs = [
+    // Parent #50 is missing from the state window (truncated); report #501 has relay-approve
+    {
+      id: 501, kind: 'report', from: 'e2e', reply_to: 50, ts: now - 5000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-approve\nitem: tlb-window-v12\ntarget: host-a\n```' }),
+    },
+    // In-task gate posted canonical [APPROVED #501 · tlb-window-v12]
+    {
+      id: 502, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 501, ts: now - 3000,
+      body: '@e2e [APPROVED #501 · tlb-window-v12] 操作员已批准「tlb-window-v12」。',
+    },
+    // Second approval only locked optimistically in apLocks (before server round-trip)
+    {
+      id: 601, kind: 'report', from: 'se', reply_to: 60, ts: now - 2000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-approve\nitem: seed-swap\ntarget: host-b\n```' }),
+    },
+    // Third approval genuinely open
+    {
+      id: 701, kind: 'report', from: 'fd', reply_to: 70, ts: now - 1000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-approve\nitem: mirror-reset\ntarget: host-c\n```' }),
+    },
+  ];
+  const pending = collectPendingApprovals(msgs, { '601:seed-swap': { mode: 'approve', ts: now - 100 } }, now);
+  assert.equal(pending.length, 1, 'both server-approved and locally-locked approvals must clear immediately');
+  assert.equal(pending[0].msgId, 701);
+  assert.equal(pending[0].item, 'mirror-reset');
+});

@@ -14,7 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
-import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=0ce6171a';
+import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=eecfc237';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js?v=73f749a3';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -4391,7 +4391,7 @@ function renderQueueRail(unreadNow) {
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done' && t.lifecycle !== 'waiting').length;
-    const pendingApprovals = collectPendingApprovals(state.messages || []);
+    const pendingApprovals = collectPendingApprovals(state.messages || [], apLocks);
     renderAttentionBar(autoTodos);
     const tBadge = $('qrTodoBadge');
     if (tBadge) {
@@ -4611,8 +4611,8 @@ function renderQueueRail(unreadNow) {
       ${a.risks ? `<div class="todo-ev">${esc(a.risks)}</div>` : ''}
       <div class="todo-acts">
         <button type="button" class="todo-btn" data-qr-open="${esc(a.rootId)}">Open #${esc(a.rootId)}</button>
-        <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Approve</button>
-        <button type="button" class="todo-btn" data-approve-act="reject" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
+        <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Approve</button>
+        <button type="button" class="todo-btn" data-approve-act="reject" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
       </div>
     </div>`;
     let html = '';
@@ -4636,28 +4636,47 @@ function renderQueueRail(unreadNow) {
         ev.stopPropagation();
         ev.preventDefault();
         const act = btn.getAttribute('data-approve-act') || 'approve';
-        const rootId = Number(btn.getAttribute('data-approve-root') || 0);
-        const agent = btn.getAttribute('data-approve-agent') || 'opencode';
-        const itemTxt = btn.getAttribute('data-approve-item') || '';
+        const msgId = Number(btn.getAttribute('data-approve-msg') || 0);
+        const rootId = Number(btn.getAttribute('data-approve-root') || msgId || 0);
+        const targetReplyId = msgId || rootId;
+        const agent = (btn.getAttribute('data-approve-agent') || 'opencode').replace(/^@/, '');
+        const itemTxt = btn.getAttribute('data-approve-item') || 'approval';
+        const lockKey = `${targetReplyId}:${itemTxt}`;
+        const label = act === 'reject' ? '✕ 已拒绝' : '✓ 已批准';
         btn.disabled = true;
+        apLocks[lockKey] = { mode: act === 'reject' ? 'reject' : 'approve', act, label, note: '', ts: Date.now() };
+        store.set('apLocks', apLocks);
+        lastQueueKey = '';
+        renderQueueRail(refreshUnread(collectThreads()));
+        mountApprovalGates($('timeline'));
         try {
-            await api('/messages', {
+            const res = await api('/messages', {
                 method: 'POST',
                 body: JSON.stringify({
                     from: 'lead',
-                    to: [agent.startsWith('@') ? agent : '@' + agent],
-                    kind: 'task',
+                    to: ['#' === agent[0] ? agent : '@' + agent],
+                    kind: act === 'approve' ? 'task' : 'msg',
                     body: act === 'approve'
-                        ? `@${agent} Approved (${itemTxt}). Proceed with execution and report measured evidence.`
-                        : `@${agent} Rejected (${itemTxt}). Do not proceed; stop and propose a safer alternative.`,
-                    reply_to: rootId,
+                        ? `@${agent} [APPROVED #${targetReplyId} · ${itemTxt}] 操作员已批准「${itemTxt}」。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
+                        : `@${agent} [REJECTED #${targetReplyId} · ${itemTxt}] 操作员暂不批准「${itemTxt}」。保持阻塞状态，勿执行受限操作。`,
+                    reply_to: targetReplyId,
                 }),
             });
-            toast(act === 'approve' ? `Approved #${rootId}` : `Rejected #${rootId}`);
-            void load();
+            if (res && res.id && apLocks[lockKey]) {
+                apLocks[lockKey].replyId = Number(res.id);
+                store.set('apLocks', apLocks);
+            }
+            toast(act === 'approve' ? `Approved #${targetReplyId}` : `Rejected #${targetReplyId}`);
+            lastStructKey = '';
+            lastQueueKey = '';
+            await load();
         }
         catch (e) {
+            delete apLocks[lockKey];
+            store.set('apLocks', apLocks);
             btn.disabled = false;
+            lastQueueKey = '';
+            renderQueueRail(refreshUnread(collectThreads()));
             toast(e?.message || 'Decision failed');
         }
     });
@@ -5923,19 +5942,23 @@ function mountApprovalGates(rootEl) {
             : (srcMsg && srcMsg.from && agentNames.has(srcMsg.from))
                 ? srcMsg.from
                 : 'opencode';
-        // 1. Authoritative server resolution takes precedence.
+        // 1. Authoritative server resolution takes precedence (matches canonical
+        // `[APPROVED #msgId · item]`, legacy `Approved (item)`, and direct lead replies).
         const resolved = msgs.find((m) => {
             if (m.from !== 'lead' || m.id <= msgId)
                 return false;
             const b = String(m.body || '');
-            const tagRe = new RegExp(`\\[(APPROVED|REJECTED)\\s+#${msgId}\\b`);
-            if (!tagRe.test(b))
-                return false;
-            return b.includes(`· ${item}]`) || !b.includes('· ');
+            const tagRe = new RegExp(`\\[(APPROVED|REJECTED)\\s+#${msgId}\\b`, 'i');
+            if (tagRe.test(b))
+                return b.includes(`· ${item}]`) || !b.includes('· ');
+            if (Number(m.reply_to || 0) === msgId && /\b(?:Approved|Rejected)\b/i.test(b)) {
+                return !item || b.includes(`(${item})`) || b.includes(`「${item}」`);
+            }
+            return false;
         });
         if (resolved) {
             const rb = String(resolved.body || '');
-            const isOk = /\[APPROVED\b/.test(rb);
+            const isOk = /\[APPROVED\b|\bApproved\b/i.test(rb);
             const noteM = /(?:约束条件|原因)：([^。\n]+)/.exec(rb);
             const note = noteM ? noteM[1].trim() : '';
             const act = !isOk ? 'reject' : (note ? 'constrain' : 'approve');
@@ -5965,6 +5988,8 @@ function mountApprovalGates(rootEl) {
             apLocks[lockKey] = { mode, act, label, note: trimmed, ts: Date.now() };
             store.set('apLocks', apLocks);
             lockApproveGate(gate, act, mode === 'approve', label, trimmed);
+            lastQueueKey = '';
+            renderQueueRail(refreshUnread(collectThreads()));
             const body = mode === 'approve'
                 ? `@${target} [APPROVED #${msgId} · ${item}] 操作员已批准「${item}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
                 : `@${target} [REJECTED #${msgId} · ${item}] 操作员暂不批准「${item}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
