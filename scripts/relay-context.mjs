@@ -109,6 +109,19 @@ function openDb(dbPath) {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS topic_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      topic TEXT NOT NULL,
+      ts INTEGER NOT NULL,
+      agent TEXT NOT NULL,
+      entry_kind TEXT NOT NULL,
+      branch TEXT NOT NULL DEFAULT '',
+      commit_sha TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL,
+      outcome TEXT NOT NULL DEFAULT '',
+      ref_msg_id INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_topic_ledger_topic ON topic_ledger(topic, ts DESC);
   `);
   return db;
 }
@@ -433,6 +446,102 @@ export function readThreadContext(db, rootId) {
   return { root_id: Number(rootId), messages: msgs, topics, related_threads: related };
 }
 
+export function recordTopicEntry(db, entry) {
+  const stmt = db.prepare(`
+    INSERT INTO topic_ledger (topic, ts, agent, entry_kind, branch, commit_sha, summary, outcome, ref_msg_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const ts = Number(entry.ts || Date.now());
+  const res = stmt.run(
+    String(entry.topic || 'general').trim(),
+    ts,
+    cleanAgent(entry.agent || 'ops'),
+    String(entry.kind || 'decision').trim(),
+    String(entry.branch || '').trim(),
+    String(entry.commit || '').trim(),
+    String(entry.summary || '').trim(),
+    String(entry.outcome || '').trim(),
+    Number(entry.refMsgId || 0),
+  );
+  return { id: Number(res.lastInsertRowid), topic: entry.topic, ts };
+}
+
+export function runAutoStudy(db, topicQuery = '') {
+  const cleanQ = String(topicQuery || '').trim();
+  let msgs = [];
+  if (cleanQ) {
+    const ftsQ = cleanQ.replace(/["']/g, ' ').split(/\s+/).filter(Boolean).map(t => `"${t}"`).join(' OR ');
+    msgs = db.prepare(`
+      SELECT m.id, m.root_id, m.reply_to, m.ts, m.kind, m.state, m.from_agent, m.to_agents, m.move, m.topic, m.body_text
+      FROM messages_fts
+      JOIN messages m ON m.id = messages_fts.rowid
+      WHERE messages_fts MATCH ?
+      ORDER BY m.id ASC LIMIT 120
+    `).all(ftsQ);
+  } else {
+    msgs = db.prepare(`
+      SELECT id, root_id, reply_to, ts, kind, state, from_agent, to_agents, move, topic, body_text
+      FROM messages ORDER BY id DESC LIMIT 120
+    `).all().reverse();
+  }
+
+  const ledger = cleanQ
+    ? db.prepare('SELECT * FROM topic_ledger WHERE topic LIKE ? ORDER BY ts ASC').all(`%${cleanQ}%`)
+    : db.prepare('SELECT * FROM topic_ledger ORDER BY ts DESC LIMIT 40').all().reverse();
+
+  const agents = new Set();
+  const commits = new Set();
+  const mrs = new Set();
+  const roots = new Set();
+  let taskCount = 0;
+  let reportCount = 0;
+  let dialogueCount = 0;
+
+  for (const m of msgs) {
+    if (m.from_agent && !HUMAN_OR_SYSTEM.has(m.from_agent)) agents.add(m.from_agent);
+    if (m.root_id) roots.add(Number(m.root_id));
+    if (m.kind === 'task') taskCount++;
+    else if (m.kind === 'report') reportCount++;
+    else if (m.kind === 'msg' && m.move !== 'handoff') dialogueCount++;
+    const txt = String(m.body_text || '');
+    for (const cm of txt.matchAll(/\b([0-9a-f]{7,12})\b/g)) {
+      if (/[a-f]/.test(cm[1]) && /\d/.test(cm[1])) commits.add(cm[1]);
+    }
+    for (const mm of txt.matchAll(/(?:MR\s*!|PR\s*#|merge_requests\/)(\d+)/gi)) {
+      mrs.add(mm[1]);
+    }
+  }
+
+  const dialogueRatio = (taskCount + dialogueCount) > 0
+    ? Number((dialogueCount / (taskCount + dialogueCount)).toFixed(2))
+    : 0;
+  const patchSpread = commits.size + mrs.size;
+  const diagnosis = patchSpread >= 6 && dialogueCount < 2
+    ? 'patch-spraying (many commits/MRs with minimal peer dialogue — switch to dedicated exp/<topic> branch)'
+    : dialogueCount >= 2 && ledger.length > 0
+      ? 'converging (peer dialogue + topic ledger active)'
+      : 'observing (record hypotheses/decisions in topic_ledger for auto-study)';
+
+  return {
+    topic: cleanQ || 'all-recent',
+    messages: msgs.length,
+    threads: roots.size,
+    agents: [...agents].sort(),
+    tasks: taskCount,
+    reports: reportCount,
+    dialogues: dialogueCount,
+    dialogue_ratio: dialogueRatio,
+    commits_referenced: commits.size,
+    mrs_referenced: mrs.size,
+    ledger_entries: ledger.length,
+    diagnosis,
+    recent_decisions: ledger.slice(-5).map(l => ({
+      id: l.id, topic: l.topic, agent: l.agent, kind: l.entry_kind,
+      branch: l.branch, commit: l.commit_sha, summary: l.summary, outcome: l.outcome,
+    })),
+  };
+}
+
 export function generateSpark(db) {
   const { edges, roles } = readGraph(db);
   const recent = db.prepare(`
@@ -536,8 +645,40 @@ async function main() {
     } else if (args.cmd === 'spark') {
       const sp = generateSpark(db);
       console.log(asJson ? JSON.stringify(sp, null, 2) : sp.prompt);
+    } else if (args.cmd === 'record') {
+      const summary = args.positional.join(' ').trim();
+      if (!summary) {
+        console.error('Usage: relay-context.mjs record --topic <slug> [--agent name] [--kind hypothesis|experiment|decision|result] [--branch b] [--commit sha] [--outcome ok|fail] "<summary>"');
+        process.exitCode = 2;
+      } else {
+        const res = recordTopicEntry(db, {
+          topic: typeof args.flags.topic === 'string' ? args.flags.topic : 'general',
+          agent: typeof args.flags.agent === 'string' ? args.flags.agent : 'ops',
+          kind: typeof args.flags.kind === 'string' ? args.flags.kind : 'decision',
+          branch: typeof args.flags.branch === 'string' ? args.flags.branch : '',
+          commit: typeof args.flags.commit === 'string' ? args.flags.commit : '',
+          outcome: typeof args.flags.outcome === 'string' ? args.flags.outcome : '',
+          refMsgId: Number(args.flags.ref || 0),
+          summary,
+        });
+        console.log(asJson ? JSON.stringify(res, null, 2) : `relay-context: recorded ledger #${res.id} on topic=${res.topic}`);
+      }
+    } else if (args.cmd === 'auto-study') {
+      const study = runAutoStudy(db, args.positional.join(' '));
+      if (asJson) {
+        console.log(JSON.stringify(study, null, 2));
+      } else {
+        console.log(`Auto-Study Report (${study.topic}):`);
+        console.log(`  messages=${study.messages} threads=${study.threads} agents=${study.agents.join(',') || '-'}`);
+        console.log(`  tasks=${study.tasks} reports=${study.reports} dialogues=${study.dialogues} (dialogue_ratio=${study.dialogue_ratio})`);
+        console.log(`  commits=${study.commits_referenced} mrs=${study.mrs_referenced} ledger_entries=${study.ledger_entries}`);
+        console.log(`  diagnosis: ${study.diagnosis}`);
+        for (const d of study.recent_decisions) {
+          console.log(`  [ledger #${d.id} ${d.kind}] @${d.agent} (${d.branch || 'no-branch'}): ${d.summary}${d.outcome ? ` -> ${d.outcome}` : ''}`);
+        }
+      }
     } else {
-      console.error('Usage: relay-context.mjs <sync|search|graph|thread|spark> [options]');
+      console.error('Usage: relay-context.mjs <sync|search|graph|thread|spark|record|auto-study> [options]');
       process.exitCode = 2;
     }
   } finally {

@@ -2844,6 +2844,7 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
       $('replyBar').classList.remove('show');
     } else {
       $('focusTitle').textContent = '';
+      if ($('focusGoalPin')) { $('focusGoalPin').hidden = true; $('focusGoalPin').innerHTML = ''; }
       if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname + location.search);
       replyTo = null;
       $('replyBar').classList.remove('show');
@@ -2931,6 +2932,25 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
     const abandon = stale ? `<button type="button" class="ghost danger" data-abandon="${esc(focusRoot)}">Abandon task</button>` : '';
     const overflowItems = older + compact + rerun + reviewOpt + abandon;
     const moreBtn = overflowItems ? `<button type="button" class="ghost sm" id="focusMoreBtn" aria-haspopup="dialog" title="More task actions" aria-label="More task actions">⋯</button>` : '';
+    // Pin the original task input / goal at the top of the focus view so user
+    // intent and acceptance criteria are never buried in long reply chains.
+    const pinEl = $('focusGoalPin');
+    const rootMsgForPin = (state.messages || []).find(m => m.id === focusRoot);
+    if (pinEl) {
+      if (rootMsgForPin && rootMsgForPin.body) {
+        const brief = parseTaskBrief(rootMsgForPin.body);
+        const goalTxt = brief.goal || plainTitle(rootMsgForPin.body, 220);
+        const pills = [
+          brief.scope ? `<span class="fgp-pill">${esc(brief.scope)}</span>` : '',
+          brief.environment ? `<span class="fgp-pill">${esc(brief.environment)}</span>` : '',
+        ].filter(Boolean).join('');
+        pinEl.hidden = false;
+        pinEl.innerHTML = `<span class="fgp-lbl">Goal</span>${pills}<span class="fgp-txt" title="${esc(String(rootMsgForPin.body).slice(0, 800))}">${esc(goalTxt.slice(0, 220))}</span>`;
+      } else {
+        pinEl.hidden = true;
+        pinEl.innerHTML = '';
+      }
+    }
     $('focusActions').innerHTML = steer + cont + primaryStatus + moreBtn;
     const moreList = $('focusMoreList');
     if (moreList) moreList.innerHTML = overflowItems;
@@ -2942,8 +2962,10 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
       });
       const stBtn = root.querySelector('[data-steer-focus]') as HTMLButtonElement | null;
       if (stBtn) stBtn.onclick = () => {
-        bodyEl.value = '/steer ';
+        const goalHead = rootMsgForPin ? (parseTaskBrief(rootMsgForPin.body).goal || plainTitle(rootMsgForPin.body, 120)).slice(0, 120) : '';
+        bodyEl.value = goalHead ? `/steer [Goal #${focusRoot}: ${goalHead}] Correction: ` : '/steer ';
         expandComposer(true);
+        bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
         syncInput();
       };
       const contBtn = root.querySelector('[data-continue-focus]') as HTMLButtonElement | null;
@@ -3657,6 +3679,7 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
       focusRoot = 0; focusId = 0;
       document.body.classList.remove('focused');
       $('focusBar').hidden = true; $('focusActions').innerHTML = '';
+      if ($('focusGoalPin')) { $('focusGoalPin').hidden = true; $('focusGoalPin').innerHTML = ''; }
       if (location.hash.startsWith('#task-')) history.replaceState(null, '', location.pathname);
     }
     lastStructKey = '';
