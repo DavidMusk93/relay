@@ -218,7 +218,8 @@ spec-mutate:
 	TLA="$$TLA_BIN" python3 web/spec/mutate_state_window_starvation.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_todo_self_evolution.py && \
 	TLA="$$TLA_BIN" python3 web/spec/mutate_event_freshness_read_gate.py && \
-	TLA="$$TLA_BIN" python3 web/spec/mutate_agent_dialogue.py
+	TLA="$$TLA_BIN" python3 web/spec/mutate_agent_dialogue.py && \
+	TLA="$$TLA_BIN" python3 web/spec/mutate_operator_clarity_approvals.py
 
 # ---- UI performance budget (needs python Playwright + Chromium) ----
 perf-check:

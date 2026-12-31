@@ -437,12 +437,16 @@ export function lineageFlowHtml(tl) {
         return '';
     const lanes = Math.max(1, tl.lanes);
     const ordered = [...tl.spans].sort((a, b) => (a.startMs - b.startMs) || (a.id - b.id));
+    const maxDur = ordered.reduce((m, s) => Math.max(m, s.durationSec || 0), 0);
+    const totalComputeSec = ordered.reduce((acc, s) => acc + Math.max(0, s.durationSec || 0), 0);
     const bar = (sp) => {
         const left = Math.max(0, Math.min(100, sp.leftPct));
         const width = Math.max(0, Math.min(100 - left, sp.widthPct));
+        const durTxt = formatSpanDuration(sp.durationSec);
+        const isCritical = maxDur > 0 && sp.durationSec >= maxDur && ordered.length >= 2;
         const par = sp.parallelWith.length ? ` ∥ ${sp.parallelWith.map(id => '#' + id).join(', ')}` : '';
-        const title = `#${sp.id} @${sp.agent} · [${formatSpanDuration(sp.offsetSec)}→${formatSpanDuration(sp.endOffsetSec)}] · ${formatSpanDuration(sp.durationSec)}${par}`;
-        return `<button type="button" class="dg-flow-bar st-${esc(sp.status)}${sp.parallel ? ' parallel' : ''}" data-open="${esc(sp.id)}" data-dg-node="${esc(sp.id)}" data-dg-lane="${sp.lane}" data-start-ms="${sp.startMs}" data-end-ms="${sp.endMs}" style="left:${pctNum(left)}%;width:${Math.max(1.5, width)}%" title="${esc(title)}">#${esc(sp.id)} @${esc(sp.agent)}</button>`;
+        const title = `#${sp.id} @${sp.agent} · [${formatSpanDuration(sp.offsetSec)}→${formatSpanDuration(sp.endOffsetSec)}] · ${durTxt}${isCritical ? ' · critical path' : ''}${par}`;
+        return `<button type="button" class="dg-flow-bar st-${esc(sp.status)}${sp.parallel ? ' parallel' : ''}${isCritical ? ' critical' : ''}" data-open="${esc(sp.id)}" data-dg-node="${esc(sp.id)}" data-dg-lane="${sp.lane}" data-start-ms="${sp.startMs}" data-end-ms="${sp.endMs}" style="left:${pctNum(left)}%;width:${Math.max(1.5, width)}%" title="${esc(title)}">#${esc(sp.id)} @${esc(sp.agent)} · ${esc(durTxt)}</button>`;
     };
     const laneRows = Array.from({ length: lanes }, (_, lane) => {
         const bars = ordered.filter(sp => sp.lane === lane).map(bar).join('');
@@ -450,7 +454,14 @@ export function lineageFlowHtml(tl) {
     }).join('');
     const span = tl.spanMs / 1000;
     const parallel = tl.spans.filter(sp => sp.parallel).length;
-    const meta = [`0→${formatSpanDuration(span)}`, `${lanes} ${lanes === 1 ? 'lane' : 'lanes'}`, parallel ? `${parallel} parallel` : ''].filter(Boolean).join(' · ');
+    const speedup = span > 0 && totalComputeSec > span * 1.15 ? `${(totalComputeSec / span).toFixed(1)}×` : '';
+    const meta = [
+        `wall 0→${formatSpanDuration(span)}`,
+        totalComputeSec > 0 ? `work ${formatSpanDuration(totalComputeSec)}` : '',
+        speedup ? `speedup ${speedup}` : '',
+        `${lanes} ${lanes === 1 ? 'lane' : 'lanes'}`,
+        parallel ? `${parallel} parallel` : '',
+    ].filter(Boolean).join(' · ');
     return `<div class="dg-flow" data-dg-flow="1" data-dg-lanes="${tl.lanes}" data-dg-span-ms="${tl.spanMs}">
     <div class="dg-flow-hd"><span class="dg-flow-title">Distributed execution flow</span><span class="dg-flow-meta">${esc(meta)}</span></div>
     ${laneRows}

@@ -2,11 +2,11 @@ import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } fro
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js?v=f3ca5a3e';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=dac06550';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=33e4afd1';
-import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js?v=ea5096e6';
+import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js?v=5f62abd0';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=5da3895c';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=9cb1c87f';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=e3ad8262';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, shouldToastInAppCompletion, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=e7424fb9';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
@@ -14,6 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
+import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=0ce6171a';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -70,6 +71,11 @@ function reportNotes(notes, id = 0, hasDiff = false, narrative = '') {
     const primary = [];
     const secondary = [];
     const rest = [];
+    const ctxHealth = parseSessionContextHealth(lines);
+    if (ctxHealth) {
+        const hTone = ctxHealth.tier === 'healthy' ? 'positive' : ctxHealth.tier === 'heavy' ? 'critical' : ctxHealth.tier === 'warm' ? 'warning' : 'info';
+        primary.push(`<span class="meta-pill ctx-health-pill aui-tone-${hTone}" title="Session ${esc(ctxHealth.sessionId)} (${esc(ctxHealth.runner || 'runner')}) · ${ctxHealth.tokensInK}k in (${ctxHealth.budgetPct}% budget) · cache ${ctxHealth.cachePct}% · ${ctxHealth.turns} turns">${esc(ctxHealth.summary)}</span>`);
+    }
     for (const raw of lines) {
         const s = String(raw).trim();
         if (/^docs:\s*\d+\s+attached$/i.test(s))
@@ -4258,15 +4264,48 @@ function renderQueueRail(unreadNow) {
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
+    const pendingApprovals = collectPendingApprovals(state.messages || []);
     renderAttentionBar(autoTodos);
     const tBadge = $('qrTodoBadge');
     if (tBadge) {
         tBadge.textContent = String(openTodoCount);
         tBadge.hidden = openTodoCount === 0;
     }
+    const aBadge = $('qrApproveBadge');
+    if (aBadge) {
+        aBadge.textContent = String(pendingApprovals.length);
+        aBadge.hidden = pendingApprovals.length === 0;
+    }
+    const briefEl = $('operatorBrief');
+    if (briefEl) {
+        const pushOff = typeof Notification !== 'undefined' && (!alertsOn || Notification.permission !== 'granted');
+        const liveNames = [...new Set(activeJobs.flatMap(j => j.agents || []))].slice(0, 4);
+        const showBrief = activeJobs.length > 0 || pendingApprovals.length > 0 || openTodoCount > 0 || pushOff;
+        briefEl.hidden = !showBrief;
+        if (showBrief) {
+            briefEl.innerHTML = `<div class="ob-row">
+          <span class="ob-chip ${activeJobs.length ? 'is-live' : ''}">${activeJobs.length ? `● ${activeJobs.length} running` : '○ idle'}${liveNames.length ? ` (${esc(liveNames.map(a => '@' + a).join(', '))})` : ''}</span>
+          ${pendingApprovals.length ? `<button type="button" class="ob-chip is-warn" data-ob-tab="approvals">⚠ ${pendingApprovals.length} approval${pendingApprovals.length === 1 ? '' : 's'} waiting</button>` : ''}
+          ${openTodoCount ? `<button type="button" class="ob-chip" data-ob-tab="todos">${openTodoCount} open todo${openTodoCount === 1 ? '' : 's'}</button>` : ''}
+          ${pushOff ? `<button type="button" class="ob-chip is-info" data-ob-alerts>🔔 Enable push alerts</button>` : ''}
+        </div>`;
+            briefEl.querySelectorAll('[data-ob-tab]').forEach(btn => btn.onclick = () => {
+                const tab = btn.getAttribute('data-ob-tab');
+                if (!tab)
+                    return;
+                queueTab = tab;
+                $('qrTabs')?.querySelectorAll('[data-qtab]').forEach(x => x.classList.toggle('on', x.getAttribute('data-qtab') === tab));
+                lastQueueKey = '';
+                renderQueueRail(refreshUnread(collectThreads()));
+            });
+            const ab = briefEl.querySelector('[data-ob-alerts]');
+            if (ab)
+                ab.onclick = () => $('alertsToggle')?.click();
+        }
+    }
     const qBadge = $('mQueueBadge');
     if (qBadge) {
-        const cnt = activeJobs.length + openTodoCount;
+        const cnt = activeJobs.length + openTodoCount + pendingApprovals.length;
         qBadge.hidden = cnt === 0;
         qBadge.textContent = String(cnt > 99 ? '99+' : cnt);
     }
@@ -4276,7 +4315,7 @@ function renderQueueRail(unreadNow) {
             ? autoTodos.map(t => t.dispatchedTaskId || t.rootId)
             : [...activeJobs.map(j => j.workId), ...recent.slice(0, 30).map(th => th.root.id)];
     queueIds = orderedIds;
-    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + autoTodos.map(t => `${t.id}:${t.lifecycle}:${t.dispatchedTaskId || 0}:${t.refMsgId}`).join(',') + '|' +
+    const qKey = queueTab + '|' + activeRoom + '|' + focusRoot + '|' + pendingApprovals.map(a => a.id).join(',') + '|' + autoTodos.map(t => `${t.id}:${t.lifecycle}:${t.dispatchedTaskId || 0}:${t.refMsgId}`).join(',') + '|' +
         activeJobs.map(j => `L:${j.workId}:${j.rootId}:${j.agents.join('+')}`).join(',') + '|' +
         recent.slice(0, 30).map(th => {
             return `${th.root.id}:${statusOf(th)}:${unreadNow.has(th.root.id) ? 1 : 0}:${latestReplyId(th)}`;
@@ -4399,7 +4438,7 @@ function renderQueueRail(unreadNow) {
           <div class="spacer"></div>
           <span class="qr-chip time tone-fresh">${esc(relTime(workMsg.ts))}</span>
         </div>
-        <div class="qr-text">${esc(plainTitle(workMsg.body, 220))}</div>
+        <div class="qr-text">${esc(parseTaskBrief(workMsg.body).goal || plainTitle(workMsg.body, 220))}</div>
         <div class="qr-sub">${stageChip}${esc(sub)}</div>
       </button>`;
     };
@@ -4434,6 +4473,20 @@ function renderQueueRail(unreadNow) {
       </div>
     </div>`;
     };
+    const approvalCardHtml = (a) => `<div class="approve-card" data-approve-id="${esc(a.id)}">
+      <div class="todo-top">
+        <span class="todo-cat">${a.kind === 'escalation' ? 'P0 · Escalation' : 'P0 · Approval'}</span>
+        <span class="todo-agent">@${esc(a.from)}</span>
+      </div>
+      <div class="todo-title" title="${esc(a.item)}">${esc(a.item)}</div>
+      ${a.target || a.scope ? `<div class="todo-ev">${esc([a.target, a.scope].filter(Boolean).join(' · '))}</div>` : ''}
+      ${a.risks ? `<div class="todo-ev">${esc(a.risks)}</div>` : ''}
+      <div class="todo-acts">
+        <button type="button" class="todo-btn" data-qr-open="${esc(a.rootId)}">Open #${esc(a.rootId)}</button>
+        <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Approve</button>
+        <button type="button" class="todo-btn" data-approve-act="reject" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
+      </div>
+    </div>`;
     let html = '';
     if (queueTab === 'all') {
         if (activeJobs.length)
@@ -4447,7 +4500,39 @@ function renderQueueRail(unreadNow) {
     else if (queueTab === 'todos') {
         html = autoTodos.length ? autoTodos.map(todoCardHtml).join('') : '<div class="qr-empty">No unconfirmed Todo candidates — structured contracts and live status are authoritative.</div>';
     }
+    else if (queueTab === 'approvals') {
+        html = pendingApprovals.length ? pendingApprovals.map(approvalCardHtml).join('') : '<div class="qr-empty">No pending approvals or SLA escalations.</div>';
+    }
     listEl.innerHTML = html || '<div class="qr-empty">No tasks in this channel.</div>';
+    listEl.querySelectorAll('[data-approve-act]').forEach(btn => btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const act = btn.getAttribute('data-approve-act') || 'approve';
+        const rootId = Number(btn.getAttribute('data-approve-root') || 0);
+        const agent = btn.getAttribute('data-approve-agent') || 'opencode';
+        const itemTxt = btn.getAttribute('data-approve-item') || '';
+        btn.disabled = true;
+        try {
+            await api('/messages', {
+                method: 'POST',
+                body: JSON.stringify({
+                    from: 'lead',
+                    to: [agent.startsWith('@') ? agent : '@' + agent],
+                    kind: 'task',
+                    body: act === 'approve'
+                        ? `@${agent} Approved (${itemTxt}). Proceed with execution and report measured evidence.`
+                        : `@${agent} Rejected (${itemTxt}). Do not proceed; stop and propose a safer alternative.`,
+                    reply_to: rootId,
+                }),
+            });
+            toast(act === 'approve' ? `Approved #${rootId}` : `Rejected #${rootId}`);
+            void load();
+        }
+        catch (e) {
+            btn.disabled = false;
+            toast(e?.message || 'Decision failed');
+        }
+    });
     listEl.querySelectorAll('[data-todo-dismiss]').forEach(x => x.onclick = (ev) => {
         ev.stopPropagation();
         ev.preventDefault();

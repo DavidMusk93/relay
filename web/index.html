@@ -91,11 +91,13 @@
         <button type="button" data-qtab="all" class="on">All</button>
         <button type="button" data-qtab="active">Active</button>
         <button type="button" data-qtab="todos">Todos<i class="qr-tbadge" id="qrTodoBadge" hidden>0</i></button>
+        <button type="button" data-qtab="approvals">Approvals<i class="qr-tbadge warn" id="qrApproveBadge" hidden>0</i></button>
       </div>
       <div class="qr-list" id="qrList"></div>
     </aside>
 
     <main class="chat-col">
+      <div class="operator-brief" id="operatorBrief" hidden aria-live="polite" aria-label="Mission summary"></div>
       <div class="attention-bar" id="attentionBar" hidden aria-live="polite" aria-label="Needs you"></div>
       <div class="feed-scroll" id="feedScroll">
         <div class="timeline" id="timeline"></div>

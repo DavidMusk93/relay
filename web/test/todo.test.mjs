@@ -828,3 +828,23 @@ test('mergeTrackedTodos drops orphaned done scheduler clones and enforces 4h don
   const merged = mergeTrackedTodos([], {}, msgs, [], new Set());
   assert.deepEqual(merged, [], 'orphaned done scheduler clones and >4h done todos must be dropped');
 });
+
+test('mergeTrackedTodos deduplicates identical open contract items across sibling threads (invNoDuplicateContractTodos)', () => {
+  const now = Date.now();
+  const msgs = [
+    { id: 135374, kind: 'task', from: 'opencode', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 30_000, body: '@e2e retest' },
+    {
+      id: 135375, kind: 'report', from: 'e2e', reply_to: 135374, state: 'done', ts: now - 25_000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-contract\n- [ ] deploy-and-3h-retest — pending\n```' }),
+    },
+    { id: 135892, kind: 'task', from: 'opencode', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 15_000, body: '@e2e retest' },
+    {
+      id: 135893, kind: 'report', from: 'e2e', reply_to: 135892, state: 'done', ts: now - 10_000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-contract\n- [ ] deploy-and-3h-retest — pending\n```' }),
+    },
+  ];
+  const raw = extractAutoTodos(msgs, [], new Set());
+  const merged = mergeTrackedTodos(raw, {}, msgs, [], new Set());
+  const contractTodos = merged.filter(t => t.category === 'contract');
+  assert.equal(contractTodos.length, 1, 'duplicate open contract item deploy-and-3h-retest must collapse to 1 canonical Todo');
+});

@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  collectPendingApprovals,
+  parseTaskBrief,
+  parseSessionContextHealth,
+} from '../dist/lib/operator-view.js';
+
+test('collectPendingApprovals centralizes open relay-approve and review_escalation and drops decided ones', () => {
+  const msgs = [
+    { id: 100, kind: 'task', from: 'lead', to: ['@flowkit'], reply_to: 0, ts: 1000, body: '@flowkit deploy' },
+    {
+      id: 101, kind: 'report', from: 'flowkit', reply_to: 100, ts: 2000,
+      body: JSON.stringify({
+        v: 1, status: 'ok',
+        narrative: 'Need prod restart.\n```relay-approve\nitem: restart-prod-relayd\ntarget: node-1..3\nscope: rolling restart\nrisks: 3s leader election\n```',
+      }),
+    },
+    // Already decided thread
+    { id: 200, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 0, ts: 1000, body: '@e2e check' },
+    {
+      id: 201, kind: 'report', from: 'e2e', reply_to: 200, ts: 1500,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-approve\nitem: old-approval\ntarget: host1\n```' }),
+    },
+    { id: 202, kind: 'task', from: 'lead', to: ['@e2e'], reply_to: 201, ts: 1800, body: 'approved, go ahead' },
+    // Open escalation
+    { id: 300, kind: 'task', from: 'lead', to: ['@se'], reply_to: 0, ts: 1000, body: '@se fix' },
+    { id: 301, kind: 'review_escalation', from: 'system', reply_to: 300, ts: 2500, body: 'review #300 exceeded 10m SLA' },
+  ];
+
+  const pending = collectPendingApprovals(msgs);
+  assert.equal(pending.length, 2, 'only undecided approval and escalation should remain');
+  assert.equal(pending[0].kind, 'escalation');
+  assert.equal(pending[0].msgId, 301);
+  assert.equal(pending[1].kind, 'approve');
+  assert.equal(pending[1].item, 'restart-prod-relayd');
+  assert.equal(pending[1].target, 'node-1..3');
+});
+
+test('parseTaskBrief strips machine contract_id preamble into clean goal and metadata pills', () => {
+  const raw = '|-   contract_id=contract-fd-8576-fix environment=production scope=deploy-and-3h-retest covers=deploy-and-3h-retest reference_valid=true Deploy 8576 seed and run 3h observation.';
+  const brief = parseTaskBrief(raw);
+  assert.equal(brief.hasMeta, true);
+  assert.equal(brief.contractId, 'contract-fd-8576-fix');
+  assert.equal(brief.environment, 'production');
+  assert.equal(brief.scope, 'deploy-and-3h-retest');
+  assert.equal(brief.goal, 'Deploy 8576 seed and run 3h observation.');
+});
+
+test('parseSessionContextHealth classifies healthy, warm, heavy, and cold sessions', () => {
+  const cold = parseSessionContextHealth(['session: t109539 (traex)', 'context_fit: fresh (p=0.00, ttl_expired)', 'tokens: thread_in=1.2k cache=0% out=3.1k turns=1']);
+  assert.equal(cold?.tier, 'cold');
+  assert.match(cold?.summary || '', /ctx cold/);
+
+  const healthy = parseSessionContextHealth(['session: t100 (traex)', 'context_fit: reuse (p=0.91)', 'tokens: thread_in=48k cache=74% out=2k turns=4']);
+  assert.equal(healthy?.tier, 'healthy');
+  assert.equal(healthy?.cachePct, 74);
+
+  const heavy = parseSessionContextHealth(['session: t200 (traex)', 'context_fit: reuse (p=0.82)', 'tokens: thread_in=320k cache=55% out=8k turns=22']);
+  assert.equal(heavy?.tier, 'heavy');
+  assert.equal(heavy?.budgetPct, 80);
+});

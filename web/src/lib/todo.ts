@@ -1127,11 +1127,32 @@ export function mergeTrackedTodos(
 
   const stateRank: Record<TodoLifecycle, number> = { running: 0, queued: 1, failed: 2, open: 3, done: 4 };
   const prioRank = { P0: 0, P1: 1, P2: 2 };
-  return [...outMap.values()].sort((a, b) => {
+  const sorted = [...outMap.values()].sort((a, b) => {
     const sa = stateRank[a.lifecycle || 'open'];
     const sb = stateRank[b.lifecycle || 'open'];
     if (sa !== sb) return sa - sb;
     if (prioRank[a.priority] !== prioRank[b.priority]) return prioRank[a.priority] - prioRank[b.priority];
     return b.ts - a.ts;
   });
+
+  // Contract-item deduplication (mirrors TLA+ `invNoDuplicateContractTodos`):
+  // Multiple child/orphan threads referencing the exact same open contract item
+  // (e.g. `deploy-and-3h-retest` across #135892/#135374/#133887/#135660) collapse
+  // onto the highest-priority / active canonical Todo card instead of exploding.
+  const seenContractKeys = new Set<string>();
+  const deduped: AutoTodoItem[] = [];
+  for (const item of sorted) {
+    if (item.category === 'contract' && item.lifecycle !== 'done') {
+      const m = /（([^）]+)）/.exec(String(item.title || ''));
+      const sig = m
+        ? m[1].split(',').map(s => s.replace(/等$/, '').trim()).filter(Boolean).sort().join('|')
+        : '';
+      if (sig) {
+        if (seenContractKeys.has(sig)) continue;
+        seenContractKeys.add(sig);
+      }
+    }
+    deduped.push(item);
+  }
+  return deduped;
 }

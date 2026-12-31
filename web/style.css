@@ -3252,3 +3252,82 @@ button.ghost.danger:hover:not(:disabled) {
   font-size: 11px;
   color: var(--muted);
 }
+
+/* ---- Executive Brief, Centralized Approvals, and Context Health ---- */
+.operator-brief {
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.ob-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ob-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+span.ob-chip { cursor: default; }
+.ob-chip.is-live {
+  color: var(--aui-tone-positive-accent);
+  background: var(--aui-tone-positive-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-positive-accent) 28%, transparent);
+}
+.ob-chip.is-warn {
+  color: var(--aui-tone-warning-accent);
+  background: var(--aui-tone-warning-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-warning-accent) 32%, transparent);
+}
+.ob-chip.is-info {
+  color: var(--aui-tone-info-accent);
+  background: var(--aui-tone-info-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-info-accent) 28%, transparent);
+}
+.qr-tbadge.warn {
+  background: var(--warn);
+  color: var(--surface);
+}
+.approve-card {
+  margin: 6px 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  background: var(--aui-tone-warning-paper);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ctx-health-pill.aui-tone-positive {
+  color: var(--aui-tone-positive-accent);
+  background: var(--aui-tone-positive-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-positive-accent) 30%, transparent);
+}
+.ctx-health-pill.aui-tone-warning {
+  color: var(--aui-tone-warning-accent);
+  background: var(--aui-tone-warning-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-warning-accent) 30%, transparent);
+}
+.ctx-health-pill.aui-tone-critical {
+  color: var(--aui-tone-critical-accent);
+  background: var(--aui-tone-critical-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-critical-accent) 30%, transparent);
+}
+.ctx-health-pill.aui-tone-info {
+  color: var(--aui-tone-info-accent);
+  background: var(--aui-tone-info-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-info-accent) 30%, transparent);
+}
+.dg-flow-bar.critical {
+  box-shadow: 0 0 0 1.5px var(--warn), inset 0 0 0 1px rgba(255, 255, 255, .4);
+}
