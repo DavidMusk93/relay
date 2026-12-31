@@ -462,17 +462,31 @@ export type RaftEventSyncPlan = {
   shouldServerAck: false;
 };
 
+const READ_ONLY_ACK_RE = /(?:已收到并登记|已只读复核|只读复核完成|仅登记回执|已登记.*回执|read-only\s+(?:ack|verification\s+only)|ack\s+only|receipt\s+acknowledged)/i;
+const ACTIONABLE_ALERT_RE = /\b(?:fail(?:ed|ure)?|error|blocked|timeout|panic|crash|oom|approve|approval|reject(?:ed)?)\b|阻塞|失败|报错|异常|需.*审批/i;
+
+/** True when a completion summary is a pure read-only ack / receipt registration with no failure or blocker. */
+export function isReadOnlyAckSummary(summary: string): boolean {
+  const s = String(summary || '').trim();
+  if (!s) return false;
+  return READ_ONLY_ACK_RE.test(s) && !ACTIONABLE_ALERT_RE.test(s);
+}
+
 /** Why a Raft completion event is or is not worth waking the operator with. */
 export function raftEventSignal(ev: RaftCompletionEvent): ReportSignal {
   const kind = String(ev && ev.kind || 'report');
   const status = String(ev && ev.status || '').toLowerCase();
-  if (kind === 'review_escalation') return 'failure';
-  if (status === 'error' || status === 'stopped' || status === 'timeout' || status === 'decision') return 'failure';
   const summary = String(ev && ev.summary || '');
+  if (kind === 'review_escalation') return 'failure';
+  // Operator-stopped turns with an empty summary (e.g. #138073 after clicking Stop)
+  // are intentional cancellations, not actionable failures to push back at the operator.
+  if (status === 'stopped' && !summary.trim()) return 'status';
+  if (status === 'error' || status === 'stopped' || status === 'timeout' || status === 'decision') return 'failure';
   // The event summary is the narrative preview; it can only be suppressed by
-  // an explicit no-change marker or a recognised internal-noise shape, never
-  // by the absence of a commit keyword (fail-open).
+  // an explicit no-change marker, a pure read-only ack, or a recognised
+  // internal-noise shape, never by the absence of a commit keyword (fail-open).
   if (isInternalNoiseMessage({ kind: 'report', body: summary })) return 'status';
+  if (isReadOnlyAckSummary(summary)) return 'status';
   const sig = reportSignal(summary);
   return sig === 'status' ? 'status' : sig;
 }

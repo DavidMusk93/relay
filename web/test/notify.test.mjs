@@ -665,3 +665,30 @@ test('shouldToastInAppCompletion surfaces blocked and off-thread visible complet
     assert.equal(shouldToastInAppCompletion(r, 114098, 103753, 0), false);
   }
 });
+
+test('#10777 regression: operator-stopped empty reports and read-only acks are suppressed while real acceptance still notifies', () => {
+  const now = 1_798_715_000_000;
+  const events = [
+    { seq: 137039, msg_id: 137039, reply_to: 136884, root_id: 10777, from: 'velox', kind: 'report', status: 'ok', summary: '## velox 状态：#136884 / #136904 v11 分配回执已只读复核', ts: now - 5000 },
+    { seq: 137041, msg_id: 137041, reply_to: 136904, root_id: 10777, from: 'se', kind: 'report', status: 'ok', summary: '已收到并登记 opencode #136904 的 v11 分配回执，未接触源主机。', ts: now - 4000 },
+    { seq: 138073, msg_id: 138073, reply_to: 138041, root_id: 10777, from: 'e2e', kind: 'report', status: 'stopped', summary: '', ts: now - 3000 },
+    { seq: 139416, msg_id: 139416, reply_to: 138081, root_id: 10777, from: 'e2e', kind: 'report', status: 'ok', summary: '**结论：query-selection-cache SOTA 在 smq_mirror 通过验收**', ts: now - 1000 },
+  ];
+  const plan = planRaftEventSync(events, {
+    clientCursor: 137000,
+    present: false,
+    alertsOn: true,
+    permissionGranted: true,
+    notifiedIds: new Set(),
+    now,
+    maxAgeMs: 4 * 3600_000,
+    readMarks: {},
+  });
+  assert.equal(plan.toNotify.length, 1, 'only the real SOTA acceptance report should push');
+  assert.equal(plan.toNotify[0].msg_id, 139416);
+  assert.equal(raftEventNotificationTarget(plan.toNotify[0]).taskId, 138081);
+  assert.deepEqual(
+    plan.suppressed.map(s => [s.ev.msg_id, s.reason]),
+    [[137039, 'status'], [137041, 'status'], [138073, 'status']],
+  );
+});
