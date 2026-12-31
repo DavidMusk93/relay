@@ -119,10 +119,19 @@ function openDb(dbPath) {
       commit_sha TEXT NOT NULL DEFAULT '',
       summary TEXT NOT NULL,
       outcome TEXT NOT NULL DEFAULT '',
-      ref_msg_id INTEGER NOT NULL DEFAULT 0
+      ref_msg_id INTEGER NOT NULL DEFAULT 0,
+      parent_ids TEXT NOT NULL DEFAULT '',
+      supersedes_id INTEGER NOT NULL DEFAULT 0,
+      spec_ref TEXT NOT NULL DEFAULT '',
+      metrics_json TEXT NOT NULL DEFAULT '{}'
     );
     CREATE INDEX IF NOT EXISTS idx_topic_ledger_topic ON topic_ledger(topic, ts DESC);
   `);
+  const cols = new Set(db.prepare('PRAGMA table_info(topic_ledger)').all().map((c) => c.name));
+  if (!cols.has('parent_ids')) db.exec("ALTER TABLE topic_ledger ADD COLUMN parent_ids TEXT NOT NULL DEFAULT ''");
+  if (!cols.has('supersedes_id')) db.exec('ALTER TABLE topic_ledger ADD COLUMN supersedes_id INTEGER NOT NULL DEFAULT 0');
+  if (!cols.has('spec_ref')) db.exec("ALTER TABLE topic_ledger ADD COLUMN spec_ref TEXT NOT NULL DEFAULT ''");
+  if (!cols.has('metrics_json')) db.exec("ALTER TABLE topic_ledger ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'");
   return db;
 }
 
@@ -448,10 +457,16 @@ export function readThreadContext(db, rootId) {
 
 export function recordTopicEntry(db, entry) {
   const stmt = db.prepare(`
-    INSERT INTO topic_ledger (topic, ts, agent, entry_kind, branch, commit_sha, summary, outcome, ref_msg_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO topic_ledger (topic, ts, agent, entry_kind, branch, commit_sha, summary, outcome, ref_msg_id, parent_ids, supersedes_id, spec_ref, metrics_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const ts = Number(entry.ts || Date.now());
+  const parentIds = Array.isArray(entry.parentIds)
+    ? entry.parentIds.map((x) => Number(x)).filter((x) => x > 0).join(',')
+    : String(entry.parentIds || '').trim();
+  const metricsStr = typeof entry.metrics === 'string'
+    ? entry.metrics
+    : JSON.stringify(entry.metrics && typeof entry.metrics === 'object' ? entry.metrics : {});
   const res = stmt.run(
     String(entry.topic || 'general').trim(),
     ts,
@@ -462,8 +477,86 @@ export function recordTopicEntry(db, entry) {
     String(entry.summary || '').trim(),
     String(entry.outcome || '').trim(),
     Number(entry.refMsgId || 0),
+    parentIds,
+    Number(entry.supersedesId || 0),
+    String(entry.specRef || '').trim(),
+    metricsStr,
   );
   return { id: Number(res.lastInsertRowid), topic: entry.topic, ts };
+}
+
+export function buildOptimizationDag(ledgerRows) {
+  const rows = [...(ledgerRows || [])].sort((a, b) => Number(a.id) - Number(b.id));
+  const nodes = rows.map((r) => {
+    const parents = String(r.parent_ids || '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const supersedes = Number(r.supersedes_id || 0);
+    let metrics = {};
+    try {
+      metrics = JSON.parse(String(r.metrics_json || '{}'));
+    } catch {
+      metrics = {};
+    }
+    return {
+      id: Number(r.id),
+      topic: r.topic,
+      kind: r.entry_kind,
+      agent: r.agent,
+      branch: r.branch || '',
+      commit: r.commit_sha || '',
+      spec_ref: r.spec_ref || '',
+      outcome: r.outcome || '',
+      summary: r.summary || '',
+      parents,
+      supersedes,
+      metrics,
+    };
+  });
+  const idSet = new Set(nodes.map((n) => n.id));
+  const edges = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.supersedes > 0 && idSet.has(n.supersedes)) {
+      edges.push({ from: n.supersedes, to: n.id, relation: 'supersedes' });
+    }
+    if (n.parents.length) {
+      for (const p of n.parents) {
+        if (idSet.has(p)) edges.push({ from: p, to: n.id, relation: 'feeds' });
+      }
+    } else if (i > 0 && n.supersedes === 0) {
+      edges.push({ from: nodes[i - 1].id, to: n.id, relation: 'next' });
+    }
+  }
+  const decisionEvolutions = nodes.filter((n) => n.kind === 'tla_update' || n.kind === 'design_update' || n.supersedes > 0);
+
+  // Render flat boxed ASCII Optimization Flow DAG (md-lint compatible)
+  const lines = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const tag = n.supersedes > 0 ? ` supersedes=#${n.supersedes}` : '';
+    const ref = n.spec_ref ? ` [${n.spec_ref}]` : '';
+    const out = n.outcome ? ` -> ${n.outcome}` : '';
+    const label = `#${n.id} [${n.kind}] @${n.agent}${tag}${ref}: ${n.summary.slice(0, 48)}${out}`;
+    const w = Math.max(label.length + 2, 40);
+    const border = `  +${'-'.repeat(w)}+`;
+    lines.push(border);
+    lines.push(`  | ${label.padEnd(w - 2)} |`);
+    lines.push(border);
+    if (i < nodes.length - 1) {
+      const mid = ' '.repeat(Math.floor(w / 2) + 2);
+      lines.push(`${mid}|`);
+      lines.push(`${mid}v`);
+    }
+  }
+
+  return {
+    nodes,
+    edges,
+    decision_evolution_count: decisionEvolutions.length,
+    ascii: lines.join('\n'),
+  };
 }
 
 export function runAutoStudy(db, topicQuery = '') {
@@ -522,6 +615,8 @@ export function runAutoStudy(db, topicQuery = '') {
       ? 'converging (peer dialogue + topic ledger active)'
       : 'observing (record hypotheses/decisions in topic_ledger for auto-study)';
 
+  const dag = buildOptimizationDag(ledger);
+
   return {
     topic: cleanQ || 'all-recent',
     messages: msgs.length,
@@ -534,10 +629,13 @@ export function runAutoStudy(db, topicQuery = '') {
     commits_referenced: commits.size,
     mrs_referenced: mrs.size,
     ledger_entries: ledger.length,
+    decision_evolutions: dag.decision_evolution_count,
     diagnosis,
+    dag,
     recent_decisions: ledger.slice(-5).map(l => ({
       id: l.id, topic: l.topic, agent: l.agent, kind: l.entry_kind,
-      branch: l.branch, commit: l.commit_sha, summary: l.summary, outcome: l.outcome,
+      branch: l.branch, commit: l.commit_sha, spec_ref: l.spec_ref || '',
+      supersedes_id: Number(l.supersedes_id || 0), summary: l.summary, outcome: l.outcome,
     })),
   };
 }
@@ -659,6 +757,10 @@ async function main() {
           commit: typeof args.flags.commit === 'string' ? args.flags.commit : '',
           outcome: typeof args.flags.outcome === 'string' ? args.flags.outcome : '',
           refMsgId: Number(args.flags.ref || 0),
+          parentIds: typeof args.flags.parents === 'string' ? args.flags.parents : '',
+          supersedesId: Number(args.flags.supersedes || 0),
+          specRef: typeof args.flags['spec-ref'] === 'string' ? args.flags['spec-ref'] : '',
+          metrics: typeof args.flags.metrics === 'string' ? args.flags.metrics : '{}',
           summary,
         });
         console.log(asJson ? JSON.stringify(res, null, 2) : `relay-context: recorded ledger #${res.id} on topic=${res.topic}`);
@@ -671,10 +773,11 @@ async function main() {
         console.log(`Auto-Study Report (${study.topic}):`);
         console.log(`  messages=${study.messages} threads=${study.threads} agents=${study.agents.join(',') || '-'}`);
         console.log(`  tasks=${study.tasks} reports=${study.reports} dialogues=${study.dialogues} (dialogue_ratio=${study.dialogue_ratio})`);
-        console.log(`  commits=${study.commits_referenced} mrs=${study.mrs_referenced} ledger_entries=${study.ledger_entries}`);
+        console.log(`  commits=${study.commits_referenced} mrs=${study.mrs_referenced} ledger_entries=${study.ledger_entries} decision_evolutions=${study.decision_evolutions}`);
         console.log(`  diagnosis: ${study.diagnosis}`);
-        for (const d of study.recent_decisions) {
-          console.log(`  [ledger #${d.id} ${d.kind}] @${d.agent} (${d.branch || 'no-branch'}): ${d.summary}${d.outcome ? ` -> ${d.outcome}` : ''}`);
+        if (study.dag && study.dag.ascii) {
+          console.log('  Optimization Flow DAG:');
+          console.log(study.dag.ascii);
         }
       }
     } else {
