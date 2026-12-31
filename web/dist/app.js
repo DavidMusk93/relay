@@ -5116,7 +5116,9 @@ function renderTimeline(force) {
     }
     const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
     const hasSelection = !!(sel && sel.toString().trim().length > 0);
-    if (!force && (scrolling || hasSelection)) {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const editingInline = !!(activeEl && $('timeline') && $('timeline').contains(activeEl) && activeEl.matches('input, textarea'));
+    if (!force && (scrolling || hasSelection || editingInline)) {
         pendingRender = true;
         return;
     }
@@ -6050,16 +6052,17 @@ function mountApprovalGates(rootEl) {
                 }
                 else if (act === 'constrain' || act === 'reject') {
                     pendingMode = act === 'reject' ? 'reject' : 'approve';
+                    btn.blur();
                     if (formEl)
                         formEl.hidden = false;
-                    if (inputEl) {
-                        inputEl.placeholder = pendingMode === 'reject'
-                            ? '输入拒绝原因或替代方案（可留空直接发送）…'
-                            : '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
-                        inputEl.focus();
-                    }
                     if (submitBtn)
                         submitBtn.textContent = pendingMode === 'reject' ? '确认拒绝' : '批准并发送';
+                    if (inputEl) {
+                        inputEl.placeholder = pendingMode === 'reject'
+                            ? '输入拒绝原因或替代方案（点击确认拒绝或 Ctrl/Cmd+Enter 发送）…'
+                            : '输入约束条件（点击批准并发送或 Ctrl/Cmd+Enter 发送）…';
+                        requestAnimationFrame(() => inputEl.focus());
+                    }
                 }
             };
         });
@@ -6079,12 +6082,21 @@ function mountApprovalGates(rootEl) {
             };
         }
         if (inputEl) {
+            // Isolate keyboard input inside conditional-approval box: Space and IME
+            // composition must never bubble or trigger accidental submission; only
+            // explicit button click or Ctrl/Cmd+Enter submits.
+            inputEl.onkeyup = (e) => { e.stopPropagation(); };
+            inputEl.onkeypress = (e) => { e.stopPropagation(); };
             inputEl.onkeydown = (e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                e.stopPropagation();
+                if (e.isComposing || e.keyCode === 229)
+                    return;
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl.value);
                 }
                 else if (e.key === 'Escape') {
+                    e.preventDefault();
                     if (formEl)
                         formEl.hidden = true;
                 }

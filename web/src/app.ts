@@ -4498,7 +4498,9 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     if (!force && structKey === lastStructKey) { patchRuns(list); computeRunning(fullList); renderAgents(); return; }
     const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
     const hasSelection = !!(sel && sel.toString().trim().length > 0);
-    if (!force && (scrolling || hasSelection)) { pendingRender = true; return; }
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const editingInline = !!(activeEl && $('timeline') && $('timeline').contains(activeEl) && (activeEl as Element).matches('input, textarea'));
+    if (!force && (scrolling || hasSelection || editingInline)) { pendingRender = true; return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
     // Capture exact reading anchor before DOM replacement when user is scrolled up,
     // so background polls never shift or jitter the message currently being read.
@@ -5354,14 +5356,15 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
             dispatchDecision('approve', 'approve', '');
           } else if (act === 'constrain' || act === 'reject') {
             pendingMode = act === 'reject' ? 'reject' : 'approve';
+            btn.blur();
             if (formEl) formEl.hidden = false;
+            if (submitBtn) submitBtn.textContent = pendingMode === 'reject' ? '确认拒绝' : '批准并发送';
             if (inputEl) {
               inputEl.placeholder = pendingMode === 'reject'
-                ? '输入拒绝原因或替代方案（可留空直接发送）…'
-                : '输入约束条件（如：隔离端口、独立目录、指定机器、低峰窗口）…';
-              inputEl.focus();
+                ? '输入拒绝原因或替代方案（点击确认拒绝或 Ctrl/Cmd+Enter 发送）…'
+                : '输入约束条件（点击批准并发送或 Ctrl/Cmd+Enter 发送）…';
+              requestAnimationFrame(() => inputEl.focus());
             }
-            if (submitBtn) submitBtn.textContent = pendingMode === 'reject' ? '确认拒绝' : '批准并发送';
           }
         };
       });
@@ -5378,11 +5381,19 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
         };
       }
       if (inputEl) {
+        // Isolate keyboard input inside conditional-approval box: Space and IME
+        // composition must never bubble or trigger accidental submission; only
+        // explicit button click or Ctrl/Cmd+Enter submits.
+        inputEl.onkeyup = (e: KeyboardEvent) => { e.stopPropagation(); };
+        inputEl.onkeypress = (e: KeyboardEvent) => { e.stopPropagation(); };
         inputEl.onkeydown = (e: KeyboardEvent) => {
-          if (e.key === 'Enter' && !e.shiftKey) {
+          e.stopPropagation();
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             dispatchDecision(pendingMode, pendingMode === 'reject' ? 'reject' : 'constrain', inputEl.value);
           } else if (e.key === 'Escape') {
+            e.preventDefault();
             if (formEl) formEl.hidden = true;
           }
         };
