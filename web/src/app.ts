@@ -878,7 +878,97 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       hideChartTip(hit.closest('.rc-card') as HTMLElement | null);
     }
   });
+  // Phase timeline hover/focus card: the in-bar label truncates on narrow
+  // phases, so hovering or focusing reveals the full phase id, span, wall
+  // time, exit code, lane meaning and parent. Lane labels and child rows use
+  // the same `data-pt-tip` payload so L1/L2/... are explained on hover.
+  let phaseTipEl: HTMLElement | null = null;
+  const phaseTip = (): HTMLElement => {
+    if (phaseTipEl && phaseTipEl.isConnected) return phaseTipEl;
+    phaseTipEl = document.getElementById('ptTip');
+    if (!phaseTipEl) {
+      phaseTipEl = document.createElement('div');
+      phaseTipEl.id = 'ptTip';
+      phaseTipEl.className = 'pt-tip';
+      phaseTipEl.setAttribute('role', 'tooltip');
+      document.body.appendChild(phaseTipEl);
+    }
+    return phaseTipEl;
+  };
+  const hidePhaseTip = () => {
+    if (phaseTipEl) phaseTipEl.classList.remove('show');
+  };
+  const placePhaseTip = (anchor: Element) => {
+    const el = phaseTip();
+    const r = anchor.getBoundingClientRect();
+    const tw = el.offsetWidth || 240;
+    const th = el.offsetHeight || 120;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const x = Math.min(Math.max(8, r.left), Math.max(8, vw - tw - 8));
+    let y = r.top - th - 8;
+    if (y < 8) y = Math.min(Math.max(8, r.bottom + 8), Math.max(8, vh - th - 8));
+    el.style.left = `${Math.round(x)}px`;
+    el.style.top = `${Math.round(y)}px`;
+  };
+  const renderPhaseTip = (el: HTMLElement, raw: string) => {
+    let d: any = null;
+    try { d = JSON.parse(raw); } catch { d = null; }
+    if (!d || typeof d !== 'object') { el.textContent = raw; return; }
+    if (d.k === 'lane') {
+      el.innerHTML = `<div class="pt-tip-hd">${esc(d.id || 'lane')}</div>` +
+        `<div class="pt-tip-note">${esc(d.note || '')}</div>`;
+      return;
+    }
+    const rows: Array<[string, string]> = [
+      ['span', String(d.span || '')],
+      ['wall', String(d.wall || '')],
+      ['exit', String(d.exit ?? '')],
+      ['lane', String(d.lane || '')],
+      ['parent', String(d.parent || 'none')],
+    ];
+    el.innerHTML = `<div class="pt-tip-hd">${esc(d.id || 'phase')}</div>` +
+      rows.map(([k, v]) => `<div class="pt-tip-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('') +
+      (d.note ? `<div class="pt-tip-note">${esc(d.note)}</div>` : '');
+  };
+  const showPhaseTip = (target: Element | null) => {
+    const hit = target && target.closest ? target.closest('[data-pt-tip]') as HTMLElement | null : null;
+    if (!hit) { hidePhaseTip(); return; }
+    const el = phaseTip();
+    renderPhaseTip(el, hit.getAttribute('data-pt-tip') || '');
+    el.classList.add('show');
+    placePhaseTip(hit);
+  };
+  document.addEventListener('mouseover', (ev) => {
+    const t = ev.target as Element | null;
+    if (t && t.closest && t.closest('[data-pt-tip]')) showPhaseTip(t);
+  });
+  document.addEventListener('mouseout', (ev) => {
+    const t = ev.target as Element | null;
+    const rel = (ev as MouseEvent).relatedTarget as Element | null;
+    if (!t || !t.closest) return;
+    const hit = t.closest('[data-pt-tip]');
+    if (!hit) return;
+    if (rel && rel.closest && rel.closest('[data-pt-tip]') === hit) return;
+    hidePhaseTip();
+  });
+  document.addEventListener('focusin', (ev) => {
+    const t = ev.target as Element | null;
+    if (t && t.closest && t.closest('[data-pt-tip]')) showPhaseTip(t);
+  });
+  document.addEventListener('focusout', (ev) => {
+    const t = ev.target as Element | null;
+    if (t && t.closest && t.closest('[data-pt-tip]')) hidePhaseTip();
+  });
+  document.addEventListener('click', (ev) => {
+    const t = ev.target as Element | null;
+    if (t && t.closest && t.closest('[data-pt-tip]')) showPhaseTip(t);
+    else hidePhaseTip();
+  });
+  document.addEventListener('scroll', hidePhaseTip, true);
+  window.addEventListener('resize', hidePhaseTip);
   document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') hidePhaseTip();
     if (ev.key === 'Escape' && document.getElementById('imgLightbox')) {
       document.getElementById('imgLightbox')?.remove();
     } else if (ev.key === 'Escape' && document.getElementById('docOverlay')) {

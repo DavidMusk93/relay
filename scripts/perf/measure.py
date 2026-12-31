@@ -711,7 +711,9 @@ def phase_timeline_demo(browser):
     distributed phase timeline: two overlap lanes, parallel ctests aligned at
     the same x start with the longer stream bar extending past fringedb, the
     real outer/active/overlap meta line, nine nested compilation children
-    inside their parent span, and a zero-duration tick without mobile overflow."""
+    inside their parent span, a zero-duration tick without mobile overflow,
+    hover/focus cards that reveal truncated labels, and lane annotations that
+    explain what L1/L2 mean."""
     problems = []
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
@@ -735,17 +737,27 @@ def phase_timeline_demo(browser):
                 parent: b.getAttribute('data-phase-parent'),
                 exit: Number(b.getAttribute('data-phase-exit')),
                 cls: b.className,
-                title: b.getAttribute('title') || '',
+                tip: b.getAttribute('data-pt-tip') || '',
+                aria: b.getAttribute('aria-label') || '',
+                tabindex: b.getAttribute('tabindex') || '',
                 left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width),
             };
         });
         const meta = ph.querySelector('.pt-meta, .phase-meta');
+        const legend = ph.querySelector('.pt-legend');
+        const laneLbls = [...ph.querySelectorAll('.pt-lanes .pt-lane-lbl')].map(l => ({
+            text: l.textContent.trim(),
+            aria: l.getAttribute('aria-label') || '',
+            tip: l.getAttribute('data-pt-tip') || '',
+        }));
         return {
             lanes: Number(ph.getAttribute('data-phase-lanes')),
             outer: ph.getAttribute('data-phase-outer-wall'),
             active: ph.getAttribute('data-phase-active'),
             overlap: ph.getAttribute('data-phase-overlap'),
             meta: meta ? meta.textContent.trim() : '',
+            legend: legend ? legend.textContent.trim() : '',
+            laneLbls,
             bars,
         };
     }""")
@@ -763,6 +775,13 @@ def phase_timeline_demo(browser):
         for wanted in ("outer 1304.3s", "2 lanes", "active 1910.3s", "overlap 641.1s"):
             if wanted not in d["meta"]:
                 problems.append(f"phase meta must show {wanted!r}, saw {d['meta']!r}")
+        if "L1–L2 = concurrent execution lanes" not in d["legend"] or "↳ = nested child phase" not in d["legend"]:
+            problems.append(f"phase legend must explain L1/L2 lanes and nested rows, saw {d['legend']!r}")
+        lane_aris = [l["aria"] for l in d["laneLbls"]]
+        if len(lane_aris) != 2 or any("concurrent execution lane" not in a for a in lane_aris):
+            problems.append(f"lane labels must explain concurrent execution lanes, saw {lane_aris!r}")
+        if any(not l["tip"] for l in d["laneLbls"]):
+            problems.append("lane labels must expose hover/focus annotation payloads")
         bars = {b["id"]: b for b in d["bars"]}
         for need in ("product-compilation", "ctest-fringedb", "ctest-stream-engine",
                      "abi-fringedb", "abi-stream-engine", "product-verify"):
@@ -778,8 +797,12 @@ def phase_timeline_demo(browser):
                 problems.append(f"parallel ctests must align at the same x start, saw {a['left']} vs {b['left']}")
             if b["right"] <= a["right"]:
                 problems.append(f"longer ctest-stream-engine bar must extend past ctest-fringedb, saw {a['right']} vs {b['right']}")
-            if "[276.7->1194.9]" not in b["title"] or "918.2s" not in b["title"] or "exit 0" not in b["title"]:
-                problems.append(f"phase bar tooltip must carry span/wall/exit, saw {b['title']!r}")
+            if "[276.7->1194.9]" not in b["aria"] or "918.2s" not in b["aria"] or "exit 0" not in b["aria"]:
+                problems.append(f"phase bar label must carry span/wall/exit, saw {b['aria']!r}")
+            if "276.7s → 1194.9s" not in b["tip"] or "918.2s" not in b["tip"]:
+                problems.append(f"phase bar hover payload must carry span/wall, saw {b['tip']!r}")
+            if b["tabindex"] != "0":
+                problems.append(f"phase bar must be keyboard focusable, saw tabindex={b['tabindex']!r}")
         nested = [x for x in d["bars"] if x["parent"] == "product-compilation"]
         if len(nested) != 9:
             problems.append(f"product-compilation must expose 9 nested children, saw {len(nested)}")
@@ -789,12 +812,72 @@ def phase_timeline_demo(browser):
                 if child["left"] < parent["left"] - 2 or child["right"] > parent["right"] + 2:
                     problems.append(f"nested child {child['id']} must render inside parent x range: {child} vs {parent}")
                     break
-                if "parent product-compilation" not in child["title"]:
-                    problems.append(f"nested child {child['id']} tooltip must name its parent, saw {child['title']!r}")
+                if "parent product-compilation" not in child["aria"]:
+                    problems.append(f"nested child {child['id']} label must name its parent, saw {child['aria']!r}")
                     break
         zero = bars.get("image-inventory")
         if not zero or "pt-zero" not in zero["cls"] or zero["width"] < 1:
             problems.append(f"zero-duration phase must keep a visible tick/min width, saw {zero}")
+
+        # Hovering a truncated bar must open the floating phase card with the
+        # full id, span, wall, exit, lane meaning and parent, clamped to the
+        # viewport; moving away must hide it again.
+        page.hover('.entry[data-task="7600"] [data-phase-id="ctest-stream-engine"]')
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+        tip = page.evaluate("""() => {
+            const t = document.getElementById('ptTip');
+            if (!t) return null;
+            const r = t.getBoundingClientRect();
+            return {text: t.textContent, left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                    vw: window.innerWidth, vh: window.innerHeight};
+        }""")
+        if not tip:
+            problems.append("hovering a phase bar must render #ptTip")
+        else:
+            for wanted in ("ctest-stream-engine", "276.7s → 1194.9s", "918.2s", "L2 (lane 2 of 2)",
+                           "parent", "none", "Top-level phase in lane L2"):
+                if wanted not in tip["text"]:
+                    problems.append(f"phase hover card must show {wanted!r}, saw {tip['text']!r}")
+            if tip["left"] < -1 or tip["top"] < -1 or tip["right"] > tip["vw"] + 1 or tip["bottom"] > tip["vh"] + 1:
+                problems.append(f"phase hover card must stay inside the viewport: {tip}")
+        page.mouse.move(5, 5)
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return !t || !t.classList.contains('show'); }", timeout=5000)
+
+        # The right-edge phase must keep its hover card inside the viewport too.
+        page.hover('.entry[data-task="7600"] [data-phase-id="product-verify"]')
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+        edge = page.evaluate("""() => {
+            const t = document.getElementById('ptTip');
+            const r = t.getBoundingClientRect();
+            return {text: t.textContent, left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                    vw: window.innerWidth, vh: window.innerHeight};
+        }""")
+        if edge["left"] < -1 or edge["top"] < -1 or edge["right"] > edge["vw"] + 1 or edge["bottom"] > edge["vh"] + 1:
+            problems.append(f"right-edge phase hover card must stay inside the viewport: {edge}")
+        page.mouse.move(5, 5)
+
+        # Truncated child labels and lane labels open the same annotation card.
+        page.hover('.entry[data-task="7600"] .pt-child-lbl[aria-label^="↳ test-build-stream-engine"]')
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+        child_tip = page.evaluate("() => document.getElementById('ptTip').textContent")
+        for wanted in ("test-build-stream-engine", "238.4s → 270.6s", "32.2s", "product-compilation",
+                       "Nested child phase inside product-compilation"):
+            if wanted not in child_tip:
+                problems.append(f"child label hover card must show {wanted!r}, saw {child_tip!r}")
+        page.hover('.entry[data-task="7600"] .pt-lanes .pt-lane-lbl[aria-label^="L1 ·"]')
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+        lane_tip = page.evaluate("() => document.getElementById('ptTip').textContent")
+        if "Concurrent execution lane 1 of 2" not in lane_tip:
+            problems.append(f"lane label hover card must explain L1, saw {lane_tip!r}")
+        page.mouse.move(5, 5)
+
+        # Keyboard focus must open the same card.
+        page.focus('.entry[data-task="7600"] [data-phase-id="ctest-fringedb"]')
+        page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+        focus_tip = page.evaluate("() => document.getElementById('ptTip').textContent")
+        if "ctest-fringedb" not in focus_tip or "276.7s → 874.3s" not in focus_tip:
+            problems.append(f"keyboard focus must open the phase card, saw {focus_tip!r}")
+        page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
     if errors:
         problems.append(f"phase timeline demo console errors: {errors[:2]}")
     context.close()
@@ -824,6 +907,27 @@ def phase_timeline_demo(browser):
             problems.append(f"mobile phase timeline overflows horizontally: {mob}")
         if mob["phRight"] > mob["vw"] + 1 or mob["phLeft"] < -1:
             problems.append(f"mobile phase timeline must stay inside the viewport: {mob}")
+    mob_legend = page.evaluate("""() => {
+        const l = document.querySelector('.entry[data-task="7600"] .pt-legend');
+        return l ? l.textContent.trim() : '';
+    }""")
+    if "L1–L2 = concurrent execution lanes" not in mob_legend:
+        problems.append(f"mobile phase legend must explain lanes, saw {mob_legend!r}")
+    page.focus('.entry[data-task="7600"] [data-phase-id="ctest-stream-engine"]')
+    page.wait_for_function("() => { const t = document.getElementById('ptTip'); return t && t.classList.contains('show'); }", timeout=5000)
+    mob_tip = page.evaluate("""() => {
+        const t = document.getElementById('ptTip');
+        const r = t.getBoundingClientRect();
+        return {text: t.textContent, left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                vw: window.innerWidth, vh: window.innerHeight,
+                overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
+    }""")
+    if mob_tip["left"] < -1 or mob_tip["top"] < -1 or mob_tip["right"] > mob_tip["vw"] + 1 or mob_tip["bottom"] > mob_tip["vh"] + 1:
+        problems.append(f"mobile phase card must stay inside the viewport: {mob_tip}")
+    if mob_tip["overflow"] > 1:
+        problems.append(f"mobile phase card must not widen the page: {mob_tip}")
+    if "ctest-stream-engine" not in mob_tip["text"]:
+        problems.append(f"mobile phase card must show the full phase id, saw {mob_tip['text']!r}")
     if errors:
         problems.append(f"phase timeline mobile console errors: {errors[:2]}")
     context.close()

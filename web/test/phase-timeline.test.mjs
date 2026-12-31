@@ -204,6 +204,14 @@ test('computePhaseLayout assigns overlap lanes, active sum, union span, and over
   assert.equal(overlap.overlap, 10);
 });
 
+const decodeAttr = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const tipOf = (html, id) => {
+  const re = new RegExp(`data-phase-id="${id}"[^>]*data-pt-tip="([^"]+)"`);
+  const m = html.match(re);
+  assert.ok(m, `missing data-pt-tip for ${id}`);
+  return JSON.parse(decodeAttr(m[1]));
+};
+
 test('renderPhaseTimeline renders the DOM contract, tooltips, lanes, nesting, zero ticks, and error state', () => {
   const html = renderPhaseTimeline(JSON.stringify(PHASES_118491));
   assert.ok(html);
@@ -213,29 +221,73 @@ test('renderPhaseTimeline renders the DOM contract, tooltips, lanes, nesting, ze
   assert.match(html, /data-phase-outer-wall="1304\.3"/);
   assert.match(html, /data-phase-active="1910\.3"/);
   assert.match(html, /data-phase-overlap="641\.1"/);
-  assert.match(html, /class="pt-meta">outer 1304\.3s · 2 lanes · active 1910\.3s · overlap 641\.1s</);
-  assert.match(html, /data-phase-id="ctest-fringedb" data-phase-lane="0" data-phase-start="276\.7" data-phase-end="874\.3" data-phase-wall="597\.7" data-phase-parent="" data-phase-exit="0"/);
+  assert.match(html, /class="pt-meta" title="outer = job wall time · active = sum of top-level phase wall time · overlap = active − merged top-level phase span">outer 1304\.3s · 2 lanes · active 1910\.3s · overlap 641\.1s</);
+  assert.match(html, /class="pt-legend" data-pt-legend="1">L1–L2 = concurrent execution lanes · same lane runs serially · different lanes overlap in wall time · ↳ = nested child phase</);
+  assert.match(html, /data-lane="0"><span class="pt-lane-lbl" tabindex="0" data-pt-tip="[^"]+" aria-label="L1 · lane 1 of 2 · concurrent execution lane">L1</);
+  assert.match(html, /data-lane="1"><span class="pt-lane-lbl" tabindex="0" data-pt-tip="[^"]+" aria-label="L2 · lane 2 of 2 · concurrent execution lane">L2</);
+  assert.match(html, /data-phase-id="ctest-fringedb" data-phase-lane="0" data-phase-start="276\.7" data-phase-end="874\.3" data-phase-wall="597\.7" data-phase-parent="" data-phase-exit="0" tabindex="0" role="img"/);
   assert.match(html, /data-phase-id="ctest-stream-engine" data-phase-lane="1" data-phase-start="276\.7" data-phase-end="1194\.9" data-phase-wall="918\.2"/);
   const nested = [...html.matchAll(/data-phase-id="[^"]+"[^>]*data-phase-parent="product-compilation"/g)];
   assert.equal(nested.length, 9);
-  assert.match(html, /title="\[276\.7-&gt;1194\.9\] · 918\.2s · exit 0 · lane 2 · parent none"/);
-  assert.match(html, /data-phase-id="test-build-stream-engine"[^>]*title="\[238\.4-&gt;270\.6\] · 32\.2s · exit 0 · lane 1 · parent product-compilation"/);
+  const bTip = tipOf(html, 'ctest-stream-engine');
+  assert.equal(bTip.k, 'phase');
+  assert.equal(bTip.id, 'ctest-stream-engine');
+  assert.equal(bTip.span, '276.7s → 1194.9s');
+  assert.equal(bTip.wall, '918.2s');
+  assert.equal(bTip.exit, '0');
+  assert.equal(bTip.lane, 'L2 (lane 2 of 2)');
+  assert.equal(bTip.parent, 'none');
+  assert.match(bTip.note, /Top-level phase in lane L2/);
+  const cTip = tipOf(html, 'test-build-stream-engine');
+  assert.equal(cTip.span, '238.4s → 270.6s');
+  assert.equal(cTip.wall, '32.2s');
+  assert.equal(cTip.parent, 'product-compilation');
+  assert.match(cTip.note, /Nested child phase inside product-compilation; inherits lane L1/);
+  assert.match(html, /aria-label="ctest-stream-engine · 918\.2s · \[276\.7-&gt;1194\.9\] · 918\.2s · exit 0 · lane 2 · parent none"/);
+  assert.match(html, /data-phase-id="test-build-stream-engine"[^>]*aria-label="test-build-stream-engine · 32\.2s · \[238\.4-&gt;270\.6\] · 32\.2s · exit 0 · lane 1 · parent product-compilation"/);
+  assert.match(html, /class="pt-lane-lbl pt-child-lbl" tabindex="0" data-pt-tip="[^"]+" aria-label="↳ test-build-stream-engine · 32\.2s"/);
   assert.match(html, /data-phase-id="image-inventory"[^>]*class="pt-bar pt-child pt-zero"|class="pt-bar pt-child pt-zero"[^>]*data-phase-id="image-inventory"/);
   assert.match(html, /↳ image-inventory · 0s/);
   assert.equal(fmtPhaseSec(641.12), '641.1');
+  const laneTip = JSON.parse(decodeAttr(html.match(/data-lane="0"><span class="pt-lane-lbl" tabindex="0" data-pt-tip="([^"]+)"/)[1]));
+  assert.equal(laneTip.k, 'lane');
+  assert.equal(laneTip.id, 'L1');
+  assert.match(laneTip.note, /Concurrent execution lane 1 of 2/);
 
   const synHtml = renderPhaseTimeline(JSON.stringify(SYNTHETIC));
   assert.ok(synHtml);
-  assert.match(synHtml, /data-phase-id="root"[^>]*data-phase-exit="1"[^>]*title="\[0-&gt;10\] · 10s · exit 1 · lane 1 · parent none"/);
+  assert.match(synHtml, /class="pt-legend" data-pt-legend="1">L1 = single serial lane · no overlapping top-level phases · ↳ = nested child phase</);
+  assert.match(synHtml, /data-phase-id="root"[^>]*data-phase-exit="1"[^>]*aria-label="root · 10s · exit 1 · \[0-&gt;10\] · 10s · exit 1 · lane 1 · parent none"/);
   assert.match(synHtml, /class="pt-bar pt-err"[^>]*data-phase-id="root"|data-phase-id="root"[^>]*class=/);
   assert.match(synHtml, /data-phase-id="instant"[^>]*data-phase-wall="0"/);
   assert.match(synHtml, /pt-zero/);
+
+  // Four concurrent lanes (the CF CI compilation shape) must name L1–L4 and
+  // explain each lane instead of leaving bare L1..L4 labels.
+  const four = renderPhaseTimeline(JSON.stringify({
+    title: 'cf ci compile', run: 'r4', outer_wall_s: 40,
+    phases: [
+      { id: 'l1-work', start_s: 0, end_s: 30, wall_s: 30, exit: 0, parent: null },
+      { id: 'l2-work', start_s: 0, end_s: 25, wall_s: 25, exit: 0, parent: null },
+      { id: 'l3-work', start_s: 0, end_s: 20, wall_s: 20, exit: 0, parent: null },
+      { id: 'l4-work', start_s: 0, end_s: 15, wall_s: 15, exit: 0, parent: null },
+    ],
+  }));
+  assert.ok(four);
+  assert.match(four, /data-phase-lanes="4"/);
+  assert.match(four, /class="pt-legend" data-pt-legend="1">L1–L4 = concurrent execution lanes/);
+  for (let i = 1; i <= 4; i++) {
+    assert.match(four, new RegExp(`aria-label="L${i} · lane ${i} of 4 · concurrent execution lane">L${i}<`));
+  }
 
   const css = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'style.css'), 'utf8');
   assert.match(css, /\.pt-bar\{[^}]*min-width:3px/);
   assert.match(css, /\.pt-bar\.pt-zero\{[^}]*min-width:2px/);
   assert.match(css, /\.pt-bar\.pt-err\{[^}]*background:var\(--danger\)/);
   assert.match(css, /\.phase-timeline\{[^}]*overflow:hidden/);
+  assert.match(css, /\.pt-tip\{[^}]*position:fixed[^}]*max-width:min\(320px,calc\(100vw - 16px\)\)/);
+  assert.match(css, /\.pt-tip\.show\{display:block\}/);
+  assert.match(css, /\.pt-bar:hover,\.pt-bar:focus-visible/);
 });
 
 test('fmtBody dispatches relay-phases, repairs flattened blocks, and lints cleanly', () => {

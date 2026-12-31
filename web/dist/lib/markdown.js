@@ -1,7 +1,7 @@
 import { esc } from './text.js?v=6600c36b';
 import { unwrapNestedReportJson } from './report.js?v=dac06550';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
-import { renderPhaseTimeline } from './phase-timeline.js?v=287b1c1f';
+import { renderPhaseTimeline } from './phase-timeline.js?v=6ff86532';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE } from './auto-ui-visual.js?v=7873c34b';

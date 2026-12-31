@@ -235,7 +235,26 @@ function pctNum(v: number): string {
   return String(Math.round(v * 100) / 100);
 }
 
-function phaseBarHtml(n: PhaseNode, outerWall: number, isChild: boolean): string {
+function laneNote(lane: number, lanes: number): string {
+  return `Concurrent execution lane ${lane + 1} of ${lanes}: phases in the same lane run one after another; phases in different lanes overlap in wall time.`;
+}
+
+function phaseTipJson(n: PhaseNode, lanes: number, startTxt: string, endTxt: string, wallTxt: string): string {
+  return JSON.stringify({
+    k: 'phase',
+    id: n.id,
+    span: `${startTxt}s → ${endTxt}s`,
+    wall: `${wallTxt}s`,
+    exit: String(n.exit),
+    lane: `L${n.lane + 1} (lane ${n.lane + 1} of ${lanes})`,
+    parent: n.parent || 'none',
+    note: n.nested
+      ? `Nested child phase inside ${n.parent || 'parent'}; inherits lane L${n.lane + 1}.`
+      : `Top-level phase in lane L${n.lane + 1}.`,
+  });
+}
+
+function phaseBarHtml(n: PhaseNode, outerWall: number, lanes: number, isChild: boolean): string {
   const outer = outerWall > 0 ? outerWall : 1;
   const start = Math.max(0, Math.min(outer, n.start_s));
   const end = Math.max(start, Math.min(outer, n.end_s));
@@ -250,10 +269,12 @@ function phaseBarHtml(n: PhaseNode, outerWall: number, isChild: boolean): string
   const barText = `${n.id} · ${wallTxt}s${exitTxt}`;
   const cls = ['pt-bar', isChild ? 'pt-child' : '', n.isError ? 'pt-err' : '', n.zero ? 'pt-zero' : '']
     .filter(Boolean).join(' ');
+  const tip = phaseTipJson(n, lanes, startTxt, endTxt, wallTxt);
   return `<span class="${cls}" style="left:${pctNum(left)}%;width:${pctNum(width)}%"` +
     ` data-phase-id="${esc(n.id)}" data-phase-lane="${n.lane}" data-phase-start="${startTxt}"` +
     ` data-phase-end="${endTxt}" data-phase-wall="${wallTxt}" data-phase-parent="${esc(n.parent ?? '')}"` +
-    ` data-phase-exit="${n.exit}" title="${esc(tooltip)}" aria-label="${esc(barText + ' · ' + tooltip)}">` +
+    ` data-phase-exit="${n.exit}" tabindex="0" role="img"` +
+    ` data-pt-tip="${esc(tip)}" aria-label="${esc(barText + ' · ' + tooltip)}">` +
     `<span class="pt-bar-txt">${esc(barText)}</span></span>`;
 }
 
@@ -266,23 +287,36 @@ export function renderPhaseTimeline(raw: unknown): string | null {
   const outerTxt = fmtPhaseSec(outerWall);
   const laneWord = lanes === 1 ? 'lane' : 'lanes';
   const meta = `outer ${outerTxt}s · ${lanes} ${laneWord} · active ${fmtPhaseSec(active)}s · overlap ${fmtPhaseSec(overlap)}s`;
+  const metaTitle = 'outer = job wall time · active = sum of top-level phase wall time · overlap = active − merged top-level phase span';
   const laneIds = Array.from({ length: Math.max(1, lanes) }, (_, i) => i);
   const laneRows = laneIds.map(lane => {
-    const bars = topPhases.filter(n => n.lane === lane).map(n => phaseBarHtml(n, outerWall, false)).join('');
-    return `<div class="pt-lane" data-lane="${lane}"><span class="pt-lane-lbl">L${lane + 1}</span><div class="pt-track">${bars}</div></div>`;
+    const bars = topPhases.filter(n => n.lane === lane).map(n => phaseBarHtml(n, outerWall, lanes, false)).join('');
+    const laneTip = JSON.stringify({ k: 'lane', id: `L${lane + 1}`, note: laneNote(lane, lanes) });
+    const laneAria = `L${lane + 1} · lane ${lane + 1} of ${lanes} · concurrent execution lane`;
+    return `<div class="pt-lane" data-lane="${lane}"><span class="pt-lane-lbl" tabindex="0"` +
+      ` data-pt-tip="${esc(laneTip)}" aria-label="${esc(laneAria)}">L${lane + 1}</span>` +
+      `<div class="pt-track">${bars}</div></div>`;
   }).join('');
   const childRows = nestedPhases.map(n => {
     const wallTxt = fmtPhaseSec(n.wall_s);
     const exitTxt = n.isError ? ` · exit ${n.exit}` : '';
+    const labelText = `↳ ${n.id} · ${wallTxt}s${exitTxt}`;
+    const tip = phaseTipJson(n, lanes, fmtPhaseSec(n.start_s), fmtPhaseSec(n.end_s), wallTxt);
     return `<div class="pt-lane pt-child-row" data-child-parent="${esc(n.parent ?? '')}">` +
-      `<span class="pt-lane-lbl pt-child-lbl" title="${esc(n.id)}">↳ ${esc(n.id)} · ${wallTxt}s${exitTxt}</span>` +
-      `<div class="pt-track">${phaseBarHtml(n, outerWall, true)}</div></div>`;
+      `<span class="pt-lane-lbl pt-child-lbl" tabindex="0" data-pt-tip="${esc(tip)}"` +
+      ` aria-label="${esc(labelText)}">${esc(labelText)}</span>` +
+      `<div class="pt-track">${phaseBarHtml(n, outerWall, lanes, true)}</div></div>`;
   }).join('');
   const runLine = data.run ? `<div class="pt-run">run ${esc(data.run)}</div>` : '';
+  const legend = lanes > 1
+    ? `L1–L${lanes} = concurrent execution lanes · same lane runs serially · different lanes overlap in wall time`
+    : `L1 = single serial lane · no overlapping top-level phases`;
+  const legendHtml = `<div class="pt-legend" data-pt-legend="1">${esc(legend)}${nestedPhases.length ? ' · ↳ = nested child phase' : ''}</div>`;
   return `<section class="phase-timeline" data-phase-timeline="1" data-phase-lanes="${lanes}"` +
     ` data-phase-outer-wall="${outerTxt}" data-phase-active="${fmtPhaseSec(active)}"` +
     ` data-phase-overlap="${fmtPhaseSec(overlap)}" aria-label="Phase timeline">` +
-    `<div class="pt-head"><span class="pt-title">${esc(data.title)}</span><span class="pt-meta">${esc(meta)}</span></div>` +
+    `<div class="pt-head"><span class="pt-title">${esc(data.title)}</span><span class="pt-meta" title="${esc(metaTitle)}">${esc(meta)}</span></div>` +
+    legendHtml +
     runLine +
     `<div class="pt-axis"><span>0s</span><span>${fmtPhaseSec(outerWall / 2)}s</span><span>${outerTxt}s</span></div>` +
     `<div class="pt-lanes">${laneRows}</div>` +
