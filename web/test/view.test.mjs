@@ -12,6 +12,7 @@ import {
   buildTaskGraph,
   computeBusEdges,
   computeAdaptiveRunBodyHeight,
+  shouldRenderRunOutput,
   RUN_LAZY_INITIAL,
   RUN_LAZY_STEP,
   computeRunWindowStart,
@@ -252,6 +253,20 @@ test('computeAdaptiveRunBodyHeight claims empty viewport space below in focus an
     focused: false, expanded: false, isLive: true, isLastRun: true,
   });
   assert.equal(feedLast, 632);
+});
+
+test('shouldRenderRunOutput only renders execution output the reader can see', () => {
+  const base = { hidden: false, occluded: false, panelTop: 400, panelBottom: 600, feedTop: 100, feedBottom: 800 };
+  assert.equal(shouldRenderRunOutput(base), true);
+  // Offscreen live output is deferred instead of churning the DOM every poll.
+  assert.equal(shouldRenderRunOutput({ ...base, panelTop: 1200, panelBottom: 1400 }), false);
+  assert.equal(shouldRenderRunOutput({ ...base, panelTop: -500, panelBottom: -300 }), false);
+  // A small prefetch margin keeps scrolling smooth without rendering the whole feed.
+  assert.equal(shouldRenderRunOutput({ ...base, panelTop: 950, panelBottom: 1100 }), true);
+  assert.equal(shouldRenderRunOutput({ ...base, panelTop: 1500, panelBottom: 1700 }), false);
+  // Hidden tabs and an open reader/diff overlay defer all output rendering.
+  assert.equal(shouldRenderRunOutput({ ...base, hidden: true }), false);
+  assert.equal(shouldRenderRunOutput({ ...base, occluded: true }), false);
 });
 
 test('computeRunWindowStart mounts latest window first and steps cleanly to full history', () => {

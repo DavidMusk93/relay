@@ -3,7 +3,7 @@ import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setR
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js';
-import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
+import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js';
 import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages, AutoTodoItem, TrackedTodoRecord } from './lib/todo.js';
@@ -233,14 +233,26 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     if (warns) parts.push(`${warns} ${warns === 1 ? 'warn' : 'warns'}`);
     return parts.length ? parts.join(' · ') : `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
   }
+  const reportTraceEvents = new Map<number, any[]>();
   function reportTrace(trace, id) {
     const lines = Array.isArray(trace) ? trace : String(trace || '').split('\n');
     const events = parseEvents(lines);
     if (!hasExecutionTrace(events)) return '';
-    const open = reportTraceOpen.has(Number(id));
+    const numId = Number(id) || 0;
+    if (numId) {
+      reportTraceEvents.set(numId, events);
+      if (reportTraceEvents.size > 1000) {
+        const oldest = reportTraceEvents.keys().next().value;
+        if (oldest !== undefined) reportTraceEvents.delete(oldest);
+      }
+    }
+    const open = reportTraceOpen.has(numId);
+    // Collapsed trace bodies are hidden from the reader: keep only the summary
+    // and hydrate the event rows lazily when the details opens.
+    const bodyHtml = open ? eventsHtml('rt' + id, events, 0) : '';
     return `<details class="report-trace" data-trace-id="${esc(id)}"${open ? ' open' : ''}>` +
       `<summary>execution trace · ${esc(traceSummaryLabel(events))}</summary>` +
-      `<div class="report-trace-body">${eventsHtml('rt' + id, events, 0)}</div></details>`;
+      `<div class="report-trace-body"${open ? '' : ' data-trace-lazy="1"'}>${bodyHtml}</div></details>`;
   }
   function reportFields(raw) {
     return reportParts(raw);
@@ -298,6 +310,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       if ((el as any)._onKey) document.removeEventListener('keydown', (el as any)._onKey);
       el.remove();
     }
+    flushTimelineAfterUnhide();
   }
   function openDiffDrawer(msgId: number) {
     trackUx('diff_open');
@@ -991,6 +1004,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       ov.remove();
     }
     document.body.classList.remove('doc-open');
+    flushTimelineAfterUnhide();
   }
   const browserCache = new RelayBrowserCache();
   const docFetchCache = new Map<string, { content: string; source: string }>();
@@ -1488,7 +1502,10 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
    * the first paint was measured before fonts and the composer settled. */
   let anchoring = false;
   let filter = 'all';
-  let lastStructKey = '', lastStripKey = '', lastAgentsKey = '', lastQueueKey = '';
+  let lastStructKey = '', lastStripKey = '', lastAgentsKey = '', lastAgentsRenderKey = '', lastQueueKey = '';
+  let occludedPending = false;
+  const deferredRuns = new Set<string>();
+  let runObserver: IntersectionObserver | null = null;
   let queueTab = 'all';
   let queueIds: number[] = [];
   let serverMetrics = null;
@@ -1576,7 +1593,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
   }
   let pollDelay = 1500;
   function showApp() {
-    authenticated = true; stateSince = 0; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = '';
+    authenticated = true; stateSince = 0; firstLoad = true; lastStructKey = ''; lastStripKey = ''; lastAgentsKey = ''; lastAgentsRenderKey = '';
     $('login').classList.remove('show'); $('app').classList.remove('hide');
     if (!timer) { pollDelay = 1500; scheduleNext(); }
   }
@@ -3166,14 +3183,6 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
   }
 
   function runPanel(key, agent, live, status, secs, events, expanded, stopId = '', rootId = 0) {
-    let shown = events;
-    if (filter !== 'all') {
-      const keep = events.filter(e =>
-        filter === 'tools' ? (e.kind === 'tool' || e.kind === 'diff' || e.kind === 'out')
-          : filter === 'text' ? e.kind === 'text'
-            : (e.kind === 'warn' || (e.kind === 'tool' && /failed/.test(e.result || ''))));
-      shown = keep;
-    }
     const toolCount = events.filter(e => e.kind === 'tool').length;
     const laneChip = traceLaneChip(events, { secs, live });
     const lastTool = [...events].reverse().find(e => e.kind === 'tool');
@@ -3219,7 +3228,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
         <div class="spacer"></div>
         <button type="button" class="f" data-expand="1">open all</button>
       </div>
-      <div class="run-body">${eventsHtml(key, shown, (expanded || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL), secs, live) || `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`}</div>` : ''}
+      <div class="run-body" data-run-body="1"></div>` : ''}
       ${runFootHtml(events, secs, live)}
     </section>`;
   }
@@ -4256,6 +4265,9 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
   function renderTimeline(force) {
     const rt0 = performance.now();
     const unreadNow = refreshUnread(collectThreads());
+    // Hidden tabs and an open reader/diff overlay cannot see the feed: defer all
+    // timeline/run-output DOM work until the operator is back on it.
+    if (timelineSuspended()) { occludedPending = true; return; }
     renderQueueRail(unreadNow);
     if (view === 'board') { renderBoard(unreadNow, force); return; }
     const fullList = buildThreads();
@@ -4562,6 +4574,18 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
         if (Math.abs(drift) >= 1) sc.scrollTop += drift;
       }
     }
+    // Hydrate run output that ended up in the viewport after scroll positioning,
+    // then re-settle the bottom anchor so lazy bodies cannot leave a gap.
+    syncVisibleRunPanels(false);
+    if (stick) {
+      sc.scrollTop = sc.scrollHeight;
+    } else if (readingAnchor) {
+      const again = document.querySelector(`#timeline [data-msg-id="${readingAnchor.msgId}"]`);
+      if (again) {
+        const drift = again.getBoundingClientRect().top - readingAnchor.top;
+        if (Math.abs(drift) >= 1) sc.scrollTop += drift;
+      }
+    }
     // The first paint is measured before fonts and the composer settle, so the
     // feed would stop a hundred pixels short of the newest task.
     if (settling) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
@@ -4670,10 +4694,20 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       const key = sec.getAttribute('data-run');
       const toggle = sec.querySelector('.run-toggle');
       if (toggle) toggle.onclick = () => {
-        runOpen.has(key) ? runOpen.delete(key) : runOpen.add(key);
+        const opening = !runOpen.has(key);
+        if (opening) runOpen.add(key); else runOpen.delete(key);
         withAnchor(() => {
-          sec.classList.toggle('open', runOpen.has(key));
-          toggle.textContent = runOpen.has(key) ? 'Shrink' : 'Expand';
+          sec.classList.toggle('open', opening);
+          toggle.textContent = opening ? 'Shrink' : 'Expand';
+          if (opening && sec.getAttribute('data-run-hydrated') !== '1') {
+            const tr = traces.get(key);
+            const live = sec.classList.contains('live');
+            if (tr) {
+              syncRunChrome(sec, key, tr, live);
+              paintRunBody(sec, key, tr, live, true);
+              deferredRuns.delete(key);
+            }
+          }
           fitRunBodies();
         });
       };
@@ -4723,12 +4757,8 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
           row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
         };
       });
-      const body = sec.querySelector('.run-body') as HTMLElement | null;
-      if (body) {
-        body.scrollTop = body.scrollHeight;
-        bindRunLazy(sec, key, body);
-      }
     });
+    observeRunPanels();
     requestAnimationFrame(() => fitRunBodies());
     tl.querySelectorAll('details').forEach(d => {
       if (!(d as any).__fitBound) {
@@ -4737,26 +4767,37 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       }
     });
     // Trace appendices inside reports share the event-row toggle and remember
-    // whether they are open per message.
-    tl.querySelectorAll('.report-trace [data-ev]').forEach(row => {
-      if (row.getAttribute('data-static')) return;
-      row.onclick = () => {
-        const k = row.getAttribute('data-ev');
-        evOpen.has(k) ? evOpen.delete(k) : evOpen.add(k);
-        row.classList.toggle('open');
-        row.querySelectorAll('.ev-out, .ev-diff').forEach(x => x.classList.toggle('show', evOpen.has(k)));
-      };
-    });
+    // whether they are open per message. Closed details hold no event DOM until
+    // the reader opens them.
+    tl.querySelectorAll('.report-trace-body').forEach(b => bindRunEventToggles(b));
     tl.querySelectorAll('details.report-trace').forEach(d => {
       const id = Number(d.getAttribute('data-trace-id'));
       if (reportTraceOpen.has(id) !== d.open) d.open = reportTraceOpen.has(id);
+      hydrateReportTrace(d);
       d.addEventListener('toggle', () => {
-        if (d.open) reportTraceOpen.add(id); else reportTraceOpen.delete(id);
+        if (d.open) {
+          reportTraceOpen.add(id);
+          hydrateReportTrace(d);
+        } else {
+          reportTraceOpen.delete(id);
+        }
       });
     });
   }
 
+  function hydrateReportTrace(d: HTMLDetailsElement): void {
+    if (!d.open) return;
+    const id = Number(d.getAttribute('data-trace-id'));
+    const bodyEl = d.querySelector('.report-trace-body') as HTMLElement | null;
+    if (!bodyEl || bodyEl.getAttribute('data-trace-lazy') !== '1') return;
+    const events = reportTraceEvents.get(id) || [];
+    bodyEl.innerHTML = eventsHtml('rt' + id, events, 0);
+    bodyEl.removeAttribute('data-trace-lazy');
+    bindRunEventToggles(bodyEl);
+  }
+
   function fitRunBodies() {
+    if (timelineSuspended()) return;
     const sc = $('feedScroll');
     if (!sc) return;
     const feedRect = sc.getBoundingClientRect();
@@ -4767,6 +4808,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     runs.forEach((sec: any, idx: number) => {
       const body = sec.querySelector('.run-body') as HTMLElement | null;
       if (!body) return;
+      if (sec.getAttribute('data-run-hydrated') !== '1') return;
       const expanded = sec.classList.contains('open');
       const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
       const bodyRect = body.getBoundingClientRect();
@@ -4782,7 +4824,8 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
         isLive: sec.classList.contains('live'),
         isLastRun: idx === runs.length - 1,
       });
-      body.style.maxHeight = h ? `${h}px` : '';
+      const nextMax = h ? `${h}px` : '';
+      if (body.style.maxHeight !== nextMax) body.style.maxHeight = nextMax;
       if (nearBottom && sec.classList.contains('live')) body.scrollTop = body.scrollHeight;
     });
   }
@@ -5154,8 +5197,137 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     });
   }
 
+  /* ---------- lazy execution output ---------- */
+  function timelineOccluded(): boolean {
+    return document.body.classList.contains('doc-open')
+      || !!document.getElementById('docOverlay')
+      || !!document.getElementById('diffOverlay');
+  }
+  function timelineSuspended(): boolean {
+    return document.hidden || timelineOccluded();
+  }
+  function runPanelVisible(sec: Element): boolean {
+    const feed = $('feedScroll');
+    if (!feed) return false;
+    const r = sec.getBoundingClientRect();
+    const f = feed.getBoundingClientRect();
+    return shouldRenderRunOutput({
+      hidden: document.hidden,
+      occluded: timelineOccluded(),
+      panelTop: r.top,
+      panelBottom: r.bottom,
+      feedTop: f.top,
+      feedBottom: f.bottom,
+    });
+  }
+  function runBodyFallbackHtml(events: any[]): string {
+    return `<div class="ev ev-meta"><div class="ev-row"><span>${events.length ? `no ${filter === 'warn' ? 'warnings' : filter} events` : 'waiting for the first event…'}</span></div></div>`;
+  }
+  function paintRunBody(sec: Element, key: string, tr: any, live: boolean, stick: boolean): void {
+    const body = sec.querySelector('.run-body') as HTMLElement | null;
+    if (!body) return;
+    const evs = parsedEvents(tr);
+    const shown = filterEventsForRun(evs);
+    const expanded = runOpen.has(key) || sec.classList.contains('open');
+    const cap = (expanded || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL);
+    const prevScroll = body.scrollTop;
+    body.innerHTML = eventsHtml(key, shown, cap, Number(tr.secs) || 0, live) || runBodyFallbackHtml(evs);
+    bindRunEventToggles(body);
+    bindRunLazy(sec, key, body);
+    body.scrollTop = stick ? body.scrollHeight : Math.min(prevScroll, body.scrollHeight);
+    sec.setAttribute('data-run-hydrated', '1');
+  }
+  function syncRunChrome(sec: Element, key: string, tr: any, live: boolean): void {
+    const evs = parsedEvents(tr);
+    const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
+    const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
+    const phaseEl = sec.querySelector('.phase');
+    if (phaseEl) phaseEl.textContent = phase;
+    const chips = sec.querySelectorAll('.chip');
+    if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
+    const toolCount = evs.filter(e => e.kind === 'tool').length;
+    if (chips[1]) chips[1].textContent = `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`;
+    const laneChip = traceLaneChip(evs, { secs: tr.secs, live });
+    const parEl = sec.querySelector('.run-head .chip.par') as HTMLElement | null;
+    if (parEl) {
+      if (parEl.textContent !== laneChip) parEl.textContent = laneChip;
+    } else if (laneChip) {
+      const chipsWrap = sec.querySelector('.run-head .chips');
+      if (chipsWrap) {
+        const span = document.createElement('span');
+        span.className = 'chip par';
+        span.title = 'Parallel tool spans occupy separate gantt lanes';
+        span.textContent = laneChip;
+        chipsWrap.appendChild(span);
+      }
+    }
+    const foot = sec.querySelector('.run-foot');
+    if (foot) {
+      const next = runFootHtml(evs, Number(tr.secs) || 0, live);
+      if (foot.outerHTML !== next) foot.outerHTML = next;
+    }
+  }
+  function syncVisibleRunPanels(preserveAnchor = false): void {
+    if (timelineSuspended()) return;
+    const secs = [...document.querySelectorAll('#timeline section.run[data-run]')] as HTMLElement[];
+    const toClear: HTMLElement[] = [];
+    const toHydrate: HTMLElement[] = [];
+    for (const sec of secs) {
+      const key = sec.getAttribute('data-run') || '';
+      if (!key || !sec.querySelector('.run-body')) continue;
+      const visible = runPanelVisible(sec);
+      const hydrated = sec.getAttribute('data-run-hydrated') === '1';
+      if (hydrated && !visible) toClear.push(sec);
+      else if (visible && (!hydrated || deferredRuns.has(key))) toHydrate.push(sec);
+    }
+    if (!toClear.length && !toHydrate.length) return;
+    const apply = () => {
+      for (const sec of toClear) {
+        const body = sec.querySelector('.run-body') as HTMLElement | null;
+        if (body) body.innerHTML = '';
+        sec.removeAttribute('data-run-hydrated');
+        const key = sec.getAttribute('data-run') || '';
+        if (key) deferredRuns.add(key);
+      }
+      for (const sec of toHydrate) {
+        const key = sec.getAttribute('data-run') || '';
+        const tr = traces.get(key);
+        if (!tr) continue;
+        const live = sec.classList.contains('live');
+        syncRunChrome(sec, key, tr, live);
+        paintRunBody(sec, key, tr, live, true);
+        deferredRuns.delete(key);
+      }
+      fitRunBodies();
+    };
+    if (preserveAnchor) withAnchor(apply); else apply();
+  }
+  function observeRunPanels(): void {
+    if (runObserver) { runObserver.disconnect(); runObserver = null; }
+    const host = $('feedScroll');
+    const secs = [...document.querySelectorAll('#timeline section.run[data-run]')];
+    if (typeof IntersectionObserver !== 'undefined' && host) {
+      runObserver = new IntersectionObserver((entries) => {
+        if (entries.length) syncVisibleRunPanels(true);
+      }, { root: host, rootMargin: '240px 0px' });
+      secs.forEach(sec => runObserver!.observe(sec));
+    }
+    syncVisibleRunPanels(false);
+  }
+  function flushTimelineAfterUnhide(): void {
+    if (timelineSuspended() || !authenticated) return;
+    if (!occludedPending) { syncVisibleRunPanels(true); return; }
+    occludedPending = false;
+    renderRooms();
+    updateHint();
+    renderAgents();
+    renderTimeline(false);
+    syncVisibleRunPanels(true);
+  }
+
   /* live-only patch: update run bodies without rebuilding the feed */
   function patchRuns(list) {
+    if (timelineSuspended()) { occludedPending = true; return; }
     let needFullRender = false;
     list.forEach(th => {
       if (!th.progressByTarget) return;
@@ -5171,32 +5343,22 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
             if (evs.length > 0) needFullRender = true;
             return;
           }
+          if (!runPanelVisible(sec)) {
+            deferredRuns.add(key);
+            return;
+          }
           const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
           const sig = tr.lines.length + '|' + (tr.lines[tr.lines.length - 1] || '') + '|' + (tr.secs || '') + '|' + filter;
-          if (tr.renderKey === sig) return;
+          const hydrated = sec.getAttribute('data-run-hydrated') === '1';
+          if (tr.renderKey === sig && hydrated && !deferredRuns.has(key)) return;
           tr.renderKey = sig;
-          const lastTool = [...evs].reverse().find(e => e.kind === 'tool');
-          const phase = phaseOf(tr.status || '') === 'working' && lastTool ? lastTool.name : phaseOf(tr.status || '');
-          const phaseEl = sec.querySelector('.phase');
-          if (phaseEl) phaseEl.textContent = phase;
-          const chips = sec.querySelectorAll('.chip');
-          if (chips[0] && tr.secs) chips[0].textContent = tr.secs + 's';
-          const toolCount = evs.filter(e => e.kind === 'tool').length;
-          if (chips[1]) chips[1].textContent = `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`;
-          const laneChip = traceLaneChip(evs, { secs: tr.secs, live: true });
-          const parEl = sec.querySelector('.run-head .chip.par');
-          if ((parEl ? parEl.textContent : '') !== laneChip) { needFullRender = true; return; }
+          syncRunChrome(sec, key, tr, true);
           if (!evs.length) return;
-          const rebuild = !body.querySelector('[data-ev]') || filter === 'all';
+          const rebuild = !hydrated || deferredRuns.has(key) || !body.querySelector('[data-ev]') || filter === 'all';
           if (rebuild) {
-            const shown = filterEventsForRun(evs);
-            const cap = (runOpen.has(key) || filter === 'text' || filter === 'warn') ? 0 : (runLoaded.get(key) || RUN_LAZY_INITIAL);
-            body.innerHTML = eventsHtml(key, shown, cap, tr.secs, true);
-            bindRunEventToggles(body);
-            bindRunLazy(sec, key, body as HTMLElement);
+            paintRunBody(sec, key, tr, true, nearBottom || follow);
+            deferredRuns.delete(key);
           }
-          const foot = sec.querySelector('.run-foot');
-          if (foot) foot.outerHTML = runFootHtml(evs, tr.secs, true);
           if (nearBottom || follow) body.scrollTop = body.scrollHeight;
         });
       });
@@ -5291,6 +5453,15 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
   }
   function renderAgents() {
     const { group, members, others } = channelScope();
+    const key = JSON.stringify([
+      activeRoom,
+      group ? group.name : '',
+      members.map((a: any) => [a.name, a.harness, a.online, a.pending, a.closed, a.slots, a.caps, a.groups]),
+      others.map((a: any) => [a.name, a.online, a.pending, a.closed]),
+      [...runningByAgent.entries()].map(([ag, jobs]) => [ag, jobs.map(j => [j.taskId, j.stopId, j.status])]),
+    ]);
+    if (key === lastAgentsRenderKey) return;
+    lastAgentsRenderKey = key;
     const note = group
       ? `<div class="scope-note">${esc(members.length)} in #${esc(group.name)}</div>` : '';
     const otherBlock = others.length ? `
@@ -5562,9 +5733,16 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
       activeRoom = '#' + best.name;
     }
     const stripKey = JSON.stringify([s.groups, (s.agents || []).map(a => [a.name, a.online, a.pending, a.closed]), activeRoom]);
-    if (stripKey !== lastStripKey) { lastStripKey = stripKey; renderRooms(); updateHint(); }
+    if (stripKey !== lastStripKey) {
+      lastStripKey = stripKey;
+      if (timelineSuspended()) occludedPending = true; else renderRooms();
+      updateHint();
+    }
     const agKey = JSON.stringify([activeRoom, s.agents || []]);
-    if (agKey !== lastAgentsKey) { lastAgentsKey = agKey; renderAgents(); }
+    if (agKey !== lastAgentsKey) {
+      lastAgentsKey = agKey;
+      if (timelineSuspended()) occludedPending = true; else renderAgents();
+    }
     renderTimeline(false);
     firstLoad = false;
   }
@@ -5863,7 +6041,7 @@ import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
     pollDelay = resume.delayMs;
     if (!resume.reschedule) return;
     scheduleNext();
-    if (resume.immediateLoad) void load();
+    if (resume.immediateLoad) void load().then(() => flushTimelineAfterUnhide());
   });
   window.addEventListener('pagehide', () => { browserCache.flushNow(); uxTelemetry.flush(); });
   setInterval(checkUiUpdate, 60000);
