@@ -88,5 +88,6 @@ test('collectPendingApprovals syncs with in-task [APPROVED #msgId] tags and opti
   const pending = collectPendingApprovals(msgs, { '601:seed-swap': { mode: 'approve', ts: now - 100 } }, now);
   assert.equal(pending.length, 1, 'both server-approved and locally-locked approvals must clear immediately');
   assert.equal(pending[0].msgId, 701);
+  assert.equal(pending[0].taskId, 70, 'taskId must bind to the owning task (reply_to) even when parent #70 is outside state window');
   assert.equal(pending[0].item, 'mirror-reset');
 });

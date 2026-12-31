@@ -100,6 +100,9 @@ export function collectPendingApprovals(messages, apLocks, nowMs = Date.now()) {
             continue;
         const mid = Number(m.id);
         const rid = rootOf(m);
+        const tid = (m.kind === 'report' || m.kind === 'review_escalation') && Number(m.reply_to || 0) > 0
+            ? Number(m.reply_to)
+            : mid;
         const ts = Number(m.ts || 0);
         const decidedAfter = (latestHumanDecisionByRoot.get(rid) || 0) > mid
             || (latestHumanDecisionByTarget.get(mid) || 0) > mid;
@@ -112,10 +115,11 @@ export function collectPendingApprovals(messages, apLocks, nowMs = Date.now()) {
                 id: `esc:${mid}`,
                 kind: 'escalation',
                 msgId: mid,
+                taskId: tid,
                 rootId: rid,
                 from: String(m.from || 'system'),
                 item: `Review SLA escalation (#${m.reply_to || mid})`,
-                target: `#${rid}`,
+                target: `#${tid}`,
                 scope: body.slice(0, 140),
                 risks: '10m review SLA exceeded — operator decision required',
                 ts,
@@ -142,10 +146,11 @@ export function collectPendingApprovals(messages, apLocks, nowMs = Date.now()) {
                 id: `approve:${mid}:${idx++}`,
                 kind: 'approve',
                 msgId: mid,
+                taskId: tid,
                 rootId: rid,
                 from: String(m.from || 'agent'),
                 item,
-                target: field('target') || `#${rid}`,
+                target: field('target') || `#${tid}`,
                 scope: field('scope') || '',
                 risks: field('risks') || field('constraints') || '',
                 ts,

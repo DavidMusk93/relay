@@ -14,7 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
-import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=eecfc237';
+import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js?v=53a1794a';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js?v=73f749a3';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -3222,23 +3222,31 @@ const THREAD_WINDOW = 25;
 const TRACE_ROWS = 60;
 let threadWindow = THREAD_WINDOW;
 let scrolling = false, pendingRender = false, scrollTimer = null;
-function openTask(id) {
+function openTask(id, highlightMsgId = 0) {
     let numId = Number(id) || 0;
     if (!numId) {
         focusTask(0);
         return;
     }
-    // If the user clicked a report message id, focus the task it replied to.
+    // If the user clicked a report message id, resolve to the task it replied to
+    // (hydrating via deep link if that parent task fell outside the state window).
     const msgs = state.messages || [];
     const targetMsg = msgs.find((m) => Number(m.id) === numId);
-    if (targetMsg && targetMsg.kind === 'report' && targetMsg.reply_to) {
-        const parent = msgs.find((m) => Number(m.id) === Number(targetMsg.reply_to));
-        if (parent)
-            numId = Number(parent.id);
+    if (targetMsg && (targetMsg.kind === 'report' || targetMsg.kind === 'review_escalation') && targetMsg.reply_to) {
+        const parentId = Number(targetMsg.reply_to);
+        if (!highlightMsgId)
+            highlightMsgId = numId;
+        numId = parentId;
     }
     if (!msgs.some((m) => Number(m.id) === numId)) {
         location.hash = `task-${numId}`;
-        void openDeepLink();
+        void openDeepLink().then(() => {
+            if (highlightMsgId) {
+                const el = document.querySelector(`[data-msg-id="${CSS.escape(String(highlightMsgId))}"]`);
+                if (el)
+                    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        });
         return;
     }
     bumpThreadHeat(numId);
@@ -3257,6 +3265,13 @@ function openTask(id) {
         }
     }
     focusTask(numId);
+    if (highlightMsgId) {
+        requestAnimationFrame(() => {
+            const el = document.querySelector(`[data-msg-id="${CSS.escape(String(highlightMsgId))}"]`);
+            if (el)
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+    }
 }
 function focusTask(id) {
     focusRoot = Number(id) || 0;
@@ -4610,7 +4625,7 @@ function renderQueueRail(unreadNow) {
       ${a.target || a.scope ? `<div class="todo-ev">${esc([a.target, a.scope].filter(Boolean).join(' · '))}</div>` : ''}
       ${a.risks ? `<div class="todo-ev">${esc(a.risks)}</div>` : ''}
       <div class="todo-acts">
-        <button type="button" class="todo-btn" data-qr-open="${esc(a.rootId)}">Open #${esc(a.rootId)}</button>
+        <button type="button" class="todo-btn" data-qr-open="${esc(a.taskId)}" data-qr-scroll-msg="${esc(a.msgId)}" title="Open task #${esc(a.taskId)} and jump to approval #${esc(a.msgId)}">Open #${esc(a.taskId)}</button>
         <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Approve</button>
         <button type="button" class="todo-btn" data-approve-act="reject" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
       </div>
@@ -4766,7 +4781,7 @@ function renderQueueRail(unreadNow) {
         toast(`Dismissed #${id} from Needs you`);
     });
     listEl.querySelectorAll('[data-qr-open]').forEach(b => b.onclick = () => {
-        openTask(Number(b.getAttribute('data-qr-open')));
+        openTask(Number(b.getAttribute('data-qr-open')), Number(b.getAttribute('data-qr-scroll-msg') || 0));
     });
 }
 if ($('qrTabs')) {
