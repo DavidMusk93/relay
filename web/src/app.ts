@@ -3725,7 +3725,7 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
     const rawAutoTodos = extractAutoTodos(todoMessages, state.live_progress || [], dismissedTodos);
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
-    const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
+    const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done' && t.lifecycle !== 'waiting').length;
     const pendingApprovals = collectPendingApprovals(state.messages || []);
     renderAttentionBar(autoTodos);
     const tBadge = $('qrTodoBadge');
@@ -3898,8 +3898,9 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
       if (lc === 'open') return '';
       const txt = lc === 'running' ? `● running #${t.dispatchedTaskId}`
         : lc === 'queued' ? `◔ queued #${t.dispatchedTaskId}`
-          : lc === 'done' ? `✓ done #${t.dispatchedTaskId}`
-            : `✗ failed #${t.dispatchedTaskId}`;
+          : lc === 'waiting' ? `⏳ waiting #${t.dispatchedTaskId}`
+            : lc === 'done' ? `✓ done #${t.dispatchedTaskId}`
+              : `✗ failed #${t.dispatchedTaskId}`;
       return `<span class="todo-state ${esc(lc)}">${txt}</span>`;
     };
     const todoCardHtml = (t: AutoTodoItem) => {
@@ -4503,7 +4504,7 @@ import { collectPendingApprovals, parseTaskBrief, parseSessionContextHealth } fr
             ${focusTodos.map(t => {
               const lc = t.lifecycle || 'open';
               const stPill = lc === 'open' ? ''
-                : `<span class="todo-state ${esc(lc)}">${lc === 'running' ? '● running' : lc === 'queued' ? '◔ queued' : lc === 'done' ? '✓ done' : '✗ failed'} #${t.dispatchedTaskId}</span>`;
+                : `<span class="todo-state ${esc(lc)}">${lc === 'running' ? '● running' : lc === 'queued' ? '◔ queued' : lc === 'waiting' ? '⏳ waiting' : lc === 'done' ? '✓ done' : '✗ failed'} #${t.dispatchedTaskId}</span>`;
               const act = (lc === 'open' || lc === 'failed')
                 ? `<button type="button" class="todo-btn primary" data-ftodo-act="${esc(t.id)}">${lc === 'failed' ? 'Retry' : (t.category === 'context_drift' ? '回归对比' : 'Follow up')}</button>`
                 : (t.dispatchedTaskId ? `<button type="button" class="todo-btn" data-open="${t.dispatchedTaskId}">Open #${t.dispatchedTaskId}</button>` : '');

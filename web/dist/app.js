@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=5da3895c';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=e3ad8262';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=ef1ca618';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, shouldToastInAppCompletion, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=e7424fb9';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
@@ -4263,7 +4263,7 @@ function renderQueueRail(unreadNow) {
     const rawAutoTodos = extractAutoTodos(todoMessages, state.live_progress || [], dismissedTodos);
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
-    const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done').length;
+    const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done' && t.lifecycle !== 'waiting').length;
     const pendingApprovals = collectPendingApprovals(state.messages || []);
     renderAttentionBar(autoTodos);
     const tBadge = $('qrTodoBadge');
@@ -4448,8 +4448,9 @@ function renderQueueRail(unreadNow) {
             return '';
         const txt = lc === 'running' ? `● running #${t.dispatchedTaskId}`
             : lc === 'queued' ? `◔ queued #${t.dispatchedTaskId}`
-                : lc === 'done' ? `✓ done #${t.dispatchedTaskId}`
-                    : `✗ failed #${t.dispatchedTaskId}`;
+                : lc === 'waiting' ? `⏳ waiting #${t.dispatchedTaskId}`
+                    : lc === 'done' ? `✓ done #${t.dispatchedTaskId}`
+                        : `✗ failed #${t.dispatchedTaskId}`;
         return `<span class="todo-state ${esc(lc)}">${txt}</span>`;
     };
     const todoCardHtml = (t) => {
@@ -5107,7 +5108,7 @@ function renderTimeline(force) {
             ${focusTodos.map(t => {
                 const lc = t.lifecycle || 'open';
                 const stPill = lc === 'open' ? ''
-                    : `<span class="todo-state ${esc(lc)}">${lc === 'running' ? '● running' : lc === 'queued' ? '◔ queued' : lc === 'done' ? '✓ done' : '✗ failed'} #${t.dispatchedTaskId}</span>`;
+                    : `<span class="todo-state ${esc(lc)}">${lc === 'running' ? '● running' : lc === 'queued' ? '◔ queued' : lc === 'waiting' ? '⏳ waiting' : lc === 'done' ? '✓ done' : '✗ failed'} #${t.dispatchedTaskId}</span>`;
                 const act = (lc === 'open' || lc === 'failed')
                     ? `<button type="button" class="todo-btn primary" data-ftodo-act="${esc(t.id)}">${lc === 'failed' ? 'Retry' : (t.category === 'context_drift' ? '回归对比' : 'Follow up')}</button>`
                     : (t.dispatchedTaskId ? `<button type="button" class="todo-btn" data-open="${t.dispatchedTaskId}">Open #${t.dispatchedTaskId}</button>` : '');

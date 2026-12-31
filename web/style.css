@@ -3331,3 +3331,12 @@ span.ob-chip { cursor: default; }
 .dg-flow-bar.critical {
   box-shadow: 0 0 0 1.5px var(--warn), inset 0 0 0 1px rgba(255, 255, 255, .4);
 }
+
+.todo-state.waiting {
+  color: var(--aui-tone-info-accent);
+  background: var(--aui-tone-info-paper);
+  border-color: color-mix(in srgb, var(--aui-tone-info-accent) 30%, transparent);
+}
+.todo-card.st-waiting {
+  opacity: .88;
+}

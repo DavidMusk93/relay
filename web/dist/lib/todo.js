@@ -956,13 +956,60 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             serverFollowups.set(key, { task: m, rootId: cls.rootId, category: cls.category });
         }
     }
+    // Index active running/queued child tasks and parked `relay-wait` reports per rootId
+    // so Todos match `collect_active_roots()` in `relay-todo-scheduler.py` instead of
+    // displaying running or timer-parked threads as misleading `open` cards.
+    const activeChildByRoot = new Map();
+    const latestReportByRoot = new Map();
+    const liveLpTaskIds = new Set(lps.map(lp => Number(lp?.task_id || 0)).filter(n => n > 0));
+    for (const m of list) {
+        if (!m || !Number(m.id))
+            continue;
+        const mid = Number(m.id);
+        const rid = rootOf(m);
+        if (!rid)
+            continue;
+        const st = String(m.state || '').toLowerCase();
+        if (liveLpTaskIds.has(mid) || st === 'running' || st === 'queued') {
+            const prev = activeChildByRoot.get(rid) || 0;
+            if (mid > prev)
+                activeChildByRoot.set(rid, mid);
+        }
+        if (m.kind === 'report') {
+            const prev = latestReportByRoot.get(rid);
+            if (!prev || mid > Number(prev.id || 0))
+                latestReportByRoot.set(rid, m);
+        }
+    }
+    const parkedWaitByRoot = new Map();
+    for (const [rid, rep] of latestReportByRoot.entries()) {
+        const rawBody = String(rep?.body || '');
+        const nar = parseReportPayload(rawBody).narrative;
+        if (/```relay-wait\b/i.test(rawBody) || /```relay-wait\b/i.test(nar) || /已(?:重)?注册\s*`?relay-wait`?/i.test(nar)) {
+            parkedWaitByRoot.set(rid, Number(rep.id || rid));
+        }
+    }
     const outMap = new Map();
     for (const item of extracted) {
         const matched = serverFollowups.get(item.id)?.task;
         if (matched) {
             const mid = Number(matched.id);
             const res = resolveTreeState(mid, item.category);
-            outMap.set(item.id, { ...item, lifecycle: res.lifecycle, dispatchedTaskId: res.activeTaskId || mid });
+            if (res.lifecycle === 'open' && activeChildByRoot.has(item.rootId)) {
+                outMap.set(item.id, { ...item, lifecycle: 'running', dispatchedTaskId: activeChildByRoot.get(item.rootId) });
+            }
+            else if (res.lifecycle === 'open' && parkedWaitByRoot.has(item.rootId)) {
+                outMap.set(item.id, { ...item, lifecycle: 'waiting', dispatchedTaskId: parkedWaitByRoot.get(item.rootId) });
+            }
+            else {
+                outMap.set(item.id, { ...item, lifecycle: res.lifecycle, dispatchedTaskId: res.activeTaskId || mid });
+            }
+        }
+        else if (activeChildByRoot.has(item.rootId)) {
+            outMap.set(item.id, { ...item, lifecycle: 'running', dispatchedTaskId: activeChildByRoot.get(item.rootId) });
+        }
+        else if (parkedWaitByRoot.has(item.rootId)) {
+            outMap.set(item.id, { ...item, lifecycle: 'waiting', dispatchedTaskId: parkedWaitByRoot.get(item.rootId) });
         }
         else {
             outMap.set(item.id, { ...item, lifecycle: 'open' });
@@ -1051,7 +1098,7 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             dispatchedTaskId: res.activeTaskId || effectiveTaskId,
         });
     }
-    const stateRank = { running: 0, queued: 1, failed: 2, open: 3, done: 4 };
+    const stateRank = { running: 0, queued: 1, failed: 2, open: 3, waiting: 4, done: 5 };
     const prioRank = { P0: 0, P1: 1, P2: 2 };
     const sorted = [...outMap.values()].sort((a, b) => {
         const sa = stateRank[a.lifecycle || 'open'];

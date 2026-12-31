@@ -848,3 +848,33 @@ test('mergeTrackedTodos deduplicates identical open contract items across siblin
   const contractTodos = merged.filter(t => t.category === 'contract');
   assert.equal(contractTodos.length, 1, 'duplicate open contract item deploy-and-3h-retest must collapse to 1 canonical Todo');
 });
+
+test('mergeTrackedTodos marks relay-wait parked contract Todos as waiting and active child runs as running', () => {
+  const now = Date.now();
+  const msgs = [
+    // Thread 1: contract open, but latest report parked a relay-wait timer -> waiting
+    { id: 135660, kind: 'task', from: 'opencode', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 30_000, body: '@e2e check gate' },
+    {
+      id: 135788, kind: 'report', from: 'e2e', reply_to: 135660, state: 'done', ts: now - 20_000,
+      body: JSON.stringify({
+        v: 1, status: 'ok',
+        narrative: '等待 18:05 CST 采样窗。\n```relay-wait\ncheck: true\ninterval: 60\n```\n```relay-contract\n- [ ] gate-runtime-acceptance — waiting\n```',
+      }),
+    },
+    // Thread 2: contract open, and child task #136514 is currently running -> running
+    { id: 135668, kind: 'task', from: 'opencode', to: ['@e2e'], state: 'done', reply_to: 0, ts: now - 25_000, body: '@e2e p3 hardening' },
+    {
+      id: 136486, kind: 'report', from: 'e2e', reply_to: 135668, state: 'done', ts: now - 15_000,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: '```relay-contract\n- [ ] gate-residual-p3-hardening — open\n```' }),
+    },
+    { id: 136514, kind: 'task', from: 'lead', to: ['@opencode'], state: 'running', reply_to: 136486, ts: now - 5_000, body: '@opencode verify p3' },
+  ];
+  const raw = extractAutoTodos(msgs, [{ task_id: 136514, from: 'opencode' }], new Set());
+  const merged = mergeTrackedTodos(raw, {}, msgs, [{ task_id: 136514, from: 'opencode' }], new Set());
+  const tWait = merged.find(t => t.id === '135660:contract');
+  const tRun = merged.find(t => t.id === '135668:contract');
+  assert.equal(tWait?.lifecycle, 'waiting', 'parked relay-wait contract Todo must show waiting');
+  assert.equal(tWait?.dispatchedTaskId, 135788);
+  assert.equal(tRun?.lifecycle, 'running', 'Todo with active running child task must show running');
+  assert.equal(tRun?.dispatchedTaskId, 136514);
+});
