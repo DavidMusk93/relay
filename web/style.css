@@ -1407,12 +1407,20 @@
     .focus-bar .spacer { display: none; }
     .focus-actions { flex: 1 0 100%; padding-top: 2px; }
     .composer-wrap { padding: 4px 8px calc(4px + var(--safe-b)); background: var(--bg); }
-    .insp { position: static; width: 100%; transform: none; pointer-events: auto; border-left: 0; box-shadow: none; padding: 10px 10px 16px; }
+    .insp { position: static; z-index: auto; width: 100%; transform: none; pointer-events: auto; border-left: 0; box-shadow: none; padding: 10px 10px 16px; background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; -webkit-overflow-scrolling: touch; }
     .insp-backdrop, .insp-hd #inspClose { display: none; }
     .insp .tabs { display: none; }
     body[data-mtab="chat"] .chat-col { display: flex; }
     body[data-mtab="queue"] .queue-rail { display: flex; }
     body[data-mtab="agents"] .insp { display: flex; }
+    /* The roster is a full list, not a viewport-height viewport: let the document
+       scroll on mobile so no inner height lock clips cards below the fold. */
+    body[data-mtab="agents"] { height: auto; min-height: 100dvh; }
+    body[data-mtab="agents"] #app { height: auto; min-height: 100dvh; overflow: visible; }
+    body[data-mtab="agents"] .body-shell { flex: none; min-height: 0; overflow: visible; }
+    body[data-mtab="agents"] .insp { flex: none; min-height: 0; overflow: visible; }
+    body[data-mtab="agents"] .topbar { position: sticky; top: 0; z-index: 30; }
+    body[data-mtab="agents"] .mobile-nav { position: sticky; bottom: 0; z-index: 40; }
     .mobile-nav { display: grid; }
     .run { max-width: 100%; }
     .run-body { max-height: min(56vh, 420px); }
@@ -2637,7 +2645,7 @@ span.meta-pill.dispatch-pill,span.meta-pill.esc-pill{cursor:default}
   }
   .entry-head::-webkit-scrollbar { display: none; }
   .entry-head > * { flex: 0 0 auto; }
-  .entry-head .id { display: none; }
+  .entry .entry-head .id { display: none; }
   .focus-bar {
     flex-wrap: nowrap;
     overflow-x: auto;

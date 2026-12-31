@@ -184,3 +184,12 @@ test('key/value table label tracks are shared across rows so the left column ali
     assert.match(css.replace(/\n\s*/g, ' '), rowRe, `${name} rows must inherit the shared tracks via subgrid`);
   }
 });
+
+test('mobile roster unlocks the viewport height and keeps agent card details', () => {
+  const mobile = css.slice(css.indexOf('@media (max-width: 860px)'), css.indexOf('@media (max-width: 560px)'));
+  assert.match(mobile, /body\[data-mtab="agents"\]\s+#app\s*\{[^}]*height:\s*auto/, 'mobile roster must let the document scroll instead of locking #app to 100dvh');
+  assert.match(mobile, /body\[data-mtab="agents"\]\s+\.insp\s*\{[^}]*overflow:\s*visible/, 'mobile roster panel must not trap the list in a fixed-height inner scroller');
+  assert.match(mobile, /\.insp\s*\{[^}]*backdrop-filter:\s*none/, 'mobile roster panel must drop backdrop-filter (iOS scroll + repaint cost)');
+  assert.doesNotMatch(css, /^\s*\.entry-head\s+\.id\s*\{\s*display:\s*none/m, 'roster card header status/slot details must not be hidden on mobile');
+  assert.match(css, /\.entry\s+\.entry-head\s+\.id\s*\{\s*display:\s*none/, 'only feed entry metadata IDs hide on mobile');
+});

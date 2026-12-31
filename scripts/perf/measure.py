@@ -570,6 +570,39 @@ def mobile_layout_and_features(browser):
             problems.append(f"mobile focused view overflows horizontally by {foc['docOverflow']}px")
 
     ctx.close()
+    # Mobile Agents tab: the roster scrolls with the document (no viewport height
+    # lock clipping cards) and every card keeps its online/slot details.
+    ctx_ag = browser.new_context(viewport={"width": 390, "height": 844})
+    page_ag = ctx_ag.new_page()
+    page_ag.goto("http://127.0.0.1:18792/", wait_until="load")
+    page_ag.wait_for_function("() => document.querySelectorAll('.entry').length > 0", timeout=20000)
+    page_ag.wait_for_timeout(200)
+    page_ag.eval_on_selector('.m-tab[data-mtab="agents"]', "el => el.click()")
+    page_ag.wait_for_timeout(150)
+    ag = page_ag.evaluate("""() => {
+        const cards = [...document.querySelectorAll('#panelAgents .card')];
+        const insp = document.querySelector('.insp');
+        const before = window.scrollY;
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        const scrolled = window.scrollY;
+        const last = cards.length ? cards[cards.length - 1].getBoundingClientRect() : null;
+        const nav = document.querySelector('.mobile-nav').getBoundingClientRect();
+        const head = cards[0] ? cards[0].querySelector('.entry-head').innerText : '';
+        window.scrollTo(0, 0);
+        return {cards: cards.length, inspOverflow: getComputedStyle(insp).overflowY,
+                scrollable: document.documentElement.scrollHeight > innerHeight + 20 && scrolled > before,
+                lastVisible: !!last && last.bottom <= nav.top + 1 && last.top >= 0,
+                head, docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
+    }""")
+    if ag["cards"] == 0 or ag["inspOverflow"] != "visible" or not ag["scrollable"]:
+        problems.append(f"mobile Agents tab must scroll the roster with the document instead of an inner height lock: {ag}")
+    if not ag["lastVisible"]:
+        problems.append(f"mobile Agents tab must reveal the last agent card above the bottom nav: {ag}")
+    if "online" not in ag["head"] or "/" not in ag["head"]:
+        problems.append(f"mobile agent cards must keep online/slot details: {ag['head']!r}")
+    if ag["docOverflow"] > 1:
+        problems.append(f"mobile Agents tab overflows horizontally by {ag['docOverflow']}px")
+    ctx_ag.close()
     # Compact Android viewport (360x800) zero horizontal overflow check
     ctx_sm = browser.new_context(viewport={"width": 360, "height": 800})
     page_sm = ctx_sm.new_page()
