@@ -1479,11 +1479,147 @@ fn clean_output_text(s: &str) -> String {
     redact_secrets(&no_cr)
 }
 
+const OVERFLOW_FILE_CAP_BYTES: usize = 4 * 1024 * 1024;
+const OVERFLOW_DIR_CAP_BYTES: u64 = 100 * 1024 * 1024;
+const OVERFLOW_MAX_FILES: usize = 256;
+
+static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Spill redacted, unclipped output to a `0600` file in a verified `0700`
+/// non-symlink directory before middle-truncation. Caps per-file size at 4 MiB,
+/// total directory bytes at `dir_cap`, and file count at `OVERFLOW_MAX_FILES`.
+/// Returns `(path, archive_clipped)`.
+fn spill_overflow_archive(
+    dir: &Path,
+    tag: &str,
+    cleaned_full: &str,
+    dir_cap: u64,
+) -> Option<(std::path::PathBuf, bool)> {
+    if cleaned_full.is_empty() {
+        return None;
+    }
+    // Fail closed if `dir` is an existing symlink (prevents chmod/write redirection)
+    if let Ok(md) = fs::symlink_metadata(dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut db = fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(dir).ok()?;
+        let md = fs::symlink_metadata(dir).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).ok()?;
+    }
+
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(24)
+        .collect();
+    let safe_tag = if safe_tag.is_empty() { "out".to_string() } else { safe_tag };
+
+    let archive_clipped = cleaned_full.len() > OVERFLOW_FILE_CAP_BYTES;
+    let to_write = if archive_clipped {
+        let mut end = OVERFLOW_FILE_CAP_BYTES;
+        while end > 0 && !cleaned_full.is_char_boundary(end) {
+            end -= 1;
+        }
+        &cleaned_full[..end]
+    } else {
+        cleaned_full
+    };
+
+    let pid = std::process::id();
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("relay-ovf-{}-{}-{}-{}.log", safe_tag, ms, pid, seq));
+
+    #[cfg(unix)]
+    let file_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let file_res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path);
+
+    let mut f = file_res.ok()?;
+    if f.write_all(to_write.as_bytes()).is_err() {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+
+    // Ring eviction: drop oldest `relay-ovf-*.log` files when exceeding dir_cap or file count cap.
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut entries: Vec<(std::time::SystemTime, String, u64, std::path::PathBuf)> = Vec::new();
+        let mut total: u64 = 0;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("relay-ovf-") || !fname.ends_with(".log") {
+                continue;
+            }
+            if let Ok(md) = ent.metadata() {
+                if md.is_file() {
+                    let sz = md.len();
+                    total = total.saturating_add(sz);
+                    let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    entries.push((mtime, fname, sz, p));
+                }
+            }
+        }
+        if total > dir_cap || entries.len() > OVERFLOW_MAX_FILES {
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut remaining = entries.len();
+            for (_, _, sz, p) in entries {
+                if total <= dir_cap && remaining <= OVERFLOW_MAX_FILES {
+                    break;
+                }
+                if p == path {
+                    continue;
+                }
+                if fs::remove_file(&p).is_ok() {
+                    total = total.saturating_sub(sz);
+                    remaining = remaining.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    Some((path, archive_clipped))
+}
+
 /// Truncate long runner/report output using Oppi's empirically optimal
 /// 1/3 head + 2/3 tail strategy on UTF-8 line boundaries (66% of errors and
-/// final verdicts appear in the tail, 33% in the head). Falls back to a
-/// simple UTF-8 boundary cut for tiny budgets (< 128 bytes).
-fn truncate_reply(s: &str, max_bytes: usize) -> String {
+/// final verdicts appear in the tail, 33% in the head). When `spill_dir` is
+/// provided and truncation occurs with enough budget for the path note, spills
+/// the unclipped redacted output to a `0600` file and includes its path in the
+/// omission marker.
+fn truncate_reply_with_spill(
+    s: &str,
+    max_bytes: usize,
+    spill_dir: Option<&Path>,
+    tag: &str,
+) -> String {
     let clean = clean_output_text(s);
     if clean.len() <= max_bytes {
         return clean;
@@ -1497,8 +1633,25 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
         out.push_str("\n...[truncated by relay-loop]");
         return out;
     }
-    const MARKER_RESERVE: usize = 72;
-    let content_budget = max_bytes.saturating_sub(MARKER_RESERVE);
+    let spilled = spill_dir
+        .and_then(|d| spill_overflow_archive(d, tag, &clean, OVERFLOW_DIR_CAP_BYTES));
+    let mut full_note = spilled
+        .as_ref()
+        .map(|(p, clipped)| {
+            if *clipped {
+                format!(" Archive (first 4 MiB): {}.", p.display())
+            } else {
+                format!(" Full: {}.", p.display())
+            }
+        })
+        .unwrap_or_default();
+
+    // If a very long path leaves insufficient room for head+tail, omit the path note rather than dropping the marker.
+    if max_bytes.saturating_sub(72 + full_note.len()) < 24 {
+        full_note.clear();
+    }
+    let marker_reserve = 72 + full_note.len();
+    let content_budget = max_bytes.saturating_sub(marker_reserve);
     let head_budget = content_budget / 3;
     let tail_budget = content_budget - head_budget;
 
@@ -1530,9 +1683,13 @@ fn truncate_reply(s: &str, max_bytes: usize) -> String {
     let omitted_bytes = tail_start.saturating_sub(head_end);
     let lead_nl = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
     format!(
-        "{}{}[... {} bytes omitted (lines {}-{} of {}) ...]\n{}",
-        head, lead_nl, omitted_bytes, first_omitted, last_omitted, total_lines, tail
+        "{}{}[... {} bytes omitted (lines {}-{} of {}).{} ...]\n{}",
+        head, lead_nl, omitted_bytes, first_omitted, last_omitted, total_lines, full_note, tail
     )
+}
+
+fn truncate_reply(s: &str, max_bytes: usize) -> String {
+    truncate_reply_with_spill(s, max_bytes, None, "reply")
 }
 
 fn is_noise_stderr(line: &str) -> bool {
@@ -10661,7 +10818,13 @@ fn process_task(
                         }
                     } else if !human_due {
                         if let Some(target) = review_bounce_target(t, &cfg.name) {
-                            let findings = truncate_reply(result.output.trim(), 4000);
+                            let spill_dir = Path::new(&cfg.workdir).join(".tmp/relay-overflow");
+                            let findings = truncate_reply_with_spill(
+                                result.output.trim(),
+                                4000,
+                                Some(&spill_dir),
+                                &format!("review-{}", t.id),
+                            );
                             let body = format!(
                                 "@{} Review FAILED (review #{}, report #{}, round {}/{}). Fix the findings below and report again with concrete verification evidence.\n\n{}",
                                 target, t.id, rid, rounds, MAX_THREAD_AUTO_REVIEWS, findings

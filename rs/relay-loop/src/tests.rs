@@ -73,6 +73,59 @@ fn strip_ansi_and_redact_secrets_masks_colored_bearer_and_preserves_placeholders
 }
 
 #[test]
+fn truncate_reply_with_spill_writes_0600_redacted_full_archive_and_evicts_ring() {
+    let dir = std::env::temp_dir().join(format!("relay-overflow-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut big = String::from("HEAD_MARKER\n");
+    for i in 0..80 {
+        if i == 40 {
+            big.push_str("MIDDLE_SENTINEL Authorization: Bearer super-secret-middle-9988\n");
+        } else {
+            big.push_str(&format!("line {} filler 0123456789abcdef\n", i));
+        }
+    }
+    big.push_str("TAIL_VERDICT_FAIL\n");
+
+    let out = truncate_reply_with_spill(&big, 500, Some(&dir), "review-42");
+    assert!(out.len() <= 500, "spilled reply {} must stay <= 500", out.len());
+    assert!(out.contains("HEAD_MARKER"));
+    assert!(out.contains("TAIL_VERDICT_FAIL"));
+    assert!(out.contains("Full: "), "omission marker must reference spilled path: {}", out);
+
+    // Extract spilled path and verify 0600 mode, full middle preserved, and secret redacted
+    let pstart = out.find("Full: ").unwrap() + 6;
+    let pend = out[pstart..].find(". ...").unwrap() + pstart;
+    let spilled = Path::new(&out[pstart..pend]);
+    assert!(spilled.is_file(), "spilled file must exist: {:?}", spilled);
+    let archived = fs::read_to_string(spilled).unwrap();
+    assert!(archived.contains("MIDDLE_SENTINEL"), "archive must preserve unclipped middle");
+    assert!(!archived.contains("super-secret-middle-9988"), "archive must redact secrets");
+    assert!(archived.contains("Bearer [REDACTED]"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fmode = fs::metadata(spilled).unwrap().permissions().mode() & 0o777;
+        let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fmode, 0o600, "archive file must be 0600");
+        assert_eq!(dmode, 0o700, "archive dir must be 0700");
+    }
+
+    // Ring eviction under tiny dir_cap (400 bytes) keeps newest file and drops older ones
+    let (_p1, c1) = spill_overflow_archive(&dir, "evict", &"X".repeat(300), 400).unwrap();
+    assert!(!c1);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let (p2, c2) = spill_overflow_archive(&dir, "evict", &"Y".repeat(300), 400).unwrap();
+    assert!(!c2);
+    assert!(p2.is_file(), "newest file must survive ring eviction");
+    let count = fs::read_dir(&dir).unwrap().count();
+    assert_eq!(count, 1, "older files must be evicted when exceeding dir_cap");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tool_usage_note_counts_nmem_cbm_and_grep() {
     assert_eq!(tool_usage_note("+0s :: turn 1 started"), None);
     let trace = [
