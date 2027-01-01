@@ -158,7 +158,7 @@ test('receipt verdict drives gates; producer_reported never passes and prose fal
   assert.match(proseTrack.stages[4].detail, /inferred/);
 });
 
-test('unbound receipt fails closed to inferred prose and body_cut previews render unknown', () => {
+test('unbound receipt fails closed to unknown and body_cut previews render unknown', () => {
   const base = [
     { id: 1100, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' },
   ];
@@ -171,9 +171,10 @@ test('unbound receipt fails closed to inferred prose and body_cut previews rende
   });
   const unboundTrack = buildMissionDags([...base, { id: 1101, kind: 'report', from: 'e2e', reply_to: 1100, ts: 2000, body: unbound }], [])[0];
   const n1 = unboundTrack.nodes.find((n) => n.msgId === 1101);
-  assert.equal(n1.verdictSource, 'inferred');
-  assert.equal(unboundTrack.stages[3].state, 'done');
-  assert.match(unboundTrack.stages[3].detail, /inferred/);
+  assert.equal(n1.verdict, 'unknown');
+  assert.equal(n1.verdictSource, 'unknown');
+  assert.notEqual(unboundTrack.stages[3].state, 'done');
+  assert.match(unboundTrack.stages[3].detail, /invalid receipt/);
 
   const cut = {
     id: 1102, kind: 'report', from: 'e2e', reply_to: 1100, ts: 3000,
@@ -278,4 +279,54 @@ test('unhydrated newer report blocks stale older gate pass', () => {
   ], [])[0];
   assert.notEqual(tr.stages[3].state, 'done', 'stale older pass must not survive an unhydrated newer report');
   assert.match(tr.stages[3].detail, /unhydrated/);
+});
+
+test('invalid receipt cannot fall through to prose pass and server evidence is authoritative', () => {
+  const base = [{ id: 1500, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  const prosePass = 'CDN 8647 baton-e2e+cf 回放通过';
+  const validReceipt = {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1',
+  };
+  // Missing attestation makes the attested receipt invalid: prose must not rescue it.
+  const { attestation: _drop, ...missingAttestation } = validReceipt;
+  const invalid = reportBody(prosePass, missingAttestation);
+  const t1 = buildMissionDags([...base, { id: 1501, kind: 'report', from: 'e2e', reply_to: 1500, ts: 2000, body: invalid }], [])[0];
+  assert.equal(t1.nodes.find((n) => n.msgId === 1501).verdict, 'unknown');
+  assert.notEqual(t1.stages[3].state, 'done', 'invalid receipt must not fall through to prose pass');
+
+  const forgedBody = reportBody(prosePass, validReceipt);
+  const t2 = buildMissionDags([...base, {
+    id: 1502, kind: 'report', from: 'e2e', reply_to: 1500, ts: 3000, body: forgedBody,
+    receipt_server: { state: 'unknown', digest: D64 },
+  }], [])[0];
+  assert.equal(t2.nodes.find((n) => n.msgId === 1502).verdict, 'unknown');
+  assert.notEqual(t2.stages[3].state, 'done', 'forged receipt absent from server store must not pass');
+
+  const t3 = buildMissionDags([...base, {
+    id: 1503, kind: 'report', from: 'e2e', reply_to: 1500, ts: 4000, body: forgedBody,
+    receipt_server: { state: 'revoked', revoked: true, digest: D64, can_pass: false },
+  }], [])[0];
+  assert.equal(t3.nodes.find((n) => n.msgId === 1503).verdict, 'unknown');
+  assert.notEqual(t3.stages[3].state, 'done', 'server-revoked receipt must not pass');
+});
+
+test('bounded DAG window keeps an embedded node updated by the newest report', () => {
+  const base = [{ id: 1600, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  const dagBlock = (nodes) => '```relay-dag\n' + JSON.stringify({ nodes }) + '\n```';
+  const nodes = Array.from({ length: 13 }, (_, i) => ({
+    id: i + 1, kind: 'experiment', agent: 'fd', summary: `step ${i + 1}`, outcome: 'ok',
+  }));
+  const msgs = [
+    ...base,
+    { id: 1601, kind: 'report', from: 'fd', reply_to: 1600, ts: 2000, body: reportBody('CDN 8647 progress ' + dagBlock(nodes), null) },
+    { id: 1602, kind: 'report', from: 'fd', reply_to: 1600, ts: 3000, body: reportBody('CDN 8647 update ' + dagBlock([{ id: 1, kind: 'experiment', agent: 'fd', summary: 'updated step 1', outcome: 'ok' }]), null) },
+  ];
+  const cdn = buildMissionDags(msgs, [])[0];
+  assert.equal(cdn.truncated, true);
+  assert.ok(cdn.nodes.some((n) => n.id === -1), 'updated embedded node must stay in bounded window');
+  assert.equal(cdn.nodes.find((n) => n.id === -1).title, 'updated step 1');
 });

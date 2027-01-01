@@ -1,6 +1,6 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
 import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js?v=f3ca5a3e';
-import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=a76cf522';
+import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=1f7ab1f5';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=33e4afd1';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js?v=5f62abd0';
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=5da3895c';
@@ -14,9 +14,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
-import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js?v=1d4868f6';
+import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js?v=5b64b88f';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js?v=73f749a3';
-import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/mission-dag.js?v=6f436d5c';
+import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/mission-dag.js?v=62093c0d';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
 // DOM lookups are checked by the browser tests; the shell stays loosely typed.
 const $ = (id) => document.getElementById(id);
@@ -1563,6 +1563,8 @@ function renderKindBody(m, raw) {
 /* A reply: reports always render their full final output without truncation
  * or duplicate intermediate process text. */
 const replyHtmlCache = new Map();
+const evidenceByDigest = new Map();
+const evidenceInFlight = new Set();
 function replyHtml(c) {
     const raw = String(c.body ?? '');
     const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
@@ -1588,8 +1590,11 @@ function replyHtml(c) {
         html += reportTrace(f.trace, c.id);
         html += reportPendingHint(f, raw, c.id);
         html += reportNotes(f.notes, c.id, !!f.diff, f.narrative);
-        if (f.receipt)
-            html += renderEvidenceCard(f.receipt);
+        if (f.receipt) {
+            const rd = f.receipt;
+            const srv = rd && rd.artifact_digest ? evidenceByDigest.get(String(rd.artifact_digest)) : null;
+            html += renderEvidenceCard(srv || f.receipt);
+        }
         html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400)
@@ -3018,6 +3023,43 @@ function hydrateCutMessages() {
         if (!id || hydrationFailed.has(id) || fullThreadInFlight.has(id) || fullLoadQueue.includes(id))
             continue;
         queueFullLoad(id);
+    }
+}
+/* Resolve report receipts against the server evidence store (GET /v1/evidence/{digest})
+ * so forged/revoked/expired receipts are authoritative over agent-embedded JSON. */
+function hydrateEvidenceReceipts() {
+    const digests = new Set();
+    for (const m of (state.messages || [])) {
+        if (!m || m.kind !== 'report')
+            continue;
+        const f = reportFields(m.body);
+        const rec = f && f.receipt;
+        const d = rec && typeof rec.artifact_digest === 'string' ? rec.artifact_digest : '';
+        if (/^[0-9a-f]{64}$/.test(d))
+            digests.add(d);
+    }
+    for (const d of digests) {
+        if (evidenceByDigest.has(d) || evidenceInFlight.has(d))
+            continue;
+        evidenceInFlight.add(d);
+        api('/evidence/' + d).then((srv) => {
+            evidenceByDigest.set(d, srv && typeof srv === 'object' ? srv : { state: 'unknown', digest: d });
+        }).catch((e) => {
+            evidenceByDigest.set(d, { state: 'unknown', digest: d, error: String((e && e.message) || e).slice(0, 120) });
+        }).finally(() => {
+            evidenceInFlight.delete(d);
+            for (const m of (state.messages || [])) {
+                if (!m || m.kind !== 'report')
+                    continue;
+                const f = reportFields(m.body);
+                const rec = f && f.receipt;
+                if (rec && rec.artifact_digest === d)
+                    m.receipt_server = evidenceByDigest.get(d);
+            }
+            lastStructKey = '';
+            lastDagKey = '';
+            renderTimeline(false);
+        });
     }
 }
 function observeCutNotices() {
@@ -7052,6 +7094,7 @@ function renderState(s) {
     browserCache.putMessages(s.messages);
     state = s;
     hydrateCutMessages();
+    hydrateEvidenceReceipts();
     const c = s.cluster || {};
     updateClusterText();
     $('clusterPill').classList.toggle('down', !c.role);

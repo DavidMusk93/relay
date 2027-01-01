@@ -1,4 +1,4 @@
-import { reportParts, parseReport } from './report.js?v=a76cf522';
+import { reportParts, parseReport } from './report.js?v=1f7ab1f5';
 import { isRoutingLine, isInternalNoiseMessage } from './view.js?v=5da3895c';
 /**
  * Notifications are a "you were away" signal, not a live ticker:

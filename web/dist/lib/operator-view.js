@@ -379,6 +379,7 @@ const EVIDENCE_TYPES = new Set([
 const EVIDENCE_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
 const EVIDENCE_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
 const EVIDENCE_SCOPE = /^[A-Za-z0-9._:/=+@-]{1,128}$/;
+const EVIDENCE_PRINCIPAL = /^[A-Za-z0-9._:@-]{1,128}$/;
 /**
  * Normalize and classify one evidence record for the operator view:
  * invalid/incomplete => unknown, revoked/expired are explicit states, and only
@@ -397,12 +398,22 @@ export function classifyEvidence(raw, nowMs = Date.now()) {
     const verifier = String(rec.verifier_principal || '');
     const verdict = String(rec.verdict || '');
     const receiptType = String(rec.receipt_type || '');
-    const schemaVersion = Number(rec.schema_version || 0);
-    const expiresTs = Number(rec.expires_ts || rec.expires_at || 0);
+    const schemaVersionRaw = rec.schema_version;
+    const schemaVersion = typeof schemaVersionRaw === 'number' && Number.isFinite(schemaVersionRaw) ? schemaVersionRaw : 0;
+    const expiresRaw = rec.expires_ts ?? rec.expires_at;
+    let expiresTs = 0;
+    let expiresInvalid = false;
+    if (expiresRaw !== undefined && expiresRaw !== null) {
+        if (typeof expiresRaw !== 'number' || !Number.isFinite(expiresRaw) || expiresRaw < 0)
+            expiresInvalid = true;
+        else
+            expiresTs = expiresRaw;
+    }
     const revoked = rec.revoked === true || Number(rec.revoked_ts || 0) > 0 || String(rec.state || '') === 'revoked';
     const problems = [];
-    if (schemaVersion !== 1)
+    if (typeof schemaVersionRaw !== 'number' || !Number.isFinite(schemaVersionRaw) || schemaVersionRaw !== 1) {
         problems.push('schema_version must be 1');
+    }
     if (!EVIDENCE_TYPES.has(receiptType))
         problems.push('invalid receipt_type');
     if (!EVIDENCE_HEX40_OR_64.test(sourceCommit))
@@ -419,22 +430,34 @@ export function classifyEvidence(raw, nowMs = Date.now()) {
         problems.push('digest must equal artifact_digest');
     if (!EVIDENCE_LEVELS.has(level))
         problems.push('invalid verification_level');
-    if (!producer.trim())
+    if (!EVIDENCE_PRINCIPAL.test(producer))
         problems.push('producer_principal required');
     if (!EVIDENCE_VERDICTS.has(verdict))
         problems.push('invalid verdict');
     if (!EVIDENCE_SCOPE.test(String(rec.scope || '')))
         problems.push('scope required');
+    if (rec.window !== undefined && rec.window !== '' && !EVIDENCE_SCOPE.test(String(rec.window))) {
+        problems.push('invalid window');
+    }
+    if (expiresInvalid)
+        problems.push('invalid expires_ts');
     if (level === 'producer_reported' && verdict === 'pass')
         problems.push('producer_reported cannot pass');
     if (level && level !== 'producer_reported') {
         if (!verifier.trim())
             problems.push('verifier_principal required for attested receipts');
+        else if (!EVIDENCE_PRINCIPAL.test(verifier.trim()))
+            problems.push('invalid verifier_principal');
         else if (verifier.trim() === producer.trim())
             problems.push('verifier_principal must be independent of producer_principal');
-        if (typeof rec.attestation !== 'string' || !rec.attestation.trim()) {
+        const att = typeof rec.attestation === 'string' ? rec.attestation : '';
+        if (!att.trim())
             problems.push('attestation required for attested receipts');
-        }
+        else if (att.length > 512 || /[\u0000-\u001f\u007f]/.test(att))
+            problems.push('invalid attestation');
+    }
+    else if (verifier !== '') {
+        problems.push('verifier_principal not allowed for producer_reported');
     }
     let state = 'valid';
     let reason = '';

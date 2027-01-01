@@ -17,8 +17,20 @@ export function receiptIsExpired(raw, nowMs = Date.now()) {
     if (!raw || typeof raw !== 'object')
         return false;
     const r = raw;
-    const exp = Number(r.expires_ts ?? r.expires_at ?? 0);
-    return Number.isFinite(exp) && exp > 0 && nowMs > exp;
+    const exp = r.expires_ts ?? r.expires_at;
+    return typeof exp === 'number' && Number.isFinite(exp) && exp > 0 && nowMs > exp;
+}
+function receiptExpiryErrors(receipt) {
+    const errors = [];
+    for (const key of ['expires_ts', 'expires_at']) {
+        const raw = receipt[key];
+        if (raw === undefined || raw === null)
+            continue;
+        if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+            errors.push(`${key} must be a non-negative number`);
+        }
+    }
+    return errors;
 }
 export function validateReceipt(raw, nowMs = Date.now()) {
     const errors = [];
@@ -26,7 +38,7 @@ export function validateReceipt(raw, nowMs = Date.now()) {
         return { ok: false, receipt: null, errors: ['receipt must be an object'] };
     }
     const receipt = { ...raw };
-    if (Number(receipt.schema_version) !== 1)
+    if (typeof receipt.schema_version !== 'number' || receipt.schema_version !== 1)
         errors.push('schema_version must be 1');
     if (typeof receipt.receipt_type !== 'string' || !RECEIPT_TYPES.includes(receipt.receipt_type)) {
         errors.push('invalid receipt_type');
@@ -65,16 +77,27 @@ export function validateReceipt(raw, nowMs = Date.now()) {
         if (!verifier.trim()) {
             errors.push('verifier_principal required for attested receipts');
         }
+        else if (!RECEIPT_TOKEN.test(verifier.trim())) {
+            errors.push('invalid verifier_principal');
+        }
         else if (verifier.trim() === String(receipt.producer_principal || '').trim()) {
             errors.push('verifier_principal must be independent of producer_principal');
         }
-        if (typeof receipt.attestation !== 'string' || !receipt.attestation.trim()) {
+        const attestation = typeof receipt.attestation === 'string' ? receipt.attestation : '';
+        if (!attestation.trim()) {
             errors.push('attestation required for attested receipts');
         }
+        else if (attestation.length > 512 || /[\u0000-\u001f\u007f]/.test(attestation)) {
+            errors.push('invalid attestation');
+        }
+    }
+    else if (receipt.verifier_principal !== undefined && receipt.verifier_principal !== '') {
+        errors.push('verifier_principal not allowed for producer_reported');
     }
     if (receipt.verification_level === 'producer_reported' && receipt.verdict === 'pass') {
         errors.push('producer_reported receipts cannot attest pass');
     }
+    errors.push(...receiptExpiryErrors(receipt));
     if (receiptIsRevoked(receipt))
         errors.push('receipt revoked');
     if (receiptIsExpired(receipt, nowMs))

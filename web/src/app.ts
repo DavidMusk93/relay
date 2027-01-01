@@ -1442,6 +1442,8 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
   /* A reply: reports always render their full final output without truncation
    * or duplicate intermediate process text. */
   const replyHtmlCache = new Map<string, string>();
+  const evidenceByDigest = new Map<string, any>();
+  const evidenceInFlight = new Set<string>();
   function replyHtml(c) {
     const raw = String(c.body ?? '');
     const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
@@ -1464,7 +1466,11 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
       html += reportTrace(f.trace, c.id);
       html += reportPendingHint(f, raw, c.id);
       html += reportNotes(f.notes, c.id, !!f.diff, f.narrative);
-      if (f.receipt) html += renderEvidenceCard(f.receipt);
+      if (f.receipt) {
+        const rd: any = f.receipt;
+        const srv = rd && rd.artifact_digest ? evidenceByDigest.get(String(rd.artifact_digest)) : null;
+        html += renderEvidenceCard(srv || f.receipt);
+      }
       html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();
@@ -2608,6 +2614,38 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
       const id = Number(m.id || 0);
       if (!id || hydrationFailed.has(id) || fullThreadInFlight.has(id) || fullLoadQueue.includes(id)) continue;
       queueFullLoad(id);
+    }
+  }
+  /* Resolve report receipts against the server evidence store (GET /v1/evidence/{digest})
+   * so forged/revoked/expired receipts are authoritative over agent-embedded JSON. */
+  function hydrateEvidenceReceipts(): void {
+    const digests = new Set<string>();
+    for (const m of (state.messages || [])) {
+      if (!m || m.kind !== 'report') continue;
+      const f: any = reportFields(m.body);
+      const rec: any = f && f.receipt;
+      const d = rec && typeof rec.artifact_digest === 'string' ? rec.artifact_digest : '';
+      if (/^[0-9a-f]{64}$/.test(d)) digests.add(d);
+    }
+    for (const d of digests) {
+      if (evidenceByDigest.has(d) || evidenceInFlight.has(d)) continue;
+      evidenceInFlight.add(d);
+      api('/evidence/' + d).then((srv: any) => {
+        evidenceByDigest.set(d, srv && typeof srv === 'object' ? srv : { state: 'unknown', digest: d });
+      }).catch((e: any) => {
+        evidenceByDigest.set(d, { state: 'unknown', digest: d, error: String((e && e.message) || e).slice(0, 120) });
+      }).finally(() => {
+        evidenceInFlight.delete(d);
+        for (const m of (state.messages || [])) {
+          if (!m || m.kind !== 'report') continue;
+          const f: any = reportFields(m.body);
+          const rec: any = f && f.receipt;
+          if (rec && rec.artifact_digest === d) m.receipt_server = evidenceByDigest.get(d);
+        }
+        lastStructKey = '';
+        lastDagKey = '';
+        renderTimeline(false);
+      });
     }
   }
   function observeCutNotices(): void {
@@ -6187,6 +6225,7 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
     browserCache.putMessages(s.messages);
     state = s;
     hydrateCutMessages();
+    hydrateEvidenceReceipts();
     const c: any = s.cluster || {};
     updateClusterText();
     $('clusterPill').classList.toggle('down', !c.role);

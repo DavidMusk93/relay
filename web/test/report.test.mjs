@@ -117,5 +117,19 @@ test('revoked/expired receipts and non-independent or unattested principals fail
   assert.equal(receiptCanPass({ ...base, revoked_ts: 1 }, 1000), false);
   assert.equal(receiptCanPass({ ...base, verifier_principal: 'e2e ' }, 1000), false);
   assert.equal(receiptCanPass({ ...base, attestation: '' }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, attestation: '   ' }, 1000), false);
   assert.equal(receiptCanPass({ ...base, scope: '' }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, schema_version: '1' }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, expires_ts: -1 }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, verifier_principal: 'bad principal!' }, 1000), false);
+  assert.equal(receiptCanPass({ ...producerPassShape(), verification_level: 'producer_reported', verifier_principal: 'verifier' }, 1000), false);
 });
+
+function producerPassShape() {
+  return {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
+    criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
+    verification_level: 'producer_reported', producer_principal: 'e2e',
+    verdict: 'fail', scope: 'baton-e2e+cf',
+  };
+}

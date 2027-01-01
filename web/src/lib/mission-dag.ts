@@ -238,6 +238,17 @@ function boundReceipt(m: any, nar: string): ReceiptBinding | null {
     if ((status === 'timeout' || status === 'error' || status === 'stopped') && rec.verdict === 'pass') {
       errors.push('pass receipt conflicts with report status');
     }
+    const srv = m && (m as any).receipt_server;
+    if (srv && typeof srv === 'object') {
+      if (srv.revoked === true) errors.push('server evidence revoked');
+      const srvState = String(srv.state || '');
+      if (srvState && srvState !== 'valid') errors.push(`server evidence ${srvState}`);
+      if (srv.verdict && String(srv.verdict) !== String(rec.verdict || '')) errors.push('server verdict mismatch');
+      if (srv.verification_level && String(srv.verification_level) !== String(rec.verification_level || '')) {
+        errors.push('server tier mismatch');
+      }
+      if (srv.can_pass === false && rec.verdict === 'pass') errors.push('server evidence cannot pass');
+    }
   }
   return rec ? { receipt: rec, valid: errors.length === 0, errors, status } : null;
 }
@@ -301,6 +312,10 @@ function classifyVerdict(
         && rec.verdict === 'pass') {
       return { verdict: 'unknown', source: 'receipt', receipt: rec };
     }
+    const srv = m && (m as any).receipt_server;
+    if (srv && (srv.revoked === true || (srv.state && String(srv.state) !== 'valid'))) {
+      return { verdict: 'unknown', source: 'unknown', receipt: rec };
+    }
     if (rec.verification_level === 'producer_reported') {
       // Producer-reported evidence is upload-only: it can never render PASS.
       if (rec.verdict === 'pass') return { verdict: 'warn', source: 'receipt', receipt: rec };
@@ -309,8 +324,8 @@ function classifyVerdict(
     if (bound.valid) {
       return { verdict: mapReceiptVerdict(String(rec.verdict || 'unknown')), source: 'receipt', receipt: rec };
     }
-    // Invalid/unbound receipt fails closed to prose inference, explicitly labeled inferred.
-    return { verdict: inferVerdictFromProse(m, nar, isLive), source: 'inferred', receipt: null };
+    // Invalid/unbound receipt fails closed to unknown; never inferred prose pass.
+    return { verdict: 'unknown', source: 'unknown', receipt: rec };
   }
   return { verdict: inferVerdictFromProse(m, nar, isLive), source: 'inferred', receipt: null };
 }
@@ -460,8 +475,12 @@ function buildStages(
         }
         break;
       }
-      if (bound.valid) {
-        if (rec.verdict === 'pass') {
+      if (!bound.valid) {
+        devGateState = 'active';
+        devGateDetail = `invalid receipt cannot satisfy dev gate (${tag}): ${bound.errors.join('; ')}`;
+        break;
+      }
+      if (rec.verdict === 'pass') {
           devGateState = 'done';
           devGateDetail = `Local baton-e2e+cf passed via ${rec.verification_level} ${tag}`;
         } else if (rec.verdict === 'fail') {
@@ -472,10 +491,14 @@ function buildStages(
           devGateDetail = `Dev gate ${rec.verdict} via ${rec.verification_level} ${tag}`;
         }
         break;
-      }
     }
     const s = nar.toLowerCase();
     if (!/\bbaton-e2e\b|\bproducts\s+ci\b/i.test(s)) continue;
+    if (bound && !bound.valid) {
+      devGateState = 'active';
+      devGateDetail = `invalid receipt cannot satisfy dev gate (${bound.errors.join('; ')})`;
+      break;
+    }
     if (devSawUnhydrated) {
       devGateState = 'active';
       devGateDetail = 'latest report unhydrated — dev gate unknown (inferred prose suppressed)';
@@ -538,8 +561,12 @@ function buildStages(
         }
         break;
       }
-      if (bound.valid) {
-        if (rec.verdict === 'pass') {
+      if (!bound.valid) {
+        mirrorState = 'active';
+        mirrorDetail = `invalid receipt cannot satisfy release gate (${tag}): ${bound.errors.join('; ')}`;
+        break;
+      }
+      if (rec.verdict === 'pass') {
           mirrorState = 'done';
           mirrorDetail = `smq_mirror acceptance passed via ${rec.verification_level} ${tag}`;
         } else if (rec.verdict === 'fail') {
@@ -550,10 +577,14 @@ function buildStages(
           mirrorDetail = `Mirror gate ${rec.verdict} via ${rec.verification_level} ${tag}`;
         }
         break;
-      }
     }
     const s = nar.toLowerCase();
     if (!/\bsmq_mirror\b|\bmirror\b|\bsoak\b/i.test(s)) continue;
+    if (bound && !bound.valid) {
+      mirrorState = 'active';
+      mirrorDetail = `invalid receipt cannot satisfy release gate (${bound.errors.join('; ')})`;
+      break;
+    }
     if (mirrorSawUnhydrated) {
       mirrorState = 'active';
       mirrorDetail = 'latest report unhydrated — mirror gate unknown (inferred prose suppressed)';
@@ -704,7 +735,12 @@ export function buildMissionDags(
     const nodeById = new Map<number, MissionDagNode>();
     const nodeOrder: number[] = [];
     const upsertNode = (n: MissionDagNode) => {
-      if (!nodeById.has(n.id)) nodeOrder.push(n.id);
+      if (nodeById.has(n.id)) {
+        // Re-append on update so the bounded window orders by latest write, not first sight.
+        const idx = nodeOrder.indexOf(n.id);
+        if (idx >= 0) nodeOrder.splice(idx, 1);
+      }
+      nodeOrder.push(n.id);
       nodeById.set(n.id, n); // Latest report wins on duplicate embedded IDs
     };
 
