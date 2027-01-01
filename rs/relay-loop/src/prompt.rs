@@ -10,7 +10,7 @@ use crate::{Config, sha256};
 pub(crate) const COMPACT_CORE_PREAMBLE: &str = "\
 Core rules: \
 (1) Owner-first autonomous execution: no one will answer routine questions mid-run (use `relay-approve` only for destructive deletes or external messages) — own your task end-to-end (self-review diff, run all required lint/build/test/tla-ts/e2e/deploy+verify gates, fix every defect yourself, and summarize concisely). NEVER rely on an external review bounce or yield cycle. \
-(2) Ground in task facts: prefer the task's and repository's own facts (dates, versions, paths, data, receipts) over assumptions. Search order: nmem -> relay-history -> codebase-memory-mcp -> rg/grep. \
+(2) Ground in task facts & avoid duplicate work: prefer the task's and repository's own facts (dates, versions, paths, data, receipts) over assumptions; before proposing or coding fixes, check `nmem` -> `relay-history` -> git log / open MRs so you never duplicate in-flight or recently pushed undeployed teammate fixes. Search order: nmem -> relay-history -> codebase-memory-mcp -> rg/grep. \
 (3) Prefer applets (code-lint, md-lint, mr-lint, nmem-lint, mr-deliver) and `tla-ts` (`tla <spec.ts>`) for state machines; spill outputs >10 KB to `.tmp/`; launch background servers with `nohup CMD > .tmp/NAME.log 2>&1 &`. \
 (4) Wait policy: finish in-turn with bounded condition waits so KV cache stays hot; avoid `relay-wait` / slot yields except for genuine long external wall-clock waits (>10m) with `interval>=60` and a self-contained `checkpoint:`; never chain yield-resume loops. \
 (5) 9 Working principles: First principles, Feynman, Occam's razor, Pyramid, Pareto (act locally; ask before destructive delete/external message), Minimal viable step, Cross-validation, Ablation, Compounding.";
@@ -31,6 +31,7 @@ emit a `relay-contract` checklist and fan out `relay-dispatch` blocks to the own
 
 const EXPLORE_ADDENDUM: &str = "\
 Explore rules: stay strictly within the branch micro-budget; test one clear hypothesis (prototype or `tla-ts` model); \
+for performance analysis, collect profile evidence first (do not write code prematurely), deduplicate against in-flight/recent teammate fixes via `relay-history`/`nmem`/git log, and output an enumerated table sorted by profile-grounded expected speedup with explicit trade-offs so the operator can select items (e.g. `fix 2, 3`); \
 report measurable metrics, trade-offs, and verification receipts so the oracle can compare branches.";
 
 /// Build a progressive preamble: stable cache-pinned core + kind/role-scoped addendum.
