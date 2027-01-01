@@ -47,6 +47,8 @@
 #define METRIC_SAMPLES 256
 #define MAX_EVIDENCE_ARTIFACT (256u * 1024u)
 #define MAX_EVIDENCE_CHECKS (64u * 1024u)
+#define MAX_EVIDENCE_RECORDS 1024
+#define MAX_EVIDENCE_TOTAL_BYTES (64u * 1024u * 1024u)
 
 enum metric_id {
     M_STATE = 0, M_SEND, M_POLL, M_ACK, M_REGISTER, M_GROUP, M_FEEDBACK,
@@ -181,6 +183,7 @@ typedef struct {
 
 struct mailbox {
     pthread_mutex_t mu;
+    pthread_mutex_t evidence_mu; /* serializes evidence check-and-propose; lock before mu */
     pthread_cond_t cv;
     raft_runtime *rt;
     mailbox_config cfg;
@@ -1130,6 +1133,15 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             } else {
                 evidence_insert_locked(m, e);
             }
+        }
+    } else if (!strcmp(op, "evidence_revoke")) {
+        const char *digest = j_str(j_get(cmd, "digest"), "");
+        evidence_t *e = find_evidence(m, digest);
+        if (e) {
+            e->revoked = 1;
+            free(e->revoked_by);
+            e->revoked_by = xstrdup(j_str(j_get(cmd, "revoked_by"), ""));
+            e->revoked_ts = j_int(j_get(cmd, "revoked_ts"), 0);
         }
     }
     json_free(cmd);
@@ -2445,13 +2457,19 @@ static void handle_evidence_post(hctx *x, const jval *b) {
     if (!valid_evidence_verdict(verdict)) { send_err(x->c, 400, "invalid verdict"); return; }
     const char *producer = j_str(j_get(b, "producer_principal"), "");
     if (!valid_principal(producer)) { send_err(x->c, 400, "producer_principal required"); return; }
-    /* Bind the producer to the mTLS identity (same rule as handle_send). */
-    if (!x->is_admin && strcmp(producer, x->principal) != 0) {
-        send_err(x->c, 403, "producer_principal must match cert CN"); return;
-    }
     const char *verifier = j_str(j_get(b, "verifier_principal"), "");
     if (*verifier && !valid_principal(verifier)) {
         send_err(x->c, 400, "invalid verifier_principal"); return;
+    }
+    /* Bind uploader identity to the mTLS CN: producer_reported uploads must come
+     * from the producer (same rule as handle_send); attested tiers must come from
+     * the named independent verifier so a producer cannot self-issue a pass. */
+    if (!strcmp(level, "producer_reported")) {
+        if (!x->is_admin && strcmp(producer, x->principal) != 0) {
+            send_err(x->c, 403, "producer_principal must match cert CN"); return;
+        }
+    } else if (*verifier && !x->is_admin && strcmp(verifier, x->principal) != 0) {
+        send_err(x->c, 403, "attested receipt must be uploaded by verifier_principal"); return;
     }
     const char *scope = j_str(j_get(b, "scope"), "");
     if (!valid_scope_str(scope)) { send_err(x->c, 400, "scope required (1-128 token chars)"); return; }
@@ -2501,7 +2519,8 @@ static void handle_evidence_post(hctx *x, const jval *b) {
         }
         checks_json = cj.s;
     }
-    int existed = 0;       /* 0=new, 1=duplicate, 2=conflict */
+    pthread_mutex_lock(&m->evidence_mu);
+    int existed = 0;       /* 0=new, 1=duplicate, 2=conflict, 3=needs producer upload, 4=quota */
     int same = 0, replace = 0, advance = 0, reset = 0;
     pthread_mutex_lock(&m->mu);
     evidence_t *prev = find_evidence(m, digest);
@@ -2537,15 +2556,36 @@ static void handle_evidence_post(hctx *x, const jval *b) {
         } else {
             existed = 2;
         }
+    } else if (!strcmp(level, "service_attested")) {
+        /* service_attested is an attestation of a stored producer upload. */
+        existed = 3;
+    } else {
+        size_t total = alen;
+        for (int i = 0; i < m->n_evidence; i++) total += m->evidence[i]->artifact_len;
+        if (m->n_evidence >= MAX_EVIDENCE_RECORDS || total > MAX_EVIDENCE_TOTAL_BYTES) existed = 4;
     }
     pthread_mutex_unlock(&m->mu);
+    if (existed == 4) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 413, "evidence store quota exceeded");
+        return;
+    }
+    if (existed == 3) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 409, "service_attested requires prior producer_reported upload");
+        return;
+    }
     if (existed == 2) {
         free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
         send_err(x->c, 409, "digest already stored with conflicting or lower-tier receipt");
         return;
     }
     if (existed == 1 && same) {
         free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
         sb out; sb_init(&out);
         sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
         sb_puts(&out, ",\"idempotent\":true}");
@@ -2576,6 +2616,7 @@ static void handle_evidence_post(hctx *x, const jval *b) {
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
     sb_free(&cmd);
+    pthread_mutex_unlock(&m->evidence_mu);
     if (rc == 0) {
         sb out; sb_init(&out);
         sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
@@ -2642,6 +2683,58 @@ static void handle_evidence_get(hctx *x, const char *digest) {
     pthread_mutex_unlock(&m->mu);
     send_json(x->c, 200, out.s); sb_free(&out);
     metric_record(m, M_STATE, now_ms() - t0, 0);
+}
+
+static void handle_evidence_revoke(hctx *x, const char *digest) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    if (!valid_hex_len(digest, 64)) {
+        send_err(x->c, 400, "invalid digest (64 lowercase hex)"); return;
+    }
+    pthread_mutex_lock(&m->evidence_mu);
+    pthread_mutex_lock(&m->mu);
+    evidence_t *e = find_evidence(m, digest);
+    if (!e) {
+        pthread_mutex_unlock(&m->mu);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 404, "evidence not found");
+        return;
+    }
+    int allowed = x->is_admin
+        || (e->producer_principal && !strcmp(e->producer_principal, x->principal))
+        || (e->verifier_principal && e->verifier_principal[0] && !strcmp(e->verifier_principal, x->principal));
+    int already = e->revoked || e->revoked_ts > 0;
+    pthread_mutex_unlock(&m->mu);
+    if (!allowed) {
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 403, "current principal is not authorized to revoke this evidence");
+        return;
+    }
+    if (already) {
+        pthread_mutex_unlock(&m->evidence_mu);
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_puts(&out, ",\"revoked\":true,\"idempotent\":true}");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+        return;
+    }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"evidence_revoke\",\"digest\":"); sb_json_str(&cmd, digest, strlen(digest));
+    sb_puts(&cmd, ",\"revoked_by\":"); sb_json_str(&cmd, x->principal, strlen(x->principal));
+    sb_printf(&cmd, ",\"revoked_ts\":%lld}", wall_ms());
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    pthread_mutex_unlock(&m->evidence_mu);
+    if (rc == 0) {
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_puts(&out, ",\"revoked\":true,\"idempotent\":false}");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
 }
 
 static void handle_state(hctx *x) {
@@ -3447,8 +3540,23 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         send_err_allow(c, 405, "POST", "method not allowed"); return;
     }
     if (!strncmp(rest, "/v1/evidence/", 13)) {
-        const char *digest = rest + 13;
-        if (!strcmp(method, "GET")) { handle_evidence_get(&x, digest); return; }
+        const char *p = rest + 13;
+        const char *slash = strchr(p, '/');
+        if (slash) {
+            if (!strcmp(slash, "/revoke")) {
+                if (!strcmp(method, "POST")) {
+                    size_t n = (size_t)(slash - p);
+                    if (n != 64) { send_err(c, 400, "invalid digest (64 lowercase hex)"); return; }
+                    char dg[65];
+                    memcpy(dg, p, n); dg[n] = 0;
+                    handle_evidence_revoke(&x, dg);
+                    return;
+                }
+                send_err_allow(c, 405, "POST", "method not allowed"); return;
+            }
+            send_err(c, 404, "not found"); return;
+        }
+        if (!strcmp(method, "GET")) { handle_evidence_get(&x, p); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;
     }
     if (!strcmp(rest, "/v1/messages")) {
@@ -3584,6 +3692,7 @@ static int bind_listener(const char *addr) {
 mailbox *mailbox_new(const mailbox_config *cfg) {
     mailbox *m = xcalloc(1, sizeof(*m));
     pthread_mutex_init(&m->mu, NULL);
+    pthread_mutex_init(&m->evidence_mu, NULL);
     pthread_cond_init(&m->cv, NULL);
     m->cfg = *cfg;
     m->node_id = cfg->node_id;
@@ -3604,6 +3713,7 @@ void mailbox_free(mailbox *m) {
     for (int i = 0; i < 128; i++) (void)i;
     if (m->active_conns == 0 && m->api_srv_ctx) tls_ctx_free(m->api_srv_ctx);
     free(m->base_path);
+    pthread_mutex_destroy(&m->evidence_mu);
     pthread_mutex_destroy(&m->mu);
     pthread_cond_destroy(&m->cv);
     free(m);

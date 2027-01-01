@@ -138,18 +138,20 @@ int main(int argc, char **argv) {
     {
         const char *api = urls[leader];
         const char *commit = "c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190";
-        char art_valid[128], art_fail[128], art_svc[128], art_indep[128], art_exp[128];
-        char dig_valid[65], dig_fail[65], dig_svc[65], dig_indep[65], dig_exp[65];
+        char art_valid[128], art_fail[128], art_svc[128], art_indep[128], art_exp[128], art_direct[128];
+        char dig_valid[65], dig_fail[65], dig_svc[65], dig_indep[65], dig_exp[65], dig_direct[65];
         snprintf(art_valid, sizeof(art_valid), "artifact-valid");
         snprintf(art_fail, sizeof(art_fail), "artifact-producer-fail");
         snprintf(art_svc, sizeof(art_svc), "artifact-service-attested");
         snprintf(art_indep, sizeof(art_indep), "artifact-independently-read");
         snprintf(art_exp, sizeof(art_exp), "artifact-expiring");
+        snprintf(art_direct, sizeof(art_direct), "artifact-direct-attested");
         sha256_hex(art_valid, strlen(art_valid), dig_valid);
         sha256_hex(art_fail, strlen(art_fail), dig_fail);
         sha256_hex(art_svc, strlen(art_svc), dig_svc);
         sha256_hex(art_indep, strlen(art_indep), dig_indep);
         sha256_hex(art_exp, strlen(art_exp), dig_exp);
+        sha256_hex(art_direct, strlen(art_direct), dig_direct);
         char body[2048], path[256];
         int st = 0; char *resp = NULL; size_t rlen = 0;
 
@@ -160,17 +162,17 @@ int main(int argc, char **argv) {
             free(_r); \
         } while (0)
 
-        /* valid independently_read receipt: producer alice, independent verifier bob */
+        /* valid independently_read receipt: uploaded by verifier bob, producer alice */
         evidence_body(body, sizeof(body), art_valid, dig_valid, "independently_read",
                       "alice", "bob", "pass", "readback:cf#123", 1, "gate_dev", commit);
-        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+        CHECK(api_call(api, "bob", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
               "valid evidence upload expected 200 got %d (%s)", st, resp ? resp : "");
         CHECK(resp && strstr(resp, "\"ok\":true") && strstr(resp, "\"idempotent\":false"),
               "upload response missing ok: %s", resp ? resp : "");
         free(resp); resp = NULL;
 
         /* idempotent repeat returns 200 with idempotent:true */
-        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+        CHECK(api_call(api, "bob", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
               "idempotent upload expected 200 got %d", st);
         CHECK(resp && strstr(resp, "\"idempotent\":true"), "idempotent response: %s", resp ? resp : "");
         free(resp); resp = NULL;
@@ -194,26 +196,30 @@ int main(int argc, char **argv) {
               "unrelated principal GET must be 403 got %d", st);
         free(resp); resp = NULL;
 
-        /* CN binding: producer_principal must match the mTLS CN (alice cannot upload as bob) */
-        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
-                      "bob", "carol", "pass", "readback:cf#9", 1, "gate_dev", commit);
+        /* CN binding: producer uploads must match the producer CN; attested
+         * receipts must be uploaded by the named independent verifier. */
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "producer_reported",
+                      "bob", "", "fail", "", 1, "gate_dev", commit);
         EV_POST("alice", body, 403, "producer CN mismatch");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#9", 1, "gate_dev", commit);
+        EV_POST("alice", body, 403, "producer self-attested pass");
 
         /* schema_version / receipt_type / source_commit validation */
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "readback:cf#9", 2, "gate_dev", commit);
-        EV_POST("alice", body, 400, "schema_version != 1");
+        EV_POST("bob", body, 400, "schema_version != 1");
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "readback:cf#9", 1, "not_a_receipt", commit);
-        EV_POST("alice", body, 400, "invalid receipt_type");
+        EV_POST("bob", body, 400, "invalid receipt_type");
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "readback:cf#9", 1, "gate_dev", "deadbeef");
-        EV_POST("alice", body, 400, "invalid source_commit");
+        EV_POST("bob", body, 400, "invalid source_commit");
 
         /* artifact_digest must equal sha256(stored bytes) */
         evidence_body(body, sizeof(body), art_indep, dig_valid, "independently_read",
                       "alice", "bob", "pass", "readback:cf#9", 1, "gate_dev", commit);
-        EV_POST("alice", body, 400, "artifact digest mismatch");
+        EV_POST("bob", body, 400, "artifact digest mismatch");
 
         /* tier rules: producer_reported cannot pass; attested requires independent verifier + attestation */
         evidence_body(body, sizeof(body), art_fail, dig_fail, "producer_reported",
@@ -237,7 +243,10 @@ int main(int argc, char **argv) {
         EV_POST("alice", body, 400, "attested verifier equals producer");
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "", 1, "gate_dev", commit);
-        EV_POST("alice", body, 400, "attested without readback attestation");
+        EV_POST("bob", body, 400, "attested without readback attestation");
+        evidence_body(body, sizeof(body), art_direct, dig_direct, "service_attested",
+                      "alice", "bob", "pass", "sig:abc", 1, "gate_dev", commit);
+        EV_POST("bob", body, 409, "service_attested requires prior producer upload");
 
         /* monotonic tier advancement: producer upload -> verifier service attestation */
         evidence_body(body, sizeof(body), art_svc, dig_svc, "producer_reported",
@@ -245,7 +254,7 @@ int main(int argc, char **argv) {
         EV_POST("alice", body, 200, "producer_reported upload before attestation");
         evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
                       "alice", "bob", "pass", "sig:abc", 1, "gate_dev", commit);
-        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+        CHECK(api_call(api, "bob", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
               "tier advancement expected 200 got %d (%s)", st, resp ? resp : "");
         CHECK(resp && strstr(resp, "\"advanced\":true"), "tier advancement response: %s", resp ? resp : "");
         free(resp); resp = NULL;
@@ -261,7 +270,7 @@ int main(int argc, char **argv) {
         EV_POST("alice", body, 409, "tier downgrade must be rejected");
         evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
                       "alice", "bob", "fail", "sig:other", 1, "gate_dev", commit);
-        EV_POST("alice", body, 409, "conflicting same-tier receipt must be rejected");
+        EV_POST("bob", body, 409, "conflicting same-tier receipt must be rejected");
 
         /* expired receipts never pass and reset to producer_reported on re-upload */
         evidence_body(body, sizeof(body), art_exp, dig_exp, "producer_reported",
@@ -286,6 +295,32 @@ int main(int argc, char **argv) {
         CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
               "reset evidence GET expected 200 got %d", st);
         CHECK(resp && strstr(resp, "\"state\":\"valid\""), "reset evidence must be active: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+
+        /* revocation: authorized verifier revokes; revoked receipts never pass and reset on re-upload */
+        snprintf(path, sizeof(path), "/v1/evidence/%s/revoke", dig_svc);
+        CHECK(api_call(api, "carol", "POST", path, "{}", &st, &resp, &rlen) == 0 && st == 403,
+              "unauthorized revoke must be 403 got %d", st);
+        free(resp); resp = NULL;
+        CHECK(api_call(api, "bob", "POST", path, "{}", &st, &resp, &rlen) == 0 && st == 200,
+              "verifier revoke expected 200 got %d (%s)", st, resp ? resp : "");
+        free(resp); resp = NULL;
+        snprintf(path, sizeof(path), "/v1/evidence/%s", dig_svc);
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "revoked evidence GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"state\":\"revoked\"") && strstr(resp, "\"can_pass\":false")
+              && strstr(resp, "\"revoked_by\":\"bob\""),
+              "revoked evidence must not pass: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "producer_reported",
+                      "alice", "", "unknown", "", 1, "gate_dev", commit);
+        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+              "re-upload after revoke expected 200 got %d (%s)", st, resp ? resp : "");
+        CHECK(resp && strstr(resp, "\"reset\":true"), "revoke reset response: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "post-revoke reset GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"state\":\"valid\""), "post-revoke reset must be active: %s", resp ? resp : "");
         free(resp); resp = NULL;
 
         /* unknown / malformed digest lookups */

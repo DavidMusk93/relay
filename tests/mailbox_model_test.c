@@ -62,6 +62,7 @@ int main(void) {
         /* content-addressed evidence receipt; the second duplicate must be ignored */
         "{\"op\":\"evidence\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_type\":\"test\",\"schema_version\":1,\"source_commit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"criteria_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"artifact_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"verification_level\":\"independently_read\",\"producer_principal\":\"alice\",\"verifier_principal\":\"bob\",\"verdict\":\"pass\",\"scope\":\"unit\",\"window\":\"1h\",\"attestation\":\"readback\",\"checks\":{\"ok\":true},\"artifact\":\"evidence-bytes\",\"created_ts\":123,\"expires_ts\":0}",
         "{\"op\":\"evidence\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_type\":\"test\",\"schema_version\":1,\"source_commit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"criteria_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"artifact_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"verification_level\":\"producer_reported\",\"producer_principal\":\"alice\",\"verifier_principal\":\"\",\"verdict\":\"fail\",\"scope\":\"unit\",\"window\":\"1h\",\"attestation\":\"\",\"checks\":null,\"artifact\":\"evidence-bytes\",\"created_ts\":124,\"expires_ts\":0}",
+        "{\"op\":\"evidence_revoke\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"revoked_by\":\"bob\",\"revoked_ts\":456}",
         ext1, ext2, ext3,
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
@@ -137,6 +138,8 @@ int main(void) {
     CHECK(strstr(sa, "\"verification_level\":\"independently_read\"") != NULL
           && strstr(sa, "\"verification_level\":\"producer_reported\"") == NULL,
           "first content-addressed evidence write must win");
+    CHECK(strstr(sa, "\"revoked\":true") != NULL && strstr(sa, "\"revoked_by\":\"bob\"") != NULL,
+          "evidence revocation must persist in snapshots");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
     char *sb = stmt_snapshot(b);
