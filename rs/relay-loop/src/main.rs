@@ -1053,6 +1053,90 @@ fn detect_cross_domain_drift(root_body: &str, child_body: &str) -> Option<String
     None
 }
 
+/// Return the balanced JSON object starting at `s` (which must begin with `{`).
+fn balanced_json_object(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') { return None; }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == b'"' { in_str = false; }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 { return Some(&s[..=i]); }
+                if depth < 0 { return None; }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A receipt envelope is only lifted when it carries the typed evidence keys
+/// the FE validates against; partial or prose-only blocks stay narrative text.
+fn is_receipt_json_object(s: &str) -> bool {
+    if balanced_json_object(s) != Some(s) { return false; }
+    [
+        "\"receipt_type\"", "\"schema_version\"", "\"source_commit\"",
+        "\"criteria_sha256\"", "\"artifact_digest\"", "\"verification_level\"",
+        "\"producer_principal\"", "\"verdict\"",
+    ]
+    .iter()
+    .all(|k| s.contains(k))
+}
+
+/// Lift a `receipt` object already embedded in an agent-echoed report JSON
+/// envelope before `unwrap_nested_report_json` strips that envelope.
+fn extract_inline_receipt_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') { return None; }
+    let idx = trimmed.find("\"receipt\"")?;
+    let rest = &trimmed[idx + "\"receipt\"".len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let obj = balanced_json_object(val)?;
+    if is_receipt_json_object(obj) { Some(obj.to_string()) } else { None }
+}
+
+/// Extract a fenced ```relay-receipt JSON block from the report narrative.
+fn extract_relay_receipt(narrative: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut buf = String::new();
+    for line in narrative.lines() {
+        let t = line.trim();
+        if !in_block {
+            if let Some(lang) = t.strip_prefix("```") {
+                if lang.trim().eq_ignore_ascii_case("relay-receipt") {
+                    in_block = true;
+                    buf.clear();
+                }
+            }
+            continue;
+        }
+        if t == "```" {
+            let candidate = buf.trim().to_string();
+            if is_receipt_json_object(&candidate) {
+                return Some(candidate);
+            }
+            in_block = false;
+            buf.clear();
+            continue;
+        }
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    None
+}
+
 fn report_json_with_diff(
     name: &str,
     result: &RunResult,
@@ -1121,6 +1205,8 @@ fn report_json_with_diff(
         }
     }
     let trace = bound_report_trace(trace, MAX_REPORT_TRACE_BYTES);
+    let receipt = extract_inline_receipt_json(&result.output)
+        .or_else(|| extract_relay_receipt(&narrative));
     let mut merged_notes: Vec<String> = notes.to_vec();
     for w in lint_report_charts(&narrative) {
         if !merged_notes.iter().any(|n| n == &w) {
@@ -1139,6 +1225,10 @@ fn report_json_with_diff(
         out.push_str(&json_string(truncate_reply(note.trim(), 300).as_str()));
     }
     out.push_str("]");
+    if let Some(receipt) = receipt {
+        out.push_str(",\"receipt\":");
+        out.push_str(&receipt);
+    }
     if let Some(d) = diff {
         out.push_str(&format!(",\"diff\":{{\"sha256\":{},\"adds\":{},\"dels\":{},\"truncated\":{},\"files\":[",
             json_string(&d.hash), d.adds, d.dels, if d.truncated { "true" } else { "false" }));

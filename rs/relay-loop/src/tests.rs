@@ -8071,3 +8071,42 @@ fn parse_discussions_enforces_turn_cap_and_formats_dialogue_header() {
     let capped = parse_discussions(out, MAX_DIALOGUE_TURNS);
     assert!(capped.is_empty(), "dialogue turn cap must suppress replies once turn >= MAX_DIALOGUE_TURNS");
 }
+
+#[test]
+fn report_json_lifts_relay_receipt_block_and_inline_receipt() {
+    let receipt = r#"{"receipt_type":"gate_dev","schema_version":1,"source_commit":"c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190","criteria_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verification_level":"independently_read","producer_principal":"opendesign","verifier_principal":"e2e","verdict":"pass","checks":{"baton":"pass"}}"#;
+    let fenced = format!("Implemented and verified.\n\n```relay-receipt\n{}\n```\n", receipt);
+    let res = RunResult {
+        output: fenced,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body = report_json_with_diff("opendesign", &res, &[], None, &[]);
+    assert!(body.contains(",\"receipt\":{"), "fenced receipt must be lifted: {}", body);
+    assert!(body.contains("\"verification_level\":\"independently_read\""), "{}", body);
+    assert!(body.contains("\"verdict\":\"pass\""), "{}", body);
+
+    // A raw report envelope with a receipt field keeps it across unwrapping.
+    let inline = format!(
+        "{{\"v\":1,\"status\":\"ok\",\"narrative\":\"done\",\"receipt\":{}}}",
+        receipt
+    );
+    let res2 = RunResult {
+        output: inline,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body2 = report_json_with_diff("opendesign", &res2, &[], None, &[]);
+    assert!(body2.contains(",\"receipt\":{"), "inline receipt must survive unwrap: {}", body2);
+    assert!(body2.contains("\"receipt_type\":\"gate_dev\""), "{}", body2);
+
+    // Partial/prose-only blocks never become a typed receipt.
+    let prose = "Status: PASS\n\n```relay-receipt\n{\"receipt_type\":\"gate_dev\"}\n```\n";
+    let res3 = RunResult {
+        output: prose.into(),
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body3 = report_json_with_diff("opendesign", &res3, &[], None, &[]);
+    assert!(!body3.contains("\"receipt\":"), "incomplete receipt block must not be lifted: {}", body3);
+}
