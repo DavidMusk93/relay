@@ -193,6 +193,12 @@ function parseReportPayload(body: string): { narrative: string; status: string; 
   return { narrative: s, status: 'ok', notes: [], chip: '' };
 }
 
+/** A body_cut preview (or a failed hydration) is unknown, not evidence:
+ *  suppress nmem=0 and fail inference until the full body is hydrated. */
+export function isUnhydratedMessage(m: any): boolean {
+  return !!m && (m.body_cut === true || m.hydration_failed === true);
+}
+
 function firstLine(s: string, max = 140): string {
   const flat = String(s || '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
@@ -523,10 +529,14 @@ export function extractAutoTodos(
     }
 
     const latestRep = reports[reports.length - 1];
-    const parsed = parseReportPayload(latestRep.body);
-    const rootText = parseReportPayload(root.body).narrative || String(root.body || '');
+    const parsed = isUnhydratedMessage(latestRep)
+      ? { narrative: '', status: 'unknown', notes: [], chip: '' }
+      : parseReportPayload(latestRep.body);
+    const rootText = isUnhydratedMessage(root)
+      ? ''
+      : (parseReportPayload(root.body).narrative || String(root.body || ''));
     const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
-    const reportNars = reports.map(r => stripTodoMetaLines(parseReportPayload(r.body).narrative));
+    const reportNars = reports.map(r => isUnhydratedMessage(r) ? '' : stripTodoMetaLines(parseReportPayload(r.body).narrative));
     const allRepLow = reportNars.join('\n').toLowerCase();
     const latestNar = stripTodoMetaLines(parsed.narrative);
     const latestLow = latestNar.toLowerCase();
@@ -691,7 +701,7 @@ export function extractAutoTodos(
       // Parsing that cut preview as `notes:[]` fabricates `nmem=0`; treat the thread's
       // nmem evidence as incomplete until every report body is uncut (cache hydration
       // clears `body_cut` when the full body is available).
-      if (rep.body_cut) { nmemComplete = false; continue; }
+      if (isUnhydratedMessage(rep)) { nmemComplete = false; continue; }
       const rp = parseReportPayload(rep.body);
       const nj = rp.notes.join(' ');
       const nm = /nmem=(\d+)/.exec(nj);
@@ -770,6 +780,7 @@ export function mergeTrackedTodos(
   }
 
   const reportHasUnclosedWork = (rep: any): boolean => {
+    if (isUnhydratedMessage(rep)) return false;
     const p = parseReportPayload(rep?.body || '');
     const notesJoined = p.notes.join(' | ');
     if (/followup:\s*incomplete/i.test(notesJoined)) return true;
@@ -789,6 +800,7 @@ export function mergeTrackedTodos(
   // domain closure evidence for that category.
   const isCategoryClosedByReport = (category: TodoCategory | undefined, rep: any): boolean => {
     if (!category || !rep) return true;
+    if (isUnhydratedMessage(rep)) return false;
     const p = parseReportPayload(rep?.body || '');
     const nar = p.narrative.toLowerCase();
     const notes = p.notes.join(' | ').toLowerCase();
@@ -905,6 +917,7 @@ export function mergeTrackedTodos(
       const reps = reportsByReply.get(id) || [];
       const latestRep = reps.length ? reps[reps.length - 1] : null;
       if (latestRep) {
+        if (isUnhydratedMessage(latestRep)) return { lifecycle: 'open', activeTaskId: id };
         const p = parseReportPayload(latestRep.body || '');
         if (p.status !== 'ok') return { lifecycle: 'failed', activeTaskId: id };
       } else if (m?.state === 'failed') {

@@ -1,6 +1,7 @@
 // Operator clarity primitives: centralized Approvals queue, human-readable
 // Task Brief parsing, Session Context Health evaluation, and Executive Brief
 // synthesis (mirrors `web/spec/operator_clarity_approvals.ts`).
+import { esc } from './text.js';
 
 export interface PendingApproval {
   id: string;           // stable key "approve:<msgId>:<idx>" or "esc:<msgId>"
@@ -417,4 +418,207 @@ export function collectAsyncWakeups(
   }
 
   return [...byTaskAgent.values()].sort((a, b) => b.ts - a.ts || b.msgId - a.msgId);
+}
+
+export type EvidenceState = 'valid' | 'unknown' | 'expired' | 'revoked';
+
+/** Evidence record returned by GET /v1/evidence/{digest} or attached to a
+ *  report. Unknown extension keys are preserved. */
+export interface EvidenceRecord {
+  digest?: string;
+  receipt_type?: string;
+  schema_version?: number;
+  source_commit?: string;
+  target_sha?: string;
+  criteria_sha256?: string;
+  artifact_digest?: string;
+  verification_level?: string;
+  producer_principal?: string;
+  verifier_principal?: string;
+  verdict?: string;
+  checks?: unknown;
+  scope?: string;
+  window?: string;
+  attestation?: string;
+  created_ts?: number;
+  expires_ts?: number;
+  revoked?: boolean;
+  revoked_by?: string;
+  revoked_ts?: number;
+  state?: string;
+  [key: string]: unknown;
+}
+
+export interface EvidenceView {
+  digest: string;
+  receiptType: string;
+  schemaVersion: number;
+  sourceCommit: string;
+  targetSha: string;
+  criteriaSha256: string;
+  artifactDigest: string;
+  verificationLevel: string;
+  producerPrincipal: string;
+  verifierPrincipal: string;
+  verdict: string;
+  checks: unknown;
+  scope: string;
+  window: string;
+  state: EvidenceState;
+  canPass: boolean;
+  fresh: boolean;
+  freshness: string;
+  reason: string;
+  expiresTs: number;
+  revoked: boolean;
+  record: EvidenceRecord;
+}
+
+const EVIDENCE_HEX40_OR_64 = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const EVIDENCE_HEX64 = /^[0-9a-f]{64}$/;
+const EVIDENCE_TYPES = new Set([
+  'gate_dev', 'gate_release', 'test', 'deploy', 'soak', 'review', 'readback', 'audit', 'benchmark', 'verification',
+]);
+const EVIDENCE_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
+const EVIDENCE_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
+const EVIDENCE_SCOPE = /^[A-Za-z0-9._:/=+@-]{1,128}$/;
+const EVIDENCE_PRINCIPAL = /^[A-Za-z0-9._:@-]{1,128}$/;
+
+/**
+ * Normalize and classify one evidence record for the operator view:
+ * invalid/incomplete => unknown, revoked/expired are explicit states, and only
+ * independently_read / service_attested receipts may satisfy a pass gate.
+ */
+export function classifyEvidence(raw: unknown, nowMs = Date.now()): EvidenceView {
+  const rec: EvidenceRecord = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? { ...(raw as Record<string, unknown>) } as EvidenceRecord
+    : {};
+  const digest = String(rec.digest || rec.artifact_digest || '');
+  const sourceCommit = String(rec.source_commit || '');
+  const criteriaSha256 = String(rec.criteria_sha256 || '');
+  const artifactDigest = String(rec.artifact_digest || '');
+  const level = String(rec.verification_level || '');
+  const producer = String(rec.producer_principal || '');
+  const verifier = String(rec.verifier_principal || '');
+  const verdict = String(rec.verdict || '');
+  const receiptType = String(rec.receipt_type || '');
+  const schemaVersionRaw = rec.schema_version;
+  const schemaVersion = typeof schemaVersionRaw === 'number' && Number.isFinite(schemaVersionRaw) ? schemaVersionRaw : 0;
+  const expiresRaw = rec.expires_ts ?? rec.expires_at;
+  let expiresTs = 0;
+  let expiresInvalid = false;
+  if (expiresRaw !== undefined && expiresRaw !== null) {
+    if (typeof expiresRaw !== 'number' || !Number.isFinite(expiresRaw) || expiresRaw < 0) expiresInvalid = true;
+    else expiresTs = expiresRaw;
+  }
+  const revoked = rec.revoked === true || Number(rec.revoked_ts || 0) > 0 || String(rec.state || '') === 'revoked';
+
+  const problems: string[] = [];
+  if (typeof schemaVersionRaw !== 'number' || !Number.isFinite(schemaVersionRaw) || schemaVersionRaw !== 1) {
+    problems.push('schema_version must be 1');
+  }
+  if (!EVIDENCE_TYPES.has(receiptType)) problems.push('invalid receipt_type');
+  if (!EVIDENCE_HEX40_OR_64.test(sourceCommit)) problems.push('source_commit must be 40 or 64 hex');
+  if (rec.target_sha && !EVIDENCE_HEX40_OR_64.test(String(rec.target_sha))) problems.push('target_sha must be 40 or 64 hex');
+  if (!EVIDENCE_HEX64.test(criteriaSha256)) problems.push('criteria_sha256 must be 64 hex');
+  if (!EVIDENCE_HEX64.test(artifactDigest)) problems.push('artifact_digest must be 64 hex');
+  if (!EVIDENCE_HEX64.test(digest)) problems.push('digest must be 64 hex');
+  if (digest && artifactDigest && digest !== artifactDigest) problems.push('digest must equal artifact_digest');
+  if (!EVIDENCE_LEVELS.has(level)) problems.push('invalid verification_level');
+  if (!EVIDENCE_PRINCIPAL.test(producer)) problems.push('producer_principal required');
+  if (!EVIDENCE_VERDICTS.has(verdict)) problems.push('invalid verdict');
+  if (!EVIDENCE_SCOPE.test(String(rec.scope || ''))) problems.push('scope required');
+  if (rec.window !== undefined && rec.window !== '' && !EVIDENCE_SCOPE.test(String(rec.window))) {
+    problems.push('invalid window');
+  }
+  if (expiresInvalid) problems.push('invalid expires_ts');
+  if (level === 'producer_reported' && verdict === 'pass') problems.push('producer_reported cannot pass');
+  if (level && level !== 'producer_reported') {
+    if (!verifier.trim()) problems.push('verifier_principal required for attested receipts');
+    else if (!EVIDENCE_PRINCIPAL.test(verifier.trim())) problems.push('invalid verifier_principal');
+    else if (verifier.trim() === producer.trim()) problems.push('verifier_principal must be independent of producer_principal');
+    const att = typeof rec.attestation === 'string' ? rec.attestation : '';
+    if (!att.trim()) problems.push('attestation required for attested receipts');
+    else if (att.length > 512 || /[\u0000-\u001f\u007f]/.test(att)) problems.push('invalid attestation');
+  } else if (verifier !== '') {
+    problems.push('verifier_principal not allowed for producer_reported');
+  }
+
+  let state: EvidenceState = 'valid';
+  let reason = '';
+  if (problems.length) {
+    state = 'unknown';
+    reason = problems.join('; ');
+  } else if (revoked) {
+    state = 'revoked';
+    reason = `revoked${rec.revoked_by ? ` by ${String(rec.revoked_by)}` : ''}`;
+  } else if (expiresTs > 0 && nowMs > expiresTs) {
+    state = 'expired';
+    reason = `expired at ${new Date(expiresTs).toISOString()}`;
+  } else {
+    reason = 'verified';
+  }
+
+  let freshness = 'fresh';
+  if (state === 'revoked') freshness = 'revoked';
+  else if (state === 'expired') freshness = 'expired';
+  else if (state === 'unknown') freshness = 'unknown';
+  else if (expiresTs > 0) {
+    const left = Math.max(0, expiresTs - nowMs);
+    freshness = left >= 3600_000 ? `expires in ${Math.round(left / 3600_000)}h` : `expires in ${Math.round(left / 60_000)}m`;
+  }
+
+  const canPass = state === 'valid' && verdict === 'pass'
+    && (level === 'independently_read' || level === 'service_attested');
+  return {
+    digest,
+    receiptType,
+    schemaVersion,
+    sourceCommit,
+    targetSha: String(rec.target_sha || ''),
+    criteriaSha256,
+    artifactDigest,
+    verificationLevel: level,
+    producerPrincipal: producer,
+    verifierPrincipal: verifier,
+    verdict,
+    checks: rec.checks,
+    scope: String(rec.scope || ''),
+    window: String(rec.window || ''),
+    state,
+    canPass,
+    fresh: state === 'valid',
+    freshness,
+    reason,
+    expiresTs,
+    revoked,
+    record: rec,
+  };
+}
+
+export function collectEvidenceViews(records: readonly unknown[], nowMs = Date.now()): EvidenceView[] {
+  const list = Array.isArray(records) ? records : [];
+  return list.map((r) => classifyEvidence(r, nowMs));
+}
+
+/** Render one evidence receipt for the operator view: digest, source commit,
+ *  criteria, verification level, producer/verifier principals, freshness and
+ *  unknown/expired/revoked state. */
+export function renderEvidenceCard(raw: unknown, nowMs = Date.now()): string {
+  if (!raw || typeof raw !== 'object') return '';
+  const v = classifyEvidence(raw, nowMs);
+  const stateCls = v.state === 'valid' ? 'ok' : (v.state === 'unknown' ? 'warn' : 'bad');
+  const passTxt = v.canPass ? 'can pass gate' : 'cannot pass gate';
+  return `<section class="ev-card ev-${esc(v.state)}" aria-label="Evidence receipt">
+    <div class="ev-hd"><span class="ev-tag">evidence</span><span class="ev-state ${stateCls}">${esc(v.state)}</span><span class="ev-level">${esc(v.verificationLevel || 'unknown')}</span><span class="ev-pass">${esc(passTxt)}</span><span class="ev-fresh">${esc(v.freshness)}</span></div>
+    <dl class="ev-dl">
+      <div><dt>digest</dt><dd><code>${esc(v.digest)}</code></dd></div>
+      <div><dt>source_commit</dt><dd><code>${esc(v.sourceCommit)}</code></dd></div>
+      <div><dt>criteria_sha256</dt><dd><code>${esc(v.criteriaSha256)}</code></dd></div>
+      <div><dt>producer</dt><dd>${esc(v.producerPrincipal || '—')}</dd></div>
+      <div><dt>verifier</dt><dd>${esc(v.verifierPrincipal || '—')}</dd></div>
+      <div><dt>verdict</dt><dd>${esc(v.verdict || '—')}</dd></div>
+      ${v.reason ? `<div><dt>state</dt><dd>${esc(v.reason)}</dd></div>` : ''}
+    </dl>
+  </section>`;
 }

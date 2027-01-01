@@ -14,9 +14,9 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
-import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js';
+import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js';
-import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
+import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/mission-dag.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1442,6 +1442,8 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
   /* A reply: reports always render their full final output without truncation
    * or duplicate intermediate process text. */
   const replyHtmlCache = new Map<string, string>();
+  const evidenceByDigest = new Map<string, any>();
+  const evidenceInFlight = new Set<string>();
   function replyHtml(c) {
     const raw = String(c.body ?? '');
     const ck = `${c.id}|${c.kind}|${raw.length}|${reportTraceOpen.has(Number(c.id)) ? 1 : 0}`;
@@ -1464,6 +1466,11 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
       html += reportTrace(f.trace, c.id);
       html += reportPendingHint(f, raw, c.id);
       html += reportNotes(f.notes, c.id, !!f.diff, f.narrative);
+      if (f.receipt) {
+        const rd: any = f.receipt;
+        const srv = rd && rd.artifact_digest ? evidenceByDigest.get(String(rd.artifact_digest)) : null;
+        html += renderEvidenceCard(srv || f.receipt);
+      }
       html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();
@@ -2538,6 +2545,7 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
   let focusId = 0;
   const pinned = new Map();   // messages fetched for a deep link or full-body expansion outside the state window
   const fullThreadInFlight = new Set<number>();
+  const hydrationFailed = new Set<number>();
   function cutNotice(c: any): string {
     if (!c || !c.body_cut) return '';
     const bytes = Number(c.body_bytes || 0);
@@ -2555,6 +2563,8 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
       for (const m of msgs) {
         if (!m || !m.id) continue;
         m.body_cut = false;
+        m.hydration_failed = false;
+        hydrationFailed.delete(Number(m.id));
         pinned.set(Number(m.id), m);
         byId.set(Number(m.id), m);
         mergedCount++;
@@ -2569,6 +2579,12 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
       });
       if (!quiet) toast('Loaded full message');
     } catch (e: any) {
+      hydrationFailed.add(id);
+      for (const m of (state.messages || [])) {
+        if (Number(m.id) === id) m.hydration_failed = true;
+      }
+      lastStructKey = '';
+      renderTimeline(false);
       if (!quiet) toast(e && e.message ? e.message : 'Could not load full message');
     } finally {
       fullThreadInFlight.delete(id);
@@ -2589,6 +2605,48 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
     if (!id || fullThreadInFlight.has(id) || fullLoadQueue.includes(id)) return;
     fullLoadQueue.push(id);
     pumpFullLoadQueue();
+  }
+  /* Any body_cut preview must be hydrated via GET /v1/messages/{id}?single=1
+   * before verdict/todo parsing; until then those consumers treat it as unknown. */
+  function hydrateCutMessages(): void {
+    for (const m of (state.messages || [])) {
+      if (!m || !m.body_cut) continue;
+      const id = Number(m.id || 0);
+      if (!id || hydrationFailed.has(id) || fullThreadInFlight.has(id) || fullLoadQueue.includes(id)) continue;
+      queueFullLoad(id);
+    }
+  }
+  /* Resolve report receipts against the server evidence store (GET /v1/evidence/{digest})
+   * so forged/revoked/expired receipts are authoritative over agent-embedded JSON. */
+  function hydrateEvidenceReceipts(): void {
+    const digests = new Set<string>();
+    for (const m of (state.messages || [])) {
+      if (!m || m.kind !== 'report') continue;
+      const f: any = reportFields(m.body);
+      const rec: any = f && f.receipt;
+      const d = rec && typeof rec.artifact_digest === 'string' ? rec.artifact_digest : '';
+      if (/^[0-9a-f]{64}$/.test(d)) digests.add(d);
+    }
+    for (const d of digests) {
+      if (evidenceByDigest.has(d) || evidenceInFlight.has(d)) continue;
+      evidenceInFlight.add(d);
+      api('/evidence/' + d).then((srv: any) => {
+        evidenceByDigest.set(d, srv && typeof srv === 'object' ? srv : { state: 'unknown', digest: d });
+      }).catch((e: any) => {
+        evidenceByDigest.set(d, { state: 'unknown', digest: d, error: String((e && e.message) || e).slice(0, 120) });
+      }).finally(() => {
+        evidenceInFlight.delete(d);
+        for (const m of (state.messages || [])) {
+          if (!m || m.kind !== 'report') continue;
+          const f: any = reportFields(m.body);
+          const rec: any = f && f.receipt;
+          if (rec && rec.artifact_digest === d) m.receipt_server = evidenceByDigest.get(d);
+        }
+        lastStructKey = '';
+        lastDagKey = '';
+        renderTimeline(false);
+      });
+    }
   }
   function observeCutNotices(): void {
     const host = $('feedScroll');
@@ -4549,7 +4607,7 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
     const tl = $('timeline');
     if (!tl) return;
     const tracks = buildMissionDags(state.messages || [], state.live_progress || []);
-    const dagKey = tracks.map((t) => `${t.id}:${t.status}:${t.latestMsgId}:${t.liveCount}:${t.waitingCount}:${t.nodes.length}:${t.edges.length}`).join('|');
+    const dagKey = missionDagKey(tracks);
     if (!force && dagKey === lastDagKey) return;
     lastDagKey = dagKey;
     const statusLabel: Record<string, string> = {
@@ -4586,7 +4644,7 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
         <div class="mdag-diag">
           <span class="mdag-diag-lbl">auto-study</span>
           <span class="mdag-diag-txt">${esc(tr.diagnosis)}</span>
-          <span class="mdag-diag-meta">${tr.mrCount} MR · ${tr.commitCount} SHA · ${tr.tlaDesignCount} TLA/Design${tr.agents.length ? ' · ' + esc(tr.agents.map(a => '@' + a).join(' ')) : ''}</span>
+          <span class="mdag-diag-meta">${tr.truncated ? `window ${tr.nodes.length}/${tr.totalNodes} · ` : ''}${tr.mrCount} MR · ${tr.commitCount} SHA · ${tr.tlaDesignCount} TLA/Design${tr.agents.length ? ' · ' + esc(tr.agents.map(a => '@' + a).join(' ')) : ''}</span>
         </div>
         <div class="mdag-stages" role="list" aria-label="${esc(tr.title)} delivery stages">
           ${tr.stages.map((st) => `<div class="mdag-stage s-${esc(st.state)}" role="listitem" title="${esc(st.detail)}" aria-label="${esc(`${st.label}: ${st.state} — ${st.detail}`)}">
@@ -6166,6 +6224,8 @@ import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
     s.messages = mergeMessagesWithCache(s.messages || [], mergedMap);
     browserCache.putMessages(s.messages);
     state = s;
+    hydrateCutMessages();
+    hydrateEvidenceReceipts();
     const c: any = s.cluster || {};
     updateClusterText();
     $('clusterPill').classList.toggle('down', !c.role);

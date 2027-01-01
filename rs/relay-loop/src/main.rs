@@ -1053,6 +1053,310 @@ fn detect_cross_domain_drift(root_body: &str, child_body: &str) -> Option<String
     None
 }
 
+/// Minimal strict JSON scanner (std-only) used to validate lifted receipts.
+struct JsonScan<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonScan<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; }
+    }
+    fn lit(&mut self, t: &str) -> bool {
+        if self.s[self.i..].starts_with(t) { self.i += t.len(); true } else { false }
+    }
+    fn parse_string(&mut self) -> bool {
+        if self.i >= self.b.len() || self.b[self.i] != b'"' { return false; }
+        self.i += 1;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' { self.i += 1; return true; }
+            if c == b'\\' {
+                self.i += 1;
+                if self.i >= self.b.len() { return false; }
+                match self.b[self.i] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.i += 1,
+                    b'u' => {
+                        self.i += 1;
+                        for _ in 0..4 {
+                            if self.i >= self.b.len() || !self.b[self.i].is_ascii_hexdigit() {
+                                return false;
+                            }
+                            self.i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                continue;
+            }
+            if c < 0x20 { return false; }
+            match self.s[self.i..].chars().next() {
+                Some(ch) => self.i += ch.len_utf8(),
+                None => return false,
+            }
+        }
+        false
+    }
+    fn parse_number(&mut self) -> bool {
+        if self.i < self.b.len() && self.b[self.i] == b'-' { self.i += 1; }
+        if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+        if self.b[self.i] == b'0' {
+            self.i += 1;
+        } else {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        if self.i < self.b.len() && self.b[self.i] == b'.' {
+            self.i += 1;
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        if self.i < self.b.len() && (self.b[self.i] == b'e' || self.b[self.i] == b'E') {
+            self.i += 1;
+            if self.i < self.b.len() && (self.b[self.i] == b'+' || self.b[self.i] == b'-') {
+                self.i += 1;
+            }
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        true
+    }
+    fn parse_value(&mut self, depth: usize) -> bool {
+        if depth > 32 { return false; }
+        self.skip_ws();
+        if self.i >= self.b.len() { return false; }
+        match self.b[self.i] {
+            b'"' => self.parse_string(),
+            b'{' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b'}' { self.i += 1; return true; }
+                loop {
+                    self.skip_ws();
+                    if !self.parse_string() { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() || self.b[self.i] != b':' { return false; }
+                    self.i += 1;
+                    if !self.parse_value(depth + 1) { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() { return false; }
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b'}' => { self.i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b']' { self.i += 1; return true; }
+                loop {
+                    if !self.parse_value(depth + 1) { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() { return false; }
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b']' => { self.i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            b't' => self.lit("true"),
+            b'f' => self.lit("false"),
+            b'n' => self.lit("null"),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => false,
+        }
+    }
+}
+
+fn is_valid_json(s: &str) -> bool {
+    let mut sc = JsonScan { s, b: s.as_bytes(), i: 0 };
+    if !sc.parse_value(0) { return false; }
+    sc.skip_ws();
+    sc.i == sc.b.len()
+}
+
+/// Parse top-level fields of a JSON object starting at `s`, returning each
+/// key with its value byte range. Trailing text after the closing brace is
+/// allowed so an echoed report envelope can be scanned before unwrapping.
+fn top_level_object_fields(s: &str) -> Option<Vec<(String, (usize, usize))>> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'{') { return None; }
+    let mut i = 1usize;
+    let mut out = Vec::new();
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1; }
+    };
+    skip_ws(&mut i);
+    if i < b.len() && b[i] == b'}' { return Some(out); }
+    loop {
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b'"' { return None; }
+        let key_start = i + 1;
+        let mut j = key_start;
+        let mut esc = false;
+        let mut key_end = None;
+        while j < b.len() {
+            if esc { esc = false; j += 1; continue; }
+            match b[j] {
+                b'\\' => { esc = true; j += 1; }
+                b'"' => { key_end = Some(j); j += 1; break; }
+                _ => j += 1,
+            }
+        }
+        let ke = key_end?;
+        let key = s[key_start..ke].to_string();
+        i = j;
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b':' { return None; }
+        i += 1;
+        skip_ws(&mut i);
+        let val_start = i;
+        let mut sc = JsonScan { s, b, i };
+        if !sc.parse_value(0) { return None; }
+        let val_end = sc.i;
+        out.push((key, (val_start, val_end)));
+        i = val_end;
+        skip_ws(&mut i);
+        if i >= b.len() { return None; }
+        match b[i] {
+            b',' => i += 1,
+            b'}' => { i += 1; break; }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn top_field<'a>(s: &'a str, fields: &[(String, (usize, usize))], key: &str) -> Option<&'a str> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, (a, b))| s[*a..*b].trim())
+}
+fn json_string_content(v: &str) -> Option<&str> {
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        if inner.contains('\\') { return None; }
+        Some(inner)
+    } else {
+        None
+    }
+}
+fn is_lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn is_commit_hex(s: &str) -> bool { is_lower_hex(s, 40) || is_lower_hex(s, 64) }
+fn valid_principal_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+}
+fn valid_scope_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'=' | b'+' | b'@'))
+}
+fn valid_attestation_text(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 512 && !s.trim().is_empty()
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// A receipt envelope is only lifted when it is valid JSON carrying the full
+/// typed evidence schema at top level; malformed/partial blocks stay narrative.
+fn is_receipt_json_object(s: &str) -> bool {
+    if !is_valid_json(s) { return false; }
+    let Some(fields) = top_level_object_fields(s) else { return false; };
+    let str_field = |k: &str| -> Option<&str> { top_field(s, &fields, k).and_then(json_string_content) };
+    if top_field(s, &fields, "schema_version") != Some("1") { return false; }
+    let Some(rt) = str_field("receipt_type") else { return false; };
+    if !matches!(rt, "gate_dev" | "gate_release" | "test" | "deploy" | "soak"
+        | "review" | "readback" | "audit" | "benchmark" | "verification") { return false; }
+    let Some(sc) = str_field("source_commit") else { return false; };
+    if !is_commit_hex(sc) { return false; }
+    if let Some(ts) = top_field(s, &fields, "target_sha") {
+        if let Some(t) = json_string_content(ts) {
+            if !t.is_empty() && !is_commit_hex(t) { return false; }
+        } else if ts != "null" {
+            return false;
+        }
+    }
+    let Some(crit) = str_field("criteria_sha256") else { return false; };
+    if !is_lower_hex(crit, 64) { return false; }
+    let Some(dig) = str_field("artifact_digest") else { return false; };
+    if !is_lower_hex(dig, 64) { return false; }
+    let Some(level) = str_field("verification_level") else { return false; };
+    if !matches!(level, "producer_reported" | "service_attested" | "independently_read") { return false; }
+    let Some(producer) = str_field("producer_principal") else { return false; };
+    if !valid_principal_token(producer) { return false; }
+    let Some(verdict) = str_field("verdict") else { return false; };
+    if !matches!(verdict, "pass" | "fail" | "warn" | "waiting" | "unknown") { return false; }
+    let Some(scope) = str_field("scope") else { return false; };
+    if !valid_scope_token(scope) { return false; }
+    if let Some(w) = top_field(s, &fields, "window") {
+        if let Some(wv) = json_string_content(w) {
+            if !wv.is_empty() && !valid_scope_token(wv) { return false; }
+        } else if w != "null" {
+            return false;
+        }
+    }
+    if let Some(e) = top_field(s, &fields, "expires_ts").or_else(|| top_field(s, &fields, "expires_at")) {
+        if e != "null" && (e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit())) { return false; }
+    }
+    let verifier = str_field("verifier_principal").unwrap_or("");
+    if level == "producer_reported" {
+        if !verifier.is_empty() || verdict == "pass" { return false; }
+    } else {
+        if !valid_principal_token(verifier) || verifier == producer { return false; }
+        let att = str_field("attestation")
+            .or_else(|| str_field("readback"))
+            .or_else(|| str_field("signature"))
+            .or_else(|| str_field("evidence_ref"))
+            .unwrap_or("");
+        if !valid_attestation_text(att) { return false; }
+    }
+    true
+}
+
+/// Lift a top-level `receipt` object already embedded in an agent-echoed
+/// report JSON envelope before `unwrap_nested_report_json` strips that envelope.
+fn extract_inline_receipt_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') { return None; }
+    let fields = top_level_object_fields(trimmed)?;
+    let (start, end) = fields.into_iter().find(|(k, _)| k == "receipt")?.1;
+    let obj = &trimmed[start..end];
+    if is_receipt_json_object(obj) { Some(obj.to_string()) } else { None }
+}
+
+/// Extract a fenced ```relay-receipt JSON block from the report narrative.
+fn extract_relay_receipt(narrative: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut buf = String::new();
+    for line in narrative.lines() {
+        let t = line.trim();
+        if !in_block {
+            if let Some(lang) = t.strip_prefix("```") {
+                if lang.trim().eq_ignore_ascii_case("relay-receipt") {
+                    in_block = true;
+                    buf.clear();
+                }
+            }
+            continue;
+        }
+        if t == "```" {
+            let candidate = buf.trim().to_string();
+            if is_receipt_json_object(&candidate) {
+                return Some(candidate);
+            }
+            in_block = false;
+            buf.clear();
+            continue;
+        }
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    None
+}
+
 fn report_json_with_diff(
     name: &str,
     result: &RunResult,
@@ -1121,6 +1425,14 @@ fn report_json_with_diff(
         }
     }
     let trace = bound_report_trace(trace, MAX_REPORT_TRACE_BYTES);
+    // A failed/cancelled/timed-out turn is never evidence of a pass: only lift
+    // receipts from successful reports so partial output cannot attest a gate.
+    let receipt = if status == "ok" {
+        extract_inline_receipt_json(&result.output)
+            .or_else(|| extract_relay_receipt(&narrative))
+    } else {
+        None
+    };
     let mut merged_notes: Vec<String> = notes.to_vec();
     for w in lint_report_charts(&narrative) {
         if !merged_notes.iter().any(|n| n == &w) {
@@ -1139,6 +1451,10 @@ fn report_json_with_diff(
         out.push_str(&json_string(truncate_reply(note.trim(), 300).as_str()));
     }
     out.push_str("]");
+    if let Some(receipt) = receipt {
+        out.push_str(",\"receipt\":");
+        out.push_str(&receipt);
+    }
     if let Some(d) = diff {
         out.push_str(&format!(",\"diff\":{{\"sha256\":{},\"adds\":{},\"dels\":{},\"truncated\":{},\"files\":[",
             json_string(&d.hash), d.adds, d.dels, if d.truncated { "true" } else { "false" }));

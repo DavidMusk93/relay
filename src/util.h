@@ -38,6 +38,8 @@ typedef struct jval jval;
 
 jval *json_parse(const char *s);
 void json_free(jval *v);
+/* Serialize a parsed JSON value back to compact JSON text. */
+void json_serialize(sb *b, const jval *v);
 jtype j_type(const jval *v);
 long long j_int(const jval *v, long long def);
 const char *j_str(const jval *v, const char *def);
@@ -64,5 +66,8 @@ extern __thread const char *http_extra_headers;
 char *url_encode(const char *s);
 char *base64_encode(const unsigned char *data, size_t len);
 unsigned char *base64_decode(const char *s, size_t *out_len);
+
+/* SHA-256 of `data`, lowercase hex (65 bytes including NUL). */
+void sha256_hex(const void *data, size_t len, char out[65]);
 
 #endif

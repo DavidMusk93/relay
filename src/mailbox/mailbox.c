@@ -45,6 +45,10 @@
 #define REVIEW_SLA_MS (10LL * 60 * 1000)
 #define REVIEW_SLA_SCAN_MS 5000
 #define METRIC_SAMPLES 256
+#define MAX_EVIDENCE_ARTIFACT (256u * 1024u)
+#define MAX_EVIDENCE_CHECKS (64u * 1024u)
+#define MAX_EVIDENCE_RECORDS 1024
+#define MAX_EVIDENCE_TOTAL_BYTES (64u * 1024u * 1024u)
 
 enum metric_id {
     M_STATE = 0, M_SEND, M_POLL, M_ACK, M_REGISTER, M_GROUP, M_FEEDBACK,
@@ -127,6 +131,33 @@ typedef struct {
     long long ts;
 } completion_event_t;
 
+/* Content-addressed evidence receipt. `artifact` holds the stored bytes whose
+ * SHA-256 is `artifact_digest`; `digest` is the content address (same value). */
+typedef struct {
+    char digest[65];
+    char *receipt_type;
+    int schema_version;
+    char *source_commit;
+    char *target_sha;
+    char *criteria_sha256;
+    char *artifact_digest;
+    char *verification_level;
+    char *producer_principal;
+    char *verifier_principal;
+    char *verdict;
+    char *scope;
+    char *window;
+    char *attestation;
+    char *checks;          /* compact JSON text or NULL */
+    char *artifact;
+    size_t artifact_len;
+    long long created_ts;
+    long long expires_ts;
+    int revoked;
+    char *revoked_by;
+    long long revoked_ts;
+} evidence_t;
+
 typedef struct {
     long long reports;
     long long updated_ms;
@@ -152,6 +183,7 @@ typedef struct {
 
 struct mailbox {
     pthread_mutex_t mu;
+    pthread_mutex_t evidence_mu; /* serializes evidence check-and-propose; lock before mu */
     pthread_cond_t cv;
     raft_runtime *rt;
     mailbox_config cfg;
@@ -164,6 +196,7 @@ struct mailbox {
     message_t **msgs; int n_msgs, cap_msgs;
     feedback_t **feedbacks; int n_feedbacks, cap_feedbacks;
     completion_event_t **events; int n_events, cap_events;
+    evidence_t **evidence; int n_evidence, cap_evidence;
     long long event_ack_seq;
     fe_metrics_t fe;
     metric_slot metrics[M_COUNT];
@@ -216,6 +249,75 @@ static int valid_list(const strlist *l, size_t max_items) {
     if (l->n > (int)max_items) return 0;
     for (int i = 0; i < l->n; i++) if (!valid_token(l->v[i], 64)) return 0;
     return 1;
+}
+static int valid_hex_len(const char *s, size_t n) {
+    if (!s || strlen(s) != n) return 0;
+    for (const char *p = s; *p; p++) {
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) return 0;
+    }
+    return 1;
+}
+static int valid_commit_hex(const char *s) { return valid_hex_len(s, 40) || valid_hex_len(s, 64); }
+static int valid_receipt_type(const char *s) {
+    static const char *types[] = {
+        "gate_dev", "gate_release", "test", "deploy", "soak",
+        "review", "readback", "audit", "benchmark", "verification",
+    };
+    if (!s || !*s) return 0;
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        if (!strcmp(s, types[i])) return 1;
+    }
+    return 0;
+}
+static int valid_evidence_level(const char *s) {
+    return s && (!strcmp(s, "producer_reported") || !strcmp(s, "service_attested")
+                 || !strcmp(s, "independently_read"));
+}
+static int valid_evidence_verdict(const char *s) {
+    return s && (!strcmp(s, "pass") || !strcmp(s, "fail") || !strcmp(s, "warn")
+                 || !strcmp(s, "waiting") || !strcmp(s, "unknown"));
+}
+static int valid_principal(const char *s) {
+    if (!s || !*s || strlen(s) > 128) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!(isalnum(*p) || *p == '.' || *p == '_' || *p == '-' || *p == ':' || *p == '@')) return 0;
+    }
+    return 1;
+}
+static int valid_scope_str(const char *s) {
+    if (!s || !*s || strlen(s) > 128) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!(isalnum(*p) || *p == '.' || *p == '_' || *p == '-' || *p == ':'
+              || *p == '/' || *p == '=' || *p == '+' || *p == '@')) return 0;
+    }
+    return 1;
+}
+static int same_opt_str(const char *a, const char *b) {
+    if (!a || !*a) return !b || !*b;
+    if (!b) return 0;
+    return !strcmp(a, b);
+}
+/* Monotonic trust tiers: producer upload < verifier service < independent readback. */
+static int evidence_tier_rank(const char *level) {
+    if (!level) return 0;
+    if (!strcmp(level, "producer_reported")) return 1;
+    if (!strcmp(level, "service_attested")) return 2;
+    if (!strcmp(level, "independently_read")) return 3;
+    return 0;
+}
+static int evidence_is_attested(const evidence_t *e) {
+    return e && e->verification_level && strcmp(e->verification_level, "producer_reported") != 0;
+}
+static int valid_attestation(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n == 0 || n > 512) return 0;
+    int non_space = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 0;
+        if (!isspace(*p)) non_space = 1;
+    }
+    return non_space;
 }
 
 /* ---------------- strlist ---------------- */
@@ -384,6 +486,31 @@ static feedback_t *find_feedback(mailbox *m, long long id) {
     for (int i = m->n_feedbacks - 1; i >= 0; i--) if (m->feedbacks[i]->id == id) return m->feedbacks[i];
     return NULL;
 }
+static void evidence_free(evidence_t *e) {
+    if (!e) return;
+    free(e->receipt_type); free(e->source_commit); free(e->target_sha);
+    free(e->criteria_sha256); free(e->artifact_digest);
+    free(e->verification_level); free(e->producer_principal);
+    free(e->verifier_principal); free(e->verdict); free(e->scope);
+    free(e->window); free(e->attestation); free(e->checks);
+    free(e->artifact); free(e->revoked_by);
+    free(e);
+}
+static evidence_t *find_evidence(mailbox *m, const char *digest) {
+    if (!digest || !*digest) return NULL;
+    for (int i = 0; i < m->n_evidence; i++) {
+        if (!strcmp(m->evidence[i]->digest, digest)) return m->evidence[i];
+    }
+    return NULL;
+}
+static void evidence_insert_locked(mailbox *m, evidence_t *e) {
+    if (find_evidence(m, e->digest)) return; /* content-addressed: idempotent */
+    if (m->n_evidence == m->cap_evidence) {
+        m->cap_evidence = m->cap_evidence ? m->cap_evidence * 2 : 32;
+        m->evidence = xrealloc(m->evidence, sizeof(evidence_t *) * (size_t)m->cap_evidence);
+    }
+    m->evidence[m->n_evidence++] = e;
+}
 static void message_free(message_t *msg) {
     free(msg->from); free(msg->kind); free(msg->body);
     free(msg->state); free(msg->owner);
@@ -478,6 +605,8 @@ static void clear_state(mailbox *m) {
     free(m->feedbacks); m->feedbacks = NULL; m->n_feedbacks = 0; m->cap_feedbacks = 0;
     for (int i = 0; i < m->n_events; i++) completion_event_free(m->events[i]);
     free(m->events); m->events = NULL; m->n_events = 0; m->cap_events = 0;
+    for (int i = 0; i < m->n_evidence; i++) evidence_free(m->evidence[i]);
+    free(m->evidence); m->evidence = NULL; m->n_evidence = 0; m->cap_evidence = 0;
     m->event_ack_seq = 0;
 }
 
@@ -971,6 +1100,63 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
     } else if (!strcmp(op, "events_ack")) {
         long long seq = j_int(j_get(cmd, "seq"), 0);
         if (seq > m->event_ack_seq) m->event_ack_seq = seq;
+    } else if (!strcmp(op, "evidence")) {
+        const char *digest = j_str(j_get(cmd, "digest"), "");
+        if (valid_hex_len(digest, 64)) {
+            evidence_t *e = xcalloc(1, sizeof(*e));
+            snprintf(e->digest, sizeof(e->digest), "%s", digest);
+            e->receipt_type = xstrdup(j_str(j_get(cmd, "receipt_type"), ""));
+            e->schema_version = (int)j_int(j_get(cmd, "schema_version"), 0);
+            e->source_commit = xstrdup(j_str(j_get(cmd, "source_commit"), ""));
+            e->target_sha = xstrdup(j_str(j_get(cmd, "target_sha"), ""));
+            e->criteria_sha256 = xstrdup(j_str(j_get(cmd, "criteria_sha256"), ""));
+            e->artifact_digest = xstrdup(j_str(j_get(cmd, "artifact_digest"), ""));
+            e->verification_level = xstrdup(j_str(j_get(cmd, "verification_level"), ""));
+            e->producer_principal = xstrdup(j_str(j_get(cmd, "producer_principal"), ""));
+            e->verifier_principal = xstrdup(j_str(j_get(cmd, "verifier_principal"), ""));
+            e->verdict = xstrdup(j_str(j_get(cmd, "verdict"), ""));
+            e->scope = xstrdup(j_str(j_get(cmd, "scope"), ""));
+            e->window = xstrdup(j_str(j_get(cmd, "window"), ""));
+            e->attestation = xstrdup(j_str(j_get(cmd, "attestation"), ""));
+            const jval *checks = j_get(cmd, "checks");
+            if (checks && j_type(checks) != J_NULL) {
+                sb cj; sb_init(&cj);
+                json_serialize(&cj, checks);
+                e->checks = cj.s;
+            }
+            const char *artifact = j_str(j_get(cmd, "artifact"), "");
+            e->artifact = xstrdup(artifact);
+            e->artifact_len = strlen(artifact);
+            e->created_ts = j_int(j_get(cmd, "created_ts"), 0);
+            e->expires_ts = j_int(j_get(cmd, "expires_ts"), 0);
+            e->revoked = (int)j_int(j_get(cmd, "revoked"), 0);
+            e->revoked_by = xstrdup(j_str(j_get(cmd, "revoked_by"), ""));
+            e->revoked_ts = j_int(j_get(cmd, "revoked_ts"), 0);
+            int replace = j_bool(j_get(cmd, "replace"), 0);
+            evidence_t *existing = find_evidence(m, e->digest);
+            if (existing && replace) {
+                for (int i = 0; i < m->n_evidence; i++) {
+                    if (m->evidence[i] == existing) {
+                        evidence_free(existing);
+                        m->evidence[i] = e;
+                        break;
+                    }
+                }
+            } else if (existing) {
+                evidence_free(e);
+            } else {
+                evidence_insert_locked(m, e);
+            }
+        }
+    } else if (!strcmp(op, "evidence_revoke")) {
+        const char *digest = j_str(j_get(cmd, "digest"), "");
+        evidence_t *e = find_evidence(m, digest);
+        if (e) {
+            e->revoked = 1;
+            free(e->revoked_by);
+            e->revoked_by = xstrdup(j_str(j_get(cmd, "revoked_by"), ""));
+            e->revoked_ts = j_int(j_get(cmd, "revoked_ts"), 0);
+        }
     }
     json_free(cmd);
     pthread_cond_broadcast(&m->cv);
@@ -1060,6 +1246,27 @@ static void sb_feedback(sb *b, const feedback_t *fb) {
     sb_puts(b, ",\"note\":"); sb_json_str(b, fb->note ? fb->note : "", strlen(fb->note ? fb->note : ""));
     sb_printf(b, ",\"ts\":%lld,\"updated_ts\":%lld}", fb->ts, fb->updated_ts);
 }
+static void sb_evidence(sb *b, const evidence_t *e) {
+    sb_puts(b, "{\"digest\":"); sb_json_str(b, e->digest, strlen(e->digest));
+    sb_puts(b, ",\"receipt_type\":"); sb_json_str(b, e->receipt_type ? e->receipt_type : "", strlen(e->receipt_type ? e->receipt_type : ""));
+    sb_printf(b, ",\"schema_version\":%d", e->schema_version);
+    sb_puts(b, ",\"source_commit\":"); sb_json_str(b, e->source_commit ? e->source_commit : "", strlen(e->source_commit ? e->source_commit : ""));
+    sb_puts(b, ",\"target_sha\":"); sb_json_str(b, e->target_sha ? e->target_sha : "", strlen(e->target_sha ? e->target_sha : ""));
+    sb_puts(b, ",\"criteria_sha256\":"); sb_json_str(b, e->criteria_sha256 ? e->criteria_sha256 : "", strlen(e->criteria_sha256 ? e->criteria_sha256 : ""));
+    sb_puts(b, ",\"artifact_digest\":"); sb_json_str(b, e->artifact_digest ? e->artifact_digest : "", strlen(e->artifact_digest ? e->artifact_digest : ""));
+    sb_puts(b, ",\"verification_level\":"); sb_json_str(b, e->verification_level ? e->verification_level : "", strlen(e->verification_level ? e->verification_level : ""));
+    sb_puts(b, ",\"producer_principal\":"); sb_json_str(b, e->producer_principal ? e->producer_principal : "", strlen(e->producer_principal ? e->producer_principal : ""));
+    sb_puts(b, ",\"verifier_principal\":"); sb_json_str(b, e->verifier_principal ? e->verifier_principal : "", strlen(e->verifier_principal ? e->verifier_principal : ""));
+    sb_puts(b, ",\"verdict\":"); sb_json_str(b, e->verdict ? e->verdict : "", strlen(e->verdict ? e->verdict : ""));
+    sb_puts(b, ",\"scope\":"); sb_json_str(b, e->scope ? e->scope : "", strlen(e->scope ? e->scope : ""));
+    sb_puts(b, ",\"window\":"); sb_json_str(b, e->window ? e->window : "", strlen(e->window ? e->window : ""));
+    sb_puts(b, ",\"attestation\":"); sb_json_str(b, e->attestation ? e->attestation : "", strlen(e->attestation ? e->attestation : ""));
+    sb_puts(b, ",\"checks\":"); if (e->checks && e->checks[0]) sb_puts(b, e->checks); else sb_puts(b, "null");
+    sb_puts(b, ",\"artifact\":"); sb_json_str(b, e->artifact ? e->artifact : "", e->artifact_len);
+    sb_printf(b, ",\"created_ts\":%lld,\"expires_ts\":%lld,\"revoked\":%s", e->created_ts, e->expires_ts, e->revoked ? "true" : "false");
+    sb_puts(b, ",\"revoked_by\":"); sb_json_str(b, e->revoked_by ? e->revoked_by : "", strlen(e->revoked_by ? e->revoked_by : ""));
+    sb_printf(b, ",\"revoked_ts\":%lld}", e->revoked_ts);
+}
 
 int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     mailbox *m = ctx;
@@ -1081,6 +1288,8 @@ int mb_snapshot_cb(void *ctx, void **out, size_t *out_len) {
     for (int i = 0; i < m->n_feedbacks; i++) { if (i) sb_putc(&b, ','); sb_feedback(&b, m->feedbacks[i]); }
     sb_printf(&b, "],\"event_ack_seq\":%lld,\"completion_events\":[", m->event_ack_seq);
     for (int i = 0; i < m->n_events; i++) { if (i) sb_putc(&b, ','); sb_completion_event(&b, m->events[i]); }
+    sb_puts(&b, "],\"evidence\":[");
+    for (int i = 0; i < m->n_evidence; i++) { if (i) sb_putc(&b, ','); sb_evidence(&b, m->evidence[i]); }
     sb_puts(&b, "]}");
     pthread_mutex_unlock(&m->mu);
     *out = b.s; *out_len = b.len;
@@ -1238,6 +1447,41 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
             m->events = xrealloc(m->events, sizeof(completion_event_t *) * (size_t)m->cap_events);
         }
         m->events[m->n_events++] = ev;
+    }
+    const jval *evid = j_get(root, "evidence");
+    for (int i = 0; i < j_len(evid); i++) {
+        const jval *je = j_at(evid, i);
+        evidence_t *e = xcalloc(1, sizeof(*e));
+        snprintf(e->digest, sizeof(e->digest), "%s", j_str(j_get(je, "digest"), ""));
+        e->receipt_type = xstrdup(j_str(j_get(je, "receipt_type"), ""));
+        e->schema_version = (int)j_int(j_get(je, "schema_version"), 0);
+        e->source_commit = xstrdup(j_str(j_get(je, "source_commit"), ""));
+        e->target_sha = xstrdup(j_str(j_get(je, "target_sha"), ""));
+        e->criteria_sha256 = xstrdup(j_str(j_get(je, "criteria_sha256"), ""));
+        e->artifact_digest = xstrdup(j_str(j_get(je, "artifact_digest"), ""));
+        e->verification_level = xstrdup(j_str(j_get(je, "verification_level"), ""));
+        e->producer_principal = xstrdup(j_str(j_get(je, "producer_principal"), ""));
+        e->verifier_principal = xstrdup(j_str(j_get(je, "verifier_principal"), ""));
+        e->verdict = xstrdup(j_str(j_get(je, "verdict"), ""));
+        e->scope = xstrdup(j_str(j_get(je, "scope"), ""));
+        e->window = xstrdup(j_str(j_get(je, "window"), ""));
+        e->attestation = xstrdup(j_str(j_get(je, "attestation"), ""));
+        const jval *checks = j_get(je, "checks");
+        if (checks && j_type(checks) != J_NULL) {
+            sb cj; sb_init(&cj);
+            json_serialize(&cj, checks);
+            e->checks = cj.s;
+        }
+        const char *artifact = j_str(j_get(je, "artifact"), "");
+        e->artifact = xstrdup(artifact);
+        e->artifact_len = strlen(artifact);
+        e->created_ts = j_int(j_get(je, "created_ts"), 0);
+        e->expires_ts = j_int(j_get(je, "expires_ts"), 0);
+        e->revoked = j_bool(j_get(je, "revoked"), 0) ? 1 : 0;
+        e->revoked_by = xstrdup(j_str(j_get(je, "revoked_by"), ""));
+        e->revoked_ts = j_int(j_get(je, "revoked_ts"), 0);
+        if (valid_hex_len(e->digest, 64)) evidence_insert_locked(m, e);
+        else evidence_free(e);
     }
     pthread_mutex_unlock(&m->mu);
     json_free(root);
@@ -2197,6 +2441,321 @@ static long long state_window_from(mailbox *m) {
     return window_from;
 }
 
+static void handle_evidence_post(hctx *x, const jval *b) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    if (j_int(j_get(b, "schema_version"), -1) != 1) {
+        send_err(x->c, 400, "schema_version must be 1"); return;
+    }
+    const char *receipt_type = j_str(j_get(b, "receipt_type"), "");
+    if (!valid_receipt_type(receipt_type)) { send_err(x->c, 400, "invalid receipt_type"); return; }
+    const char *source_commit = j_str(j_get(b, "source_commit"), "");
+    if (!valid_commit_hex(source_commit)) {
+        send_err(x->c, 400, "source_commit must be 40 or 64 lowercase hex"); return;
+    }
+    const char *target_sha = j_str(j_get(b, "target_sha"), "");
+    if (*target_sha && !valid_commit_hex(target_sha)) {
+        send_err(x->c, 400, "target_sha must be 40 or 64 lowercase hex"); return;
+    }
+    const char *criteria = j_str(j_get(b, "criteria_sha256"), "");
+    if (!valid_hex_len(criteria, 64)) {
+        send_err(x->c, 400, "criteria_sha256 must be 64 lowercase hex"); return;
+    }
+    const char *digest = j_str(j_get(b, "artifact_digest"), "");
+    if (!valid_hex_len(digest, 64)) {
+        send_err(x->c, 400, "artifact_digest must be 64 lowercase hex"); return;
+    }
+    const char *level = j_str(j_get(b, "verification_level"), "");
+    if (!valid_evidence_level(level)) { send_err(x->c, 400, "invalid verification_level"); return; }
+    const char *verdict = j_str(j_get(b, "verdict"), "");
+    if (!valid_evidence_verdict(verdict)) { send_err(x->c, 400, "invalid verdict"); return; }
+    const char *producer = j_str(j_get(b, "producer_principal"), "");
+    if (!valid_principal(producer)) { send_err(x->c, 400, "producer_principal required"); return; }
+    const char *verifier = j_str(j_get(b, "verifier_principal"), "");
+    if (*verifier && !valid_principal(verifier)) {
+        send_err(x->c, 400, "invalid verifier_principal"); return;
+    }
+    if (!strcmp(level, "producer_reported") && *verifier) {
+        send_err(x->c, 400, "verifier_principal not allowed for producer_reported"); return;
+    }
+    /* Bind uploader identity to the mTLS CN: producer_reported uploads must come
+     * from the producer (same rule as handle_send); attested tiers must come from
+     * the named independent verifier so a producer cannot self-issue a pass. */
+    if (!strcmp(level, "producer_reported")) {
+        if (!x->is_admin && strcmp(producer, x->principal) != 0) {
+            send_err(x->c, 403, "producer_principal must match cert CN"); return;
+        }
+    } else if (*verifier && !x->is_admin && strcmp(verifier, x->principal) != 0) {
+        send_err(x->c, 403, "attested receipt must be uploaded by verifier_principal"); return;
+    }
+    const char *scope = j_str(j_get(b, "scope"), "");
+    if (!valid_scope_str(scope)) { send_err(x->c, 400, "scope required (1-128 token chars)"); return; }
+    const char *window = j_str(j_get(b, "window"), "");
+    if (*window && !valid_scope_str(window)) { send_err(x->c, 400, "invalid window"); return; }
+    const char *attestation = j_str(j_get(b, "attestation"), "");
+    if (!*attestation) attestation = j_str(j_get(b, "readback"), "");
+    if (!*attestation) attestation = j_str(j_get(b, "signature"), "");
+    if (!*attestation) attestation = j_str(j_get(b, "evidence_ref"), "");
+    if (strlen(attestation) > 512) { send_err(x->c, 400, "attestation too long (max 512)"); return; }
+    long long expires_ts = j_int(j_get(b, "expires_ts"), j_int(j_get(b, "expires_at"), 0));
+    if (expires_ts < 0) { send_err(x->c, 400, "invalid expires_ts"); return; }
+    const char *artifact = j_str(j_get(b, "artifact"), NULL);
+    if (!artifact) artifact = j_str(j_get(b, "content"), NULL);
+    if (!artifact) { send_err(x->c, 400, "artifact required (stored bytes)"); return; }
+    size_t alen = strlen(artifact);
+    if (alen == 0) { send_err(x->c, 400, "artifact must not be empty"); return; }
+    if (alen > MAX_EVIDENCE_ARTIFACT) { send_err(x->c, 400, "artifact too large (max 256 KiB)"); return; }
+    char computed[65];
+    sha256_hex(artifact, alen, computed);
+    if (strcmp(computed, digest) != 0) {
+        send_err(x->c, 400, "artifact_digest must equal sha256(stored bytes)"); return;
+    }
+    if (!strcmp(level, "producer_reported")) {
+        /* Upload-only tier: a producer can never attest its own pass. */
+        if (!strcmp(verdict, "pass")) {
+            send_err(x->c, 400, "producer_reported receipt cannot attest pass"); return;
+        }
+    } else {
+        if (!*verifier) {
+            send_err(x->c, 400, "verifier_principal required for attested receipt"); return;
+        }
+        if (!strcmp(verifier, producer)) {
+            send_err(x->c, 400, "verifier_principal must be independent of producer_principal"); return;
+        }
+        if (!valid_attestation(attestation)) {
+            send_err(x->c, 400, "attestation/readback required for attested receipt"); return;
+        }
+    }
+    const jval *checks = j_get(b, "checks");
+    char *checks_json = NULL;
+    if (checks && j_type(checks) != J_NULL) {
+        sb cj; sb_init(&cj);
+        json_serialize(&cj, checks);
+        if (cj.len > MAX_EVIDENCE_CHECKS) {
+            sb_free(&cj); send_err(x->c, 400, "checks too large (max 64 KiB)"); return;
+        }
+        checks_json = cj.s;
+    }
+    pthread_mutex_lock(&m->evidence_mu);
+    int existed = 0;       /* 0=new, 1=duplicate, 2=conflict, 3=needs producer upload, 4=quota */
+    int same = 0, replace = 0, advance = 0, reset = 0;
+    pthread_mutex_lock(&m->mu);
+    evidence_t *prev = find_evidence(m, digest);
+    if (prev) {
+        existed = 1;
+        int binding_same = !strcmp(prev->receipt_type, receipt_type)
+            && !strcmp(prev->source_commit, source_commit)
+            && !strcmp(prev->target_sha, target_sha)
+            && !strcmp(prev->criteria_sha256, criteria)
+            && !strcmp(prev->producer_principal, producer)
+            && !strcmp(prev->scope, scope)
+            && !strcmp(prev->window, window);
+        same = binding_same
+            && !strcmp(prev->verdict, verdict)
+            && !strcmp(prev->verification_level, level)
+            && !strcmp(prev->verifier_principal, verifier)
+            && !strcmp(prev->attestation, attestation)
+            && prev->expires_ts == expires_ts
+            && same_opt_str(prev->checks, checks_json);
+        int prev_revoked = prev->revoked || prev->revoked_ts > 0;
+        long long now = wall_ms();
+        int prev_expired = !prev_revoked && prev->expires_ts > 0 && now > prev->expires_ts;
+        if (prev_revoked || prev_expired) {
+            /* Revoked/expired records reset to producer_reported on re-upload. */
+            if (binding_same && !strcmp(level, "producer_reported")) { replace = 1; reset = 1; }
+            else if (!same) existed = 2;
+        } else if (same) {
+            /* idempotent content-addressed retry */
+        } else if (binding_same && evidence_tier_rank(level) > evidence_tier_rank(prev->verification_level)) {
+            /* Monotonic trust-tier advancement while active. */
+            replace = 1;
+            advance = 1;
+        } else {
+            existed = 2;
+        }
+    } else if (!strcmp(level, "service_attested")) {
+        /* service_attested is an attestation of a stored producer upload. */
+        existed = 3;
+    } else {
+        size_t total = alen;
+        for (int i = 0; i < m->n_evidence; i++) total += m->evidence[i]->artifact_len;
+        if (m->n_evidence >= MAX_EVIDENCE_RECORDS || total > MAX_EVIDENCE_TOTAL_BYTES) existed = 4;
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (existed == 4) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 413, "evidence store quota exceeded");
+        return;
+    }
+    if (existed == 3) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 409, "service_attested requires prior producer_reported upload");
+        return;
+    }
+    if (existed == 2) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 409, "digest already stored with conflicting or lower-tier receipt");
+        return;
+    }
+    if (existed == 1 && same) {
+        free(checks_json);
+        pthread_mutex_unlock(&m->evidence_mu);
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_puts(&out, ",\"idempotent\":true}");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+        return;
+    }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"evidence\",\"digest\":"); sb_json_str(&cmd, digest, strlen(digest));
+    sb_puts(&cmd, ",\"receipt_type\":"); sb_json_str(&cmd, receipt_type, strlen(receipt_type));
+    sb_puts(&cmd, ",\"schema_version\":1,\"source_commit\":"); sb_json_str(&cmd, source_commit, strlen(source_commit));
+    sb_puts(&cmd, ",\"target_sha\":"); sb_json_str(&cmd, target_sha, strlen(target_sha));
+    sb_puts(&cmd, ",\"criteria_sha256\":"); sb_json_str(&cmd, criteria, strlen(criteria));
+    sb_puts(&cmd, ",\"artifact_digest\":"); sb_json_str(&cmd, digest, strlen(digest));
+    sb_puts(&cmd, ",\"verification_level\":"); sb_json_str(&cmd, level, strlen(level));
+    sb_puts(&cmd, ",\"producer_principal\":"); sb_json_str(&cmd, producer, strlen(producer));
+    sb_puts(&cmd, ",\"verifier_principal\":"); sb_json_str(&cmd, verifier, strlen(verifier));
+    sb_puts(&cmd, ",\"verdict\":"); sb_json_str(&cmd, verdict, strlen(verdict));
+    sb_puts(&cmd, ",\"scope\":"); sb_json_str(&cmd, scope, strlen(scope));
+    sb_puts(&cmd, ",\"window\":"); sb_json_str(&cmd, window, strlen(window));
+    sb_puts(&cmd, ",\"attestation\":"); sb_json_str(&cmd, attestation, strlen(attestation));
+    sb_puts(&cmd, ",\"checks\":");
+    if (checks_json) sb_puts(&cmd, checks_json); else sb_puts(&cmd, "null");
+    sb_puts(&cmd, ",\"artifact\":"); sb_json_str(&cmd, artifact, alen);
+    sb_printf(&cmd, ",\"created_ts\":%lld,\"expires_ts\":%lld,\"revoked\":0,\"revoked_by\":\"\",\"revoked_ts\":0,\"replace\":%d}",
+              wall_ms(), expires_ts, replace ? 1 : 0);
+    free(checks_json);
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    pthread_mutex_unlock(&m->evidence_mu);
+    if (rc == 0) {
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_printf(&out, ",\"idempotent\":false%s%s}",
+                  advance ? ",\"advanced\":true" : "",
+                  reset ? ",\"reset\":true" : "");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
+}
+
+static void handle_evidence_get(hctx *x, const char *digest) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    if (!valid_hex_len(digest, 64)) {
+        send_err(x->c, 400, "invalid digest (64 lowercase hex)"); return;
+    }
+    int rrc = raft_rt_read_index(m->rt, 2000);
+    metric_record(m, M_READ_INDEX, now_ms() - t0, rrc != 0);
+    if (rrc != 0) { send_err(x->c, 503, "read barrier failed"); return; }
+    pthread_mutex_lock(&m->mu);
+    evidence_t *e = find_evidence(m, digest);
+    if (!e) { pthread_mutex_unlock(&m->mu); send_err(x->c, 404, "evidence not found"); return; }
+    /* A digest is never a bearer credential: re-authorize the current
+     * principal on every fetch (admin/lead, producer, or named verifier). */
+    int allowed = x->is_admin
+        || (e->producer_principal && !strcmp(e->producer_principal, x->principal))
+        || (evidence_is_attested(e) && e->verifier_principal && e->verifier_principal[0]
+            && !strcmp(e->verifier_principal, x->principal));
+    if (!allowed) {
+        pthread_mutex_unlock(&m->mu);
+        send_err(x->c, 403, "current principal is not authorized to read this evidence");
+        return;
+    }
+    long long now = wall_ms();
+    int revoked = e->revoked || e->revoked_ts > 0;
+    int expired = !revoked && e->expires_ts > 0 && now > e->expires_ts;
+    const char *state = revoked ? "revoked" : (expired ? "expired" : "valid");
+    int can_pass = !revoked && !expired && !strcmp(e->verdict, "pass")
+        && (!strcmp(e->verification_level, "independently_read")
+            || !strcmp(e->verification_level, "service_attested"));
+    sb out; sb_init(&out);
+    sb_puts(&out, "{\"digest\":"); sb_json_str(&out, e->digest, strlen(e->digest));
+    sb_puts(&out, ",\"receipt_type\":"); sb_json_str(&out, e->receipt_type ? e->receipt_type : "", strlen(e->receipt_type ? e->receipt_type : ""));
+    sb_printf(&out, ",\"schema_version\":%d", e->schema_version);
+    sb_puts(&out, ",\"source_commit\":"); sb_json_str(&out, e->source_commit ? e->source_commit : "", strlen(e->source_commit ? e->source_commit : ""));
+    sb_puts(&out, ",\"target_sha\":"); sb_json_str(&out, e->target_sha ? e->target_sha : "", strlen(e->target_sha ? e->target_sha : ""));
+    sb_puts(&out, ",\"criteria_sha256\":"); sb_json_str(&out, e->criteria_sha256 ? e->criteria_sha256 : "", strlen(e->criteria_sha256 ? e->criteria_sha256 : ""));
+    sb_puts(&out, ",\"artifact_digest\":"); sb_json_str(&out, e->artifact_digest ? e->artifact_digest : "", strlen(e->artifact_digest ? e->artifact_digest : ""));
+    sb_puts(&out, ",\"verification_level\":"); sb_json_str(&out, e->verification_level ? e->verification_level : "", strlen(e->verification_level ? e->verification_level : ""));
+    sb_puts(&out, ",\"producer_principal\":"); sb_json_str(&out, e->producer_principal ? e->producer_principal : "", strlen(e->producer_principal ? e->producer_principal : ""));
+    sb_puts(&out, ",\"verifier_principal\":"); sb_json_str(&out, e->verifier_principal ? e->verifier_principal : "", strlen(e->verifier_principal ? e->verifier_principal : ""));
+    sb_puts(&out, ",\"verdict\":"); sb_json_str(&out, e->verdict ? e->verdict : "", strlen(e->verdict ? e->verdict : ""));
+    sb_puts(&out, ",\"scope\":"); sb_json_str(&out, e->scope ? e->scope : "", strlen(e->scope ? e->scope : ""));
+    sb_puts(&out, ",\"window\":"); sb_json_str(&out, e->window ? e->window : "", strlen(e->window ? e->window : ""));
+    sb_puts(&out, ",\"attestation\":"); sb_json_str(&out, e->attestation ? e->attestation : "", strlen(e->attestation ? e->attestation : ""));
+    sb_puts(&out, ",\"checks\":"); if (e->checks && e->checks[0]) sb_puts(&out, e->checks); else sb_puts(&out, "null");
+    sb_puts(&out, ",\"artifact\":"); sb_json_str(&out, e->artifact ? e->artifact : "", e->artifact_len);
+    sb_printf(&out, ",\"created_ts\":%lld,\"expires_ts\":%lld,\"revoked\":%s",
+              e->created_ts, e->expires_ts, revoked ? "true" : "false");
+    sb_puts(&out, ",\"revoked_by\":"); sb_json_str(&out, e->revoked_by ? e->revoked_by : "", strlen(e->revoked_by ? e->revoked_by : ""));
+    sb_printf(&out, ",\"revoked_ts\":%lld,\"state\":\"%s\",\"can_pass\":%s}",
+              e->revoked_ts, state, can_pass ? "true" : "false");
+    pthread_mutex_unlock(&m->mu);
+    send_json(x->c, 200, out.s); sb_free(&out);
+    metric_record(m, M_STATE, now_ms() - t0, 0);
+}
+
+static void handle_evidence_revoke(hctx *x, const char *digest) {
+    mailbox *m = x->m;
+    long long t0 = now_ms();
+    if (!valid_hex_len(digest, 64)) {
+        send_err(x->c, 400, "invalid digest (64 lowercase hex)"); return;
+    }
+    pthread_mutex_lock(&m->evidence_mu);
+    pthread_mutex_lock(&m->mu);
+    evidence_t *e = find_evidence(m, digest);
+    if (!e) {
+        pthread_mutex_unlock(&m->mu);
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 404, "evidence not found");
+        return;
+    }
+    int allowed = x->is_admin
+        || (e->producer_principal && !strcmp(e->producer_principal, x->principal))
+        || (evidence_is_attested(e) && e->verifier_principal && e->verifier_principal[0]
+            && !strcmp(e->verifier_principal, x->principal));
+    int already = e->revoked || e->revoked_ts > 0;
+    pthread_mutex_unlock(&m->mu);
+    if (!allowed) {
+        pthread_mutex_unlock(&m->evidence_mu);
+        send_err(x->c, 403, "current principal is not authorized to revoke this evidence");
+        return;
+    }
+    if (already) {
+        pthread_mutex_unlock(&m->evidence_mu);
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_puts(&out, ",\"revoked\":true,\"idempotent\":true}");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+        return;
+    }
+    sb cmd; sb_init(&cmd);
+    sb_puts(&cmd, "{\"op\":\"evidence_revoke\",\"digest\":"); sb_json_str(&cmd, digest, strlen(digest));
+    sb_puts(&cmd, ",\"revoked_by\":"); sb_json_str(&cmd, x->principal, strlen(x->principal));
+    sb_printf(&cmd, ",\"revoked_ts\":%lld}", wall_ms());
+    long long idx = 0;
+    int rc = propose(m, &cmd, &idx);
+    sb_free(&cmd);
+    pthread_mutex_unlock(&m->evidence_mu);
+    if (rc == 0) {
+        sb out; sb_init(&out);
+        sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
+        sb_puts(&out, ",\"revoked\":true,\"idempotent\":false}");
+        send_json(x->c, 200, out.s); sb_free(&out);
+        metric_record(m, M_SEND, now_ms() - t0, 0);
+    } else if (rc == -1) { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }
+    else { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 500, "propose failed"); }
+}
+
 static void handle_state(hctx *x) {
     mailbox *m = x->m;
     long long t0 = now_ms();
@@ -2991,6 +3550,34 @@ static void route_conn(mailbox *m, hconn *c, hreq *r, int is_api, const char *pe
         if (!strcmp(method, "GET")) { handle_log(&x); return; }
         send_err_allow(c, 405, "GET", "method not allowed"); return;
     }
+    if (!strcmp(rest, "/v1/evidence")) {
+        if (!strcmp(method, "POST")) {
+            jval *b = json_parse(r->body ? r->body : "");
+            if (!b) { send_err(c, 400, "bad json"); return; }
+            handle_evidence_post(&x, b); json_free(b); return;
+        }
+        send_err_allow(c, 405, "POST", "method not allowed"); return;
+    }
+    if (!strncmp(rest, "/v1/evidence/", 13)) {
+        const char *p = rest + 13;
+        const char *slash = strchr(p, '/');
+        if (slash) {
+            if (!strcmp(slash, "/revoke")) {
+                if (!strcmp(method, "POST")) {
+                    size_t n = (size_t)(slash - p);
+                    if (n != 64) { send_err(c, 400, "invalid digest (64 lowercase hex)"); return; }
+                    char dg[65];
+                    memcpy(dg, p, n); dg[n] = 0;
+                    handle_evidence_revoke(&x, dg);
+                    return;
+                }
+                send_err_allow(c, 405, "POST", "method not allowed"); return;
+            }
+            send_err(c, 404, "not found"); return;
+        }
+        if (!strcmp(method, "GET")) { handle_evidence_get(&x, p); return; }
+        send_err_allow(c, 405, "GET", "method not allowed"); return;
+    }
     if (!strcmp(rest, "/v1/messages")) {
         if (!strcmp(method, "POST")) {
             jval *b = json_parse(r->body ? r->body : "");
@@ -3124,6 +3711,7 @@ static int bind_listener(const char *addr) {
 mailbox *mailbox_new(const mailbox_config *cfg) {
     mailbox *m = xcalloc(1, sizeof(*m));
     pthread_mutex_init(&m->mu, NULL);
+    pthread_mutex_init(&m->evidence_mu, NULL);
     pthread_cond_init(&m->cv, NULL);
     m->cfg = *cfg;
     m->node_id = cfg->node_id;
@@ -3144,6 +3732,7 @@ void mailbox_free(mailbox *m) {
     for (int i = 0; i < 128; i++) (void)i;
     if (m->active_conns == 0 && m->api_srv_ctx) tls_ctx_free(m->api_srv_ctx);
     free(m->base_path);
+    pthread_mutex_destroy(&m->evidence_mu);
     pthread_mutex_destroy(&m->mu);
     pthread_cond_destroy(&m->cv);
     free(m);

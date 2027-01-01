@@ -59,6 +59,10 @@ int main(void) {
         "{\"op\":\"send\",\"from\":\"alice\",\"to\":[\"#chatroom\"],\"kind\":\"report\",\"body\":\"{\\\"v\\\":1,\\\"status\\\":\\\"ok\\\",\\\"narrative\\\":\\\"kache sharded index shipped\\\"}\",\"ts\":32,\"reply_to\":9}",
         "{\"op\":\"events_ack\",\"seq\":26}",
         "{\"op\":\"events_ack\",\"seq\":10}",
+        /* content-addressed evidence receipt; the second duplicate must be ignored */
+        "{\"op\":\"evidence\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_type\":\"test\",\"schema_version\":1,\"source_commit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"criteria_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"artifact_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"verification_level\":\"independently_read\",\"producer_principal\":\"alice\",\"verifier_principal\":\"bob\",\"verdict\":\"pass\",\"scope\":\"unit\",\"window\":\"1h\",\"attestation\":\"readback\",\"checks\":{\"ok\":true},\"artifact\":\"evidence-bytes\",\"created_ts\":123,\"expires_ts\":0}",
+        "{\"op\":\"evidence\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_type\":\"test\",\"schema_version\":1,\"source_commit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"criteria_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"artifact_digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"verification_level\":\"producer_reported\",\"producer_principal\":\"alice\",\"verifier_principal\":\"\",\"verdict\":\"fail\",\"scope\":\"unit\",\"window\":\"1h\",\"attestation\":\"\",\"checks\":null,\"artifact\":\"evidence-bytes\",\"created_ts\":124,\"expires_ts\":0}",
+        "{\"op\":\"evidence_revoke\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"revoked_by\":\"bob\",\"revoked_ts\":456}",
         ext1, ext2, ext3,
     };
     int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
@@ -124,6 +128,18 @@ int main(void) {
           "review_escalation must emit a human-decision completion event");
     CHECK(strstr(sa, "\"event_ack_seq\":26") != NULL,
           "events_ack must advance monotonically and ignore stale ack seq 10");
+    /* content-addressed evidence store: one record per digest, preserved in snapshot */
+    int ev_count = 0;
+    for (const char *q = sa; (q = strstr(q, "\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"")) != NULL; q++) ev_count++;
+    CHECK(ev_count == 1, "duplicate evidence digest must stay idempotent, got %d records", ev_count);
+    CHECK(strstr(sa, "\"evidence\":[{") != NULL, "evidence array missing from snapshot");
+    CHECK(strstr(sa, "\"artifact\":\"evidence-bytes\"") != NULL, "evidence artifact missing from snapshot");
+    CHECK(strstr(sa, "\"checks\":{\"ok\":true}") != NULL, "evidence checks JSON missing from snapshot");
+    CHECK(strstr(sa, "\"verification_level\":\"independently_read\"") != NULL
+          && strstr(sa, "\"verification_level\":\"producer_reported\"") == NULL,
+          "first content-addressed evidence write must win");
+    CHECK(strstr(sa, "\"revoked\":true") != NULL && strstr(sa, "\"revoked_by\":\"bob\"") != NULL,
+          "evidence revocation must persist in snapshots");
     /* restore snapshot into b then snapshot again: byte-identical */
     CHECK(mb_restore_cb(b, sa, strlen(sa)) == 0, "restore failed");
     char *sb = stmt_snapshot(b);

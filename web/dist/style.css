@@ -3777,6 +3777,7 @@ span.ob-chip { cursor: default; }
 .mdag-node.v-warn .mdag-stripe { fill: var(--warn); }
 .mdag-node.v-waiting .mdag-stripe { fill: var(--warn); }
 .mdag-node.v-running .mdag-stripe { fill: var(--accent); }
+.mdag-node.v-unknown .mdag-stripe { fill: var(--muted, #6b7280); }
 .mdag-kind {
   font-family: var(--mono);
   font-size: 10px;
@@ -3799,3 +3800,15 @@ span.ob-chip { cursor: default; }
   font-size: 10.5px;
   fill: var(--ink-2);
 }
+.ev-card { margin: 8px 0; border: 1px solid var(--line, #d7dbe3); border-radius: 8px; padding: 8px 10px; background: var(--surface, #fff); }
+.ev-card.ev-revoked, .ev-card.ev-expired { border-color: var(--err, #c62828); }
+.ev-card.ev-unknown { border-color: var(--warn, #b26a00); }
+.ev-hd { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11px; }
+.ev-tag { font-family: var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+.ev-state.ok { color: var(--ok, #2e7d32); }
+.ev-state.warn { color: var(--warn, #b26a00); }
+.ev-state.bad { color: var(--err, #c62828); }
+.ev-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px 12px; margin: 6px 0 0; font-size: 11px; }
+.ev-dl div { display: flex; gap: 6px; min-width: 0; }
+.ev-dl dt { color: var(--muted, #6b7280); flex: none; }
+.ev-dl dd { margin: 0; overflow-wrap: anywhere; }

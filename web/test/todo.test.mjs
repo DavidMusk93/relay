@@ -878,3 +878,18 @@ test('mergeTrackedTodos marks relay-wait parked contract Todos as waiting and ac
   assert.equal(tRun?.lifecycle, 'running', 'Todo with active running child task must show running');
   assert.equal(tRun?.dispatchedTaskId, 136514);
 });
+
+test('body_cut previews and failed hydration suppress fail/nmem=0 inference until hydrated', () => {
+  const task = { id: 93001, kind: 'task', from: 'lead', to: ['@fd'], reply_to: 0, ts: 1000, body: '@fd 修复 CDN 抖动' };
+  const cutFail = {
+    id: 93002, kind: 'report', from: 'fd', reply_to: 93001, ts: 2000,
+    body_cut: true, body_bytes: 9000,
+    body: '{"v":1,"status":"error","narrative":"硬门禁 FAIL rss_ratio 超标"',
+  };
+  const failedHydration = { ...cutFail, id: 93003, hydration_failed: true };
+  const todos = extractAutoTodos([task, failedHydration], [], new Set());
+  assert.equal(todos.some(t => t.category === 'knowledge'), false, 'unhydrated report must not fabricate nmem=0');
+  assert.equal(todos.some(t => t.lifecycle === 'failed'), false, 'unhydrated report must not infer failure');
+  const resolved = mergeTrackedTodos(todos, {}, [task, cutFail], [], new Set());
+  assert.equal(resolved.some(t => t.lifecycle === 'failed'), false, 'body_cut report must not render failed');
+});

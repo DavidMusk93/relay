@@ -8071,3 +8071,97 @@ fn parse_discussions_enforces_turn_cap_and_formats_dialogue_header() {
     let capped = parse_discussions(out, MAX_DIALOGUE_TURNS);
     assert!(capped.is_empty(), "dialogue turn cap must suppress replies once turn >= MAX_DIALOGUE_TURNS");
 }
+
+#[test]
+fn report_json_lifts_relay_receipt_block_and_inline_receipt() {
+    let receipt = r#"{"receipt_type":"gate_dev","schema_version":1,"source_commit":"c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190","criteria_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verification_level":"independently_read","producer_principal":"opendesign","verifier_principal":"e2e","verdict":"pass","scope":"baton-e2e+cf","attestation":"readback:cf#1","checks":{"baton":"pass"}}"#;
+    let fenced = format!("Implemented and verified.\n\n```relay-receipt\n{}\n```\n", receipt);
+    let res = RunResult {
+        output: fenced,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body = report_json_with_diff("opendesign", &res, &[], None, &[]);
+    assert!(body.contains(",\"receipt\":{"), "fenced receipt must be lifted: {}", body);
+    assert!(body.contains("\"verification_level\":\"independently_read\""), "{}", body);
+    assert!(body.contains("\"verdict\":\"pass\""), "{}", body);
+
+    // A raw report envelope with a receipt field keeps it across unwrapping.
+    let inline = format!(
+        "{{\"v\":1,\"status\":\"ok\",\"narrative\":\"done\",\"receipt\":{}}}",
+        receipt
+    );
+    let res2 = RunResult {
+        output: inline,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body2 = report_json_with_diff("opendesign", &res2, &[], None, &[]);
+    assert!(body2.contains(",\"receipt\":{"), "inline receipt must survive unwrap: {}", body2);
+    assert!(body2.contains("\"receipt_type\":\"gate_dev\""), "{}", body2);
+
+    // Partial/prose-only blocks never become a typed receipt.
+    let prose = "Status: PASS\n\n```relay-receipt\n{\"receipt_type\":\"gate_dev\"}\n```\n";
+    let res3 = RunResult {
+        output: prose.into(),
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body3 = report_json_with_diff("opendesign", &res3, &[], None, &[]);
+    assert!(!body3.contains("\"receipt\":"), "incomplete receipt block must not be lifted: {}", body3);
+
+    // Syntactically invalid JSON (trailing comma) must not be concatenated into
+    // the report body; the fenced block stays narrative text only.
+    let malformed = receipt.replace("\"checks\":{\"baton\":\"pass\"}", "\"checks\":{\"baton\":\"pass\",}");
+    let res4 = RunResult {
+        output: format!("done\n\n```relay-receipt\n{}\n```\n", malformed),
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body4 = report_json_with_diff("opendesign", &res4, &[], None, &[]);
+    assert!(!body4.contains("\"receipt\":"), "malformed JSON receipt must not be lifted: {}", body4);
+
+    // A nested `receipt` key inside another object is not a top-level envelope field.
+    let nested = format!(
+        "{{\"v\":1,\"status\":\"ok\",\"narrative\":\"done\",\"wrapper\":{{\"receipt\":{}}}}}",
+        receipt
+    );
+    let res5 = RunResult {
+        output: nested,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body5 = report_json_with_diff("opendesign", &res5, &[], None, &[]);
+    assert!(!body5.contains("\"receipt\":"), "nested receipt key must not be lifted: {}", body5);
+
+    // Failed/timed-out runs never lift a pass receipt from partial output.
+    let res6 = RunResult {
+        output: format!("partial\n\n```relay-receipt\n{}\n```\n", receipt),
+        succeeded: true, timed_out: true, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body6 = report_json_with_diff("opendesign", &res6, &[], None, &[]);
+    assert!(!body6.contains("\"receipt\":"), "timed-out report must not lift a receipt: {}", body6);
+
+    // Schema/type/tier validation: wrong schema type, missing scope, missing
+    // attestation, and producer_reported pass must all stay narrative text.
+    for (label, bad) in [
+        ("string schema_version", receipt.replace("\"schema_version\":1", "\"schema_version\":\"1\"")),
+        ("missing scope", receipt.replace(",\"scope\":\"baton-e2e+cf\"", "")),
+        ("missing attestation", receipt.replace(",\"attestation\":\"readback:cf#1\"", "")),
+        ("whitespace attestation", receipt.replace("readback:cf#1", "   ")),
+        ("bad hex", receipt.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "zzzz")),
+        ("producer pass", receipt
+            .replace("\"verification_level\":\"independently_read\"", "\"verification_level\":\"producer_reported\"")
+            .replace("\"verifier_principal\":\"e2e\",", "")
+            .replace(",\"attestation\":\"readback:cf#1\"", "")),
+    ] {
+        let res_bad = RunResult {
+            output: format!("done\n\n```relay-receipt\n{}\n```\n", bad),
+            succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+            error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let out = report_json_with_diff("opendesign", &res_bad, &[], None, &[]);
+        assert!(!out.contains("\"receipt\":"), "{} receipt must not be lifted: {}", label, out);
+    }
+}
