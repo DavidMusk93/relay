@@ -5,7 +5,22 @@ const RECEIPT_HEX40_OR_64 = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const RECEIPT_HEX64 = /^[0-9a-f]{64}$/;
 const RECEIPT_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
 const RECEIPT_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
-export function validateReceipt(raw) {
+const RECEIPT_TOKEN = /^[A-Za-z0-9._:@-]{1,128}$/;
+const RECEIPT_SCOPE = /^[A-Za-z0-9._:/=+@-]{1,128}$/;
+export function receiptIsRevoked(raw) {
+    if (!raw || typeof raw !== 'object')
+        return false;
+    const r = raw;
+    return r.revoked === true || Number(r.revoked_ts || 0) > 0 || String(r.state || '') === 'revoked';
+}
+export function receiptIsExpired(raw, nowMs = Date.now()) {
+    if (!raw || typeof raw !== 'object')
+        return false;
+    const r = raw;
+    const exp = Number(r.expires_ts ?? r.expires_at ?? 0);
+    return Number.isFinite(exp) && exp > 0 && nowMs > exp;
+}
+export function validateReceipt(raw, nowMs = Date.now()) {
     const errors = [];
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         return { ok: false, receipt: null, errors: ['receipt must be an object'] };
@@ -32,29 +47,45 @@ export function validateReceipt(raw) {
     if (typeof receipt.verification_level !== 'string' || !RECEIPT_LEVELS.has(receipt.verification_level)) {
         errors.push('invalid verification_level');
     }
-    if (typeof receipt.producer_principal !== 'string' || !receipt.producer_principal.trim()) {
+    if (typeof receipt.producer_principal !== 'string' || !RECEIPT_TOKEN.test(receipt.producer_principal)) {
         errors.push('producer_principal required');
     }
     if (typeof receipt.verdict !== 'string' || !RECEIPT_VERDICTS.has(receipt.verdict)) {
         errors.push('invalid verdict');
     }
+    if (typeof receipt.scope !== 'string' || !RECEIPT_SCOPE.test(receipt.scope)) {
+        errors.push('scope required');
+    }
+    if (receipt.window !== undefined && receipt.window !== '' &&
+        (typeof receipt.window !== 'string' || !RECEIPT_SCOPE.test(receipt.window))) {
+        errors.push('invalid window');
+    }
     if (receipt.verification_level !== 'producer_reported') {
-        if (typeof receipt.verifier_principal !== 'string' || !receipt.verifier_principal.trim()) {
+        const verifier = typeof receipt.verifier_principal === 'string' ? receipt.verifier_principal : '';
+        if (!verifier.trim()) {
             errors.push('verifier_principal required for attested receipts');
         }
-        else if (receipt.verifier_principal === receipt.producer_principal) {
+        else if (verifier.trim() === String(receipt.producer_principal || '').trim()) {
             errors.push('verifier_principal must be independent of producer_principal');
+        }
+        if (typeof receipt.attestation !== 'string' || !receipt.attestation.trim()) {
+            errors.push('attestation required for attested receipts');
         }
     }
     if (receipt.verification_level === 'producer_reported' && receipt.verdict === 'pass') {
         errors.push('producer_reported receipts cannot attest pass');
     }
+    if (receiptIsRevoked(receipt))
+        errors.push('receipt revoked');
+    if (receiptIsExpired(receipt, nowMs))
+        errors.push('receipt expired');
     return { ok: errors.length === 0, receipt, errors };
 }
 /** Only independently_read / service_attested receipts may satisfy a pass gate. */
-export function receiptCanPass(raw) {
-    const v = validateReceipt(raw);
+export function receiptCanPass(raw, nowMs = Date.now()) {
+    const v = validateReceipt(raw, nowMs);
     return v.ok && !!v.receipt && v.receipt.verdict === 'pass'
+        && !receiptIsRevoked(v.receipt) && !receiptIsExpired(v.receipt, nowMs)
         && (v.receipt.verification_level === 'independently_read' || v.receipt.verification_level === 'service_attested');
 }
 function extractJsonStringField(src, key) {

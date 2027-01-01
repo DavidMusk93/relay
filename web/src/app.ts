@@ -14,7 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
-import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js';
+import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js';
 import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/mission-dag.js';
 
@@ -1464,6 +1464,7 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
       html += reportTrace(f.trace, c.id);
       html += reportPendingHint(f, raw, c.id);
       html += reportNotes(f.notes, c.id, !!f.diff, f.narrative);
+      if (f.receipt) html += renderEvidenceCard(f.receipt);
       html += cutNotice(c);
     }
     if (replyHtmlCache.size > 400) replyHtmlCache.clear();

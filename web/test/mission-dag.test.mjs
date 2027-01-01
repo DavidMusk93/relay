@@ -128,7 +128,8 @@ test('receipt verdict drives gates; producer_reported never passes and prose fal
     receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
     criteria_sha256: C64, artifact_digest: D64,
     verification_level: 'independently_read', producer_principal: 'e2e',
-    verifier_principal: 'verifier-svc', verdict: 'pass', checks: ['baton-e2e:pass'],
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1', checks: ['baton-e2e:pass'],
   });
   const okTrack = buildMissionDags([...base, { id: 1001, kind: 'report', from: 'e2e', reply_to: 1000, ts: 2000, body: attested }], [])[0];
   assert.equal(okTrack.nodes.find((n) => n.msgId === 1001).verdict, 'ok');
@@ -141,7 +142,7 @@ test('receipt verdict drives gates; producer_reported never passes and prose fal
     receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
     criteria_sha256: C64, artifact_digest: D64,
     verification_level: 'producer_reported', producer_principal: 'e2e',
-    verdict: 'pass',
+    verdict: 'pass', scope: 'baton-e2e+cf',
   });
   const prodTrack = buildMissionDags([...base, { id: 1002, kind: 'report', from: 'e2e', reply_to: 1000, ts: 2000, body: producer }], [])[0];
   const prodNode = prodTrack.nodes.find((n) => n.msgId === 1002);
@@ -165,7 +166,8 @@ test('unbound receipt fails closed to inferred prose and body_cut previews rende
     receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
     criteria_sha256: C64, artifact_digest: D64,
     verification_level: 'independently_read', producer_principal: 'e2e',
-    verifier_principal: 'verifier-svc', verdict: 'pass',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1',
   });
   const unboundTrack = buildMissionDags([...base, { id: 1101, kind: 'report', from: 'e2e', reply_to: 1100, ts: 2000, body: unbound }], [])[0];
   const n1 = unboundTrack.nodes.find((n) => n.msgId === 1101);
@@ -228,4 +230,52 @@ test('missionDagKey changes when only a node verdict changes (verdict-change rep
   assert.notEqual(passTracks[0].nodes[1].verdict, failTracks[0].nodes[1].verdict);
   assert.notEqual(missionDagKey(passTracks), missionDagKey(failTracks));
   assert.equal(missionDagKey(passTracks), missionDagKey(mk('CDN 8647 baton-e2e+cf 回放通过')));
+});
+
+test('revoked or expired receipts never pass and never fall through to prose', () => {
+  const base = [{ id: 1300, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  const mkReceipt = (extra) => ({
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1', ...extra,
+  });
+  const revoked = reportBody('CDN 8647 baton-e2e+cf 回放通过', mkReceipt({ revoked: true, revoked_by: 'lead' }));
+  const tr = buildMissionDags([...base, { id: 1301, kind: 'report', from: 'e2e', reply_to: 1300, ts: 2000, body: revoked }], [])[0];
+  assert.equal(tr.nodes.find((n) => n.msgId === 1301).verdict, 'unknown');
+  assert.notEqual(tr.stages[3].state, 'done', 'revoked receipt must not pass the gate');
+
+  const expired = reportBody('CDN 8647 baton-e2e+cf 回放通过', mkReceipt({ expires_ts: 1 }));
+  const te = buildMissionDags([...base, { id: 1302, kind: 'report', from: 'e2e', reply_to: 1300, ts: 2000, body: expired }], [])[0];
+  assert.equal(te.nodes.find((n) => n.msgId === 1302).verdict, 'unknown');
+  assert.notEqual(te.stages[3].state, 'done', 'expired receipt must not pass the gate');
+  assert.match(te.stages[3].detail, /expired/);
+
+  const timedOut = reportBody('CDN 8647 baton-e2e+cf partial output', mkReceipt({}), { status: 'timeout' });
+  const tt = buildMissionDags([...base, { id: 1303, kind: 'report', from: 'e2e', reply_to: 1300, ts: 2000, body: timedOut }], [])[0];
+  assert.equal(tt.nodes.find((n) => n.msgId === 1303).verdict, 'unknown');
+  assert.notEqual(tt.stages[3].state, 'done', 'pass receipt on a timed-out report must not pass');
+});
+
+test('unhydrated newer report blocks stale older gate pass', () => {
+  const base = [{ id: 1400, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  const older = reportBody('CDN 8647 baton-e2e+cf 回放通过', {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1',
+  });
+  const newer = {
+    id: 1402, kind: 'report', from: 'e2e', reply_to: 1400, ts: 3000,
+    body_cut: true, body_bytes: 9000, body: '{"v":1,"status":"ok","narrative":"CDN 8647 baton-e2e+cf truncated',
+  };
+  const tr = buildMissionDags([
+    ...base,
+    { id: 1401, kind: 'report', from: 'e2e', reply_to: 1400, ts: 2000, body: older },
+    newer,
+  ], [])[0];
+  assert.notEqual(tr.stages[3].state, 'done', 'stale older pass must not survive an unhydrated newer report');
+  assert.match(tr.stages[3].detail, /unhydrated/);
 });

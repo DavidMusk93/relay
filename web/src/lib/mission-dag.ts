@@ -1,5 +1,5 @@
 import { esc } from './text.js';
-import { parseReport, validateReceipt, Receipt } from './report.js';
+import { parseReport, validateReceipt, receiptIsRevoked, receiptIsExpired, Receipt } from './report.js';
 
 export type DagNodeKind =
   | 'plan'
@@ -208,7 +208,7 @@ function classifyNodeKind(m: any, nar: string, isLive: boolean): DagNodeKind {
   return 'experiment';
 }
 
-type ReceiptBinding = { receipt: Receipt; valid: boolean; errors: string[] };
+type ReceiptBinding = { receipt: Receipt; valid: boolean; errors: string[]; status: string };
 
 /** Parse and bind a report receipt to its source_commit / criteria_sha256.
  *  Explicit envelope fields and prose `source_commit=...` / `criteria_sha256=...`
@@ -221,6 +221,7 @@ function boundReceipt(m: any, nar: string): ReceiptBinding | null {
   const v = validateReceipt(raw);
   const errors = [...v.errors];
   const rec = v.receipt;
+  const status = String((report && report.status) || '');
   if (rec) {
     if (report.source_commit && String(report.source_commit) !== rec.source_commit) {
       errors.push('source_commit binding mismatch');
@@ -232,9 +233,13 @@ function boundReceipt(m: any, nar: string): ReceiptBinding | null {
     if (sc && sc[1].toLowerCase() !== rec.source_commit) errors.push('prose source_commit mismatch');
     const cs = /criteria_sha256\s*[=:]\s*([0-9a-f]{64})/i.exec(nar);
     if (cs && cs[1].toLowerCase() !== rec.criteria_sha256) errors.push('prose criteria_sha256 mismatch');
-    if (rec.revoked === true) errors.push('receipt revoked');
+    if (receiptIsRevoked(rec)) errors.push('receipt revoked');
+    if (receiptIsExpired(rec)) errors.push('receipt expired');
+    if ((status === 'timeout' || status === 'error' || status === 'stopped') && rec.verdict === 'pass') {
+      errors.push('pass receipt conflicts with report status');
+    }
   }
-  return rec ? { receipt: rec, valid: errors.length === 0, errors } : null;
+  return rec ? { receipt: rec, valid: errors.length === 0, errors, status } : null;
 }
 
 function mapReceiptVerdict(v: string): DagVerdict {
@@ -289,7 +294,13 @@ function classifyVerdict(
   const bound = boundReceipt(m, nar);
   if (bound) {
     const rec = bound.receipt;
-    if (rec.revoked === true) return { verdict: 'unknown', source: 'unknown', receipt: rec };
+    if (receiptIsRevoked(rec) || receiptIsExpired(rec)) {
+      return { verdict: 'unknown', source: 'unknown', receipt: rec };
+    }
+    if ((bound.status === 'timeout' || bound.status === 'error' || bound.status === 'stopped')
+        && rec.verdict === 'pass') {
+      return { verdict: 'unknown', source: 'receipt', receipt: rec };
+    }
     if (rec.verification_level === 'producer_reported') {
       // Producer-reported evidence is upload-only: it can never render PASS.
       if (rec.verdict === 'pass') return { verdict: 'warn', source: 'receipt', receipt: rec };
@@ -411,14 +422,31 @@ function buildStages(
   // prose-only fallback is explicitly labeled inferred.
   let devGateState: StageState = 'pending';
   let devGateDetail = 'Required before dev merge';
+  let devSawUnhydrated = false;
   for (let i = trackMsgs.length - 1; i >= 0; i--) {
     const m = trackMsgs[i];
-    if (!m || m.body_cut === true || m.hydration_failed === true) continue;
+    if (!m || m.body_cut === true || m.hydration_failed === true) { devSawUnhydrated = true; continue; }
     const nar = nars[i];
     const bound = boundReceipt(m, nar);
     if (bound && isDevGateReceipt(bound.receipt)) {
       const rec = bound.receipt;
       const tag = `receipt ${String(rec.artifact_digest || '').slice(0, 8)}`;
+      if (devSawUnhydrated) {
+        devGateState = 'active';
+        devGateDetail = `latest report unhydrated — dev gate unknown (${tag})`;
+        break;
+      }
+      if (receiptIsRevoked(rec) || receiptIsExpired(rec)) {
+        devGateState = 'active';
+        devGateDetail = `receipt ${receiptIsRevoked(rec) ? 'revoked' : 'expired'} cannot satisfy dev gate (${tag})`;
+        break;
+      }
+      if ((bound.status === 'timeout' || bound.status === 'error' || bound.status === 'stopped')
+          && rec.verdict === 'pass') {
+        devGateState = 'active';
+        devGateDetail = `pass receipt conflicts with ${bound.status} report (${tag})`;
+        break;
+      }
       if (!receiptCanSatisfyGate(rec)) {
         if (rec.verdict === 'pass') {
           devGateState = 'active';
@@ -448,6 +476,11 @@ function buildStages(
     }
     const s = nar.toLowerCase();
     if (!/\bbaton-e2e\b|\bproducts\s+ci\b/i.test(s)) continue;
+    if (devSawUnhydrated) {
+      devGateState = 'active';
+      devGateDetail = 'latest report unhydrated — dev gate unknown (inferred prose suppressed)';
+      break;
+    }
     const negFail = /\b(?:no|0|zero)\s+fail|0\s*failed|没有\s*fail/i.test(s);
     if (/baton-e2e.*(?:通过|pass)|回放通过|products.*pass/i.test(s) && (negFail || !/\bfail\b|失败/i.test(s))) {
       devGateState = 'done';
@@ -467,14 +500,31 @@ function buildStages(
   // Latest-state evaluation for release gate (smq_mirror >=12h).
   let mirrorState: StageState = waitingCount > 0 ? 'active' : 'pending';
   let mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active` : 'Required before release merge';
+  let mirrorSawUnhydrated = false;
   for (let i = trackMsgs.length - 1; i >= 0; i--) {
     const m = trackMsgs[i];
-    if (!m || m.body_cut === true || m.hydration_failed === true) continue;
+    if (!m || m.body_cut === true || m.hydration_failed === true) { mirrorSawUnhydrated = true; continue; }
     const nar = nars[i];
     const bound = boundReceipt(m, nar);
     if (bound && isReleaseGateReceipt(bound.receipt)) {
       const rec = bound.receipt;
       const tag = `receipt ${String(rec.artifact_digest || '').slice(0, 8)}`;
+      if (mirrorSawUnhydrated) {
+        mirrorState = 'active';
+        mirrorDetail = `latest report unhydrated — mirror gate unknown (${tag})`;
+        break;
+      }
+      if (receiptIsRevoked(rec) || receiptIsExpired(rec)) {
+        mirrorState = 'active';
+        mirrorDetail = `receipt ${receiptIsRevoked(rec) ? 'revoked' : 'expired'} cannot satisfy release gate (${tag})`;
+        break;
+      }
+      if ((bound.status === 'timeout' || bound.status === 'error' || bound.status === 'stopped')
+          && rec.verdict === 'pass') {
+        mirrorState = 'active';
+        mirrorDetail = `pass receipt conflicts with ${bound.status} report (${tag})`;
+        break;
+      }
       if (!receiptCanSatisfyGate(rec)) {
         if (rec.verdict === 'pass') {
           mirrorState = 'active';
@@ -504,6 +554,11 @@ function buildStages(
     }
     const s = nar.toLowerCase();
     if (!/\bsmq_mirror\b|\bmirror\b|\bsoak\b/i.test(s)) continue;
+    if (mirrorSawUnhydrated) {
+      mirrorState = 'active';
+      mirrorDetail = 'latest report unhydrated — mirror gate unknown (inferred prose suppressed)';
+      break;
+    }
     const futureExpected = /(?:旧终判|终判|下一门禁|下一阶段|未来|预计|expected|scheduled)[^\n。]{0,48}(?:预期|预计|expected)\s*(?:为\s*)?fail/i.test(nar)
       || /下一门禁|下一阶段时间线|next\s+gate|定时器[^\n]{0,20}(?:armed|active)|OnCalendar/i.test(nar);
     if (futureExpected && !/硬性门禁预期为\s*fail/i.test(nar)) {

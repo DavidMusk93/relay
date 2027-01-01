@@ -125,7 +125,7 @@ test('collectAsyncWakeups surfaces active relay-wait and fan-in watchers and cle
   assert.match(wakeups[0].schedule, /after 120s/);
 });
 
-import { classifyEvidence, collectEvidenceViews } from '../dist/lib/operator-view.js';
+import { classifyEvidence, collectEvidenceViews, renderEvidenceCard } from '../dist/lib/operator-view.js';
 
 const EV_COMMIT = 'c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190';
 const EV_CRIT = 'e'.repeat(64);
@@ -137,7 +137,7 @@ test('classifyEvidence models valid, unknown, expired, and revoked evidence stat
     source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
     verification_level: 'independently_read', producer_principal: 'e2e',
     verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'smq_mirror',
-    expires_ts: 2_000_000,
+    attestation: 'readback:cf#1', expires_ts: 2_000_000,
   };
   const valid = classifyEvidence(base, 1_000_000);
   assert.equal(valid.state, 'valid');
@@ -163,7 +163,8 @@ test('producer_reported evidence cannot pass and views expose principals and dig
   const views = collectEvidenceViews([{
     digest: EV_DIGEST, receipt_type: 'test', schema_version: 1,
     source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
-    verification_level: 'producer_reported', producer_principal: 'e2e', verdict: 'pass',
+    verification_level: 'producer_reported', producer_principal: 'e2e',
+    verdict: 'pass', scope: 'unit',
   }], 1000);
   assert.equal(views.length, 1);
   assert.equal(views[0].state, 'unknown');
@@ -171,4 +172,36 @@ test('producer_reported evidence cannot pass and views expose principals and dig
   assert.equal(views[0].producerPrincipal, 'e2e');
   assert.equal(views[0].digest, EV_DIGEST);
   assert.equal(views[0].criteriaSha256, EV_CRIT);
+});
+
+test('renderEvidenceCard exposes digest, commit, criteria, level, principals, and states', () => {
+  const record = {
+    digest: EV_DIGEST, receipt_type: 'gate_release', schema_version: 1,
+    source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'smq_mirror',
+    attestation: 'readback:cf#1', expires_ts: 2_000_000,
+  };
+  const html = renderEvidenceCard(record, 1_000_000);
+  assert.match(html, /ev-valid/);
+  assert.match(html, new RegExp(EV_DIGEST));
+  assert.match(html, new RegExp(EV_COMMIT));
+  assert.match(html, new RegExp(EV_CRIT));
+  assert.match(html, /independently_read/);
+  assert.match(html, /producer<\/dt><dd>e2e/);
+  assert.match(html, /verifier<\/dt><dd>verifier-svc/);
+  assert.match(html, /can pass gate/);
+  assert.match(html, /expires in/);
+
+  const expired = renderEvidenceCard(record, 3_000_000);
+  assert.match(expired, /ev-expired/);
+  assert.match(expired, /cannot pass gate/);
+
+  const revoked = renderEvidenceCard({ ...record, revoked: true, revoked_by: 'lead' }, 1_000_000);
+  assert.match(revoked, /ev-revoked/);
+  assert.match(revoked, /revoked by lead/);
+
+  const unknown = renderEvidenceCard({ ...record, schema_version: 2 }, 1_000_000);
+  assert.match(unknown, /ev-unknown/);
+  assert.match(unknown, /cannot pass gate/);
 });

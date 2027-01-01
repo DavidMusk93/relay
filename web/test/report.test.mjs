@@ -68,7 +68,8 @@ test('reportParts exposes typed receipt and preserves unknown report + receipt f
       receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
       criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
       verification_level: 'independently_read', producer_principal: 'e2e',
-      verifier_principal: 'verifier-svc', verdict: 'pass', checks: ['baton-e2e:pass'],
+      verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+      attestation: 'readback:cf#1', checks: ['baton-e2e:pass'],
       future_extension: { keep: true },
     },
     server_injected: 'keep-me',
@@ -88,15 +89,33 @@ test('producer_reported receipts never satisfy a pass gate and invalid bindings 
     receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
     criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
     verification_level: 'producer_reported', producer_principal: 'e2e',
-    verdict: 'pass',
+    verdict: 'pass', scope: 'baton-e2e+cf',
   };
   const v = validateReceipt(producerPass);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /producer_reported/);
   assert.equal(receiptCanPass(producerPass), false);
 
-  const badSchema = validateReceipt({ ...producerPass, schema_version: 2, verification_level: 'service_attested', verifier_principal: 'verifier', verdict: 'fail' });
+  const attested = { ...producerPass, verification_level: 'service_attested', verifier_principal: 'verifier', attestation: 'sig:abc', verdict: 'fail' };
+  const badSchema = validateReceipt({ ...attested, schema_version: 2 });
   assert.equal(badSchema.ok, false);
-  const badCommit = validateReceipt({ ...producerPass, source_commit: 'deadbeef', verification_level: 'service_attested', verifier_principal: 'verifier', verdict: 'fail' });
+  const badCommit = validateReceipt({ ...attested, source_commit: 'deadbeef' });
   assert.equal(badCommit.ok, false);
+});
+
+test('revoked/expired receipts and non-independent or unattested principals fail closed', () => {
+  const base = {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
+    criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1',
+  };
+  assert.equal(receiptCanPass(base, 1000), true);
+  assert.equal(receiptCanPass({ ...base, expires_ts: 500 }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, revoked: true }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, revoked_ts: 1 }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, verifier_principal: 'e2e ' }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, attestation: '' }, 1000), false);
+  assert.equal(receiptCanPass({ ...base, scope: '' }, 1000), false);
 });

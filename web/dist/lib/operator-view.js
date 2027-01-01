@@ -1,6 +1,7 @@
 // Operator clarity primitives: centralized Approvals queue, human-readable
 // Task Brief parsing, Session Context Health evaluation, and Executive Brief
 // synthesis (mirrors `web/spec/operator_clarity_approvals.ts`).
+import { esc } from './text.js?v=6600c36b';
 function unwrapNarrative(body) {
     const s = String(body || '').trim();
     if (s.startsWith('{')) {
@@ -377,6 +378,7 @@ const EVIDENCE_TYPES = new Set([
 ]);
 const EVIDENCE_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
 const EVIDENCE_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
+const EVIDENCE_SCOPE = /^[A-Za-z0-9._:/=+@-]{1,128}$/;
 /**
  * Normalize and classify one evidence record for the operator view:
  * invalid/incomplete => unknown, revoked/expired are explicit states, and only
@@ -421,13 +423,18 @@ export function classifyEvidence(raw, nowMs = Date.now()) {
         problems.push('producer_principal required');
     if (!EVIDENCE_VERDICTS.has(verdict))
         problems.push('invalid verdict');
+    if (!EVIDENCE_SCOPE.test(String(rec.scope || '')))
+        problems.push('scope required');
     if (level === 'producer_reported' && verdict === 'pass')
         problems.push('producer_reported cannot pass');
     if (level && level !== 'producer_reported') {
         if (!verifier.trim())
             problems.push('verifier_principal required for attested receipts');
-        else if (verifier === producer)
+        else if (verifier.trim() === producer.trim())
             problems.push('verifier_principal must be independent of producer_principal');
+        if (typeof rec.attestation !== 'string' || !rec.attestation.trim()) {
+            problems.push('attestation required for attested receipts');
+        }
     }
     let state = 'valid';
     let reason = '';
@@ -487,4 +494,26 @@ export function classifyEvidence(raw, nowMs = Date.now()) {
 export function collectEvidenceViews(records, nowMs = Date.now()) {
     const list = Array.isArray(records) ? records : [];
     return list.map((r) => classifyEvidence(r, nowMs));
+}
+/** Render one evidence receipt for the operator view: digest, source commit,
+ *  criteria, verification level, producer/verifier principals, freshness and
+ *  unknown/expired/revoked state. */
+export function renderEvidenceCard(raw, nowMs = Date.now()) {
+    if (!raw || typeof raw !== 'object')
+        return '';
+    const v = classifyEvidence(raw, nowMs);
+    const stateCls = v.state === 'valid' ? 'ok' : (v.state === 'unknown' ? 'warn' : 'bad');
+    const passTxt = v.canPass ? 'can pass gate' : 'cannot pass gate';
+    return `<section class="ev-card ev-${esc(v.state)}" aria-label="Evidence receipt">
+    <div class="ev-hd"><span class="ev-tag">evidence</span><span class="ev-state ${stateCls}">${esc(v.state)}</span><span class="ev-level">${esc(v.verificationLevel || 'unknown')}</span><span class="ev-pass">${esc(passTxt)}</span><span class="ev-fresh">${esc(v.freshness)}</span></div>
+    <dl class="ev-dl">
+      <div><dt>digest</dt><dd><code>${esc(v.digest)}</code></dd></div>
+      <div><dt>source_commit</dt><dd><code>${esc(v.sourceCommit)}</code></dd></div>
+      <div><dt>criteria_sha256</dt><dd><code>${esc(v.criteriaSha256)}</code></dd></div>
+      <div><dt>producer</dt><dd>${esc(v.producerPrincipal || '—')}</dd></div>
+      <div><dt>verifier</dt><dd>${esc(v.verifierPrincipal || '—')}</dd></div>
+      <div><dt>verdict</dt><dd>${esc(v.verdict || '—')}</dd></div>
+      ${v.reason ? `<div><dt>state</dt><dd>${esc(v.reason)}</dd></div>` : ''}
+    </dl>
+  </section>`;
 }
