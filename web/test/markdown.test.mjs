@@ -323,3 +323,79 @@ test('auto-ui senses terminal outcomes and colours green/red at the end', () => 
   const logHtml = fmtBody('```log\n+1s INFO start\n+2s FAIL final check\n```');
   assert.match(logHtml, /data-terminal="err"/);
 });
+
+test('relay-approve item key uses the same item/id/action/default precedence as the Approvals list', () => {
+  const byItem = fmtBody('```relay-approve\nitem: restart-prod\ntarget: node-1\n```');
+  assert.match(byItem, /data-approve-item="restart-prod"/);
+  const byId = fmtBody('```relay-approve\nid: cleanup\ntarget: node-2\n```');
+  assert.match(byId, /data-approve-item="cleanup"/);
+  const byAction = fmtBody('```relay-approve\naction: drain\ntarget: node-3\n```');
+  assert.match(byAction, /data-approve-item="drain"/);
+  const byDefault = fmtBody('```relay-approve\ntarget: node-4\n```');
+  assert.match(byDefault, /data-approve-item="approval"/);
+});
+
+test('flattened relay-approve blocks with id/action heal and keep the shared item key', () => {
+  const byId = fmtBody('see ```relay-approve id: cleanup target: node-2```');
+  assert.match(byId, /class="approve-card"/);
+  assert.match(byId, /data-approve-item="cleanup"/);
+  const byAction = fmtBody('see ```relay-approve action: drain target: node-3```');
+  assert.match(byAction, /class="approve-card"/);
+  assert.match(byAction, /data-approve-item="drain"/);
+  const upper = fmtBody('see ```relay-approve Item: restart target: node-5```');
+  assert.match(upper, /class="approve-card"/);
+  assert.match(upper, /data-approve-item="restart"/);
+  const targetOnly = fmtBody('see ```relay-approve target: node-6```');
+  assert.match(targetOnly, /class="approve-card"/);
+  assert.match(targetOnly, /data-approve-item="approval"/);
+  const withRisk = fmtBody('see ```relay-approve id: cleanup risk: high target: node-7```');
+  assert.match(withRisk, /class="approve-card"/);
+  assert.match(withRisk, /data-approve-item="cleanup"/);
+  const tilde = fmtBody('see ~~~relay-approve id: cleanup target: node-8~~~');
+  assert.match(tilde, /class="approve-card"/);
+  assert.match(tilde, /data-approve-item="cleanup"/);
+  const dispatch = fmtBody('see ```relay-dispatch to: @velox kind: task body: run bench```');
+  assert.match(dispatch, /class="dispatch-card"/);
+  assert.match(dispatch, /run bench/);
+  const spaced = fmtBody('see ``` relay-approve id: cleanup target: node-9```');
+  assert.match(spaced, /class="approve-card"/);
+  assert.match(spaced, /data-approve-item="cleanup"/);
+});
+
+test('multiline relay-approve fences with flattened fields use the shared field parser', () => {
+  const inlineFirst = fmtBody('```relay-approve\nitem: cleanup target: node-2\n```');
+  assert.match(inlineFirst, /class="approve-card"/);
+  assert.match(inlineFirst, /data-approve-item="cleanup"/);
+  assert.match(inlineFirst, /node-2/);
+  const inlineSecond = fmtBody('```relay-approve\nitem: cleanup\ntarget: node-2 scope: restart\n```');
+  assert.match(inlineSecond, /data-approve-item="cleanup"/);
+  assert.match(inlineSecond, /restart/);
+  const fieldless = fmtBody('```relay-approve\nexample only\n```');
+  assert.doesNotMatch(fieldless, /class="approve-card"/);
+  assert.match(fieldless, /example only/);
+});
+
+test('flattened relay-approve keeps to: @agent as an agent field and prose to: inside scope', () => {
+  const toAgent = fmtBody('see ```relay-approve id: cleanup to: @se target: node-2```');
+  assert.match(toAgent, /class="approve-card"/);
+  assert.match(toAgent, /data-approve-item="cleanup"/);
+  assert.match(toAgent, /@se/);
+  const proseTo = fmtBody('see ```relay-approve id: cleanup scope: drain traffic to: node-3 target: node-4```');
+  assert.match(proseTo, /data-approve-item="cleanup"/);
+  assert.match(proseTo, /drain traffic to: node-3/);
+});
+
+test('to-only approval block still renders as an approval card', () => {
+  const html = fmtBody('see ```relay-approve to: @se target: node-2```');
+  assert.match(html, /class="approve-card"/);
+  assert.match(html, /data-approve-item="approval"/);
+  assert.match(html, /@se/);
+});
+
+test('leading to: @agent flattened approval keeps target and item fields', () => {
+  const html = fmtBody('see ```relay-approve to: @se target: node-2 item: cleanup```');
+  assert.match(html, /class="approve-card"/);
+  assert.match(html, /data-approve-item="cleanup"/);
+  assert.match(html, /@se/);
+  assert.match(html, /node-2/);
+});

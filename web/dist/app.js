@@ -1,5 +1,5 @@
 import { esc, initials, utf8Bytes, relTime, hue, oneLine, plainTitle, clip } from './lib/text.js?v=6600c36b';
-import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js?v=f3ca5a3e';
+import { fmtBody, mdBlock, mdInline, codeStore, renderDiff, extractMdPaths, setRenderLintObserver, setAutoUiMetricsObserver, testSummaryChart } from './lib/markdown.js?v=c463d47f';
 import { parseReport, reportParts, isTimeout, parseRelayNotes, suggestReviewer, splitPatchByFile } from './lib/report.js?v=1f7ab1f5';
 import { getChartSpec, renderChartBody, defaultChartKind, renderDataTable, renderStoredChart } from './lib/charts.js?v=33e4afd1';
 import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivity, buildTraceTimeline, summarizeTraceSpan, traceGanttHtml, traceSpanLabel, traceLaneChip, formatSpanDuration, buildLineageTimeline, lineageFlowHtml, lineageEdgeRelation } from './lib/trace.js?v=5f62abd0';
@@ -14,7 +14,7 @@ import { parseDirectiveNote, renderDirectivePill, resolveEscalationMessageId } f
 import { composerHistoryKey, normalizeComposerHistory, pushComposerHistory, stepComposerHistory, LIVE_DRAFT_INDEX } from './lib/composer-history.js?v=503115bf';
 import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, removePendingImage, describeImageRejection, validateImageFileMeta, MAX_MESSAGE_BYTES } from './lib/composer-images.js?v=1b33d895';
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js?v=c41a47f9';
-import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js?v=5b64b88f';
+import { collectPendingApprovals, collectAsyncWakeups, findApprovalDecision, isAmbiguousApprovalItem, parseTaskBrief, parseSessionContextHealth, renderEvidenceCard } from './lib/operator-view.js?v=080a51ab';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js?v=73f749a3';
 import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/mission-dag.js?v=62093c0d';
 const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
@@ -4510,6 +4510,10 @@ function renderQueueRail(unreadNow) {
     const autoTodos = mergeTrackedTodos(rawAutoTodos, trackedTodos, todoMessages, state.live_progress || [], dismissedTodos);
     latestAutoTodos = autoTodos;
     const openTodoCount = autoTodos.filter(t => t.lifecycle !== 'done' && t.lifecycle !== 'waiting').length;
+    // Approvals intentionally use the accumulated message cache (not only
+    // `window_from`): a pending gate must stay visible even when its root has
+    // scrolled out of the bounded window, and root grouping tolerates missing
+    // (truncated) parent ids.
     const pendingApprovals = collectPendingApprovals(state.messages || [], apLocks);
     const asyncWakeups = collectAsyncWakeups(state.messages || [], state.live_progress || []);
     renderAttentionBar(autoTodos);
@@ -4747,8 +4751,8 @@ function renderQueueRail(unreadNow) {
       ${a.risks ? `<div class="todo-ev">${esc(a.risks)}</div>` : ''}
       <div class="todo-acts">
         <button type="button" class="todo-btn" data-qr-open="${esc(a.taskId)}" data-qr-scroll-msg="${esc(a.msgId)}" title="Open task #${esc(a.taskId)} and jump to approval #${esc(a.msgId)}">Open #${esc(a.taskId)}</button>
-        <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Approve</button>
-        <button type="button" class="todo-btn" data-approve-act="reject" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}">Reject</button>
+        <button type="button" class="todo-btn primary" data-approve-act="approve" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}" data-approve-idx="${esc(a.blockIndex || 0)}" data-approve-ambiguous="${a.ambiguousLabel ? '1' : '0'}">Approve</button>
+        <button type="button" class="todo-btn" data-approve-act="reject" data-approve-msg="${esc(a.msgId)}" data-approve-root="${esc(a.rootId)}" data-approve-agent="${esc(a.from)}" data-approve-item="${esc(a.item)}" data-approve-idx="${esc(a.blockIndex || 0)}" data-approve-ambiguous="${a.ambiguousLabel ? '1' : '0'}">Reject</button>
       </div>
     </div>`;
     const wakeupItem = (w) => `<button type="button" class="qr-item wakeup${focusRoot === w.taskId ? ' sel' : ''}" data-qr-open="${esc(w.taskId)}" data-qr-scroll-msg="${esc(w.msgId)}">
@@ -4795,7 +4799,14 @@ function renderQueueRail(unreadNow) {
         const targetReplyId = msgId || rootId;
         const agent = (btn.getAttribute('data-approve-agent') || 'opencode').replace(/^@/, '');
         const itemTxt = btn.getAttribute('data-approve-item') || 'approval';
-        const lockKey = `${targetReplyId}:${itemTxt}`;
+        const blockIdx = Number(btn.getAttribute('data-approve-idx') || 0);
+        const ambiguous = btn.getAttribute('data-approve-ambiguous') === '1';
+        const tagItem = ambiguous ? `item='${encodeURIComponent(itemTxt).replace(/'/g, '%27')}' block=${blockIdx + 1}` : itemTxt;
+        const displayItem = ambiguous ? `${itemTxt} (block ${blockIdx + 1})` : itemTxt;
+        // Key optimistic locks by approval block id so two blocks sharing an
+        // item label in one message do not lock or resolve each other.
+        const card = btn.closest('.approve-card');
+        const lockKey = card?.getAttribute('data-approve-id') || `${targetReplyId}:${itemTxt}`;
         const label = act === 'reject' ? '✕ 已拒绝' : '✓ 已批准';
         btn.disabled = true;
         apLocks[lockKey] = { mode: act === 'reject' ? 'reject' : 'approve', act, label, note: '', ts: Date.now() };
@@ -4811,8 +4822,8 @@ function renderQueueRail(unreadNow) {
                     to: ['#' === agent[0] ? agent : '@' + agent],
                     kind: act === 'approve' ? 'task' : 'msg',
                     body: act === 'approve'
-                        ? `@${agent} [APPROVED #${targetReplyId} · ${itemTxt}] 操作员已批准「${itemTxt}」。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
-                        : `@${agent} [REJECTED #${targetReplyId} · ${itemTxt}] 操作员暂不批准「${itemTxt}」。保持阻塞状态，勿执行受限操作。`,
+                        ? `@${agent} [APPROVED #${targetReplyId} · ${tagItem}] 操作员已批准「${displayItem}」。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
+                        : `@${agent} [REJECTED #${targetReplyId} · ${tagItem}] 操作员暂不批准「${displayItem}」。保持阻塞状态，勿执行受限操作。`,
                     reply_to: targetReplyId,
                 }),
             });
@@ -6184,13 +6195,19 @@ function mountApprovalGates(rootEl) {
             }
         }
     };
+    const hostGateIndex = new Map();
     rootEl.querySelectorAll('[data-approve-gate]').forEach((gate) => {
         const host = gate.closest('[data-msg-id]');
         const msgId = Number(host ? host.getAttribute('data-msg-id') : 0);
         if (!msgId)
             return;
+        const blockIdx = hostGateIndex.get(msgId) || 0;
+        hostGateIndex.set(msgId, blockIdx + 1);
         const item = gate.getAttribute('data-approve-item') || 'approval';
-        const lockKey = `${msgId}:${item}`;
+        const ambiguous = isAmbiguousApprovalItem(msgs, msgId, item);
+        const tagItem = ambiguous ? `item='${encodeURIComponent(item).replace(/'/g, '%27')}' block=${blockIdx + 1}` : item;
+        const displayItem = ambiguous ? `${item} (block ${blockIdx + 1})` : item;
+        const lockKey = `approve:${msgId}:${blockIdx}`;
         const explicitAgent = (gate.getAttribute('data-approve-agent') || '').replace(/^@/, '');
         const srcMsg = byId.get(msgId);
         const target = (explicitAgent && agentNames.has(explicitAgent))
@@ -6198,32 +6215,23 @@ function mountApprovalGates(rootEl) {
             : (srcMsg && srcMsg.from && agentNames.has(srcMsg.from))
                 ? srcMsg.from
                 : 'opencode';
-        // 1. Authoritative server resolution takes precedence (matches canonical
-        // `[APPROVED #msgId · item]`, legacy `Approved (item)`, and direct lead replies).
-        const resolved = msgs.find((m) => {
-            if (m.from !== 'lead' || m.id <= msgId)
-                return false;
-            const b = String(m.body || '');
-            const tagRe = new RegExp(`\\[(APPROVED|REJECTED)\\s+#${msgId}\\b`, 'i');
-            if (tagRe.test(b))
-                return b.includes(`· ${item}]`) || !b.includes('· ');
-            if (Number(m.reply_to || 0) === msgId && /\b(?:Approved|Rejected)\b/i.test(b)) {
-                return !item || b.includes(`(${item})`) || b.includes(`「${item}」`);
-            }
-            return false;
-        });
-        if (resolved) {
-            const rb = String(resolved.body || '');
-            const isOk = /\[APPROVED\b|\bApproved\b/i.test(rb);
+        // 1. Authoritative server resolution takes precedence, using the same
+        // exact matcher as the centralized Approvals list (`[APPROVED #msgId ·
+        // item]`, exact legacy `Approved (item)`, and explicit direct replies).
+        const decision = findApprovalDecision(msgs, msgId, item, blockIdx);
+        if (decision) {
+            const rb = String(decision.msg.body || '');
+            const isOk = decision.act === 'approve';
             const noteM = /(?:约束条件|原因)：([^。\n]+)/.exec(rb);
             const note = noteM ? noteM[1].trim() : '';
             const act = !isOk ? 'reject' : (note ? 'constrain' : 'approve');
             const label = !isOk ? '✕ 已拒绝' : (note ? '⚙ 已附条件批准' : '✓ 已批准');
-            lockApproveGate(gate, act, isOk, label, note, resolved.id);
+            lockApproveGate(gate, act, isOk, label, note, Number(decision.msg.id));
             return;
         }
         // 2. Local optimistic lock prevents double-click while in-flight or across fast reloads.
-        const localLock = apLocks[lockKey];
+        const localLock = apLocks[lockKey]
+            || (!ambiguous ? apLocks[`${msgId}:${item}`] : undefined);
         if (localLock && Date.now() - localLock.ts < 24 * 3600 * 1000) {
             lockApproveGate(gate, localLock.act, localLock.mode === 'approve', localLock.label, localLock.note, localLock.replyId);
             return;
@@ -6247,8 +6255,8 @@ function mountApprovalGates(rootEl) {
             lastQueueKey = '';
             renderQueueRail(refreshUnread(collectThreads()));
             const body = mode === 'approve'
-                ? `@${target} [APPROVED #${msgId} · ${item}] 操作员已批准「${item}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
-                : `@${target} [REJECTED #${msgId} · ${item}] 操作员暂不批准「${item}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
+                ? `@${target} [APPROVED #${msgId} · ${tagItem}] 操作员已批准「${displayItem}」${trimmed ? `，约束条件：${trimmed}` : ''}。请严格注意端口隔离、临时目录与生产保护，按批准范围继续执行后续步骤。`
+                : `@${target} [REJECTED #${msgId} · ${tagItem}] 操作员暂不批准「${displayItem}」${trimmed ? `，原因：${trimmed}` : ''}。保持阻塞状态，勿执行受限操作。`;
             try {
                 const res = await api('/messages', {
                     method: 'POST',

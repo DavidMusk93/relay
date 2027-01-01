@@ -16,6 +16,16 @@
  *      instead of advancing the cursor silently.
  *   4. `invContextHealthBounded`: every active session maps deterministically
  *      to a valid health tier (`0=none, 1=healthy, 2=warm, 3=heavy, 4=cold`).
+ *   5. `invNoSilentApprovalResolution`: a pending approval clears only on an
+ *      explicit matching human decision — never from a normal operator comment
+ *      in the same root, an ambiguous direct-reply comment, a truncated-parent
+ *      legacy decision, or a substring match against a sibling item name.
+ *
+ * Scope note: this model abstracts decisions to provenance booleans and
+ * overlapping item labels (`seed` vs `seed-swap`). Exact item matching,
+ * duplicate-label block discrimination, tag/blocker parsing, and parenthetical
+ * prose rejection are enforced at the parser level by
+ * `web/test/operator-view.test.mjs`.
  *
  * Run:
  *   tla web/spec/operator_clarity_approvals.ts
@@ -68,10 +78,10 @@ export function closeContractItem(): void {
 
 /** Agent emits a relay-approve or review_escalation requiring human decision. */
 export function emitApprovalRequest(): void {
-  if (openApprovals >= 2) return;
+  if (approvalsRequested || openApprovals >= 2) return;
   openApprovals = openApprovals + 1;
   approvalsInQueue = approvalsInQueue + 1;
-  if (inAppVisibleCount < 4) inAppVisibleCount = inAppVisibleCount + 1;
+  inAppVisibleCount = inAppVisibleCount + 1;
 }
 
 /** Operator approves or rejects an item directly from the centralized Approvals list. */
@@ -80,13 +90,22 @@ export function decideApproval(): void {
   openApprovals = openApprovals - 1;
   if (approvalsInQueue > 0) approvalsInQueue = approvalsInQueue - 1;
   if (inAppVisibleCount > 0) inAppVisibleCount = inAppVisibleCount - 1;
+  if (approvalsRequested) {
+    if (approvalSeedState === 0) {
+      approvalSeedState = 1;
+      seedDecidedExact = true;
+    } else if (approvalSeedSwapState === 0) {
+      approvalSeedSwapState = 1;
+      swapDecidedExact = true;
+    }
+  }
 }
 
 /** A task completion event arrives while OS push is blocked; must surface in-app. */
 export function completionArrivesBlocked(): void {
   if (!osPushBlocked || completionsArrived >= 2) return;
   completionsArrived = completionsArrived + 1;
-  if (inAppVisibleCount < 4) inAppVisibleCount = inAppVisibleCount + 1;
+  inAppVisibleCount = inAppVisibleCount + 1;
 }
 
 /** Operator toggles OS push permission on/off. */
@@ -108,6 +127,88 @@ export function resetSessionCold(): void {
   if (sessionTurns === 0) return;
   sessionTurns = 0;
   healthTier = 4; // cold / fresh reset
+}
+
+// Approval resolution soundness state: two pending approvals in one root with
+// overlapping item names ("seed" and "seed-swap"), mirroring the root-wide
+// auto-resolution and substring-matching defects. Per-approval state:
+//   0 = pending, 1 = closed; closure is valid only when its exact-decision
+//   provenance flag (seedDecidedExact / swapDecidedExact) is set by an
+//   explicit matching decision, never by a comment/ambiguous/legacy path.
+let approvalsRequested = false;
+let approvalSeedState = 0;
+let approvalSeedSwapState = 0;
+let seedDecidedExact = false;
+let swapDecidedExact = false;
+let operatorCommentPosted = false;
+let directReplyCommentPosted = false;
+let truncatedParentDecisionPosted = false;
+
+/** Agent requests two approvals with overlapping item names in one root. */
+export function requestOverlappingApprovals(): void {
+  if (approvalsRequested || openApprovals > 0) return;
+  approvalsRequested = true;
+  approvalSeedState = 0;
+  approvalSeedSwapState = 0;
+  seedDecidedExact = false;
+  swapDecidedExact = false;
+  openApprovals = openApprovals + 2;
+  approvalsInQueue = approvalsInQueue + 2;
+  inAppVisibleCount = inAppVisibleCount + 2;
+}
+
+/** Operator posts a normal comment in the same root; must not clear any gate. */
+export function postOperatorComment(): void {
+  if (!approvalsRequested || operatorCommentPosted) return;
+  operatorCommentPosted = true;
+}
+
+/**
+ * Operator posts a non-decision direct reply containing approve/reject prose
+ * (question, future/conditional, or directive mention); must not clear gates.
+ */
+export function postDirectReplyComment(): void {
+  if (!approvalsRequested || directReplyCommentPosted) return;
+  directReplyCommentPosted = true;
+}
+
+/**
+ * Operator posts a legacy root-level decision when two sibling approvals share
+ * an item name under a truncated parent; ambiguity must clear neither gate.
+ */
+export function postTruncatedParentLegacyDecision(): void {
+  if (!approvalsRequested || truncatedParentDecisionPosted) return;
+  truncatedParentDecisionPosted = true;
+}
+
+/** Explicit decision for item "seed" must clear only "seed", not "seed-swap". */
+export function decideSeedExact(): void {
+  if (!approvalsRequested || approvalSeedState !== 0) return;
+  approvalSeedState = 1;
+  seedDecidedExact = true;
+  if (openApprovals > 0) openApprovals = openApprovals - 1;
+  if (approvalsInQueue > 0) approvalsInQueue = approvalsInQueue - 1;
+  if (inAppVisibleCount > 0) inAppVisibleCount = inAppVisibleCount - 1;
+}
+
+/** Explicit decision for item "seed-swap". */
+export function decideSeedSwapExact(): void {
+  if (!approvalsRequested || approvalSeedSwapState !== 0) return;
+  approvalSeedSwapState = 1;
+  swapDecidedExact = true;
+  if (openApprovals > 0) openApprovals = openApprovals - 1;
+  if (approvalsInQueue > 0) approvalsInQueue = approvalsInQueue - 1;
+  if (inAppVisibleCount > 0) inAppVisibleCount = inAppVisibleCount - 1;
+}
+
+/** Explicit matching direct reply for "seed" must clear only "seed". */
+export function decideSeedByDirectReplyExact(): void {
+  if (!approvalsRequested || approvalSeedState !== 0) return;
+  approvalSeedState = 1;
+  seedDecidedExact = true;
+  if (openApprovals > 0) openApprovals = openApprovals - 1;
+  if (approvalsInQueue > 0) approvalsInQueue = approvalsInQueue - 1;
+  if (inAppVisibleCount > 0) inAppVisibleCount = inAppVisibleCount - 1;
 }
 
 // --- Invariants ---
@@ -134,4 +235,20 @@ export function invNoSilentLossOnBlockedPush(): boolean {
 export function invContextHealthBounded(): boolean {
   if (sessionTurns === 0) return healthTier === 0 || healthTier === 4;
   return healthTier >= 1 && healthTier <= 3;
+}
+
+/** Every requested approval is pending (0) or closed only by an explicit matching decision (1). */
+export function invNoSilentApprovalResolution(): boolean {
+  if (!approvalsRequested) return true;
+  if (approvalSeedState === 1 && !seedDecidedExact) return false;
+  if (approvalSeedSwapState === 1 && !swapDecidedExact) return false;
+  return (approvalSeedState === 0 || approvalSeedState === 1)
+    && (approvalSeedSwapState === 0 || approvalSeedSwapState === 1);
+}
+
+/** Queue counters match the number of explicitly decided overlapping approvals. */
+export function invPendingApprovalStatesQueued(): boolean {
+  if (!approvalsRequested) return true;
+  const decided = (seedDecidedExact ? 1 : 0) + (swapDecidedExact ? 1 : 0);
+  return openApprovals === 2 - decided && approvalsInQueue === 2 - decided;
 }

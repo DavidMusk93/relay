@@ -6,6 +6,7 @@ import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df7
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js?v=25ef601a';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE } from './auto-ui-visual.js?v=7873c34b';
 import { classifyLangByCode } from './code-policies.js?v=33d76d1e';
+import { approvalBlockFields, approvalItemFromFields, hasApprovalFields, splitApprovalFieldsInline } from './operator-view.js?v=080a51ab';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js?v=a11b69ef';
 let renderLintObserver = null;
@@ -1559,21 +1560,16 @@ function renderApproveGateHtml(item, agent = '', placeholder = '') {
   </div>`;
 }
 function renderApproveCard(code) {
-    const fields = {};
+    const fields = approvalBlockFields(code);
     const extras = [];
-    for (const raw of String(code || '').split('\n')) {
+    for (const raw of splitApprovalFieldsInline(code).split('\n')) {
         const t = raw.trim();
         if (!t)
             continue;
-        const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(t);
-        if (m) {
-            fields[m[1].toLowerCase()] = m[2].trim();
-        }
-        else {
+        if (!/^[A-Za-z_][A-Za-z0-9_-]*\s*:/.test(t))
             extras.push(t);
-        }
     }
-    const item = fields.item || fields.id || 'approval';
+    const item = approvalItemFromFields(fields);
     const title = fields.title || fields.summary || extras[0] || `Approval required: ${item}`;
     const agent = (fields.agent || fields.to || '').replace(/^@/, '');
     const metaRows = [];
@@ -1647,7 +1643,7 @@ function normalizeFlattenedMarkdown(src) {
     // 0. Unwrap any embedded report JSON envelope line (e.g. after `Last output:\n{"v":1,...}` in review escalations).
     const unwrappedLines = src.split('\n').map(line => /^\s*\{"v"\s*:\s*1\b/.test(line) ? unwrapNestedReportJson(line) : line).join('\n');
     // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
-    let out = unwrappedLines.replace(/```(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim, (_m, lang, body) => {
+    let out = unwrappedLines.replace(/(`{3,}|~{3,})[ \t]*(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!\1)[^\n])+?)(?:[ \t]*\1|$)/gim, (_m, fence, lang, body) => {
         let inner = body.trim();
         // An inline prose mention like "```relay-contract 显式跟踪…" is not a
         // flattened directive block; only heal when the body has its structure.
@@ -1656,17 +1652,20 @@ function normalizeFlattenedMarkdown(src) {
             return _m;
         if (lc === 'relay-dispatch' && !/(?:^|\s)to\s*:/.test(inner))
             return _m;
-        if (lc === 'relay-approve' && !/(?:^|\s)item\s*:/.test(inner))
+        if (lc === 'relay-approve' && !hasApprovalFields(inner))
             return _m;
         if (lc === 'relay-phases' && !/^\s*\{/.test(inner))
             return _m;
         if (/^relay-contract$/i.test(lang)) {
             inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
         }
+        else if (lc === 'relay-approve') {
+            inner = splitApprovalFieldsInline(inner);
+        }
         else if (lc !== 'relay-phases') {
             inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
         }
-        return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
+        return `\n\n${fence}${lang.toLowerCase()}\n${inner}\n${fence}\n\n`;
     });
     // 2. Restore flattened pipe tables outside fenced code blocks: `| H1 | H2 | | --- | --- | | V1 | V2 |`
     // Use a line-aware fence state instead of splitting on every ``` so inline
@@ -1895,7 +1894,7 @@ export function fmtBody(raw) {
             html += renderAskCard(code);
             continue;
         }
-        if (/^relay-approve$/i.test(lang)) {
+        if (/^relay-approve$/i.test(lang) && hasApprovalFields(code)) {
             html += renderApproveCard(code);
             continue;
         }

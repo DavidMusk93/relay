@@ -6,6 +6,7 @@ import { splitDirectiveLine, renderDirectivePill } from './directives.js';
 import { classifyAutoUiBlock, classifyCodeLanguage, sanitizeAutoUiText } from './auto-ui/auto-ui-core.js';
 import { classifyTone, gradientHex, sparklineCells, parseInlineSeries, stripNegatedFailurePhrases, stripSubstepCompletionPhrases, IN_PROGRESS_OR_PARTIAL_RE, Tone } from './auto-ui-visual.js';
 import { classifyLangByCode } from './code-policies.js';
+import { approvalBlockFields, approvalItemFromFields, hasApprovalFields, splitApprovalFieldsInline } from './operator-view.js';
 // @ts-ignore — vendored single-file ESM GFM AST lexer copied by scripts/copy-static.mjs
 import { marked } from '../vendor/marked.esm.js';
 
@@ -1459,19 +1460,14 @@ function renderApproveGateHtml(item: string, agent = '', placeholder = ''): stri
 }
 
 function renderApproveCard(code: string): string {
-  const fields: Record<string, string> = {};
+  const fields = approvalBlockFields(code);
   const extras: string[] = [];
-  for (const raw of String(code || '').split('\n')) {
+  for (const raw of splitApprovalFieldsInline(code).split('\n')) {
     const t = raw.trim();
     if (!t) continue;
-    const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(t);
-    if (m) {
-      fields[m[1].toLowerCase()] = m[2].trim();
-    } else {
-      extras.push(t);
-    }
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*\s*:/.test(t)) extras.push(t);
   }
-  const item = fields.item || fields.id || 'approval';
+  const item = approvalItemFromFields(fields);
   const title = fields.title || fields.summary || extras[0] || `Approval required: ${item}`;
   const agent = (fields.agent || fields.to || '').replace(/^@/, '');
   const metaRows: [string, string][] = [];
@@ -1546,22 +1542,24 @@ function normalizeFlattenedMarkdown(src: string): string {
   ).join('\n');
   // 1. Restore flattened inline fenced relay-* blocks (including truncated unclosed ones at EOL):
   let out = unwrappedLines.replace(
-    /```(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!```)[^\n])+?)(?:[ \t]*```|$)/gim,
-    (_m, lang: string, body: string) => {
+    /(`{3,}|~{3,})[ \t]*(relay-(?:contract|dispatch|approve|ask|decision|chart|phases))[ \t]+((?:(?!\1)[^\n])+?)(?:[ \t]*\1|$)/gim,
+    (_m, fence: string, lang: string, body: string) => {
       let inner = body.trim();
       // An inline prose mention like "```relay-contract 显式跟踪…" is not a
       // flattened directive block; only heal when the body has its structure.
       const lc = lang.toLowerCase();
       if (lc === 'relay-contract' && !/-\s*\[[ xX]\]/.test(inner)) return _m;
       if (lc === 'relay-dispatch' && !/(?:^|\s)to\s*:/.test(inner)) return _m;
-      if (lc === 'relay-approve' && !/(?:^|\s)item\s*:/.test(inner)) return _m;
+      if (lc === 'relay-approve' && !hasApprovalFields(inner)) return _m;
       if (lc === 'relay-phases' && !/^\s*\{/.test(inner)) return _m;
       if (/^relay-contract$/i.test(lang)) {
         inner = inner.replace(/\s+(?=-\s*\[[ xX]\])/g, '\n');
+      } else if (lc === 'relay-approve') {
+        inner = splitApprovalFieldsInline(inner);
       } else if (lc !== 'relay-phases') {
         inner = inner.replace(/\s+(?=(?:to|kind|item|agent|target|scope|risks|constraints|title|question|option)\s*:)/gi, '\n');
       }
-      return `\n\n\`\`\`${lang.toLowerCase()}\n${inner}\n\`\`\`\n\n`;
+      return `\n\n${fence}${lang.toLowerCase()}\n${inner}\n${fence}\n\n`;
     },
   );
   // 2. Restore flattened pipe tables outside fenced code blocks: `| H1 | H2 | | --- | --- | | V1 | V2 |`
@@ -1758,7 +1756,7 @@ export function fmtBody(raw: unknown): string {
       html += renderAskCard(code);
       continue;
     }
-    if (/^relay-approve$/i.test(lang)) {
+    if (/^relay-approve$/i.test(lang) && hasApprovalFields(code)) {
       html += renderApproveCard(code);
       continue;
     }
