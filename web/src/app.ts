@@ -2673,10 +2673,37 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     } catch (e) { toast(e.message); }
   }
 
+  const hydratedThreads = new Set<number>();
+  async function hydrateThreadReplies(rootId: number) {
+    if (!rootId || hydratedThreads.has(rootId)) return;
+    hydratedThreads.add(rootId);
+    try {
+      const d = await api(`/messages/${rootId}`);
+      const list = Array.isArray(d && d.messages) ? d.messages : [];
+      let added = 0;
+      const existing = new Set((state.messages || []).map((m: any) => Number(m.id)));
+      for (const m of list) {
+        if (!m || !m.id) continue;
+        pinned.set(m.id, m);
+        if (!existing.has(Number(m.id))) added++;
+      }
+      if (d && typeof d.has_more === 'boolean') threadMore.set(rootId, !!d.has_more);
+      if (added > 0) {
+        lastStructKey = '';
+        await load();
+        updateFocusBar();
+      }
+    } catch {
+      hydratedThreads.delete(rootId);
+    }
+  }
+
   function statusOf(th) {
     if (th.status) return ['open', 'review', 'done'].includes(th.status) ? th.status : 'open';
     if (th.progress.size) return 'running';
     if (th.replies.some(x => x.kind === 'report')) return 'done';
+    const rs = String(th.root && th.root.state || '');
+    if (rs === 'done' || rs === 'failed' || rs === 'running' || rs === 'queued') return rs;
     return 'open';
   }
   function statusChip(status) {
@@ -2887,8 +2914,12 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     updateFocusBar();
     syncNavButtons();
     if (focusRoot) {
-      // Visible cut bodies hydrate through the IntersectionObserver below; do not
-      // fetch the entire (possibly multi-MB) thread up front. 
+      // If a cached/historical thread has no report reply loaded in the rolling
+      // /v1/state window (e.g. #146012 whose report #146842 landed 830 IDs later),
+      // hydrate the full thread from /messages/<id> so completed reports appear.
+      const focusedTh = buildThreads().find(t => t.root.id === focusRoot);
+      const missingReport = !focusedTh || !focusedTh.replies.some((x: any) => x.kind === 'report');
+      if (missingReport) void hydrateThreadReplies(focusRoot);
     }
   }
   async function compactSession(agent, taskId) {
