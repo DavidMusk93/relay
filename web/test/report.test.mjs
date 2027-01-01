@@ -55,7 +55,7 @@ test('parseReport recovers narrative, status, and chip from byte-truncated repor
   assert.equal(parts.narrative, '## Summary\n\n- Fixed `foo.cc` with **PASS**.');
 });
 
-import { validateReceipt, receiptCanPass } from '../dist/lib/report.js';
+import { validateReceipt, receiptCanPass, receiptIsRevoked, receiptIsExpired } from '../dist/lib/report.js';
 
 const COMMIT40 = 'c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190';
 const CRITERIA64 = 'a'.repeat(64);
@@ -133,3 +133,32 @@ function producerPassShape() {
     verdict: 'fail', scope: 'baton-e2e+cf',
   };
 }
+
+test('receipt validation rejects malformed fields and null values', () => {
+  const good = {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
+    criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1',
+  };
+  const bads = [
+    null, 'x', [],
+    { ...good, receipt_type: 'bogus' },
+    { ...good, target_sha: 'xyz' },
+    { ...good, criteria_sha256: 'xyz' },
+    { ...good, artifact_digest: 'xyz' },
+    { ...good, verification_level: 'bogus' },
+    { ...good, producer_principal: 'bad name!' },
+    { ...good, verdict: 'bogus' },
+    { ...good, window: 'bad window!' },
+    { ...good, verifier_principal: '' },
+    { ...good, attestation: 'a'.repeat(513) },
+    { ...good, attestation: 'bad\u0001' },
+  ];
+  for (const bad of bads) {
+    assert.equal(validateReceipt(bad).ok, false, `expected invalid receipt: ${JSON.stringify(bad)}`);
+  }
+  assert.equal(receiptIsRevoked(null), false);
+  assert.equal(receiptIsExpired(null), false);
+});

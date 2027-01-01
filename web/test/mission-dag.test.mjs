@@ -330,3 +330,91 @@ test('bounded DAG window keeps an embedded node updated by the newest report', (
   assert.ok(cdn.nodes.some((n) => n.id === -1), 'updated embedded node must stay in bounded window');
   assert.equal(cdn.nodes.find((n) => n.id === -1).title, 'updated step 1');
 });
+
+test('receipt verdict mapping, binding mismatches, and gate failure branches', () => {
+  const base = [{ id: 1700, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  const receipt = (over = {}) => ({
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'baton-e2e+cf',
+    attestation: 'readback:cf#1', ...over,
+  });
+  const msg = (id, body, extra = {}) => ({ id, kind: 'report', from: 'e2e', reply_to: 1700, ts: 2000 + id, body, ...extra });
+  for (const [verdict, expected] of [['fail', 'fail'], ['waiting', 'waiting'], ['warn', 'warn'], ['unknown', 'unknown']]) {
+    const tr = buildMissionDags([...base, msg(1701, reportBody('CDN 8647 baton-e2e+cf', receipt({ verdict })))], [])[0];
+    assert.equal(tr.nodes.find((n) => n.msgId === 1701).verdict, expected);
+    assert.equal(tr.stages[3].state, verdict === 'fail' ? 'failed' : 'active');
+  }
+  const mismatchEnvelope = JSON.stringify({
+    v: 1, status: 'ok', narrative: 'CDN 8647 baton-e2e+cf 回放通过',
+    source_commit: 'a'.repeat(40), receipt: receipt(),
+  });
+  const trEnv = buildMissionDags([...base, msg(1702, mismatchEnvelope)], [])[0];
+  assert.equal(trEnv.nodes.find((n) => n.msgId === 1702).verdict, 'unknown');
+  assert.notEqual(trEnv.stages[3].state, 'done');
+
+  const mismatchProse = JSON.stringify({
+    v: 1, status: 'ok', narrative: 'CDN 8647 baton-e2e+cf 回放通过 criteria_sha256=' + 'f'.repeat(64),
+    receipt: receipt(),
+  });
+  const trProse = buildMissionDags([...base, msg(1703, mismatchProse)], [])[0];
+  assert.notEqual(trProse.stages[3].state, 'done');
+
+  const srvBody = reportBody('CDN 8647 baton-e2e+cf 回放通过', receipt());
+  const trSrv = buildMissionDags([...base, msg(1704, srvBody, {
+    receipt_server: { state: 'valid', verdict: 'fail', verification_level: 'service_attested', can_pass: false },
+  })], [])[0];
+  assert.notEqual(trSrv.stages[3].state, 'done');
+
+  const trProdFail = buildMissionDags([...base, msg(1705, reportBody('CDN 8647 baton-e2e+cf', receipt({
+    verification_level: 'producer_reported', verifier_principal: '', attestation: '', verdict: 'fail',
+  })))], [])[0];
+  assert.equal(trProdFail.stages[3].state, 'failed');
+  const trProdWait = buildMissionDags([...base, msg(1706, reportBody('CDN 8647 baton-e2e+cf', receipt({
+    verification_level: 'producer_reported', verifier_principal: '', attestation: '', verdict: 'waiting',
+  })))], [])[0];
+  assert.equal(trProdWait.stages[3].state, 'active');
+
+  const trInvalid = buildMissionDags([...base, msg(1707, reportBody('CDN 8647 baton-e2e+cf 回放通过', receipt({
+    source_commit: 'deadbeef',
+  })))], [])[0];
+  assert.notEqual(trInvalid.stages[3].state, 'done');
+
+  const trUnhydrated = buildMissionDags([...base, {
+    id: 1708, kind: 'report', from: 'e2e', reply_to: 1700, ts: 3708,
+    body_cut: true, body: 'CDN 8647 baton-e2e+cf 回放通过',
+  }], [])[0];
+  assert.notEqual(trUnhydrated.stages[3].state, 'done');
+
+  const trInferred = buildMissionDags([...base, msg(1709, reportBody('CDN 8647 baton-e2e in progress', null))], [])[0];
+  assert.equal(trInferred.stages[3].state, 'active');
+
+  const mirrorReceipt = (over = {}) => receipt({ receipt_type: 'gate_release', scope: 'smq_mirror', ...over });
+  const mirror = (id, over, extra = {}) => msg(id, reportBody('CDN 8647 smq_mirror 12h 验收通过', mirrorReceipt(over)), extra);
+  const trM1 = buildMissionDags([...base, mirror(1710, {})], [])[0];
+  assert.equal(trM1.stages[4].state, 'done');
+  const trM2 = buildMissionDags([...base, mirror(1711, { verdict: 'fail' })], [])[0];
+  assert.equal(trM2.stages[4].state, 'failed');
+  const trM3 = buildMissionDags([...base, mirror(1712, { verdict: 'warn' })], [])[0];
+  assert.equal(trM3.stages[4].state, 'active');
+  const trM4 = buildMissionDags([...base, mirror(1713, { verification_level: 'producer_reported', verifier_principal: '', attestation: '', verdict: 'fail' })], [])[0];
+  assert.equal(trM4.stages[4].state, 'failed');
+  const trM5 = buildMissionDags([...base, mirror(1714, { verification_level: 'producer_reported', verifier_principal: '', attestation: '', verdict: 'waiting' })], [])[0];
+  assert.equal(trM5.stages[4].state, 'active');
+  const trM6 = buildMissionDags([...base, mirror(1715, { attestation: '' })], [])[0];
+  assert.equal(trM6.stages[4].state, 'active');
+  const trM7 = buildMissionDags([...base, mirror(1716, { revoked: true })], [])[0];
+  assert.equal(trM7.stages[4].state, 'active');
+  const trM8 = buildMissionDags([...base, mirror(1717, { expires_ts: 1 })], [])[0];
+  assert.equal(trM8.stages[4].state, 'active');
+  const trM9 = buildMissionDags([...base, {
+    id: 1718, kind: 'report', from: 'e2e', reply_to: 1700, ts: 3718,
+    body_cut: true, body: 'CDN 8647 smq_mirror 12h 验收通过',
+  }], [])[0];
+  assert.notEqual(trM9.stages[4].state, 'done');
+  const trScope = buildMissionDags([...base, msg(1719, reportBody('CDN 8647 baton-e2e+cf 回放通过', receipt({
+    receipt_type: 'benchmark', scope: 'baton-e2e+cf',
+  })))], [])[0];
+  assert.equal(trScope.stages[3].state, 'done');
+});

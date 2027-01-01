@@ -205,3 +205,38 @@ test('renderEvidenceCard exposes digest, commit, criteria, level, principals, an
   assert.match(unknown, /ev-unknown/);
   assert.match(unknown, /cannot pass gate/);
 });
+
+test('classifyEvidence rejects malformed fields and renderEvidenceCard ignores null', () => {
+  const base = {
+    digest: EV_DIGEST, receipt_type: 'gate_release', schema_version: 1,
+    source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'smq_mirror',
+    attestation: 'readback:cf#1',
+  };
+  const bads = [
+    { ...base, receipt_type: 'bad' },
+    { ...base, source_commit: 'xyz' },
+    { ...base, target_sha: 'xyz' },
+    { ...base, criteria_sha256: 'xyz' },
+    { ...base, digest: 'xyz', artifact_digest: 'xyz' },
+    { ...base, verification_level: 'bad' },
+    { ...base, producer_principal: 'bad name!' },
+    { ...base, verdict: 'bad' },
+    { ...base, scope: '' },
+    { ...base, window: 'bad window!' },
+    { ...base, expires_ts: -1 },
+    { ...base, verifier_principal: '' },
+    { ...base, verifier_principal: 'bad name!' },
+    { ...base, verifier_principal: 'e2e' },
+    { ...base, attestation: '' },
+    { ...base, attestation: 'bad\u0001' },
+    { ...base, verification_level: 'producer_reported', verifier_principal: 'verifier-svc' },
+  ];
+  for (const bad of bads) {
+    const v = classifyEvidence(bad, 1000);
+    assert.equal(v.state, 'unknown', JSON.stringify(bad));
+    assert.equal(v.canPass, false);
+  }
+  assert.equal(renderEvidenceCard(null), '');
+});
