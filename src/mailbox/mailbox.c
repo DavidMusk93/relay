@@ -312,11 +312,17 @@ static message_t *find_msg(mailbox *m, long long id) {
  * but a running task with an active lease is occupying a slot, not waiting
  * for one. Reporting raw a->qn caused the UI to show "queued N" alongside
  * idle slots and caused the todo-scheduler to double-subtract running slots. */
+static int is_record_kind(const char *kind) {
+    return kind && (!strcmp(kind, "progress") || !strcmp(kind, "report")
+        || !strcmp(kind, "status") || !strcmp(kind, "review_escalation")
+        || !strcmp(kind, "feedback"));
+}
 static int agent_pending_count(mailbox *m, const agent_t *a, long long wnow) {
     int n = 0;
     for (int i = 0; i < a->qn; i++) {
         message_t *msg = find_msg(m, a->q[i]);
         if (!msg) continue;
+        if (is_record_kind(msg->kind)) continue;
         if (a->closed && strcmp(msg->kind, "shutdown")) continue;
         int deliverable = !msg->state || !strcmp(msg->state, "queued")
             || (!strcmp(msg->state, "running") && msg->lease_until_ms < wnow);
@@ -669,7 +675,7 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
          * painted in the feed and never carry work, so queueing them to every
          * group member only makes each agent spend requests claiming and
          * finishing them — which is also what delays a control message. */
-        int is_record = !strcmp(kind, "progress") || !strcmp(kind, "report") || !strcmp(kind, "status") || !strcmp(kind, "review_escalation");
+        int is_record = is_record_kind(kind);
         int is_shutdown = !strcmp(kind, "shutdown");
         (void)is_record;
         int broadcast = 0;
@@ -1152,6 +1158,11 @@ int mb_restore_cb(void *ctx, const void *data, size_t len) {
             }
         }
         if (!msg->state) msg->state = xstrdup("queued");
+        if (is_record_kind(msg->kind) && strcmp(msg->state, "done")) {
+            free(msg->state); msg->state = xstrdup("done");
+            msg->lease_until_ms = 0;
+            if (!msg->owner) msg->owner = xstrdup("");
+        }
         int live = !strcmp(msg->state, "queued") || !strcmp(msg->state, "running");
         if (live && !referenced && msg->recipients.n > 0) {
             free(msg->state); msg->state = xstrdup("done");
@@ -1920,6 +1931,7 @@ static void handle_poll(hctx *x, const char *name) {
         for (int i = 0; i < qn; i++) {
             message_t *msg = find_msg(m, a->q[i]);
             if (!msg) continue;
+            if (is_record_kind(msg->kind)) continue;
             /* Delivery is a view of the lifecycle: a queued task, or a running
              * task whose lease expired (its worker died). Done and failed are
              * terminal and never come back. */
