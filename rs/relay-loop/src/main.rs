@@ -1053,57 +1053,206 @@ fn detect_cross_domain_drift(root_body: &str, child_body: &str) -> Option<String
     None
 }
 
-/// Return the balanced JSON object starting at `s` (which must begin with `{`).
-fn balanced_json_object(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'{') { return None; }
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if esc { esc = false; }
-            else if b == b'\\' { esc = true; }
-            else if b == b'"' { in_str = false; }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth == 0 { return Some(&s[..=i]); }
-                if depth < 0 { return None; }
+/// Minimal strict JSON scanner (std-only) used to validate lifted receipts.
+struct JsonScan<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonScan<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; }
+    }
+    fn lit(&mut self, t: &str) -> bool {
+        if self.s[self.i..].starts_with(t) { self.i += t.len(); true } else { false }
+    }
+    fn parse_string(&mut self) -> bool {
+        if self.i >= self.b.len() || self.b[self.i] != b'"' { return false; }
+        self.i += 1;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' { self.i += 1; return true; }
+            if c == b'\\' {
+                self.i += 1;
+                if self.i >= self.b.len() { return false; }
+                match self.b[self.i] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.i += 1,
+                    b'u' => {
+                        self.i += 1;
+                        for _ in 0..4 {
+                            if self.i >= self.b.len() || !self.b[self.i].is_ascii_hexdigit() {
+                                return false;
+                            }
+                            self.i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                continue;
             }
-            _ => {}
+            if c < 0x20 { return false; }
+            match self.s[self.i..].chars().next() {
+                Some(ch) => self.i += ch.len_utf8(),
+                None => return false,
+            }
+        }
+        false
+    }
+    fn parse_number(&mut self) -> bool {
+        if self.i < self.b.len() && self.b[self.i] == b'-' { self.i += 1; }
+        if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+        if self.b[self.i] == b'0' {
+            self.i += 1;
+        } else {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        if self.i < self.b.len() && self.b[self.i] == b'.' {
+            self.i += 1;
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        if self.i < self.b.len() && (self.b[self.i] == b'e' || self.b[self.i] == b'E') {
+            self.i += 1;
+            if self.i < self.b.len() && (self.b[self.i] == b'+' || self.b[self.i] == b'-') {
+                self.i += 1;
+            }
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() { return false; }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+        }
+        true
+    }
+    fn parse_value(&mut self, depth: usize) -> bool {
+        if depth > 32 { return false; }
+        self.skip_ws();
+        if self.i >= self.b.len() { return false; }
+        match self.b[self.i] {
+            b'"' => self.parse_string(),
+            b'{' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b'}' { self.i += 1; return true; }
+                loop {
+                    self.skip_ws();
+                    if !self.parse_string() { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() || self.b[self.i] != b':' { return false; }
+                    self.i += 1;
+                    if !self.parse_value(depth + 1) { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() { return false; }
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b'}' => { self.i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b']' { self.i += 1; return true; }
+                loop {
+                    if !self.parse_value(depth + 1) { return false; }
+                    self.skip_ws();
+                    if self.i >= self.b.len() { return false; }
+                    match self.b[self.i] {
+                        b',' => self.i += 1,
+                        b']' => { self.i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            b't' => self.lit("true"),
+            b'f' => self.lit("false"),
+            b'n' => self.lit("null"),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => false,
         }
     }
-    None
 }
 
-/// A receipt envelope is only lifted when it carries the typed evidence keys
-/// the FE validates against; partial or prose-only blocks stay narrative text.
+fn is_valid_json(s: &str) -> bool {
+    let mut sc = JsonScan { s, b: s.as_bytes(), i: 0 };
+    if !sc.parse_value(0) { return false; }
+    sc.skip_ws();
+    sc.i == sc.b.len()
+}
+
+/// Parse top-level fields of a JSON object starting at `s`, returning each
+/// key with its value byte range. Trailing text after the closing brace is
+/// allowed so an echoed report envelope can be scanned before unwrapping.
+fn top_level_object_fields(s: &str) -> Option<Vec<(String, (usize, usize))>> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'{') { return None; }
+    let mut i = 1usize;
+    let mut out = Vec::new();
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1; }
+    };
+    skip_ws(&mut i);
+    if i < b.len() && b[i] == b'}' { return Some(out); }
+    loop {
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b'"' { return None; }
+        let key_start = i + 1;
+        let mut j = key_start;
+        let mut esc = false;
+        let mut key_end = None;
+        while j < b.len() {
+            if esc { esc = false; j += 1; continue; }
+            match b[j] {
+                b'\\' => { esc = true; j += 1; }
+                b'"' => { key_end = Some(j); j += 1; break; }
+                _ => j += 1,
+            }
+        }
+        let ke = key_end?;
+        let key = s[key_start..ke].to_string();
+        i = j;
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b':' { return None; }
+        i += 1;
+        skip_ws(&mut i);
+        let val_start = i;
+        let mut sc = JsonScan { s, b, i };
+        if !sc.parse_value(0) { return None; }
+        let val_end = sc.i;
+        out.push((key, (val_start, val_end)));
+        i = val_end;
+        skip_ws(&mut i);
+        if i >= b.len() { return None; }
+        match b[i] {
+            b',' => i += 1,
+            b'}' => { i += 1; break; }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// A receipt envelope is only lifted when it is valid JSON carrying the typed
+/// evidence keys at top level; partial or prose-only blocks stay narrative text.
 fn is_receipt_json_object(s: &str) -> bool {
-    if balanced_json_object(s) != Some(s) { return false; }
+    if !is_valid_json(s) { return false; }
+    let Some(fields) = top_level_object_fields(s) else { return false; };
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
     [
-        "\"receipt_type\"", "\"schema_version\"", "\"source_commit\"",
-        "\"criteria_sha256\"", "\"artifact_digest\"", "\"verification_level\"",
-        "\"producer_principal\"", "\"verdict\"",
+        "receipt_type", "schema_version", "source_commit", "criteria_sha256",
+        "artifact_digest", "verification_level", "producer_principal", "verdict",
     ]
     .iter()
-    .all(|k| s.contains(k))
+    .all(|k| keys.contains(k))
 }
 
-/// Lift a `receipt` object already embedded in an agent-echoed report JSON
-/// envelope before `unwrap_nested_report_json` strips that envelope.
+/// Lift a top-level `receipt` object already embedded in an agent-echoed
+/// report JSON envelope before `unwrap_nested_report_json` strips that envelope.
 fn extract_inline_receipt_json(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start();
     if !trimmed.starts_with('{') { return None; }
-    let idx = trimmed.find("\"receipt\"")?;
-    let rest = &trimmed[idx + "\"receipt\"".len()..];
-    let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start();
-    let obj = balanced_json_object(val)?;
+    let fields = top_level_object_fields(trimmed)?;
+    let (start, end) = fields.into_iter().find(|(k, _)| k == "receipt")?.1;
+    let obj = &trimmed[start..end];
     if is_receipt_json_object(obj) { Some(obj.to_string()) } else { None }
 }
 
@@ -1205,8 +1354,14 @@ fn report_json_with_diff(
         }
     }
     let trace = bound_report_trace(trace, MAX_REPORT_TRACE_BYTES);
-    let receipt = extract_inline_receipt_json(&result.output)
-        .or_else(|| extract_relay_receipt(&narrative));
+    // A failed/cancelled/timed-out turn is never evidence of a pass: only lift
+    // receipts from successful reports so partial output cannot attest a gate.
+    let receipt = if status == "ok" {
+        extract_inline_receipt_json(&result.output)
+            .or_else(|| extract_relay_receipt(&narrative))
+    } else {
+        None
+    };
     let mut merged_notes: Vec<String> = notes.to_vec();
     for w in lint_report_charts(&narrative) {
         if !merged_notes.iter().any(|n| n == &w) {

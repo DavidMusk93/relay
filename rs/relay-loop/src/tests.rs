@@ -8109,4 +8109,37 @@ fn report_json_lifts_relay_receipt_block_and_inline_receipt() {
     };
     let body3 = report_json_with_diff("opendesign", &res3, &[], None, &[]);
     assert!(!body3.contains("\"receipt\":"), "incomplete receipt block must not be lifted: {}", body3);
+
+    // Syntactically invalid JSON (trailing comma) must not be concatenated into
+    // the report body; the fenced block stays narrative text only.
+    let malformed = receipt.replace("\"checks\":{\"baton\":\"pass\"}", "\"checks\":{\"baton\":\"pass\",}");
+    let res4 = RunResult {
+        output: format!("done\n\n```relay-receipt\n{}\n```\n", malformed),
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body4 = report_json_with_diff("opendesign", &res4, &[], None, &[]);
+    assert!(!body4.contains("\"receipt\":"), "malformed JSON receipt must not be lifted: {}", body4);
+
+    // A nested `receipt` key inside another object is not a top-level envelope field.
+    let nested = format!(
+        "{{\"v\":1,\"status\":\"ok\",\"narrative\":\"done\",\"wrapper\":{{\"receipt\":{}}}}}",
+        receipt
+    );
+    let res5 = RunResult {
+        output: nested,
+        succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body5 = report_json_with_diff("opendesign", &res5, &[], None, &[]);
+    assert!(!body5.contains("\"receipt\":"), "nested receipt key must not be lifted: {}", body5);
+
+    // Failed/timed-out runs never lift a pass receipt from partial output.
+    let res6 = RunResult {
+        output: format!("partial\n\n```relay-receipt\n{}\n```\n", receipt),
+        succeeded: true, timed_out: true, cancelled: false, spawn_error: None,
+        error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+    };
+    let body6 = report_json_with_diff("opendesign", &res6, &[], None, &[]);
+    assert!(!body6.contains("\"receipt\":"), "timed-out report must not lift a receipt: {}", body6);
 }
