@@ -1231,18 +1231,89 @@ fn top_level_object_fields(s: &str) -> Option<Vec<(String, (usize, usize))>> {
     Some(out)
 }
 
-/// A receipt envelope is only lifted when it is valid JSON carrying the typed
-/// evidence keys at top level; partial or prose-only blocks stay narrative text.
+fn top_field<'a>(s: &'a str, fields: &[(String, (usize, usize))], key: &str) -> Option<&'a str> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, (a, b))| s[*a..*b].trim())
+}
+fn json_string_content(v: &str) -> Option<&str> {
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        if inner.contains('\\') { return None; }
+        Some(inner)
+    } else {
+        None
+    }
+}
+fn is_lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn is_commit_hex(s: &str) -> bool { is_lower_hex(s, 40) || is_lower_hex(s, 64) }
+fn valid_principal_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+}
+fn valid_scope_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'=' | b'+' | b'@'))
+}
+fn valid_attestation_text(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 512 && !s.trim().is_empty()
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// A receipt envelope is only lifted when it is valid JSON carrying the full
+/// typed evidence schema at top level; malformed/partial blocks stay narrative.
 fn is_receipt_json_object(s: &str) -> bool {
     if !is_valid_json(s) { return false; }
     let Some(fields) = top_level_object_fields(s) else { return false; };
-    let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-    [
-        "receipt_type", "schema_version", "source_commit", "criteria_sha256",
-        "artifact_digest", "verification_level", "producer_principal", "verdict",
-    ]
-    .iter()
-    .all(|k| keys.contains(k))
+    let str_field = |k: &str| -> Option<&str> { top_field(s, &fields, k).and_then(json_string_content) };
+    if top_field(s, &fields, "schema_version") != Some("1") { return false; }
+    let Some(rt) = str_field("receipt_type") else { return false; };
+    if !matches!(rt, "gate_dev" | "gate_release" | "test" | "deploy" | "soak"
+        | "review" | "readback" | "audit" | "benchmark" | "verification") { return false; }
+    let Some(sc) = str_field("source_commit") else { return false; };
+    if !is_commit_hex(sc) { return false; }
+    if let Some(ts) = top_field(s, &fields, "target_sha") {
+        if let Some(t) = json_string_content(ts) {
+            if !t.is_empty() && !is_commit_hex(t) { return false; }
+        } else if ts != "null" {
+            return false;
+        }
+    }
+    let Some(crit) = str_field("criteria_sha256") else { return false; };
+    if !is_lower_hex(crit, 64) { return false; }
+    let Some(dig) = str_field("artifact_digest") else { return false; };
+    if !is_lower_hex(dig, 64) { return false; }
+    let Some(level) = str_field("verification_level") else { return false; };
+    if !matches!(level, "producer_reported" | "service_attested" | "independently_read") { return false; }
+    let Some(producer) = str_field("producer_principal") else { return false; };
+    if !valid_principal_token(producer) { return false; }
+    let Some(verdict) = str_field("verdict") else { return false; };
+    if !matches!(verdict, "pass" | "fail" | "warn" | "waiting" | "unknown") { return false; }
+    let Some(scope) = str_field("scope") else { return false; };
+    if !valid_scope_token(scope) { return false; }
+    if let Some(w) = top_field(s, &fields, "window") {
+        if let Some(wv) = json_string_content(w) {
+            if !wv.is_empty() && !valid_scope_token(wv) { return false; }
+        } else if w != "null" {
+            return false;
+        }
+    }
+    if let Some(e) = top_field(s, &fields, "expires_ts").or_else(|| top_field(s, &fields, "expires_at")) {
+        if e != "null" && (e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit())) { return false; }
+    }
+    let verifier = str_field("verifier_principal").unwrap_or("");
+    if level == "producer_reported" {
+        if !verifier.is_empty() || verdict == "pass" { return false; }
+    } else {
+        if !valid_principal_token(verifier) || verifier == producer { return false; }
+        let att = str_field("attestation")
+            .or_else(|| str_field("readback"))
+            .or_else(|| str_field("signature"))
+            .or_else(|| str_field("evidence_ref"))
+            .unwrap_or("");
+        if !valid_attestation_text(att) { return false; }
+    }
+    true
 }
 
 /// Lift a top-level `receipt` object already embedded in an agent-echoed

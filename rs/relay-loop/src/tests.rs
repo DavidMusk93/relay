@@ -8074,7 +8074,7 @@ fn parse_discussions_enforces_turn_cap_and_formats_dialogue_header() {
 
 #[test]
 fn report_json_lifts_relay_receipt_block_and_inline_receipt() {
-    let receipt = r#"{"receipt_type":"gate_dev","schema_version":1,"source_commit":"c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190","criteria_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verification_level":"independently_read","producer_principal":"opendesign","verifier_principal":"e2e","verdict":"pass","checks":{"baton":"pass"}}"#;
+    let receipt = r#"{"receipt_type":"gate_dev","schema_version":1,"source_commit":"c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190","criteria_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verification_level":"independently_read","producer_principal":"opendesign","verifier_principal":"e2e","verdict":"pass","scope":"baton-e2e+cf","attestation":"readback:cf#1","checks":{"baton":"pass"}}"#;
     let fenced = format!("Implemented and verified.\n\n```relay-receipt\n{}\n```\n", receipt);
     let res = RunResult {
         output: fenced,
@@ -8142,4 +8142,26 @@ fn report_json_lifts_relay_receipt_block_and_inline_receipt() {
     };
     let body6 = report_json_with_diff("opendesign", &res6, &[], None, &[]);
     assert!(!body6.contains("\"receipt\":"), "timed-out report must not lift a receipt: {}", body6);
+
+    // Schema/type/tier validation: wrong schema type, missing scope, missing
+    // attestation, and producer_reported pass must all stay narrative text.
+    for (label, bad) in [
+        ("string schema_version", receipt.replace("\"schema_version\":1", "\"schema_version\":\"1\"")),
+        ("missing scope", receipt.replace(",\"scope\":\"baton-e2e+cf\"", "")),
+        ("missing attestation", receipt.replace(",\"attestation\":\"readback:cf#1\"", "")),
+        ("whitespace attestation", receipt.replace("readback:cf#1", "   ")),
+        ("bad hex", receipt.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "zzzz")),
+        ("producer pass", receipt
+            .replace("\"verification_level\":\"independently_read\"", "\"verification_level\":\"producer_reported\"")
+            .replace("\"verifier_principal\":\"e2e\",", "")
+            .replace(",\"attestation\":\"readback:cf#1\"", "")),
+    ] {
+        let res_bad = RunResult {
+            output: format!("done\n\n```relay-receipt\n{}\n```\n", bad),
+            succeeded: true, timed_out: false, cancelled: false, spawn_error: None,
+            error_detail: String::new(), stderr_tail: String::new(), trace_tail: String::new(),
+        };
+        let out = report_json_with_diff("opendesign", &res_bad, &[], None, &[]);
+        assert!(!out.contains("\"receipt\":"), "{} receipt must not be lifted: {}", label, out);
+    }
 }
