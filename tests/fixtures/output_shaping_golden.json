@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "ansi_colored_bearer_redacted",
+      "input": "\u001b[1;34m\"Authorization\"\u001b[0m: \u001b[32m\"Bearer opaque-secret-value-9988\"\u001b[0m",
+      "expected": "\"Authorization\": \"Bearer [REDACTED]\""
+    },
+    {
+      "name": "progress_bar_cr_collapse",
+      "input": "Compiling 10%\rCompiling 55%\rCompiling 100%\r\nDone\n",
+      "expected": "Compiling 100%\nDone\n"
+    },
+    {
+      "name": "placeholder_env_preserved",
+      "input": "curl -H \"Authorization: Bearer ${API_KEY_2}\"",
+      "expected": "curl -H \"Authorization: Bearer ${API_KEY_2}\""
+    },
+    {
+      "name": "prose_bearer_preserved",
+      "input": "Use Bearer authentication for API calls",
+      "expected": "Use Bearer authentication for API calls"
+    },
+    {
+      "name": "esc_multibyte_utf8_safe",
+      "input": "\u001béok",
+      "expected": "ok"
+    },
+    {
+      "name": "tab_quoted_bearer_and_at_secret_redacted",
+      "input": "中文 authorization = token secret@part#9988; Bearer\t\"tab-secret@xyz99\"",
+      "expected": "中文 authorization = token [REDACTED]; Bearer\t\"[REDACTED]\""
+    }
+  ]
+}

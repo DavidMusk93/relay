@@ -126,6 +126,78 @@ fn truncate_reply_with_spill_writes_0600_redacted_full_archive_and_evicts_ring()
 }
 
 #[test]
+fn output_shaping_matches_shared_cross_runtime_golden_fixture() {
+    let raw = include_str!("../../../tests/fixtures/output_shaping_golden.json");
+    let cases = parse_golden_cases(raw);
+    assert!(cases.len() >= 6, "golden fixture must contain >= 6 cases");
+    for (name, input, expected) in cases {
+        let actual = clean_output_text(&input);
+        assert_eq!(actual, expected, "golden fixture mismatch on case `{}`", name);
+    }
+}
+
+fn parse_golden_cases(raw: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(idx) = raw[pos..].find("\"name\"") {
+        let start = pos + idx;
+        let Some(end) = raw[start..].find('}') else { break };
+        let obj = &raw[start..start + end + 1];
+        let name = json_field_str(obj, "name").unwrap_or_default();
+        let input = json_field_str(obj, "input").unwrap_or_default();
+        let expected = json_field_str(obj, "expected").unwrap_or_default();
+        if !name.is_empty() {
+            out.push((name, input, expected));
+        }
+        pos = start + end + 1;
+    }
+    out
+}
+
+fn json_field_str(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":", key);
+    let kpos = obj.find(&needle)? + needle.len();
+    let rest = obj[kpos..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            return Some(out);
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' if i + 4 < bytes.len() => {
+                    let hex = &rest[i + 1..i + 5];
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    i += 4;
+                }
+                other => out.push(other as char),
+            }
+            i += 1;
+            continue;
+        }
+        let ch = rest[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+#[test]
 fn tool_usage_note_counts_nmem_cbm_and_grep() {
     assert_eq!(tool_usage_note("+0s :: turn 1 started"), None);
     let trace = [
