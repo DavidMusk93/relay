@@ -480,6 +480,34 @@ link points at a message older than the 300-message state window, and to page
 older replies into a long thread on demand; the UI renders the latest 15 replies
 first and expands on request, so a 400-reply thread stays cheap to paint.
 
+## Evidence receipts
+
+`POST /v1/evidence` stores a content-addressed receipt; `GET /v1/evidence/{digest}`
+re-authorizes the current principal before returning the artifact.
+
+Requests require `schema_version=1`, a known `receipt_type`, 40/64-hex
+`source_commit`, 64-hex `criteria_sha256`, and `artifact_digest=sha256(stored bytes)`.
+
+Schema, digest, binding, or identity mismatches fail closed.
+
+Tiers are monotonic while active. `producer_reported` uploads bind to the producer
+CN and never attest `pass`.
+
+`service_attested` and `independently_read` must be uploaded by the named
+independent verifier CN with an attestation/readback, and only those tiers pass gates.
+
+Revoked or expired receipts never pass and reset to `producer_reported` on
+re-upload; a digest is never a bearer credential.
+
+`POST /v1/evidence/{digest}/revoke` lets the producer, verifier, or operator
+revoke an active record.
+
+Reports may carry `report.receipt`; the loop lifts a fenced `relay-receipt` block
+or echoed envelope receipt only for successful runs.
+
+Mission DAG gates render receipt verdicts bound to `source_commit` and
+`criteria_sha256`; prose-only fallback is labeled inferred.
+
 ## UI cost model
 
 The workspace renders the newest 25 tasks, the newest 15 replies per task, and
