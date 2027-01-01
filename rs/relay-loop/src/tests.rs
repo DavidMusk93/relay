@@ -36,6 +36,43 @@ fn truncate_reply_preserves_head_and_tail_and_collapses_carriage_returns() {
 }
 
 #[test]
+fn strip_ansi_and_redact_secrets_masks_colored_bearer_and_preserves_placeholders() {
+    // jq -C style ANSI codes between Authorization and Bearer value must not hide the secret
+    let colored = "\x1b[1;34m\"Authorization\"\x1b[0m: \x1b[32m\"Bearer opaque-secret-value-9988\"\x1b[0m";
+    let cleaned = clean_output_text(colored);
+    assert!(!cleaned.contains('\x1b'), "ANSI escapes must be stripped");
+    assert!(!cleaned.contains("opaque-secret-value-9988"), "bearer token must be redacted, got: {}", cleaned);
+    assert!(cleaned.contains("Bearer [REDACTED]"), "must preserve Bearer label with [REDACTED]");
+
+    // Auth token= and vendor key prefixes are redacted
+    let auth_tok = "authorization = token my-opaque-session-token-12345 and sk-live1234567890abcdef";
+    let red = clean_output_text(auth_tok);
+    assert!(!red.contains("my-opaque-session-token-12345"));
+    assert!(!red.contains("sk-live1234567890abcdef"));
+
+    // Documentation placeholders and prose must NOT be redacted
+    for ph in [
+        "curl -H \"Authorization: Bearer $API_KEY_2\"",
+        "curl -H \"Authorization: Bearer ${API_KEY_2}\"",
+        "curl -H \"Authorization: Bearer <your-token-1>\"",
+        "curl -H \"Authorization: Bearer YOUR_API_KEY_1\"",
+        "curl -H \"Authorization: Bearer process.env.KEY_1\"",
+        "Use Bearer authentication for API calls",
+        "author token description here",
+    ] {
+        let out = clean_output_text(ph);
+        assert_eq!(out, ph, "placeholder/prose must not be redacted: {}", ph);
+    }
+
+    // UTF-8 safety on ESC + multibyte char, tab/quote Bearer, @-containing secret, and CJK before authorization
+    assert_eq!(strip_ansi("\x1béok"), "ok");
+    let tricky = "中文前缀 authorization = token secret@part#9988; Bearer\t\"tab-secret@xyz99\"";
+    let tricky_out = clean_output_text(tricky);
+    assert!(!tricky_out.contains("secret@part#9988"), "must redact full token including @/#: {}", tricky_out);
+    assert!(!tricky_out.contains("tab-secret@xyz99"), "must redact tab+quoted bearer: {}", tricky_out);
+}
+
+#[test]
 fn tool_usage_note_counts_nmem_cbm_and_grep() {
     assert_eq!(tool_usage_note("+0s :: turn 1 started"), None);
     let trace = [

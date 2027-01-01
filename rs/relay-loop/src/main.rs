@@ -1259,6 +1259,199 @@ fn should_trigger_for_mentions(self_name: &str, body: &str, depth: i32) -> bool 
     }
     false
 }
+/// Strip ANSI escape sequences (CSI, OSC, and 2-byte ESC codes) so colored
+/// tool output (e.g. `jq -C`, compiler diagnostics) neither wastes byte
+/// budgets nor splits secret patterns across color codes.
+fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ [0-?]* [ -/]* [@-~]
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \), bounded to avoid eating whole output on unterminated OSC
+                    i += 1;
+                    let osc_start = i;
+                    let mut closed = false;
+                    while i < bytes.len() && i - osc_start < 512 && bytes[i] != b'\n' {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        // Advance to a UTF-8 char boundary safely
+                        while i < bytes.len() && !s.is_char_boundary(i) {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {
+                    // 2-byte ESC sequence: advance by a full UTF-8 char so `"\x1bé"` never panics
+                    let step = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    i += step;
+                }
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_env_var_ref(v: &str) -> bool {
+    if let Some(inner) = v.strip_prefix("${").and_then(|x| x.strip_suffix('}')) {
+        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if let Some(name) = v.strip_prefix('$') {
+        return !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    false
+}
+
+fn is_secret_placeholder(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || v.len() < 8 {
+        return true;
+    }
+    if is_env_var_ref(v) || (v.starts_with('<') && v.ends_with('>')) {
+        return true;
+    }
+    let low = v.to_ascii_lowercase();
+    low.starts_with("your_")
+        || low.starts_with("your-")
+        || low.starts_with("process.env.")
+        || matches!(
+            low.as_str(),
+            "redacted"
+                | "[redacted]"
+                | "credentials"
+                | "changeme"
+                | "authentication"
+                | "authorization"
+                | "header"
+                | "scheme"
+                | "token"
+                | "placeholder"
+        )
+}
+
+fn is_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+}
+
+/// Mask bearer/token credentials and common API key prefixes after ANSI
+/// stripping, while leaving documentation placeholders (`$API_KEY`,
+/// `${API_KEY}`, `<your-token>`, `YOUR_API_KEY`, `process.env.KEY`) untouched.
+fn redact_secrets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_word_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        // 1. Bearer <val> (any horizontal whitespace + optional quote) or Authorization ... token <val>
+        let mut kw_len: Option<usize> = None;
+        if prev_word_boundary {
+            if bytes.get(i..i + 6).map(|b| b.eq_ignore_ascii_case(b"bearer")).unwrap_or(false) {
+                kw_len = Some(6);
+            } else if bytes.get(i..i + 5).map(|b| b.eq_ignore_ascii_case(b"token")).unwrap_or(false) {
+                let mut start = out.len().saturating_sub(32);
+                while start < out.len() && !out.is_char_boundary(start) {
+                    start += 1;
+                }
+                let before = out[start..].to_ascii_lowercase();
+                if before.contains("authorization") {
+                    kw_len = Some(5);
+                }
+            }
+        }
+        if let Some(klen) = kw_len {
+            let mut ws_end = i + klen;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            if ws_end > i + klen {
+                let quote_len = if ws_end < bytes.len() && matches!(bytes[ws_end], b'"' | b'\'') { 1 } else { 0 };
+                let val_start = ws_end + quote_len;
+                let starts_brace_env = bytes.get(val_start..val_start + 2) == Some(b"${");
+                let mut val_end = val_start;
+                while val_end < bytes.len() && !is_secret_delim(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if starts_brace_env && bytes.get(val_end) == Some(&b'}') {
+                    val_end += 1;
+                }
+                while val_end > val_start && !s.is_char_boundary(val_end) {
+                    val_end -= 1;
+                }
+                let val = &s[val_start..val_end];
+                if !is_secret_placeholder(val) {
+                    out.push_str(&s[i..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        // 2. High-confidence vendor key prefixes (sk-..., ghp_..., gho_..., github_pat_..., AKIA...)
+        if prev_word_boundary {
+            let rem = &s[i..];
+            let prefix_match = ["sk-", "ghp_", "gho_", "github_pat_", "AKIA"]
+                .iter()
+                .find(|p| rem.starts_with(*p));
+            if let Some(pfx) = prefix_match {
+                let mut val_end = i + pfx.len();
+                while val_end < bytes.len() && !is_secret_delim(bytes[val_end]) {
+                    val_end += 1;
+                }
+                while val_end > i && !s.is_char_boundary(val_end) {
+                    val_end -= 1;
+                }
+                let val = &s[i..val_end];
+                if val.len() >= pfx.len() + 12 && !is_secret_placeholder(val) {
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Collapse carriage-return progress bars (`\r`) so each line keeps only the
 /// final terminal frame (Oppi trajectory optimization: prevents progress bars
 /// from wasting context tokens). Preserves `\r\n` line endings as `\n`.
@@ -1277,12 +1470,21 @@ fn collapse_carriage_returns(s: &str) -> String {
         .join("\n")
 }
 
+/// Clean runner/report output in canonical order: strip ANSI colors first
+/// (so colors cannot hide secrets or bloat budgets), collapse `\r` progress
+/// bars, then redact secrets.
+fn clean_output_text(s: &str) -> String {
+    let no_ansi = strip_ansi(s);
+    let no_cr = collapse_carriage_returns(&no_ansi);
+    redact_secrets(&no_cr)
+}
+
 /// Truncate long runner/report output using Oppi's empirically optimal
 /// 1/3 head + 2/3 tail strategy on UTF-8 line boundaries (66% of errors and
 /// final verdicts appear in the tail, 33% in the head). Falls back to a
 /// simple UTF-8 boundary cut for tiny budgets (< 128 bytes).
 fn truncate_reply(s: &str, max_bytes: usize) -> String {
-    let clean = collapse_carriage_returns(s);
+    let clean = clean_output_text(s);
     if clean.len() <= max_bytes {
         return clean;
     }
