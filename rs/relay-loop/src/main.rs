@@ -1259,13 +1259,78 @@ fn should_trigger_for_mentions(self_name: &str, body: &str, depth: i32) -> bool 
     }
     false
 }
+/// Collapse carriage-return progress bars (`\r`) so each line keeps only the
+/// final terminal frame (Oppi trajectory optimization: prevents progress bars
+/// from wasting context tokens). Preserves `\r\n` line endings as `\n`.
+fn collapse_carriage_returns(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_string();
+    }
+    let norm = s.replace("\r\n", "\n");
+    norm.split('\n')
+        .map(|line| {
+            line.rsplit('\r')
+                .find(|part| !part.is_empty())
+                .unwrap_or("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Truncate long runner/report output using Oppi's empirically optimal
+/// 1/3 head + 2/3 tail strategy on UTF-8 line boundaries (66% of errors and
+/// final verdicts appear in the tail, 33% in the head). Falls back to a
+/// simple UTF-8 boundary cut for tiny budgets (< 128 bytes).
 fn truncate_reply(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes { return s.to_string(); }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
-    let mut out = s[..end].to_string();
-    out.push_str("\n...[truncated by relay-loop]");
-    out
+    let clean = collapse_carriage_returns(s);
+    if clean.len() <= max_bytes {
+        return clean;
+    }
+    if max_bytes < 128 {
+        let mut end = max_bytes;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut out = clean[..end].to_string();
+        out.push_str("\n...[truncated by relay-loop]");
+        return out;
+    }
+    const MARKER_RESERVE: usize = 72;
+    let content_budget = max_bytes.saturating_sub(MARKER_RESERVE);
+    let head_budget = content_budget / 3;
+    let tail_budget = content_budget - head_budget;
+
+    let mut head_lim = head_budget.min(clean.len());
+    while head_lim > 0 && !clean.is_char_boundary(head_lim) {
+        head_lim -= 1;
+    }
+    let head_end = match clean[..head_lim].rfind('\n') {
+        Some(pos) if pos >= head_lim / 2 => pos + 1,
+        _ => head_lim,
+    };
+
+    let mut tail_lim = clean.len().saturating_sub(tail_budget);
+    while tail_lim < clean.len() && !clean.is_char_boundary(tail_lim) {
+        tail_lim += 1;
+    }
+    let tail_start = match clean[tail_lim..].find('\n') {
+        Some(rel) if rel <= tail_budget / 2 => tail_lim + rel + 1,
+        _ => tail_lim,
+    };
+
+    let head = &clean[..head_end];
+    let tail = &clean[tail_start..];
+    let total_lines = clean.lines().count().max(1);
+    let first_omitted = (head.bytes().filter(|&b| b == b'\n').count() + 1).min(total_lines);
+    let last_idx = tail_start.saturating_sub(1).max(head_end);
+    let last_omitted = (clean[..last_idx].bytes().filter(|&b| b == b'\n').count() + 1)
+        .clamp(first_omitted, total_lines);
+    let omitted_bytes = tail_start.saturating_sub(head_end);
+    let lead_nl = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
+    format!(
+        "{}{}[... {} bytes omitted (lines {}-{} of {}) ...]\n{}",
+        head, lead_nl, omitted_bytes, first_omitted, last_omitted, total_lines, tail
+    )
 }
 
 fn is_noise_stderr(line: &str) -> bool {

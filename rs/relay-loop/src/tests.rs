@@ -10,6 +10,32 @@ fn truncate_reply_respects_utf8_boundaries() {
 }
 
 #[test]
+fn truncate_reply_preserves_head_and_tail_and_collapses_carriage_returns() {
+    let cr = "Downloading 10%\rDownloading 50%\rDownloading 100%\r\nDone\r\n";
+    assert_eq!(collapse_carriage_returns(cr), "Downloading 100%\nDone\n");
+
+    let mut big = String::from("HEADER_ERROR_LINE_1\nHEADER_CONTEXT_LINE_2\n");
+    for i in 0..80 {
+        big.push_str(&format!("middle filler line {} with padding text 0123456789\n", i));
+    }
+    big.push_str("TAIL_ROOT_CAUSE_LINE\nVERDICT: FAIL\n");
+    let out = truncate_reply(&big, 400);
+    assert!(out.len() <= 400, "output {} bytes must stay within max_bytes=400", out.len());
+    assert!(out.contains("HEADER_ERROR_LINE_1"), "must keep 1/3 head");
+    assert!(out.contains("TAIL_ROOT_CAUSE_LINE"), "must keep 2/3 tail");
+    assert!(out.contains("VERDICT: FAIL"), "must preserve final verdict at tail");
+    assert!(out.contains("bytes omitted (lines "), "must include omission line range marker");
+
+    // Single long line with no newlines must never fabricate lines 2-2 of 1
+    let single = "A".repeat(400);
+    let single_out = truncate_reply(&single, 200);
+    assert!(single_out.len() <= 200, "single-line output {} must stay <= 200", single_out.len());
+    assert!(single_out.contains("(lines 1-1 of 1)"), "single-line range must be 1-1 of 1, got: {}", single_out);
+    assert!(truncate_reply("x".repeat(200).as_str(), 127).contains("[truncated by relay-loop]"));
+    assert!(truncate_reply("x".repeat(200).as_str(), 128).len() <= 128);
+}
+
+#[test]
 fn tool_usage_note_counts_nmem_cbm_and_grep() {
     assert_eq!(tool_usage_note("+0s :: turn 1 started"), None);
     let trace = [
