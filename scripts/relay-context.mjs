@@ -27,7 +27,10 @@ import { DatabaseSync } from 'node:sqlite';
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DEFAULT_DB = process.env.RELAY_CONTEXT_DB || path.join(REPO_ROOT, '.tmp', 'relay-context.sqlite');
 const OBELISK_DB = process.env.OBELISK_DB || path.join(os.homedir(), '.obelisk', 'obelisk.sqlite');
-const SERVER = (process.env.RELAY_SERVER || 'https://127.0.0.1:8791/team').replace(/\/+$/, '');
+const SERVERS = (process.env.RELAY_SERVER || 'https://127.0.0.1:8791/team')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 const CA_PATH = process.env.RELAY_CA || '/etc/relay/pki/ca.crt';
 const CERT_PATH = process.env.RELAY_CERT || '/etc/relay/pki/ops.crt';
 const KEY_PATH = process.env.RELAY_KEY || '/etc/relay/pki/ops.key';
@@ -63,6 +66,7 @@ function openDb(dbPath) {
   const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY,
       root_id INTEGER NOT NULL,
@@ -214,15 +218,25 @@ function extractTopicKeywords(text) {
     .map(([k]) => k);
 }
 
-function fetchLiveState(limit = 200) {
+function fetchLiveStateOnce(serverBase, limit = 200) {
   return new Promise((resolve, reject) => {
-    const u = new URL(`${SERVER}/v1/state?limit=${limit}`);
+    const u = new URL(`${serverBase}/v1/state?limit=${limit}`);
+    let settled = false;
+    let timer = null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
     const req = https.request(
       {
         hostname: u.hostname,
         port: u.port || 443,
         path: u.pathname + u.search,
         method: 'GET',
+        timeout: 8000,
         ca: fs.readFileSync(CA_PATH),
         cert: fs.readFileSync(CERT_PATH),
         key: fs.readFileSync(KEY_PATH),
@@ -234,19 +248,42 @@ function fetchLiveState(limit = 200) {
         res.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8');
           if (res.statusCode && res.statusCode >= 400) {
-            return reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+            return done(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
           }
           try {
-            resolve(JSON.parse(raw));
+            done(null, JSON.parse(raw));
           } catch (e) {
-            reject(e);
+            done(e);
           }
         });
+        res.on('error', (e) => done(e));
       },
     );
-    req.on('error', reject);
+    timer = setTimeout(() => {
+      const err = new Error(`wall-clock timeout contacting ${serverBase}`);
+      req.destroy(err);
+      done(err);
+    }, 8000);
+    req.on('timeout', () => {
+      const err = new Error(`socket timeout contacting ${serverBase}`);
+      req.destroy(err);
+      done(err);
+    });
+    req.on('error', (e) => done(e));
     req.end();
   });
+}
+
+async function fetchLiveState(limit = 200) {
+  let lastErr;
+  for (const s of SERVERS) {
+    try {
+      return await fetchLiveStateOnce(s, limit);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('no RELAY_SERVER endpoints configured');
 }
 
 export function syncMessagesIntoDb(db, messages) {
@@ -693,7 +730,7 @@ export function generateSpark(db) {
   const topTopics = [...topicCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
   const theme = topTopics.join('-') || 'system-architecture';
   const prompt = [
-    `@${pair[0]} @${pair[1]} [relay-discuss topic=${theme} turn=1/6 move=propose]`,
+    `@${pair[0]} @${pair[1]} [relay-discuss topic=${theme} turn=1/12 move=propose]`,
     `Open-ended peer exploration (no rigid task required): recent threads repeatedly touch \`${topTopics.join('`, `') || 'architecture & reliability'}\`.`,
     `Share one non-obvious bottleneck, blind spot, or cross-repo idea from your vantage point, challenge each other's assumptions, and see if a worthwhile insight or experiment emerges.`,
   ].join('\n');

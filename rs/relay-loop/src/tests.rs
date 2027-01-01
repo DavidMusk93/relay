@@ -7876,10 +7876,10 @@ fn parse_discussions_enforces_turn_cap_and_formats_dialogue_header() {
     assert_eq!(ds.len(), 2);
     assert_eq!(ds[0].kind, "msg");
     assert_eq!(ds[0].to, "@opencode");
-    assert!(ds[0].body.contains("[relay-discuss topic=context-graph turn=3/6 move=challenge]"));
+    assert!(ds[0].body.contains("[relay-discuss topic=context-graph turn=3/12 move=challenge]"));
     assert_eq!(extract_dialogue_turn(&ds[0].body), 3);
 
-    // At MAX_DIALOGUE_TURNS (6), further relay-discuss turns are blocked (invBoundedTurns).
+    // At MAX_DIALOGUE_TURNS (12), further relay-discuss turns are blocked (invBoundedTurns).
     let capped = parse_discussions(out, MAX_DIALOGUE_TURNS);
     assert!(capped.is_empty(), "dialogue turn cap must suppress replies once turn >= MAX_DIALOGUE_TURNS");
 }

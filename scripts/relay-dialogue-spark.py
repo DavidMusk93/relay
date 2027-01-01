@@ -103,7 +103,7 @@ def main() -> int:
     if args.topic or args.agents:
         mentions = " ".join(f"@{a}" for a in agents)
         body = (
-            f"{mentions} [relay-discuss topic={theme} turn=1/6 move=propose]\n"
+            f"{mentions} [relay-discuss topic={theme} turn=1/12 move=propose]\n"
             f"Open-ended peer exploration on `{theme}` (no rigid task required): "
             f"share one non-obvious insight, question, or hypothesis from your domain and build on each other's perspective."
         )

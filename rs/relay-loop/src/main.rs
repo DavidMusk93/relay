@@ -3123,7 +3123,7 @@ fn closure_gate_suppresses_escalation(added: usize, wait_registered: bool, cance
 
 /// Maximum peer-to-peer dialogue turns per thread (mirrors MAX_TURNS in
 /// `web/spec/agent_dialogue.ts`, preventing unbounded chatter).
-const MAX_DIALOGUE_TURNS: u32 = 6;
+const MAX_DIALOGUE_TURNS: u32 = 12;
 
 /// Extract current turn number from an incoming `[relay-discuss ... turn=N/M ...]` header.
 fn extract_dialogue_turn(body: &str) -> u32 {
@@ -4128,9 +4128,9 @@ fn escalation_target_tiered(
     if cfg.agent_tier == "sota" || t.kind == "review" {
         return None;
     }
-    // Reserve 1 final-arbitration hop above max_dispatch_depth (capped at mailbox MAX_DEPTH=8)
-    // so a failure at the leaf of a depth-5 chain still wakes the reviewer/arbitrator.
-    let esc_cap = (cfg.max_dispatch_depth + 1).min(8) as i32;
+    // Reserve 1 final-arbitration hop above max_dispatch_depth (capped at mailbox MAX_DEPTH=16)
+    // so a failure at the leaf of a deep chain still wakes the reviewer/arbitrator.
+    let esc_cap = (cfg.max_dispatch_depth + 1).min(16) as i32;
     if t.depth + 1 > esc_cap {
         return None;
     }

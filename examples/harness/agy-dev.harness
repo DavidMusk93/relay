@@ -22,10 +22,13 @@ preamble_file = examples/team-rules.md
 max_turns = 6
 max_session_turns = 30
 max_session_tokens = 400000  # agy-json reports input tokens, so this now rotates
-concurrency = 2              # safe: each thread replays its own conversation id
+concurrency = 10
 idle_exit = 120
 wait_kickoff = 300
 wait_ms = 15000
 turn_timeout = 1800      # 30m silence soft warning, not wall clock
 turn_silence_kill = 3600 # 60m hard silence graceful stop
 turn_cap = 28800         # 8h hard wall-clock cap for long-horizon tasks
+
+max_dispatch_depth = 12
+max_dispatch_per_turn = 10

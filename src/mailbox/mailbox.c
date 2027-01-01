@@ -41,7 +41,7 @@
 #define SESSION_TTL_MS (14LL * 24 * 3600 * 1000)
 #define ONLINE_WINDOW_MS 45000
 #define MAX_AGENT_SLOTS 16
-#define MAX_DEPTH 8
+#define MAX_DEPTH 16
 #define REVIEW_SLA_MS (10LL * 60 * 1000)
 #define REVIEW_SLA_SCAN_MS 5000
 #define METRIC_SAMPLES 256
@@ -1673,7 +1673,7 @@ static void handle_send(hctx *x, const jval *b) {
     if (!x->is_admin && !strcmp(kind, "shutdown")) { send_err(x->c, 403, "shutdown kind requires admin"); return; }
     if (reply_to < 0) { send_err(x->c, 400, "invalid reply_to"); return; }
     long long depth = j_int(j_get(b, "depth"), 0);
-    if (depth < 0 || depth > MAX_DEPTH) { send_err(x->c, 400, "invalid depth (0-8)"); return; }
+    if (depth < 0 || depth > MAX_DEPTH) { send_err(x->c, 400, "invalid depth (0-16)"); return; }
     strlist chain = {0};
     sl_from_jval(&chain, j_get(b, "chain"));
     if (!valid_list(&chain, 16)) { sl_free(&chain); send_err(x->c, 400, "invalid chain (max 16 names)"); return; }
