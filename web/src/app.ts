@@ -16,6 +16,7 @@ import { admitPendingImages, alignImageDataUrlMime, composeMessageWithImages, re
 import { buildConversationTree, inferAgentGraph } from './lib/dialogue.js';
 import { collectPendingApprovals, collectAsyncWakeups, parseTaskBrief, parseSessionContextHealth } from './lib/operator-view.js';
 import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } from './lib/feedback.js';
+import { buildMissionDags, renderMissionDagSvg } from './lib/mission-dag.js';
 
   const base = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/+$/, '');
   // DOM lookups are checked by the browser tests; the shell stays loosely typed.
@@ -1571,7 +1572,8 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
   alertsOn = savedAlerts === null
     ? (typeof Notification !== 'undefined' && Notification.permission === 'granted')
     : !!savedAlerts;
-  view = store.get('view', 'feed') === 'board' ? 'board' : 'feed';
+  const savedView = store.get('view', 'feed');
+  view = (savedView === 'board' || savedView === 'dag') ? savedView : 'feed';
   activeRoom = store.get('room', '') || '';
 
   async function api(path: string, opts: any = {}) {
@@ -2831,7 +2833,7 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     }
     bumpThreadHeat(numId);
     trackUx('open_task');
-    if (view === 'board') setView('feed');
+    if (view === 'board' || view === 'dag') setView('feed');
     if (activeRoom !== 'all') {
       const all = collectThreads();
       const th = all.find(t => t.root.id === numId || t.replies.some((r: any) => r.id === numId));
@@ -3799,11 +3801,11 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     $('viewToggle').querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', b.getAttribute('data-view') === view));
   }
   function setView(next) {
-    view = next === 'board' ? 'board' : 'feed';
+    view = (next === 'board' || next === 'dag') ? next : 'feed';
     store.set('view', view);
     paintView();
-    if (view === 'board' && focusRoot) {
-      // The board is a fleet view, not a single task.
+    if ((view === 'board' || view === 'dag') && focusRoot) {
+      // Board and DAG are fleet/mission views, not a single task.
       focusRoot = 0; focusId = 0;
       document.body.classList.remove('focused');
       $('focusBar').hidden = true; $('focusActions').innerHTML = '';
@@ -3812,7 +3814,6 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     }
     lastStructKey = '';
     renderTimeline(true);
-    // The feed was scrolled to its newest thread; the board starts at the top.
     const sc = $('feedScroll'); if (sc) sc.scrollTop = 0;
   }
 
@@ -4543,6 +4544,100 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     jumpToUpdate(Number(bars[next].getAttribute('data-upd-id')), next);
   }
 
+  let lastDagKey = '';
+  function renderMissionDagView(force = false) {
+    const tl = $('timeline');
+    if (!tl) return;
+    const tracks = buildMissionDags(state.messages || [], state.live_progress || []);
+    const dagKey = tracks.map((t) => `${t.id}:${t.status}:${t.latestMsgId}:${t.liveCount}:${t.waitingCount}:${t.nodes.length}:${t.edges.length}`).join('|');
+    if (!force && dagKey === lastDagKey) return;
+    lastDagKey = dagKey;
+    const statusLabel: Record<string, string> = {
+      running: '● Running',
+      waiting: '⏳ Waiting',
+      blocked: '⚠ Blocked / Gate Fail',
+      converged: '✓ Converged',
+      quiet: '○ Quiet',
+    };
+    const stageIcon: Record<string, string> = {
+      done: '✓',
+      active: '●',
+      failed: '✗',
+      warn: '!',
+      pending: '○',
+    };
+
+    const cardsHtml = tracks.map((tr) => `
+      <section class="mdag-card st-${esc(tr.status)}" data-track="${esc(tr.id)}">
+        <header class="mdag-hd">
+          <div class="mdag-hd-main">
+            <div class="mdag-title-row">
+              <h2 class="mdag-h2">${esc(tr.title)}</h2>
+              <span class="mdag-status st-${esc(tr.status)}">${esc(statusLabel[tr.status] || tr.status)}</span>
+              ${tr.docUrl ? `<a class="mdag-doc-link" href="${esc(tr.docUrl)}" target="_blank" rel="noopener noreferrer">Doc ↗</a>` : ''}
+            </div>
+            <div class="mdag-sub">${esc(tr.subtitle)}</div>
+          </div>
+          <div class="mdag-hd-acts">
+            ${tr.latestTaskId ? `<button type="button" class="ghost sm" data-dag-open="${esc(tr.latestTaskId)}" data-dag-msg="${esc(tr.latestMsgId)}">Open #${esc(tr.latestTaskId)}</button>` : ''}
+            <button type="button" class="ghost sm btn-primary-soft" data-dag-sync="${esc(tr.id)}" data-dag-title="${esc(tr.title)}">⟳ Check Progress</button>
+          </div>
+        </header>
+        <div class="mdag-diag">
+          <span class="mdag-diag-lbl">auto-study</span>
+          <span class="mdag-diag-txt">${esc(tr.diagnosis)}</span>
+          <span class="mdag-diag-meta">${tr.mrCount} MR · ${tr.commitCount} SHA · ${tr.tlaDesignCount} TLA/Design${tr.agents.length ? ' · ' + esc(tr.agents.map(a => '@' + a).join(' ')) : ''}</span>
+        </div>
+        <div class="mdag-stages" role="list" aria-label="${esc(tr.title)} delivery stages">
+          ${tr.stages.map((st) => `<div class="mdag-stage s-${esc(st.state)}" role="listitem" title="${esc(st.detail)}" aria-label="${esc(`${st.label}: ${st.state} — ${st.detail}`)}">
+            <span class="mdag-stage-ic" aria-hidden="true">${stageIcon[st.state] || '○'}</span>
+            <span class="mdag-stage-lbl">${esc(st.label)}</span>
+          </div>`).join('')}
+        </div>
+        ${renderMissionDagSvg(tr)}
+      </section>`).join('');
+
+    tl.innerHTML = `<div class="mdag-shell">
+      <div class="mdag-top">
+        <div>
+          <div class="mdag-top-title">Mission Progress &amp; Optimization Flow DAG</div>
+          <div class="mdag-top-sub">WYSIWYG live view of <code>skill:rl-feedback-delivery</code> stages · click any DAG node to jump to its Relay thread</div>
+        </div>
+        <div class="mdag-legend">
+          <span class="mdag-leg"><i class="lg feeds"></i>feeds</span>
+          <span class="mdag-leg"><i class="lg supersedes"></i>supersedes (flat DAG)</span>
+          <span class="mdag-leg"><i class="lg blocks"></i>blocks</span>
+        </div>
+      </div>
+      ${cardsHtml}
+    </div>`;
+
+    tl.querySelectorAll('[data-dag-open]').forEach((el: any) => {
+      const go = () => {
+        const tid = Number(el.getAttribute('data-dag-open') || 0);
+        const mid = Number(el.getAttribute('data-dag-msg') || 0);
+        if (tid) openTask(tid, mid);
+      };
+      el.onclick = go;
+      if (String(el.tagName || '').toLowerCase() !== 'button') {
+        el.onkeydown = (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
+        };
+      }
+    });
+    tl.querySelectorAll('[data-dag-sync]').forEach((btn: any) => {
+      btn.onclick = () => {
+        const title = btn.getAttribute('data-dag-title') || '';
+        const id = btn.getAttribute('data-dag-sync') || '';
+        setView('feed');
+        bodyEl.value = `@opencode @flowkit 请按 skill:rl-feedback-delivery 汇报「${title}」(${id}) 当前准确进度、阻塞点、SQLite3 决策演进 DAG（输出 \`\`\`relay-dag JSON 块）以及下一步收敛计划。`;
+        expandComposer(true);
+        bodyEl.setSelectionRange(bodyEl.value.length, bodyEl.value.length);
+        syncInput();
+      };
+    });
+  }
+
   function renderTimeline(force) {
     const rt0 = performance.now();
     const unreadNow = refreshUnread(collectThreads());
@@ -4551,6 +4646,7 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     if (timelineSuspended()) { occludedPending = true; return; }
     renderQueueRail(unreadNow);
     if (view === 'board') { renderBoard(unreadNow, force); return; }
+    if (view === 'dag') { renderMissionDagView(!!force); return; }
     const fullList = buildThreads();
     paintSignalToggle();
     rebuildTraces();
@@ -5875,7 +5971,7 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
     finally { $('saveGroupBtn').disabled = false; }
   };
   function syncMoreSheet() {
-    if ($('moreView')) $('moreView').textContent = view === 'board' ? 'Switch to Feed view' : 'Switch to Board view';
+    if ($('moreView')) $('moreView').textContent = view === 'feed' ? 'Switch to Board view' : view === 'board' ? 'Switch to DAG view' : 'Switch to Feed view';
     if ($('moreProbes')) $('moreProbes').textContent = `Probes: ${showProbes ? 'Visible' : 'Hidden'}`;
     if ($('moreAlerts')) $('moreAlerts').textContent = `Desktop alerts: ${alertsOn ? 'On' : 'Off'}`;
   }
@@ -5884,7 +5980,7 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
   $('closeMore').onclick = () => $('moreSheet').classList.remove('show');
   $('moreSheet').addEventListener('click', e => { if (e.target === $('moreSheet')) $('moreSheet').classList.remove('show'); });
   if ($('moreSearch')) $('moreSearch').onclick = () => { $('moreSheet').classList.remove('show'); openPalette(); };
-  if ($('moreView')) $('moreView').onclick = () => { $('moreSheet').classList.remove('show'); setMobileTab('chat'); setView(view === 'board' ? 'feed' : 'board'); };
+  if ($('moreView')) $('moreView').onclick = () => { $('moreSheet').classList.remove('show'); setMobileTab('chat'); setView(view === 'feed' ? 'board' : view === 'board' ? 'dag' : 'feed'); };
   $('moreChannel').onclick = () => { $('moreSheet').classList.remove('show'); $('openGroupBtn').click(); };
   $('moreSignOut').onclick = () => { $('moreSheet').classList.remove('show'); $('logout').click(); };
   $('moreProbes').onclick = () => { $('moreSheet').classList.remove('show'); $('probeToggle').click(); };
@@ -6041,7 +6137,7 @@ import { aggregateFeedback, formatFeedbackPayload, buildInterruptRestartBody } f
       const next = e.key === 'j'
         ? (idx < 0 ? 0 : Math.min(queueIds.length - 1, idx + 1))
         : (idx <= 0 ? 0 : idx - 1);
-      if (view === 'board') setView('feed');
+      if (view === 'board' || view === 'dag') setView('feed');
       focusTask(queueIds[next]);
     }
     if (e.key === 'r' || e.key === '/') { e.preventDefault(); expandComposer(true); }

@@ -1,0 +1,693 @@
+import { esc } from './text.js?v=6600c36b';
+// Track keywords intentionally avoid raw MR numbers so cross-track MR references
+// cannot leak messages from Cube or QSC into CDN.
+export const MISSION_TRACKS = [
+    {
+        id: 'cdn-jitter',
+        title: 'CDN 集群 CPU & Mem 抖动',
+        subtitle: 'Joint CPU + Memory SOTA Pareto convergence · smq_mirror >=12h soak · release-0.0.3',
+        keywords: /\b(?:cdn|jitter|rss_ratio|watermark|pacing|smoothness|partial\s+cap|64\s*mib|8647|8636|8622)\b|抖动|内存.*cpu|cpu.*内存/i,
+        seedIds: [115475, 136922, 141670, 152241],
+    },
+    {
+        id: 'cube-delivery',
+        title: 'Cube 交付',
+        subtitle: 'Frontier Cube & OLAP delivery · late-bind / cancel / mirror verification',
+        docUrl: 'https://bytedance.my.larkoffice.com/docx/Z0hrdsgW0obUhwxOlTdmQCA7y7e?from=from_copylink',
+        keywords: /\b(?:cube|cuboid|frontier|late-bind|olap-cancel|z0hrdsgw0obuhwxoltdmqca7y7e)\b|cube\s*交付/i,
+        seedIds: [],
+    },
+    {
+        id: 'query-selection-cache',
+        title: 'Query-Selection-Cache SOTA',
+        subtitle: 'Row-selection cache SOTA implementation & smq_mirror acceptance',
+        keywords: /\b(?:query-selection-cache|selection-cache|row-selection-cache|row_selection|selection\s+probe|tlb-source-host|exclusive-window)\b|query.*cache/i,
+        seedIds: [10777, 138081, 139416],
+    },
+];
+function unwrapNarrative(body) {
+    const s = String(body || '').trim();
+    if (s.startsWith('{')) {
+        try {
+            const j = JSON.parse(s);
+            if (typeof j.narrative === 'string')
+                return j.narrative;
+        }
+        catch {
+            const m = /"narrative"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(s);
+            if (m)
+                return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+        }
+    }
+    return s;
+}
+/** Clip string by visual column width (CJK / wide chars = 2, ASCII = 1) so SVG text never overflows a box. */
+export function clipDisplayWidth(text, maxCols) {
+    let cols = 0;
+    let out = '';
+    for (const ch of String(text || '')) {
+        const cp = ch.codePointAt(0) || 0;
+        const w = (cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+            (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+            (cp >= 0xac00 && cp <= 0xd7a3) ||
+            (cp >= 0xf900 && cp <= 0xfaff) ||
+            (cp >= 0xfe10 && cp <= 0xfe19) ||
+            (cp >= 0xfe30 && cp <= 0xfe6f) ||
+            (cp >= 0xff00 && cp <= 0xff60) ||
+            (cp >= 0xffe0 && cp <= 0xffe6) ||
+            cp >= 0x20000)) ? 2 : 1;
+        if (cols + w > maxCols - 1)
+            return out + '…';
+        out += ch;
+        cols += w;
+    }
+    return out;
+}
+function cleanHeadline(raw, maxLen = 72) {
+    const lines = String(raw || '')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('```') && !l.startsWith('|') && !l.startsWith('---') && !/^contract_id=/i.test(l));
+    const pick = lines[0] || String(raw || '').replace(/\s+/g, ' ').trim();
+    const clean = pick
+        .replace(/^#+\s*/, '')
+        .replace(/\*\*/g, '')
+        .replace(/`/g, '')
+        .replace(/^@\S+\s+/, '')
+        .replace(/^(?:状态|结论|status)\s*[:：]\s*/i, '')
+        .trim();
+    return clean.length > maxLen ? clean.slice(0, maxLen - 1) + '…' : clean;
+}
+function hasRealCommitSha(text) {
+    for (const m of String(text || '').matchAll(/\b([0-9a-f]{8,40})\b/g)) {
+        if (/[a-f]/.test(m[1]) && /\d/.test(m[1]))
+            return true;
+    }
+    return false;
+}
+function hasActiveBlocker(text) {
+    const low = text.toLowerCase();
+    const negatedBlocker = /(?:非阻塞|无阻塞|阻塞已解除|解除阻塞|不再阻塞|unblocked|non-blocking|no\s+blockers?)/i.test(low);
+    if (negatedBlocker)
+        return false;
+    return /```relay-approve\b|阻塞|\bblocked\b|未获批|hard\s*gate\s*fail|硬门禁\s*fail/i.test(low);
+}
+function classifyNodeKind(m, nar, isLive) {
+    if (isLive)
+        return 'running';
+    const low = nar.toLowerCase();
+    if (/\btla_update\b|tla-ts|tla\+|invariant/i.test(low))
+        return 'tla_update';
+    if (/\bdesign_update\b|设计更新|架构|pareto/i.test(low))
+        return 'design_update';
+    if (hasActiveBlocker(nar))
+        return 'blocker';
+    if (/\bsmq_mirror\b|\bmirror\b.*(?:soak|12h|验收|槽|7510|8510|6510)/i.test(low))
+        return 'gate_release';
+    if (/\bbaton-e2e\b|\bcf\b.*(?:闭环|pass|通过|test|replay)|products\s+ci/i.test(low))
+        return 'gate_dev';
+    if (/(?:mr\s*!\d+|已合入|已合并|\bmerged\b|pin\s+已更新)/i.test(low))
+        return 'mr';
+    if (/\bauto-plan\b|\bcontract_id=|\bplan\b|规划/i.test(low) && m.kind === 'task')
+        return 'plan';
+    if (/\bauto-study\b|收敛|verdict|最终判定|结论/i.test(low))
+        return 'decision';
+    return 'experiment';
+}
+function classifyVerdict(m, nar, isLive) {
+    if (isLive)
+        return 'running';
+    const low = nar.toLowerCase();
+    if (/```relay-wait\b|已(?:重)?注册\s*`?relay-wait`?|waiting,\s*not\s*done|等待窗口|进行中|soak\s*进行中/i.test(nar)) {
+        return 'waiting';
+    }
+    const negatedFail = /\b(?:no|0|zero|without|never)\s+(?:remaining\s+)?fail(?:ed|ure)?s?\b|没有\s*fail|无(?:剩余)?\s*fail|0\s*failed/i.test(low);
+    if (/\bverdict\s*:?\s*fail\b|\bacceptance_rc=1\b|硬门禁\s*fail|硬性门禁预期为\s*fail|timed\s*out|超时/i.test(low)
+        || hasActiveBlocker(nar)
+        || (!negatedFail && /\bfail(?:ed|ure)?\b/i.test(low))) {
+        return 'fail';
+    }
+    if (/未闭环|未开始|尚未|保持\s*open|partial|warn/i.test(low)) {
+        return 'warn';
+    }
+    if (/\bpass\b|通过验收|已合并|已合入|回放通过|merged|ok/i.test(low)) {
+        return 'ok';
+    }
+    return m.state === 'failed' ? 'fail' : 'ok';
+}
+function extractMetrics(nar) {
+    const pills = [];
+    const mr = /(?:MR\s*!|!)(\d{4,5})\b/i.exec(nar);
+    if (mr)
+        pills.push(`!${mr[1]}`);
+    const soak = /(\d+(?:\.\d+)?)\s*(?:h|hours?|小时)\s*(?:soak|浸泡|验收|窗口)?/i.exec(nar);
+    if (soak && Number(soak[1]) >= 1 && Number(soak[1]) <= 72)
+        pills.push(`${soak[1]}h`);
+    if (/\brss_ratio\b|\brss\b.*(?:pass|达标)/i.test(nar)) {
+        pills.push(/rss.*(?:fail|超限|超标)/i.test(nar) ? 'RSS FAIL' : 'RSS OK');
+    }
+    else if (/\bcpu\b.*(?:fail|超限)/i.test(nar)) {
+        pills.push('CPU FAIL');
+    }
+    if (pills.length < 2) {
+        const sha = /\b([0-9a-f]{8})\b/.exec(nar);
+        if (sha && /[a-f]/.test(sha[1]) && /\d/.test(sha[1]))
+            pills.push(sha[1]);
+    }
+    return pills.slice(0, 2);
+}
+function mapEmbeddedOutcome(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'fail' || s === 'failed' || s === 'blocked' || s === 'error')
+        return 'fail';
+    if (s === 'waiting' || s === 'pending')
+        return 'waiting';
+    if (s === 'running' || s === 'active')
+        return 'running';
+    if (s === 'warn' || s === 'warning' || s === 'partial')
+        return 'warn';
+    return 'ok';
+}
+function extractEmbeddedDagNodes(nar, fallbackMsgId, fallbackAgent, fallbackTs) {
+    const out = [];
+    const validKinds = new Set([
+        'plan', 'tla_update', 'design_update', 'experiment', 'gate_dev',
+        'gate_release', 'mr', 'blocker', 'decision', 'running',
+    ]);
+    for (const bm of nar.matchAll(/```(?:relay-dag|auto-study-dag)\s*\n([\s\S]*?)```/gi)) {
+        try {
+            const parsed = JSON.parse(bm[1] || '{}');
+            const rawNodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+            // Namespace embedded IDs negatively (`-id`) so they never collide with positive Relay msg IDs.
+            const toEmbId = (rawId) => -Math.abs(rawId);
+            for (const rn of rawNodes) {
+                if (!rn || !Number(rn.id))
+                    continue;
+                const rawId = Number(rn.id);
+                const k = String(rn.kind || 'experiment').toLowerCase();
+                const kind = (validKinds.has(k) ? k : 'experiment');
+                out.push({
+                    id: toEmbId(rawId),
+                    msgId: Number(rn.msg_id || rn.ref_msg_id || fallbackMsgId),
+                    taskId: Number(rn.task_id || rn.msg_id || fallbackMsgId),
+                    kind,
+                    agent: String(rn.agent || fallbackAgent).replace(/^@/, ''),
+                    title: cleanHeadline(String(rn.summary || rn.title || `#${rawId}`), 68),
+                    verdict: mapEmbeddedOutcome(rn.outcome),
+                    metrics: Array.isArray(rn.metrics) ? rn.metrics.slice(0, 2).map(String) : [],
+                    parents: Array.isArray(rn.parents) ? rn.parents.map((x) => toEmbId(Number(x))).filter((x) => x !== 0) : [],
+                    supersedes: Number(rn.supersedes || rn.supersedes_id || 0) ? toEmbId(Number(rn.supersedes || rn.supersedes_id)) : 0,
+                    ts: Number(rn.ts || fallbackTs),
+                });
+            }
+        }
+        catch {
+            // Ignore malformed embedded DAG JSON blocks
+        }
+    }
+    return out;
+}
+/**
+ * Evaluate the 6 `rl-feedback-delivery` stages using latest-verdict semantics
+ * (chronological reverse scan for pass/fail gates so a later PASS recovers an
+ * earlier FAIL instead of remaining permanently stuck).
+ */
+function buildStages(trackMsgs, nodes, liveCount, waitingCount, mrCount, tlaDesignCount) {
+    const nars = trackMsgs.map((m) => unwrapNarrative(m.body));
+    const joined = nars.join('\n');
+    const low = joined.toLowerCase();
+    const hasPlan = /\bauto-plan\b|\bcontract_id=|\bplan\b|规划/i.test(low) || nodes.some((n) => n.kind === 'plan');
+    const hasAutoStudy = /\bauto-study\b|\bsqlite\b|optimization_ledger|topic_ledger/i.test(low);
+    // Latest-state evaluation for dev gate (baton-e2e+cf / products CI)
+    let devGateState = 'pending';
+    let devGateDetail = 'Required before dev merge';
+    for (let i = nars.length - 1; i >= 0; i--) {
+        const s = nars[i].toLowerCase();
+        if (!/\bbaton-e2e\b|\bproducts\s+ci\b/i.test(s))
+            continue;
+        const negFail = /\b(?:no|0|zero)\s+fail|0\s*failed|没有\s*fail/i.test(s);
+        if (/baton-e2e.*(?:通过|pass)|回放通过|products.*pass/i.test(s) && (negFail || !/\bfail\b|失败/i.test(s))) {
+            devGateState = 'done';
+            devGateDetail = 'Local baton-e2e+cf passed';
+            break;
+        }
+        if (!negFail && (/\bfail\b|失败/i.test(s))) {
+            devGateState = 'failed';
+            devGateDetail = 'Dev gate failed on latest run';
+            break;
+        }
+        devGateState = 'active';
+        devGateDetail = 'In verification';
+        break;
+    }
+    // Latest-state evaluation for release gate (smq_mirror >=12h)
+    let mirrorState = waitingCount > 0 ? 'active' : 'pending';
+    let mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active` : 'Required before release merge';
+    for (let i = nars.length - 1; i >= 0; i--) {
+        const s = nars[i].toLowerCase();
+        if (!/\bsmq_mirror\b|\bmirror\b|\bsoak\b/i.test(s))
+            continue;
+        const negFail = /\b(?:no|0|zero)\s+fail|0\s*failed|没有\s*fail/i.test(s);
+        const isPass = /(?:smq_mirror|mirror|soak).*(?:通过验收|accepted|验收通过|\bpass\b)/i.test(s)
+            && (negFail || !/硬门禁\s*fail|rss.*fail|未开始|verdict\s*:?\s*fail|acceptance_rc=1/i.test(s));
+        const isFail = !negFail && /(?:硬门禁\s*fail|硬性门禁预期为\s*fail|verdict\s*:?\s*fail|acceptance_rc=1|rss.*(?:fail|超限|超标))/i.test(s);
+        if (isPass) {
+            mirrorState = 'done';
+            mirrorDetail = 'smq_mirror acceptance passed';
+            break;
+        }
+        if (isFail) {
+            mirrorState = 'failed';
+            mirrorDetail = 'Hard gate FAIL (RSS/CPU) on latest soak';
+            break;
+        }
+        mirrorState = 'active';
+        mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active` : 'Mirror verification in progress';
+        break;
+    }
+    const mrMerged = /已合入|已合并|\bmerged\b/i.test(low);
+    const hasPolicySync = /\bmr-lint\b|\bnmem\b|policy-update|flowkit\s*`?main`?/i.test(low);
+    const hasDev = nodes.some((n) => n.kind === 'experiment' || n.kind === 'mr')
+        || hasRealCommitSha(joined)
+        || devGateState === 'done'
+        || mirrorState === 'done'
+        || mrMerged;
+    return [
+        {
+            key: 'plan',
+            label: '1. Plan',
+            state: hasPlan ? 'done' : liveCount > 0 ? 'active' : 'pending',
+            detail: hasPlan ? 'auto-plan / contract bound' : 'No auto-plan detected yet',
+        },
+        {
+            key: 'dev',
+            label: '2. Branch Dev',
+            state: liveCount > 0 ? 'active' : hasDev ? 'done' : 'pending',
+            detail: liveCount > 0 ? `${liveCount} active runner(s)` : hasDev ? 'Commits / experiments recorded' : 'Waiting for branch work',
+        },
+        {
+            key: 'dag',
+            label: '3. TLA/DAG',
+            state: (tlaDesignCount > 0 || hasAutoStudy) ? 'done' : mrCount >= 3 ? 'warn' : 'pending',
+            detail: (tlaDesignCount > 0 || hasAutoStudy)
+                ? `${tlaDesignCount} TLA/design node(s)${hasAutoStudy ? ' · auto-study' : ''}`
+                : mrCount >= 3 ? 'Many MRs without TLA/auto-study' : 'Record SQLite3 DAG',
+        },
+        {
+            key: 'gate_dev',
+            label: '4. baton-e2e+cf',
+            state: devGateState,
+            detail: devGateDetail,
+        },
+        {
+            key: 'gate_release',
+            label: '5. smq_mirror 12h',
+            state: mirrorState,
+            detail: mirrorDetail,
+        },
+        {
+            key: 'mr_sync',
+            label: '6. MR & Sync',
+            state: (mrMerged && hasPolicySync) ? 'done' : mrCount > 0 ? 'active' : 'pending',
+            detail: (mrMerged && hasPolicySync) ? `${mrCount} MR(s) merged + synced` : mrCount > 0 ? `${mrCount} MR(s) in flight` : 'Complete MR only',
+        },
+    ];
+}
+/**
+ * Assign each message to at most one primary mission track (seed match first,
+ * then most specific keyword match: QSC -> Cube -> CDN) to prevent cross-track
+ * contamination.
+ */
+function primaryTrackForMessage(m, rootId) {
+    const mid = Number(m.id);
+    for (const def of MISSION_TRACKS) {
+        if (def.seedIds.includes(mid) || def.seedIds.includes(rootId))
+            return def.id;
+    }
+    const nar = unwrapNarrative(m.body);
+    // Check most specific tracks first (QSC, Cube, then CDN)
+    const order = ['query-selection-cache', 'cube-delivery', 'cdn-jitter'];
+    for (const id of order) {
+        const def = MISSION_TRACKS.find((d) => d.id === id);
+        if (def && def.keywords.test(nar))
+            return def.id;
+    }
+    return null;
+}
+/**
+ * Synthesize WYSIWYG Mission Progress & Flat Optimization Flow DAGs directly
+ * from live Relay messages and `live_progress`.
+ */
+export function buildMissionDags(messages, liveProgress = []) {
+    const list = [...(Array.isArray(messages) ? messages : [])]
+        .filter((m) => m && Number(m.id) > 0 && m.kind !== 'progress' && m.kind !== 'control' && m.kind !== 'status' && m.kind !== 'feedback')
+        .sort((a, b) => Number(a.id) - Number(b.id));
+    const byId = new Map();
+    for (const m of list)
+        byId.set(Number(m.id), m);
+    const rootOf = (m) => {
+        let cur = m;
+        let guard = 0;
+        while (cur && Number(cur.reply_to) > 0 && byId.has(Number(cur.reply_to)) && guard++ < 20) {
+            cur = byId.get(Number(cur.reply_to));
+        }
+        return Number(cur?.id || m?.reply_to || m?.id || 0);
+    };
+    const liveByTask = new Map();
+    for (const lp of (Array.isArray(liveProgress) ? liveProgress : [])) {
+        const tid = Number(lp?.task_id || 0);
+        const ag = String(lp?.from || '').replace(/^@/, '').trim();
+        if (tid > 0 && ag)
+            liveByTask.set(tid, ag);
+    }
+    const msgsByTrack = new Map();
+    for (const def of MISSION_TRACKS)
+        msgsByTrack.set(def.id, []);
+    for (const m of list) {
+        const tid = primaryTrackForMessage(m, rootOf(m));
+        if (tid && msgsByTrack.has(tid))
+            msgsByTrack.get(tid).push(m);
+    }
+    return MISSION_TRACKS.map((def) => {
+        const trackMsgs = msgsByTrack.get(def.id) || [];
+        const agents = new Set();
+        const mrs = new Set();
+        const commits = new Set();
+        let liveCount = 0;
+        let waitingCount = 0;
+        const nodeById = new Map();
+        const nodeOrder = [];
+        const upsertNode = (n) => {
+            if (!nodeById.has(n.id))
+                nodeOrder.push(n.id);
+            nodeById.set(n.id, n); // Latest report wins on duplicate embedded IDs
+        };
+        for (const m of trackMsgs) {
+            const mid = Number(m.id);
+            const nar = unwrapNarrative(m.body);
+            const ag = String(m.from || 'lead').replace(/^@/, '').trim();
+            if (ag && ag !== 'lead' && ag !== 'ops' && ag !== 'system')
+                agents.add(ag);
+            for (const mm of nar.matchAll(/(?:MR\s*!|!)(\d{4,5})\b/gi))
+                mrs.add(mm[1]);
+            for (const cm of nar.matchAll(/\b([0-9a-f]{8})\b/g)) {
+                if (/[a-f]/.test(cm[1]) && /\d/.test(cm[1]))
+                    commits.add(cm[1]);
+            }
+            const embedded = extractEmbeddedDagNodes(nar, mid, ag, Number(m.ts || 0));
+            for (const en of embedded)
+                upsertNode(en);
+            const proseNar = nar.replace(/```(?:relay-dag|auto-study-dag)\s*\n[\s\S]*?```/gi, '').trim() || nar;
+            const taskId = m.kind === 'report' && Number(m.reply_to || 0) > 0 ? Number(m.reply_to) : mid;
+            const isLive = m.kind !== 'report' && (liveByTask.has(mid) || m.state === 'running');
+            if (isLive && m.kind === 'task')
+                liveCount++;
+            const isSignal = m.kind === 'report' || isLive || Number(m.reply_to || 0) === 0 || /```relay-approve\b|auto-plan/i.test(proseNar);
+            if (!isSignal)
+                continue;
+            const kind = classifyNodeKind(m, proseNar, isLive);
+            const verdict = classifyVerdict(m, proseNar, isLive);
+            if (verdict === 'waiting')
+                waitingCount++;
+            const parents = [];
+            const rt = Number(m.reply_to || 0);
+            if (rt > 0 && nodeById.has(rt))
+                parents.push(rt);
+            upsertNode({
+                id: mid,
+                msgId: mid,
+                taskId,
+                kind,
+                agent: ag || 'agent',
+                title: cleanHeadline(nar, 62),
+                verdict,
+                metrics: extractMetrics(nar),
+                parents,
+                supersedes: 0,
+                ts: Number(m.ts || 0),
+            });
+        }
+        const rawNodes = nodeOrder.map((id) => nodeById.get(id)).filter(Boolean);
+        const nodes = rawNodes.slice(-12);
+        const idSet = new Set(nodes.map((n) => n.id));
+        // Deduplicate edges per `(from, to)` with priority: supersedes > blocks > feeds.
+        const edgePrio = { feeds: 1, blocks: 2, supersedes: 3 };
+        const edgeMap = new Map();
+        const addEdge = (from, to, relation) => {
+            if (from === to || !idSet.has(from) || !idSet.has(to))
+                return;
+            const k = `${from}->${to}`;
+            const prev = edgeMap.get(k);
+            if (!prev || edgePrio[relation] > edgePrio[prev.relation]) {
+                edgeMap.set(k, { from, to, relation });
+            }
+        };
+        const lastByKindAgent = new Map();
+        for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
+            n.parents = n.parents.filter((p) => idSet.has(p) && p !== n.id);
+            if (n.supersedes === n.id || !idSet.has(n.supersedes))
+                n.supersedes = 0;
+            const ka = `${n.agent}:${n.kind}`;
+            const prevSame = n.id > 0 ? lastByKindAgent.get(ka) : undefined;
+            if (n.supersedes !== 0) {
+                addEdge(n.supersedes, n.id, 'supersedes');
+            }
+            else if (prevSame && prevSame.id !== n.id && (prevSame.verdict === 'fail' || prevSame.verdict === 'warn' || prevSame.verdict === 'waiting')) {
+                n.supersedes = prevSame.id;
+                addEdge(prevSame.id, n.id, 'supersedes');
+            }
+            if (n.id > 0)
+                lastByKindAgent.set(ka, n);
+            if (n.parents.length) {
+                for (const p of n.parents) {
+                    addEdge(p, n.id, n.kind === 'blocker' ? 'blocks' : 'feeds');
+                }
+            }
+            else if (i > 0 && n.supersedes === 0) {
+                addEdge(nodes[i - 1].id, n.id, n.kind === 'blocker' ? 'blocks' : 'feeds');
+            }
+        }
+        const edges = [...edgeMap.values()];
+        const tlaDesignCount = nodes.filter((n) => n.kind === 'tla_update' || n.kind === 'design_update' || n.supersedes !== 0).length;
+        const stages = buildStages(trackMsgs, nodes, liveCount, waitingCount, mrs.size, tlaDesignCount);
+        const latest = nodes[nodes.length - 1];
+        const hasFailStage = stages.some((s) => s.state === 'failed') || (latest && (latest.verdict === 'fail' || latest.kind === 'blocker'));
+        const allGatesDone = stages[3].state === 'done' && stages[4].state === 'done';
+        const status = liveCount > 0
+            ? 'running'
+            : hasFailStage
+                ? 'blocked'
+                : waitingCount > 0
+                    ? 'waiting'
+                    : allGatesDone
+                        ? 'converged'
+                        : nodes.length > 0
+                            ? 'waiting'
+                            : 'quiet';
+        const diagnosis = nodes.length === 0
+            ? 'No messages in current window — open historical thread or dispatch rl-feedback-delivery check'
+            : hasFailStage
+                ? 'Gate/blocker detected — converge on isolated branch + smq_mirror before next MR'
+                : (mrs.size >= 4 && tlaDesignCount === 0)
+                    ? 'patch-spraying risk — record TLA/design evolution in SQLite3 + auto-study'
+                    : allGatesDone
+                        ? 'converged — dev & mirror gates passed'
+                        : liveCount > 0
+                            ? `active (${liveCount} running) — tracking rl-feedback-delivery stages`
+                            : waitingCount > 0
+                                ? `waiting on ${waitingCount} async soak/watcher gate(s)`
+                                : 'in progress — awaiting next verified gate receipt';
+        return {
+            id: def.id,
+            title: def.title,
+            subtitle: def.subtitle,
+            docUrl: def.docUrl,
+            status,
+            diagnosis,
+            latestHeadline: latest ? latest.title : 'No recent activity in state window',
+            latestMsgId: latest ? latest.msgId : (def.seedIds[0] || 0),
+            latestTaskId: latest ? latest.taskId : (def.seedIds[0] || 0),
+            latestTs: latest ? latest.ts : 0,
+            agents: [...agents].sort(),
+            liveCount,
+            waitingCount,
+            mrCount: mrs.size,
+            commitCount: commits.size,
+            tlaDesignCount,
+            stages,
+            nodes,
+            edges,
+        };
+    });
+}
+const NODE_W = 216;
+const NODE_H = 74;
+const COL_GAP = 48;
+const ROW_GAP = 20;
+const PAD_X = 16;
+const PAD_Y = 16;
+/** Filter out self-edges and DFS back-edges so cyclic inputs never blow up layering. */
+function acyclicEdges(nodes, edges) {
+    const idSet = new Set(nodes.map((n) => n.id));
+    const state = new Map(); // 0=unvisited, 1=visiting, 2=done
+    const adj = new Map();
+    for (const e of edges) {
+        if (e.from === e.to || !idSet.has(e.from) || !idSet.has(e.to))
+            continue;
+        const arr = adj.get(e.from) || [];
+        arr.push(e);
+        adj.set(e.from, arr);
+    }
+    const kept = [];
+    const dfs = (u) => {
+        state.set(u, 1);
+        for (const e of (adj.get(u) || [])) {
+            const st = state.get(e.to) || 0;
+            if (st === 1)
+                continue; // drop cycle-closing back-edge
+            kept.push(e);
+            if (st === 0)
+                dfs(e.to);
+        }
+        state.set(u, 2);
+    };
+    for (const n of nodes) {
+        if ((state.get(n.id) || 0) === 0)
+            dfs(n.id);
+    }
+    return kept;
+}
+/**
+ * Deterministic, cycle-safe, collision-free layered DAG layout.
+ * Guarantees zero bounding-box overlap and strictly bounded `O(N)` width.
+ */
+export function layoutMissionDag(nodes, edges) {
+    if (!nodes.length)
+        return { nodes: [], edges: [], width: 320, height: 84 };
+    const safeEdges = acyclicEdges(nodes, edges);
+    const colById = new Map();
+    for (const n of nodes)
+        colById.set(n.id, 0);
+    const maxCol = Math.max(0, nodes.length - 1);
+    for (let pass = 0; pass < nodes.length; pass++) {
+        let changed = false;
+        for (const e of safeEdges) {
+            const cf = colById.get(e.from);
+            const ct = colById.get(e.to);
+            if (cf !== undefined && ct !== undefined && ct < cf + 1) {
+                colById.set(e.to, Math.min(maxCol, cf + 1));
+                changed = true;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    const cols = new Map();
+    for (const n of nodes) {
+        const c = colById.get(n.id) || 0;
+        const arr = cols.get(c) || [];
+        arr.push(n);
+        cols.set(c, arr);
+    }
+    const colKeys = [...cols.keys()].sort((a, b) => a - b);
+    const layoutNodes = [];
+    const byId = new Map();
+    let maxRows = 1;
+    for (let ci = 0; ci < colKeys.length; ci++) {
+        const arr = cols.get(colKeys[ci]) || [];
+        if (arr.length > maxRows)
+            maxRows = arr.length;
+        for (let ri = 0; ri < arr.length; ri++) {
+            const ln = {
+                node: arr[ri],
+                col: ci,
+                row: ri,
+                x: PAD_X + ci * (NODE_W + COL_GAP),
+                y: PAD_Y + ri * (NODE_H + ROW_GAP),
+                w: NODE_W,
+                h: NODE_H,
+            };
+            layoutNodes.push(ln);
+            byId.set(ln.node.id, ln);
+        }
+    }
+    const layoutEdges = [];
+    for (const e of safeEdges) {
+        const from = byId.get(e.from);
+        const to = byId.get(e.to);
+        if (from && to && from.node.id !== to.node.id) {
+            layoutEdges.push({ from, to, relation: e.relation });
+        }
+    }
+    const width = PAD_X * 2 + colKeys.length * NODE_W + Math.max(0, colKeys.length - 1) * COL_GAP;
+    const height = PAD_Y * 2 + maxRows * NODE_H + Math.max(0, maxRows - 1) * ROW_GAP;
+    return { nodes: layoutNodes, edges: layoutEdges, width, height };
+}
+const KIND_LABELS = {
+    plan: 'PLAN',
+    tla_update: 'TLA+',
+    design_update: 'DESIGN',
+    experiment: 'EXP',
+    gate_dev: 'DEV GATE',
+    gate_release: 'MIRROR',
+    mr: 'MR',
+    blocker: 'BLOCKER',
+    decision: 'VERDICT',
+    running: 'RUNNING',
+};
+/**
+ * Render a track's flat Optimization Flow DAG as an interactive, clickable SVG
+ * with track-scoped marker IDs and CJK-aware text clipping.
+ */
+export function renderMissionDagSvg(track) {
+    const layout = layoutMissionDag(track.nodes, track.edges);
+    if (!layout.nodes.length) {
+        return `<div class="mdag-empty">No recent nodes in state window for <b>${esc(track.title)}</b>. Click <b>Open</b> or dispatch a check to populate the live DAG.</div>`;
+    }
+    const mPrefix = `mdag-${track.id.replace(/[^a-z0-9_-]/gi, '')}`;
+    const edgePaths = layout.edges.map((e) => {
+        const x1 = e.from.x + e.from.w;
+        const y1 = e.from.y + e.from.h / 2;
+        const x2 = e.to.x;
+        const y2 = e.to.y + e.to.h / 2;
+        const dx = Math.max(24, (x2 - x1) * 0.48);
+        const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        const cls = e.relation === 'supersedes' ? 'mdag-edge supersedes' : e.relation === 'blocks' ? 'mdag-edge blocks' : 'mdag-edge feeds';
+        const marker = e.relation === 'supersedes'
+            ? `url(#${mPrefix}-warn)`
+            : e.relation === 'blocks'
+                ? `url(#${mPrefix}-err)`
+                : `url(#${mPrefix}-arr)`;
+        return `<path class="${cls}" d="${d}" marker-end="${marker}" />`;
+    }).join('');
+    const nodeEls = layout.nodes.map((ln) => {
+        const n = ln.node;
+        const kindLbl = KIND_LABELS[n.kind] || 'STEP';
+        const vCls = `v-${n.verdict}`;
+        const titleClip = clipDisplayWidth(n.title, 26);
+        const displayId = n.id < 0 ? `L${Math.abs(n.id)}` : `#${n.msgId}`;
+        const supLabel = n.supersedes < 0 ? `L${Math.abs(n.supersedes)}` : `#${n.supersedes}`;
+        const metricTxt = n.metrics.length ? n.metrics.join(' · ') : (n.supersedes ? `supersedes ${supLabel}` : n.verdict);
+        return `<g class="mdag-node ${vCls} k-${esc(n.kind)}" data-dag-open="${esc(n.taskId)}" data-dag-msg="${esc(n.msgId)}" role="button" tabindex="0" aria-label="${esc(`${kindLbl} ${displayId} by @${n.agent}: ${n.title}`)}" transform="translate(${ln.x},${ln.y})">
+      <title>${esc(displayId)} [${esc(kindLbl)}] @${esc(n.agent)}: ${esc(n.title)}</title>
+      <rect class="mdag-box" width="${ln.w}" height="${ln.h}" rx="10" />
+      <rect class="mdag-stripe" width="4" height="${ln.h}" rx="2" />
+      <text class="mdag-kind" x="14" y="18">${esc(kindLbl)} · @${esc(n.agent)}</text>
+      <text class="mdag-id" x="${ln.w - 10}" y="18" text-anchor="end">${esc(displayId)}</text>
+      <text class="mdag-title" x="14" y="40">${esc(titleClip)}</text>
+      <text class="mdag-meta" x="14" y="60">${esc(clipDisplayWidth(metricTxt, 28))}</text>
+    </g>`;
+    }).join('');
+    return `<div class="mdag-canvas" role="region" aria-label="${esc(track.title)} Optimization Flow DAG">
+    <svg class="mdag-svg" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
+      <defs>
+        <marker id="${mPrefix}-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" class="mdag-arr-fill"/></marker>
+        <marker id="${mPrefix}-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" class="mdag-arr-warn"/></marker>
+        <marker id="${mPrefix}-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" class="mdag-arr-err"/></marker>
+      </defs>
+      ${edgePaths}
+      ${nodeEls}
+    </svg>
+  </div>`;
+}

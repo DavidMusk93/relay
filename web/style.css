@@ -1274,8 +1274,8 @@
   .view-toggle { display: inline-flex; background: var(--surface-2); border-radius: 999px; padding: 2px; box-shadow: inset 0 0 0 1px var(--line); }
   .view-toggle button { border: 0; background: transparent; color: var(--muted); font-size: 11.5px; padding: 3px 10px; border-radius: 999px; cursor: pointer; font-weight: 600; }
   .view-toggle button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-1); }
-  body[data-view="board"] .jump { display: none; }
-  body[data-view="board"] .live-band { display: none; }
+  body[data-view="board"] .jump, body[data-view="dag"] .jump { display: none; }
+  body[data-view="board"] .live-band, body[data-view="dag"] .live-band { display: none; }
   .board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; padding-bottom: 18px; }
   @media (max-width: 900px) { .board { grid-template-columns: repeat(4, minmax(210px, 1fr)); overflow-x: auto; padding-bottom: 12px; } }
   .board-col { background: var(--surface-2); border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-height: 80px; }
@@ -3548,4 +3548,254 @@ span.ob-chip { cursor: default; }
   border-radius: 5px;
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+/* ---------- Mission Progress & Optimization Flow DAG view ---------- */
+.mdag-shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 14px 18px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.mdag-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.mdag-top-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.mdag-top-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.mdag-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mdag-leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mdag-leg .lg {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid var(--muted);
+}
+.mdag-leg .lg.supersedes {
+  border-top-style: dashed;
+  border-top-color: var(--warn);
+}
+.mdag-leg .lg.blocks {
+  border-top-color: var(--danger);
+}
+.mdag-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mdag-card.st-blocked {
+  border-color: var(--danger);
+}
+.mdag-card.st-running {
+  border-color: var(--accent);
+}
+.mdag-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.mdag-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mdag-h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.mdag-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.mdag-status {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.mdag-status.st-running { background: var(--accent-soft); color: var(--accent); }
+.mdag-status.st-waiting { background: var(--warn-soft); color: var(--warn); }
+.mdag-status.st-blocked { background: var(--danger-soft); color: var(--danger); }
+.mdag-status.st-converged { background: var(--ok-soft); color: var(--ok); }
+.mdag-doc-link {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.mdag-doc-link:hover { text-decoration: underline; }
+.mdag-hd-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mdag-diag {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  font-size: 12px;
+}
+.mdag-diag-lbl {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.mdag-diag-txt {
+  color: var(--ink-2);
+  flex: 1 1 220px;
+}
+.mdag-diag-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.mdag-stages {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 780px) {
+  .mdag-stages { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.mdag-stage {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+}
+.mdag-stage-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mdag-stage.s-done { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); font-weight: 600; }
+.mdag-stage.s-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.mdag-stage.s-failed { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.mdag-stage.s-warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); font-weight: 600; }
+.mdag-canvas {
+  overflow-x: auto;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 4px;
+}
+.mdag-svg {
+  display: block;
+}
+.mdag-empty {
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.mdag-edge {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  opacity: .75;
+}
+.mdag-edge.supersedes {
+  stroke: var(--warn);
+  stroke-dasharray: 5 3;
+}
+.mdag-edge.blocks {
+  stroke: var(--danger);
+}
+.mdag-arr-fill { fill: var(--muted); }
+.mdag-arr-warn { fill: var(--warn); }
+.mdag-arr-err { fill: var(--danger); }
+.mdag-node {
+  cursor: pointer;
+}
+.mdag-box {
+  fill: var(--surface);
+  stroke: var(--line-2);
+  stroke-width: 1.2;
+}
+.mdag-node:hover .mdag-box,
+.mdag-node:focus-visible .mdag-box {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.mdag-stripe { fill: var(--muted); }
+.mdag-node.v-ok .mdag-stripe { fill: var(--ok); }
+.mdag-node.v-fail .mdag-stripe { fill: var(--danger); }
+.mdag-node.v-warn .mdag-stripe { fill: var(--warn); }
+.mdag-node.v-waiting .mdag-stripe { fill: var(--warn); }
+.mdag-node.v-running .mdag-stripe { fill: var(--accent); }
+.mdag-kind {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  fill: var(--muted);
+}
+.mdag-id {
+  font-family: var(--mono);
+  font-size: 10px;
+  fill: var(--faint);
+}
+.mdag-title {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+.mdag-meta {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  fill: var(--ink-2);
 }
