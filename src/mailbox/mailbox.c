@@ -289,6 +289,19 @@ static int valid_scope_str(const char *s) {
     }
     return 1;
 }
+static int same_opt_str(const char *a, const char *b) {
+    if (!a || !*a) return !b || !*b;
+    if (!b) return 0;
+    return !strcmp(a, b);
+}
+/* Monotonic trust tiers: producer upload < verifier service < independent readback. */
+static int evidence_tier_rank(const char *level) {
+    if (!level) return 0;
+    if (!strcmp(level, "producer_reported")) return 1;
+    if (!strcmp(level, "service_attested")) return 2;
+    if (!strcmp(level, "independently_read")) return 3;
+    return 0;
+}
 
 /* ---------------- strlist ---------------- */
 static void sl_free(strlist *l) {
@@ -1102,8 +1115,21 @@ static void apply_command(mailbox *m, long long index, const char *data, size_t 
             e->revoked = (int)j_int(j_get(cmd, "revoked"), 0);
             e->revoked_by = xstrdup(j_str(j_get(cmd, "revoked_by"), ""));
             e->revoked_ts = j_int(j_get(cmd, "revoked_ts"), 0);
-            if (find_evidence(m, e->digest)) evidence_free(e);
-            else evidence_insert_locked(m, e);
+            int replace = j_bool(j_get(cmd, "replace"), 0);
+            evidence_t *existing = find_evidence(m, e->digest);
+            if (existing && replace) {
+                for (int i = 0; i < m->n_evidence; i++) {
+                    if (m->evidence[i] == existing) {
+                        evidence_free(existing);
+                        m->evidence[i] = e;
+                        break;
+                    }
+                }
+            } else if (existing) {
+                evidence_free(e);
+            } else {
+                evidence_insert_locked(m, e);
+            }
         }
     }
     json_free(cmd);
@@ -2475,26 +2501,51 @@ static void handle_evidence_post(hctx *x, const jval *b) {
         }
         checks_json = cj.s;
     }
+    int existed = 0;       /* 0=new, 1=duplicate, 2=conflict */
+    int same = 0, replace = 0, advance = 0, reset = 0;
     pthread_mutex_lock(&m->mu);
     evidence_t *prev = find_evidence(m, digest);
-    int existed = prev != NULL;
-    int same = 0;
     if (prev) {
-        same = !strcmp(prev->receipt_type, receipt_type)
+        existed = 1;
+        int binding_same = !strcmp(prev->receipt_type, receipt_type)
             && !strcmp(prev->source_commit, source_commit)
+            && !strcmp(prev->target_sha, target_sha)
             && !strcmp(prev->criteria_sha256, criteria)
-            && !strcmp(prev->verification_level, level)
             && !strcmp(prev->producer_principal, producer)
-            && !strcmp(prev->verifier_principal, verifier)
-            && !strcmp(prev->verdict, verdict)
             && !strcmp(prev->scope, scope)
-            && !strcmp(prev->window, window)
-            && !strcmp(prev->attestation, attestation);
+            && !strcmp(prev->window, window);
+        same = binding_same
+            && !strcmp(prev->verdict, verdict)
+            && !strcmp(prev->verification_level, level)
+            && !strcmp(prev->verifier_principal, verifier)
+            && !strcmp(prev->attestation, attestation)
+            && prev->expires_ts == expires_ts
+            && same_opt_str(prev->checks, checks_json);
+        int prev_revoked = prev->revoked || prev->revoked_ts > 0;
+        long long now = wall_ms();
+        int prev_expired = !prev_revoked && prev->expires_ts > 0 && now > prev->expires_ts;
+        if (prev_revoked || prev_expired) {
+            /* Revoked/expired records reset to producer_reported on re-upload. */
+            if (binding_same && !strcmp(level, "producer_reported")) { replace = 1; reset = 1; }
+            else if (!same) existed = 2;
+        } else if (same) {
+            /* idempotent content-addressed retry */
+        } else if (binding_same && evidence_tier_rank(level) > evidence_tier_rank(prev->verification_level)) {
+            /* Monotonic trust-tier advancement while active. */
+            replace = 1;
+            advance = 1;
+        } else {
+            existed = 2;
+        }
     }
     pthread_mutex_unlock(&m->mu);
-    if (existed) {
+    if (existed == 2) {
         free(checks_json);
-        if (!same) { send_err(x->c, 409, "digest already stored with different receipt"); return; }
+        send_err(x->c, 409, "digest already stored with conflicting or lower-tier receipt");
+        return;
+    }
+    if (existed == 1 && same) {
+        free(checks_json);
         sb out; sb_init(&out);
         sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
         sb_puts(&out, ",\"idempotent\":true}");
@@ -2519,8 +2570,8 @@ static void handle_evidence_post(hctx *x, const jval *b) {
     sb_puts(&cmd, ",\"checks\":");
     if (checks_json) sb_puts(&cmd, checks_json); else sb_puts(&cmd, "null");
     sb_puts(&cmd, ",\"artifact\":"); sb_json_str(&cmd, artifact, alen);
-    sb_printf(&cmd, ",\"created_ts\":%lld,\"expires_ts\":%lld,\"revoked\":0,\"revoked_by\":\"\",\"revoked_ts\":0}",
-              wall_ms(), expires_ts);
+    sb_printf(&cmd, ",\"created_ts\":%lld,\"expires_ts\":%lld,\"revoked\":0,\"revoked_by\":\"\",\"revoked_ts\":0,\"replace\":%d}",
+              wall_ms(), expires_ts, replace ? 1 : 0);
     free(checks_json);
     long long idx = 0;
     int rc = propose(m, &cmd, &idx);
@@ -2528,7 +2579,9 @@ static void handle_evidence_post(hctx *x, const jval *b) {
     if (rc == 0) {
         sb out; sb_init(&out);
         sb_puts(&out, "{\"ok\":true,\"digest\":"); sb_json_str(&out, digest, strlen(digest));
-        sb_puts(&out, ",\"idempotent\":false}");
+        sb_printf(&out, ",\"idempotent\":false%s%s}",
+                  advance ? ",\"advanced\":true" : "",
+                  reset ? ",\"reset\":true" : "");
         send_json(x->c, 200, out.s); sb_free(&out);
         metric_record(m, M_SEND, now_ms() - t0, 0);
     } else if (rc == -1) { metric_record(m, M_SEND, now_ms() - t0, 1); send_err(x->c, 503, "not leader"); }

@@ -138,16 +138,18 @@ int main(int argc, char **argv) {
     {
         const char *api = urls[leader];
         const char *commit = "c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190";
-        char art_valid[128], art_fail[128], art_svc[128], art_indep[128];
-        char dig_valid[65], dig_fail[65], dig_svc[65], dig_indep[65];
+        char art_valid[128], art_fail[128], art_svc[128], art_indep[128], art_exp[128];
+        char dig_valid[65], dig_fail[65], dig_svc[65], dig_indep[65], dig_exp[65];
         snprintf(art_valid, sizeof(art_valid), "artifact-valid");
         snprintf(art_fail, sizeof(art_fail), "artifact-producer-fail");
         snprintf(art_svc, sizeof(art_svc), "artifact-service-attested");
         snprintf(art_indep, sizeof(art_indep), "artifact-independently-read");
+        snprintf(art_exp, sizeof(art_exp), "artifact-expiring");
         sha256_hex(art_valid, strlen(art_valid), dig_valid);
         sha256_hex(art_fail, strlen(art_fail), dig_fail);
         sha256_hex(art_svc, strlen(art_svc), dig_svc);
         sha256_hex(art_indep, strlen(art_indep), dig_indep);
+        sha256_hex(art_exp, strlen(art_exp), dig_exp);
         char body[2048], path[256];
         int st = 0; char *resp = NULL; size_t rlen = 0;
 
@@ -236,6 +238,55 @@ int main(int argc, char **argv) {
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "", 1, "gate_dev", commit);
         EV_POST("alice", body, 400, "attested without readback attestation");
+
+        /* monotonic tier advancement: producer upload -> verifier service attestation */
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "producer_reported",
+                      "alice", "", "unknown", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 200, "producer_reported upload before attestation");
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
+                      "alice", "bob", "pass", "sig:abc", 1, "gate_dev", commit);
+        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+              "tier advancement expected 200 got %d (%s)", st, resp ? resp : "");
+        CHECK(resp && strstr(resp, "\"advanced\":true"), "tier advancement response: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        snprintf(path, sizeof(path), "/v1/evidence/%s", dig_svc);
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "advanced evidence GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"verification_level\":\"service_attested\"")
+              && strstr(resp, "\"can_pass\":true") && strstr(resp, "\"state\":\"valid\""),
+              "service_attested receipt must satisfy gate after advancement: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "producer_reported",
+                      "alice", "", "unknown", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 409, "tier downgrade must be rejected");
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
+                      "alice", "bob", "fail", "sig:other", 1, "gate_dev", commit);
+        EV_POST("alice", body, 409, "conflicting same-tier receipt must be rejected");
+
+        /* expired receipts never pass and reset to producer_reported on re-upload */
+        evidence_body(body, sizeof(body), art_exp, dig_exp, "producer_reported",
+                      "alice", "", "fail", "", 1, "gate_dev", commit);
+        {
+            char *close = strrchr(body, '}');
+            if (close) snprintf(close, sizeof(body) - (size_t)(close - body), ",\"expires_ts\":1}");
+        }
+        EV_POST("alice", body, 200, "expiring producer_reported upload");
+        snprintf(path, sizeof(path), "/v1/evidence/%s", dig_exp);
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "expired evidence GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"state\":\"expired\"") && strstr(resp, "\"can_pass\":false"),
+              "expired evidence must not pass: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        evidence_body(body, sizeof(body), art_exp, dig_exp, "producer_reported",
+                      "alice", "", "fail", "", 1, "gate_dev", commit);
+        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+              "re-upload after expiry expected 200 got %d (%s)", st, resp ? resp : "");
+        CHECK(resp && strstr(resp, "\"reset\":true"), "expiry reset response: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "reset evidence GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"state\":\"valid\""), "reset evidence must be active: %s", resp ? resp : "");
+        free(resp); resp = NULL;
 
         /* unknown / malformed digest lookups */
         CHECK(api_call(api, "alice", "GET", "/v1/evidence/not-hex", NULL, &st, &resp, &rlen) == 0 && st == 400,
