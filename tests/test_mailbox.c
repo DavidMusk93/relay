@@ -21,6 +21,34 @@ static char *cert_path(const char *name, const char *ext) {
 static mbp_client *client(const char *url, const char *agent) {
     return mbp_new(url, cert_path("ca", "crt"), cert_path(agent, "crt"), cert_path(agent, "key"), "mailbox");
 }
+static int api_call(const char *base, const char *agent, const char *method, const char *path,
+                    const char *body, int *status, char **resp, size_t *resp_len) {
+    httpc_opts o = { .ca_file = cert_path("ca", "crt"), .cert_file = cert_path(agent, "crt"),
+                     .key_file = cert_path(agent, "key"), .server_cn = "mailbox", .timeout_ms = 4000 };
+    char url[1024];
+    snprintf(url, sizeof(url), "%s%s", base, path);
+    if (status) *status = 0;
+    if (resp) *resp = NULL;
+    size_t bl = 0;
+    int rc = httpc_request(&o, method, url, body ? "application/json" : NULL,
+                           body, body ? strlen(body) : 0, NULL, status, resp, &bl);
+    if (resp_len) *resp_len = bl;
+    return rc;
+}
+static void evidence_body(char *buf, size_t n,
+                          const char *artifact, const char *digest, const char *level,
+                          const char *producer, const char *verifier, const char *verdict,
+                          const char *attestation, int schema, const char *type, const char *commit) {
+    const char *crit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    snprintf(buf, n,
+             "{\"receipt_type\":\"%s\",\"schema_version\":%d,\"source_commit\":\"%s\","
+             "\"criteria_sha256\":\"%s\",\"artifact_digest\":\"%s\","
+             "\"verification_level\":\"%s\",\"producer_principal\":\"%s\","
+             "\"verifier_principal\":\"%s\",\"verdict\":\"%s\",\"scope\":\"baton-e2e+cf\","
+             "\"window\":\"1h\",\"attestation\":\"%s\",\"checks\":{\"baton\":\"pass\"},"
+             "\"artifact\":\"%s\"}",
+             type, schema, commit, crit, digest, level, producer, verifier, verdict, attestation, artifact);
+}
 typedef struct { mbp_client *c; const char *agent; int rc; int n; mbp_msg *msgs; long long took_ms; } poll_arg;
 static void *poll_thread(void *v) {
     poll_arg *a = v; long long t0 = now_mono_ms();
@@ -105,6 +133,119 @@ int main(int argc, char **argv) {
         snprintf(u, sizeof(u), url, "/v1/nope");
         CHECK(httpc_request(&o, "GET", u, NULL, NULL, 0, NULL, &status, &body, &bl) == 0 && status == 404, "unknown route expected 404 got %d", status);
         free(body); body = NULL;
+    }
+    /* /v1/evidence: content-addressed receipts, schema/digest/CN rejection, tier rules */
+    {
+        const char *api = urls[leader];
+        const char *commit = "c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190";
+        char art_valid[128], art_fail[128], art_svc[128], art_indep[128];
+        char dig_valid[65], dig_fail[65], dig_svc[65], dig_indep[65];
+        snprintf(art_valid, sizeof(art_valid), "artifact-valid");
+        snprintf(art_fail, sizeof(art_fail), "artifact-producer-fail");
+        snprintf(art_svc, sizeof(art_svc), "artifact-service-attested");
+        snprintf(art_indep, sizeof(art_indep), "artifact-independently-read");
+        sha256_hex(art_valid, strlen(art_valid), dig_valid);
+        sha256_hex(art_fail, strlen(art_fail), dig_fail);
+        sha256_hex(art_svc, strlen(art_svc), dig_svc);
+        sha256_hex(art_indep, strlen(art_indep), dig_indep);
+        char body[2048], path[256];
+        int st = 0; char *resp = NULL; size_t rlen = 0;
+
+#define EV_POST(agent, payload, want, label) do { \
+            int _st = 0; char *_r = NULL; size_t _l = 0; \
+            CHECK(api_call(api, (agent), "POST", "/v1/evidence", (payload), &_st, &_r, &_l) == 0 && _st == (want), \
+                  "%s expected %d got %d (%s)", (label), (want), _st, _r ? _r : ""); \
+            free(_r); \
+        } while (0)
+
+        /* valid independently_read receipt: producer alice, independent verifier bob */
+        evidence_body(body, sizeof(body), art_valid, dig_valid, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#123", 1, "gate_dev", commit);
+        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+              "valid evidence upload expected 200 got %d (%s)", st, resp ? resp : "");
+        CHECK(resp && strstr(resp, "\"ok\":true") && strstr(resp, "\"idempotent\":false"),
+              "upload response missing ok: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+
+        /* idempotent repeat returns 200 with idempotent:true */
+        CHECK(api_call(api, "alice", "POST", "/v1/evidence", body, &st, &resp, &rlen) == 0 && st == 200,
+              "idempotent upload expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"idempotent\":true"), "idempotent response: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+
+        /* producer and verifier can fetch; unrelated carol cannot (digest is never bearer) */
+        snprintf(path, sizeof(path), "/v1/evidence/%s", dig_valid);
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "producer GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, dig_valid) && strstr(resp, "\"state\":\"valid\"")
+              && strstr(resp, "\"can_pass\":true")
+              && strstr(resp, "\"producer_principal\":\"alice\"")
+              && strstr(resp, "\"verifier_principal\":\"bob\"")
+              && strstr(resp, "\"criteria_sha256\":\"")
+              && strstr(resp, "\"checks\":{\"baton\":\"pass\"}"),
+              "evidence GET body missing fields: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        CHECK(api_call(api, "bob", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "verifier GET expected 200 got %d", st);
+        free(resp); resp = NULL;
+        CHECK(api_call(api, "carol", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 403,
+              "unrelated principal GET must be 403 got %d", st);
+        free(resp); resp = NULL;
+
+        /* CN binding: producer_principal must match the mTLS CN (alice cannot upload as bob) */
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "bob", "carol", "pass", "readback:cf#9", 1, "gate_dev", commit);
+        EV_POST("alice", body, 403, "producer CN mismatch");
+
+        /* schema_version / receipt_type / source_commit validation */
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#9", 2, "gate_dev", commit);
+        EV_POST("alice", body, 400, "schema_version != 1");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#9", 1, "not_a_receipt", commit);
+        EV_POST("alice", body, 400, "invalid receipt_type");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#9", 1, "gate_dev", "deadbeef");
+        EV_POST("alice", body, 400, "invalid source_commit");
+
+        /* artifact_digest must equal sha256(stored bytes) */
+        evidence_body(body, sizeof(body), art_indep, dig_valid, "independently_read",
+                      "alice", "bob", "pass", "readback:cf#9", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "artifact digest mismatch");
+
+        /* tier rules: producer_reported cannot pass; attested requires independent verifier + attestation */
+        evidence_body(body, sizeof(body), art_fail, dig_fail, "producer_reported",
+                      "alice", "", "pass", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "producer_reported pass");
+        evidence_body(body, sizeof(body), art_fail, dig_fail, "producer_reported",
+                      "alice", "", "fail", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 200, "producer_reported fail upload");
+        snprintf(path, sizeof(path), "/v1/evidence/%s", dig_fail);
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 200,
+              "producer_reported GET expected 200 got %d", st);
+        CHECK(resp && strstr(resp, "\"can_pass\":false")
+              && strstr(resp, "\"verification_level\":\"producer_reported\""),
+              "producer_reported must never satisfy a pass gate: %s", resp ? resp : "");
+        free(resp); resp = NULL;
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
+                      "alice", "", "pass", "sig:abc", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "attested without verifier");
+        evidence_body(body, sizeof(body), art_svc, dig_svc, "service_attested",
+                      "alice", "alice", "pass", "sig:abc", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "attested verifier equals producer");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "attested without readback attestation");
+
+        /* unknown / malformed digest lookups */
+        CHECK(api_call(api, "alice", "GET", "/v1/evidence/not-hex", NULL, &st, &resp, &rlen) == 0 && st == 400,
+              "malformed digest GET expected 400 got %d", st);
+        free(resp); resp = NULL;
+        snprintf(path, sizeof(path), "/v1/evidence/%s", "0000000000000000000000000000000000000000000000000000000000000000");
+        CHECK(api_call(api, "alice", "GET", path, NULL, &st, &resp, &rlen) == 0 && st == 404,
+              "unknown digest GET expected 404 got %d", st);
+        free(resp); resp = NULL;
+#undef EV_POST
     }
     /* client-side limits: oversized body, bad target, bad kind, empty ack */
     {
