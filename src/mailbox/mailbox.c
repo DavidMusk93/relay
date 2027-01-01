@@ -305,6 +305,20 @@ static int evidence_tier_rank(const char *level) {
     if (!strcmp(level, "independently_read")) return 3;
     return 0;
 }
+static int evidence_is_attested(const evidence_t *e) {
+    return e && e->verification_level && strcmp(e->verification_level, "producer_reported") != 0;
+}
+static int valid_attestation(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n == 0 || n > 512) return 0;
+    int non_space = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 0;
+        if (!isspace(*p)) non_space = 1;
+    }
+    return non_space;
+}
 
 /* ---------------- strlist ---------------- */
 static void sl_free(strlist *l) {
@@ -2461,6 +2475,9 @@ static void handle_evidence_post(hctx *x, const jval *b) {
     if (*verifier && !valid_principal(verifier)) {
         send_err(x->c, 400, "invalid verifier_principal"); return;
     }
+    if (!strcmp(level, "producer_reported") && *verifier) {
+        send_err(x->c, 400, "verifier_principal not allowed for producer_reported"); return;
+    }
     /* Bind uploader identity to the mTLS CN: producer_reported uploads must come
      * from the producer (same rule as handle_send); attested tiers must come from
      * the named independent verifier so a producer cannot self-issue a pass. */
@@ -2505,7 +2522,7 @@ static void handle_evidence_post(hctx *x, const jval *b) {
         if (!strcmp(verifier, producer)) {
             send_err(x->c, 400, "verifier_principal must be independent of producer_principal"); return;
         }
-        if (!*attestation) {
+        if (!valid_attestation(attestation)) {
             send_err(x->c, 400, "attestation/readback required for attested receipt"); return;
         }
     }
@@ -2645,7 +2662,8 @@ static void handle_evidence_get(hctx *x, const char *digest) {
      * principal on every fetch (admin/lead, producer, or named verifier). */
     int allowed = x->is_admin
         || (e->producer_principal && !strcmp(e->producer_principal, x->principal))
-        || (e->verifier_principal && e->verifier_principal[0] && !strcmp(e->verifier_principal, x->principal));
+        || (evidence_is_attested(e) && e->verifier_principal && e->verifier_principal[0]
+            && !strcmp(e->verifier_principal, x->principal));
     if (!allowed) {
         pthread_mutex_unlock(&m->mu);
         send_err(x->c, 403, "current principal is not authorized to read this evidence");
@@ -2702,7 +2720,8 @@ static void handle_evidence_revoke(hctx *x, const char *digest) {
     }
     int allowed = x->is_admin
         || (e->producer_principal && !strcmp(e->producer_principal, x->principal))
-        || (e->verifier_principal && e->verifier_principal[0] && !strcmp(e->verifier_principal, x->principal));
+        || (evidence_is_attested(e) && e->verifier_principal && e->verifier_principal[0]
+            && !strcmp(e->verifier_principal, x->principal));
     int already = e->revoked || e->revoked_ts > 0;
     pthread_mutex_unlock(&m->mu);
     if (!allowed) {

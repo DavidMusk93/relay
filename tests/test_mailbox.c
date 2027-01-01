@@ -244,6 +244,12 @@ int main(int argc, char **argv) {
         evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
                       "alice", "bob", "pass", "", 1, "gate_dev", commit);
         EV_POST("bob", body, 400, "attested without readback attestation");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "independently_read",
+                      "alice", "bob", "pass", "   ", 1, "gate_dev", commit);
+        EV_POST("bob", body, 400, "attested with whitespace-only attestation");
+        evidence_body(body, sizeof(body), art_indep, dig_indep, "producer_reported",
+                      "alice", "bob", "fail", "", 1, "gate_dev", commit);
+        EV_POST("alice", body, 400, "producer_reported with verifier_principal");
         evidence_body(body, sizeof(body), art_direct, dig_direct, "service_attested",
                       "alice", "bob", "pass", "sig:abc", 1, "gate_dev", commit);
         EV_POST("bob", body, 409, "service_attested requires prior producer upload");
