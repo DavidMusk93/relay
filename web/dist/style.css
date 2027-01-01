@@ -3777,6 +3777,7 @@ span.ob-chip { cursor: default; }
 .mdag-node.v-warn .mdag-stripe { fill: var(--warn); }
 .mdag-node.v-waiting .mdag-stripe { fill: var(--warn); }
 .mdag-node.v-running .mdag-stripe { fill: var(--accent); }
+.mdag-node.v-unknown .mdag-stripe { fill: var(--muted, #6b7280); }
 .mdag-kind {
   font-family: var(--mono);
   font-size: 10px;

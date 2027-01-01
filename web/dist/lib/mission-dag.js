@@ -1,4 +1,5 @@
 import { esc } from './text.js?v=6600c36b';
+import { parseReport, validateReceipt } from './report.js?v=44fed313';
 // Track keywords intentionally avoid raw MR numbers so cross-track MR references
 // cannot leak messages from Cube or QSC into CDN.
 export const MISSION_TRACKS = [
@@ -114,10 +115,64 @@ function classifyNodeKind(m, nar, isLive) {
         return 'decision';
     return 'experiment';
 }
-function classifyVerdict(m, nar, isLive) {
+/** Parse and bind a report receipt to its source_commit / criteria_sha256.
+ *  Explicit envelope fields and prose `source_commit=...` / `criteria_sha256=...`
+ *  markers must agree with the receipt; mismatches fail closed. */
+function boundReceipt(m, nar) {
+    let report = null;
+    try {
+        report = parseReport(m && m.body);
+    }
+    catch {
+        report = null;
+    }
+    const raw = report && report.receipt;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return null;
+    const v = validateReceipt(raw);
+    const errors = [...v.errors];
+    const rec = v.receipt;
+    if (rec) {
+        if (report.source_commit && String(report.source_commit) !== rec.source_commit) {
+            errors.push('source_commit binding mismatch');
+        }
+        if (report.criteria_sha256 && String(report.criteria_sha256) !== rec.criteria_sha256) {
+            errors.push('criteria_sha256 binding mismatch');
+        }
+        const sc = /source_commit\s*[=:]\s*([0-9a-f]{40,64})/i.exec(nar);
+        if (sc && sc[1].toLowerCase() !== rec.source_commit)
+            errors.push('prose source_commit mismatch');
+        const cs = /criteria_sha256\s*[=:]\s*([0-9a-f]{64})/i.exec(nar);
+        if (cs && cs[1].toLowerCase() !== rec.criteria_sha256)
+            errors.push('prose criteria_sha256 mismatch');
+        if (rec.revoked === true)
+            errors.push('receipt revoked');
+    }
+    return rec ? { receipt: rec, valid: errors.length === 0, errors } : null;
+}
+function mapReceiptVerdict(v) {
+    if (v === 'pass')
+        return 'ok';
+    if (v === 'fail')
+        return 'fail';
+    if (v === 'waiting')
+        return 'waiting';
+    if (v === 'warn')
+        return 'warn';
+    return 'unknown';
+}
+function inferVerdictFromProse(m, nar, isLive) {
     if (isLive)
         return 'running';
     const low = nar.toLowerCase();
+    // A scheduled/future gate whose outcome is explicitly still expected (e.g.
+    // "23:05:30 旧终判预期 FAIL" with armed timers) is waiting, not an observed fail.
+    const futureExpectedFail = /(?:旧终判|终判|下一门禁|下一阶段|未来|预计|expected|scheduled)[^\n。]{0,48}(?:预期|预计|expected)\s*(?:为\s*)?fail/i.test(nar);
+    const scheduledGate = /下一门禁|下一阶段时间线|next\s+gate|定时器[^\n]{0,20}(?:armed|active)|OnCalendar/i.test(nar)
+        && /(?:\d{1,2}:\d{2}(?::\d{2})?|CST|armed|定时器)/i.test(nar);
+    if ((futureExpectedFail || scheduledGate) && !/硬性门禁预期为\s*fail/i.test(nar)) {
+        return 'waiting';
+    }
     if (/```relay-wait\b|已(?:重)?注册\s*`?relay-wait`?|waiting,\s*not\s*done|等待窗口|进行中|soak\s*进行中/i.test(nar)) {
         return 'waiting';
     }
@@ -133,7 +188,48 @@ function classifyVerdict(m, nar, isLive) {
     if (/\bpass\b|通过验收|已合并|已合入|回放通过|merged|ok/i.test(low)) {
         return 'ok';
     }
-    return m.state === 'failed' ? 'fail' : 'ok';
+    return m && m.state === 'failed' ? 'fail' : 'ok';
+}
+function classifyVerdict(m, nar, isLive) {
+    if (isLive)
+        return { verdict: 'running', source: 'live', receipt: null };
+    // A body_cut preview or failed hydration is unknown/truncated: never infer fail/waiting/pass from it.
+    if (m && (m.body_cut === true || m.hydration_failed === true)) {
+        return { verdict: 'unknown', source: 'unknown', receipt: null };
+    }
+    const bound = boundReceipt(m, nar);
+    if (bound) {
+        const rec = bound.receipt;
+        if (rec.revoked === true)
+            return { verdict: 'unknown', source: 'unknown', receipt: rec };
+        if (rec.verification_level === 'producer_reported') {
+            // Producer-reported evidence is upload-only: it can never render PASS.
+            if (rec.verdict === 'pass')
+                return { verdict: 'warn', source: 'receipt', receipt: rec };
+            return { verdict: mapReceiptVerdict(String(rec.verdict || 'unknown')), source: 'receipt', receipt: rec };
+        }
+        if (bound.valid) {
+            return { verdict: mapReceiptVerdict(String(rec.verdict || 'unknown')), source: 'receipt', receipt: rec };
+        }
+        // Invalid/unbound receipt fails closed to prose inference, explicitly labeled inferred.
+        return { verdict: inferVerdictFromProse(m, nar, isLive), source: 'inferred', receipt: null };
+    }
+    return { verdict: inferVerdictFromProse(m, nar, isLive), source: 'inferred', receipt: null };
+}
+function isDevGateReceipt(rec) {
+    const t = String(rec.receipt_type || '');
+    if (t === 'gate_dev' || t === 'test' || t === 'deploy' || t === 'review')
+        return true;
+    return /baton-e2e|products\s+ci|\bcf\b|dev\s+gate/i.test(String(rec.scope || ''));
+}
+function isReleaseGateReceipt(rec) {
+    const t = String(rec.receipt_type || '');
+    if (t === 'gate_release' || t === 'soak' || t === 'readback' || t === 'audit')
+        return true;
+    return /smq_mirror|mirror|soak|release/i.test(String(rec.scope || ''));
+}
+function receiptCanSatisfyGate(rec) {
+    return rec.verification_level === 'independently_read' || rec.verification_level === 'service_attested';
 }
 function extractMetrics(nar) {
     const pills = [];
@@ -194,6 +290,7 @@ function extractEmbeddedDagNodes(nar, fallbackMsgId, fallbackAgent, fallbackTs) 
                     agent: String(rn.agent || fallbackAgent).replace(/^@/, ''),
                     title: cleanHeadline(String(rn.summary || rn.title || `#${rawId}`), 68),
                     verdict: mapEmbeddedOutcome(rn.outcome),
+                    verdictSource: 'embedded',
                     metrics: Array.isArray(rn.metrics) ? rn.metrics.slice(0, 2).map(String) : [],
                     parents: Array.isArray(rn.parents) ? rn.parents.map((x) => toEmbId(Number(x))).filter((x) => x !== 0) : [],
                     supersedes: Number(rn.supersedes || rn.supersedes_id || 0) ? toEmbId(Number(rn.supersedes || rn.supersedes_id)) : 0,
@@ -218,51 +315,138 @@ function buildStages(trackMsgs, nodes, liveCount, waitingCount, mrCount, tlaDesi
     const low = joined.toLowerCase();
     const hasPlan = /\bauto-plan\b|\bcontract_id=|\bplan\b|规划/i.test(low) || nodes.some((n) => n.kind === 'plan');
     const hasAutoStudy = /\bauto-study\b|\bsqlite\b|optimization_ledger|topic_ledger/i.test(low);
-    // Latest-state evaluation for dev gate (baton-e2e+cf / products CI)
+    // Latest-state evaluation for dev gate (baton-e2e+cf / products CI).
+    // A valid attested receipt drives the gate; producer_reported can never pass;
+    // prose-only fallback is explicitly labeled inferred.
     let devGateState = 'pending';
     let devGateDetail = 'Required before dev merge';
-    for (let i = nars.length - 1; i >= 0; i--) {
-        const s = nars[i].toLowerCase();
+    for (let i = trackMsgs.length - 1; i >= 0; i--) {
+        const m = trackMsgs[i];
+        if (!m || m.body_cut === true || m.hydration_failed === true)
+            continue;
+        const nar = nars[i];
+        const bound = boundReceipt(m, nar);
+        if (bound && isDevGateReceipt(bound.receipt)) {
+            const rec = bound.receipt;
+            const tag = `receipt ${String(rec.artifact_digest || '').slice(0, 8)}`;
+            if (!receiptCanSatisfyGate(rec)) {
+                if (rec.verdict === 'pass') {
+                    devGateState = 'active';
+                    devGateDetail = `producer-reported receipt cannot satisfy dev gate (${tag})`;
+                }
+                else if (rec.verdict === 'fail') {
+                    devGateState = 'failed';
+                    devGateDetail = `Dev gate failed (producer-reported, ${tag})`;
+                }
+                else {
+                    devGateState = 'active';
+                    devGateDetail = `Dev gate ${rec.verdict} (producer-reported, ${tag})`;
+                }
+                break;
+            }
+            if (bound.valid) {
+                if (rec.verdict === 'pass') {
+                    devGateState = 'done';
+                    devGateDetail = `Local baton-e2e+cf passed via ${rec.verification_level} ${tag}`;
+                }
+                else if (rec.verdict === 'fail') {
+                    devGateState = 'failed';
+                    devGateDetail = `Dev gate failed via ${rec.verification_level} ${tag}`;
+                }
+                else {
+                    devGateState = 'active';
+                    devGateDetail = `Dev gate ${rec.verdict} via ${rec.verification_level} ${tag}`;
+                }
+                break;
+            }
+        }
+        const s = nar.toLowerCase();
         if (!/\bbaton-e2e\b|\bproducts\s+ci\b/i.test(s))
             continue;
         const negFail = /\b(?:no|0|zero)\s+fail|0\s*failed|没有\s*fail/i.test(s);
         if (/baton-e2e.*(?:通过|pass)|回放通过|products.*pass/i.test(s) && (negFail || !/\bfail\b|失败/i.test(s))) {
             devGateState = 'done';
-            devGateDetail = 'Local baton-e2e+cf passed';
+            devGateDetail = 'Local baton-e2e+cf passed (inferred from prose)';
             break;
         }
         if (!negFail && (/\bfail\b|失败/i.test(s))) {
             devGateState = 'failed';
-            devGateDetail = 'Dev gate failed on latest run';
+            devGateDetail = 'Dev gate failed on latest run (inferred from prose)';
             break;
         }
         devGateState = 'active';
-        devGateDetail = 'In verification';
+        devGateDetail = 'In verification (inferred from prose)';
         break;
     }
-    // Latest-state evaluation for release gate (smq_mirror >=12h)
+    // Latest-state evaluation for release gate (smq_mirror >=12h).
     let mirrorState = waitingCount > 0 ? 'active' : 'pending';
     let mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active` : 'Required before release merge';
-    for (let i = nars.length - 1; i >= 0; i--) {
-        const s = nars[i].toLowerCase();
+    for (let i = trackMsgs.length - 1; i >= 0; i--) {
+        const m = trackMsgs[i];
+        if (!m || m.body_cut === true || m.hydration_failed === true)
+            continue;
+        const nar = nars[i];
+        const bound = boundReceipt(m, nar);
+        if (bound && isReleaseGateReceipt(bound.receipt)) {
+            const rec = bound.receipt;
+            const tag = `receipt ${String(rec.artifact_digest || '').slice(0, 8)}`;
+            if (!receiptCanSatisfyGate(rec)) {
+                if (rec.verdict === 'pass') {
+                    mirrorState = 'active';
+                    mirrorDetail = `producer-reported receipt cannot satisfy release gate (${tag})`;
+                }
+                else if (rec.verdict === 'fail') {
+                    mirrorState = 'failed';
+                    mirrorDetail = `Hard gate FAIL (producer-reported, ${tag})`;
+                }
+                else {
+                    mirrorState = 'active';
+                    mirrorDetail = `Mirror gate ${rec.verdict} (producer-reported, ${tag})`;
+                }
+                break;
+            }
+            if (bound.valid) {
+                if (rec.verdict === 'pass') {
+                    mirrorState = 'done';
+                    mirrorDetail = `smq_mirror acceptance passed via ${rec.verification_level} ${tag}`;
+                }
+                else if (rec.verdict === 'fail') {
+                    mirrorState = 'failed';
+                    mirrorDetail = `Hard gate FAIL via ${rec.verification_level} ${tag}`;
+                }
+                else {
+                    mirrorState = 'active';
+                    mirrorDetail = `Mirror gate ${rec.verdict} via ${rec.verification_level} ${tag}`;
+                }
+                break;
+            }
+        }
+        const s = nar.toLowerCase();
         if (!/\bsmq_mirror\b|\bmirror\b|\bsoak\b/i.test(s))
             continue;
+        const futureExpected = /(?:旧终判|终判|下一门禁|下一阶段|未来|预计|expected|scheduled)[^\n。]{0,48}(?:预期|预计|expected)\s*(?:为\s*)?fail/i.test(nar)
+            || /下一门禁|下一阶段时间线|next\s+gate|定时器[^\n]{0,20}(?:armed|active)|OnCalendar/i.test(nar);
+        if (futureExpected && !/硬性门禁预期为\s*fail/i.test(nar)) {
+            mirrorState = 'active';
+            mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active (inferred from prose)` : 'Scheduled gate pending (inferred from prose)';
+            break;
+        }
         const negFail = /\b(?:no|0|zero)\s+fail|0\s*failed|没有\s*fail/i.test(s);
         const isPass = /(?:smq_mirror|mirror|soak).*(?:通过验收|accepted|验收通过|\bpass\b)/i.test(s)
             && (negFail || !/硬门禁\s*fail|rss.*fail|未开始|verdict\s*:?\s*fail|acceptance_rc=1/i.test(s));
         const isFail = !negFail && /(?:硬门禁\s*fail|硬性门禁预期为\s*fail|verdict\s*:?\s*fail|acceptance_rc=1|rss.*(?:fail|超限|超标))/i.test(s);
         if (isPass) {
             mirrorState = 'done';
-            mirrorDetail = 'smq_mirror acceptance passed';
+            mirrorDetail = 'smq_mirror acceptance passed (inferred from prose)';
             break;
         }
         if (isFail) {
             mirrorState = 'failed';
-            mirrorDetail = 'Hard gate FAIL (RSS/CPU) on latest soak';
+            mirrorDetail = 'Hard gate FAIL (RSS/CPU) on latest soak (inferred from prose)';
             break;
         }
         mirrorState = 'active';
-        mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active` : 'Mirror verification in progress';
+        mirrorDetail = waitingCount > 0 ? `${waitingCount} soak/wait active (inferred from prose)` : 'Mirror verification in progress (inferred from prose)';
         break;
     }
     const mrMerged = /已合入|已合并|\bmerged\b/i.test(low);
@@ -406,7 +590,8 @@ export function buildMissionDags(messages, liveProgress = []) {
             if (!isSignal)
                 continue;
             const kind = classifyNodeKind(m, proseNar, isLive);
-            const verdict = classifyVerdict(m, proseNar, isLive);
+            const classified = classifyVerdict(m, proseNar, isLive);
+            const verdict = classified.verdict;
             if (verdict === 'waiting')
                 waitingCount++;
             const parents = [];
@@ -421,6 +606,11 @@ export function buildMissionDags(messages, liveProgress = []) {
                 agent: ag || 'agent',
                 title: cleanHeadline(nar, 62),
                 verdict,
+                verdictSource: classified.source,
+                evidenceDigest: classified.receipt ? String(classified.receipt.artifact_digest || '') || undefined : undefined,
+                verificationLevel: classified.receipt ? String(classified.receipt.verification_level || '') || undefined : undefined,
+                sourceCommit: classified.receipt ? String(classified.receipt.source_commit || '') || undefined : undefined,
+                criteriaSha256: classified.receipt ? String(classified.receipt.criteria_sha256 || '') || undefined : undefined,
                 metrics: extractMetrics(nar),
                 parents,
                 supersedes: 0,
@@ -428,7 +618,28 @@ export function buildMissionDags(messages, liveProgress = []) {
             });
         }
         const rawNodes = nodeOrder.map((id) => nodeById.get(id)).filter(Boolean);
-        const nodes = rawNodes.slice(-12);
+        const totalNodes = rawNodes.length;
+        const DAG_WINDOW = 12;
+        const DAG_WINDOW_MAX = 24;
+        const truncated = totalNodes > DAG_WINDOW;
+        const selectedIds = new Set(nodeOrder.slice(-DAG_WINDOW));
+        if (truncated) {
+            // Preserve parent edges by pulling missing direct parents into the bounded window.
+            for (const id of [...selectedIds].reverse()) {
+                if (selectedIds.size >= DAG_WINDOW_MAX)
+                    break;
+                const n = nodeById.get(id);
+                if (!n)
+                    continue;
+                for (const p of n.parents) {
+                    if (selectedIds.size >= DAG_WINDOW_MAX)
+                        break;
+                    if (!selectedIds.has(p) && nodeById.has(p))
+                        selectedIds.add(p);
+                }
+            }
+        }
+        const nodes = nodeOrder.filter((id) => selectedIds.has(id)).map((id) => nodeById.get(id)).filter(Boolean);
         const idSet = new Set(nodes.map((n) => n.id));
         // Deduplicate edges per `(from, to)` with priority: supersedes > blocks > feeds.
         const edgePrio = { feeds: 1, blocks: 2, supersedes: 3 };
@@ -445,8 +656,8 @@ export function buildMissionDags(messages, liveProgress = []) {
         const lastByKindAgent = new Map();
         for (let i = 0; i < nodes.length; i++) {
             const n = nodes[i];
-            n.parents = n.parents.filter((p) => idSet.has(p) && p !== n.id);
-            if (n.supersedes === n.id || !idSet.has(n.supersedes))
+            n.parents = n.parents.filter((p) => p !== n.id && nodeById.has(p));
+            if (n.supersedes === n.id || !nodeById.has(n.supersedes))
                 n.supersedes = 0;
             const ka = `${n.agent}:${n.kind}`;
             const prevSame = n.id > 0 ? lastByKindAgent.get(ka) : undefined;
@@ -515,11 +726,40 @@ export function buildMissionDags(messages, liveProgress = []) {
             mrCount: mrs.size,
             commitCount: commits.size,
             tlaDesignCount,
+            totalNodes,
+            truncated,
             stages,
             nodes,
             edges,
         };
     });
+}
+function fnv1a(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+}
+/** Deterministic repaint key for the Mission DAG view: hashes node verdicts,
+ *  metrics, evidence digests, stages, and edges so verdict-only changes repaint. */
+export function missionDagKey(tracks) {
+    const parts = (Array.isArray(tracks) ? tracks : []).map((t) => {
+        const nodes = t.nodes.map((n) => [
+            n.id, n.msgId, n.verdict, n.verdictSource || '', n.evidenceDigest || '',
+            n.verificationLevel || '', n.title, n.supersedes, (n.metrics || []).join(','),
+            (n.parents || []).join(','),
+        ].join(':')).join(';');
+        const edges = t.edges.map((e) => `${e.from}>${e.to}:${e.relation}`).join(';');
+        const stages = t.stages.map((s) => `${s.key}:${s.state}:${s.detail}`).join(';');
+        return [
+            t.id, t.status, t.latestMsgId, t.latestTs, t.liveCount, t.waitingCount,
+            t.mrCount, t.commitCount, t.tlaDesignCount, t.totalNodes, t.truncated ? 1 : 0,
+            nodes, edges, stages,
+        ].join('|');
+    }).join('||');
+    return fnv1a(parts);
 }
 const NODE_W = 216;
 const NODE_H = 74;
@@ -668,9 +908,10 @@ export function renderMissionDagSvg(track) {
         const titleClip = clipDisplayWidth(n.title, 26);
         const displayId = n.id < 0 ? `L${Math.abs(n.id)}` : `#${n.msgId}`;
         const supLabel = n.supersedes < 0 ? `L${Math.abs(n.supersedes)}` : `#${n.supersedes}`;
-        const metricTxt = n.metrics.length ? n.metrics.join(' · ') : (n.supersedes ? `supersedes ${supLabel}` : n.verdict);
-        return `<g class="mdag-node ${vCls} k-${esc(n.kind)}" data-dag-open="${esc(n.taskId)}" data-dag-msg="${esc(n.msgId)}" role="button" tabindex="0" aria-label="${esc(`${kindLbl} ${displayId} by @${n.agent}: ${n.title}`)}" transform="translate(${ln.x},${ln.y})">
-      <title>${esc(displayId)} [${esc(kindLbl)}] @${esc(n.agent)}: ${esc(n.title)}</title>
+        const sourceTag = n.verdictSource === 'inferred' ? ' · inferred' : (n.verdictSource === 'receipt' && n.evidenceDigest ? ` · ${n.evidenceDigest.slice(0, 8)}` : '');
+        const metricTxt = (n.metrics.length ? n.metrics.join(' · ') : (n.supersedes ? `supersedes ${supLabel}` : n.verdict)) + sourceTag;
+        return `<g class="mdag-node ${vCls} k-${esc(n.kind)}" data-dag-open="${esc(n.taskId)}" data-dag-msg="${esc(n.msgId)}" role="button" tabindex="0" aria-label="${esc(`${kindLbl} ${displayId} by @${n.agent}: ${n.title}${sourceTag}`)}" transform="translate(${ln.x},${ln.y})">
+      <title>${esc(displayId)} [${esc(kindLbl)}] @${esc(n.agent)}: ${esc(n.title)}${esc(sourceTag)}</title>
       <rect class="mdag-box" width="${ln.w}" height="${ln.h}" rx="10" />
       <rect class="mdag-stripe" width="4" height="${ln.h}" rx="2" />
       <text class="mdag-kind" x="14" y="18">${esc(kindLbl)} · @${esc(n.agent)}</text>

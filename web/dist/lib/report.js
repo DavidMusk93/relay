@@ -1,3 +1,62 @@
+export const RECEIPT_TYPES = [
+    'gate_dev', 'gate_release', 'test', 'deploy', 'soak', 'review', 'readback', 'audit', 'benchmark', 'verification',
+];
+const RECEIPT_HEX40_OR_64 = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const RECEIPT_HEX64 = /^[0-9a-f]{64}$/;
+const RECEIPT_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
+const RECEIPT_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
+export function validateReceipt(raw) {
+    const errors = [];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, receipt: null, errors: ['receipt must be an object'] };
+    }
+    const receipt = { ...raw };
+    if (Number(receipt.schema_version) !== 1)
+        errors.push('schema_version must be 1');
+    if (typeof receipt.receipt_type !== 'string' || !RECEIPT_TYPES.includes(receipt.receipt_type)) {
+        errors.push('invalid receipt_type');
+    }
+    if (typeof receipt.source_commit !== 'string' || !RECEIPT_HEX40_OR_64.test(receipt.source_commit)) {
+        errors.push('source_commit must be 40 or 64 lowercase hex');
+    }
+    if (receipt.target_sha !== undefined && receipt.target_sha !== '' &&
+        (typeof receipt.target_sha !== 'string' || !RECEIPT_HEX40_OR_64.test(receipt.target_sha))) {
+        errors.push('target_sha must be 40 or 64 lowercase hex');
+    }
+    if (typeof receipt.criteria_sha256 !== 'string' || !RECEIPT_HEX64.test(receipt.criteria_sha256)) {
+        errors.push('criteria_sha256 must be 64 lowercase hex');
+    }
+    if (typeof receipt.artifact_digest !== 'string' || !RECEIPT_HEX64.test(receipt.artifact_digest)) {
+        errors.push('artifact_digest must be 64 lowercase hex');
+    }
+    if (typeof receipt.verification_level !== 'string' || !RECEIPT_LEVELS.has(receipt.verification_level)) {
+        errors.push('invalid verification_level');
+    }
+    if (typeof receipt.producer_principal !== 'string' || !receipt.producer_principal.trim()) {
+        errors.push('producer_principal required');
+    }
+    if (typeof receipt.verdict !== 'string' || !RECEIPT_VERDICTS.has(receipt.verdict)) {
+        errors.push('invalid verdict');
+    }
+    if (receipt.verification_level !== 'producer_reported') {
+        if (typeof receipt.verifier_principal !== 'string' || !receipt.verifier_principal.trim()) {
+            errors.push('verifier_principal required for attested receipts');
+        }
+        else if (receipt.verifier_principal === receipt.producer_principal) {
+            errors.push('verifier_principal must be independent of producer_principal');
+        }
+    }
+    if (receipt.verification_level === 'producer_reported' && receipt.verdict === 'pass') {
+        errors.push('producer_reported receipts cannot attest pass');
+    }
+    return { ok: errors.length === 0, receipt, errors };
+}
+/** Only independently_read / service_attested receipts may satisfy a pass gate. */
+export function receiptCanPass(raw) {
+    const v = validateReceipt(raw);
+    return v.ok && !!v.receipt && v.receipt.verdict === 'pass'
+        && (v.receipt.verification_level === 'independently_read' || v.receipt.verification_level === 'service_attested');
+}
 function extractJsonStringField(src, key) {
     const needle = `"${key}"`;
     let idx = src.indexOf(needle);
@@ -142,9 +201,18 @@ export function parseReport(raw) {
     }
     return null;
 }
+const REPORT_KNOWN_KEYS = new Set(['v', 'status', 'chip', 'narrative', 'trace', 'notes', 'diff', 'docs', 'receipt']);
 export function reportParts(raw) {
     const r = parseReport(raw);
     if (r) {
+        const extra = {};
+        for (const [k, val] of Object.entries(r)) {
+            if (!REPORT_KNOWN_KEYS.has(k))
+                extra[k] = val;
+        }
+        const receipt = r.receipt && typeof r.receipt === 'object' && !Array.isArray(r.receipt)
+            ? { ...r.receipt }
+            : null;
         return {
             chip: r.chip || '',
             status: r.status || '',
@@ -155,10 +223,12 @@ export function reportParts(raw) {
             docs: Array.isArray(r.docs)
                 ? r.docs.filter((d) => !!d && typeof d.path === 'string' && typeof d.content === 'string')
                 : [],
+            receipt,
+            extra,
         };
     }
     let s = String(raw ?? '');
-    const out = { chip: '', status: '', narrative: '', trace: [], notes: [], diff: null, docs: [] };
+    const out = { chip: '', status: '', narrative: '', trace: [], notes: [], diff: null, docs: [], receipt: null, extra: {} };
     const bracketed = s.match(/^\[([^\]\n]{3,120})\]\s*(?:\n|$)/);
     const parens = s.match(/^\(([^)\n]{3,200})\)\s*(?:\n|$)/);
     if (bracketed) {

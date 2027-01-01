@@ -1,5 +1,5 @@
 import { esc } from './text.js?v=6600c36b';
-import { unwrapNestedReportJson } from './report.js?v=dac06550';
+import { unwrapNestedReportJson } from './report.js?v=44fed313';
 import { renderChartCard, autoChartButtonForTable, lintChartSvg } from './charts.js?v=33e4afd1';
 import { renderPhaseTimeline } from './phase-timeline.js?v=6ff86532';
 import { splitDirectiveLine, renderDirectivePill } from './directives.js?v=14df72cb';

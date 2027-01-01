@@ -163,6 +163,11 @@ function parseReportPayload(body) {
     }
     return { narrative: s, status: 'ok', notes: [], chip: '' };
 }
+/** A body_cut preview (or a failed hydration) is unknown, not evidence:
+ *  suppress nmem=0 and fail inference until the full body is hydrated. */
+export function isUnhydratedMessage(m) {
+    return !!m && (m.body_cut === true || m.hydration_failed === true);
+}
 function firstLine(s, max = 140) {
     const flat = String(s || '').replace(/\s+/g, ' ').trim();
     return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
@@ -507,10 +512,14 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             }
         }
         const latestRep = reports[reports.length - 1];
-        const parsed = parseReportPayload(latestRep.body);
-        const rootText = parseReportPayload(root.body).narrative || String(root.body || '');
+        const parsed = isUnhydratedMessage(latestRep)
+            ? { narrative: '', status: 'unknown', notes: [], chip: '' }
+            : parseReportPayload(latestRep.body);
+        const rootText = isUnhydratedMessage(root)
+            ? ''
+            : (parseReportPayload(root.body).narrative || String(root.body || ''));
         const allPromptText = [rootText, ...replies.filter(m => m.kind === 'task').map(m => String(m.body || ''))].join('\n');
-        const reportNars = reports.map(r => stripTodoMetaLines(parseReportPayload(r.body).narrative));
+        const reportNars = reports.map(r => isUnhydratedMessage(r) ? '' : stripTodoMetaLines(parseReportPayload(r.body).narrative));
         const allRepLow = reportNars.join('\n').toLowerCase();
         const latestNar = stripTodoMetaLines(parsed.narrative);
         const latestLow = latestNar.toLowerCase();
@@ -621,7 +630,7 @@ export function extractAutoTodos(messages, liveProgress = [], dismissed = new Se
             // Parsing that cut preview as `notes:[]` fabricates `nmem=0`; treat the thread's
             // nmem evidence as incomplete until every report body is uncut (cache hydration
             // clears `body_cut` when the full body is available).
-            if (rep.body_cut) {
+            if (isUnhydratedMessage(rep)) {
                 nmemComplete = false;
                 continue;
             }
@@ -687,6 +696,8 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
         }
     }
     const reportHasUnclosedWork = (rep) => {
+        if (isUnhydratedMessage(rep))
+            return false;
         const p = parseReportPayload(rep?.body || '');
         const notesJoined = p.notes.join(' | ');
         if (/followup:\s*incomplete/i.test(notesJoined))
@@ -708,6 +719,8 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
     const isCategoryClosedByReport = (category, rep) => {
         if (!category || !rep)
             return true;
+        if (isUnhydratedMessage(rep))
+            return false;
         const p = parseReportPayload(rep?.body || '');
         const nar = p.narrative.toLowerCase();
         const notes = p.notes.join(' | ').toLowerCase();
@@ -820,6 +833,8 @@ export function mergeTrackedTodos(extracted, tracked, messages, liveProgress, di
             const reps = reportsByReply.get(id) || [];
             const latestRep = reps.length ? reps[reps.length - 1] : null;
             if (latestRep) {
+                if (isUnhydratedMessage(latestRep))
+                    return { lifecycle: 'open', activeTaskId: id };
                 const p = parseReportPayload(latestRep.body || '');
                 if (p.status !== 'ok')
                     return { lifecycle: 'failed', activeTaskId: id };

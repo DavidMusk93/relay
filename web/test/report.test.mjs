@@ -54,3 +54,49 @@ test('parseReport recovers narrative, status, and chip from byte-truncated repor
   assert.equal(parts.chip, 'failed: lint');
   assert.equal(parts.narrative, '## Summary\n\n- Fixed `foo.cc` with **PASS**.');
 });
+
+import { validateReceipt, receiptCanPass } from '../dist/lib/report.js';
+
+const COMMIT40 = 'c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190';
+const CRITERIA64 = 'a'.repeat(64);
+const DIGEST64 = 'b'.repeat(64);
+
+test('reportParts exposes typed receipt and preserves unknown report + receipt fields', () => {
+  const body = JSON.stringify({
+    v: 1, status: 'ok', narrative: 'done',
+    receipt: {
+      receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
+      criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
+      verification_level: 'independently_read', producer_principal: 'e2e',
+      verifier_principal: 'verifier-svc', verdict: 'pass', checks: ['baton-e2e:pass'],
+      future_extension: { keep: true },
+    },
+    server_injected: 'keep-me',
+  });
+  const p = reportParts(body);
+  assert.ok(p.receipt);
+  assert.equal(p.receipt.receipt_type, 'gate_dev');
+  assert.equal(p.receipt.verification_level, 'independently_read');
+  assert.deepEqual(p.receipt.future_extension, { keep: true }, 'unknown receipt key must be preserved');
+  assert.equal(p.extra.server_injected, 'keep-me', 'unknown report key must be preserved');
+  assert.equal(validateReceipt(p.receipt).ok, true);
+  assert.equal(receiptCanPass(p.receipt), true);
+});
+
+test('producer_reported receipts never satisfy a pass gate and invalid bindings fail closed', () => {
+  const producerPass = {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: COMMIT40,
+    criteria_sha256: CRITERIA64, artifact_digest: DIGEST64,
+    verification_level: 'producer_reported', producer_principal: 'e2e',
+    verdict: 'pass',
+  };
+  const v = validateReceipt(producerPass);
+  assert.equal(v.ok, false);
+  assert.match(v.errors.join(' '), /producer_reported/);
+  assert.equal(receiptCanPass(producerPass), false);
+
+  const badSchema = validateReceipt({ ...producerPass, schema_version: 2, verification_level: 'service_attested', verifier_principal: 'verifier', verdict: 'fail' });
+  assert.equal(badSchema.ok, false);
+  const badCommit = validateReceipt({ ...producerPass, source_commit: 'deadbeef', verification_level: 'service_attested', verifier_principal: 'verifier', verdict: 'fail' });
+  assert.equal(badCommit.ok, false);
+});

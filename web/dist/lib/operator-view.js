@@ -370,3 +370,121 @@ export function collectAsyncWakeups(messages, liveProgress = [], nowMs = Date.no
     }
     return [...byTaskAgent.values()].sort((a, b) => b.ts - a.ts || b.msgId - a.msgId);
 }
+const EVIDENCE_HEX40_OR_64 = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const EVIDENCE_HEX64 = /^[0-9a-f]{64}$/;
+const EVIDENCE_TYPES = new Set([
+    'gate_dev', 'gate_release', 'test', 'deploy', 'soak', 'review', 'readback', 'audit', 'benchmark', 'verification',
+]);
+const EVIDENCE_LEVELS = new Set(['producer_reported', 'service_attested', 'independently_read']);
+const EVIDENCE_VERDICTS = new Set(['pass', 'fail', 'warn', 'waiting', 'unknown']);
+/**
+ * Normalize and classify one evidence record for the operator view:
+ * invalid/incomplete => unknown, revoked/expired are explicit states, and only
+ * independently_read / service_attested receipts may satisfy a pass gate.
+ */
+export function classifyEvidence(raw, nowMs = Date.now()) {
+    const rec = raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? { ...raw }
+        : {};
+    const digest = String(rec.digest || rec.artifact_digest || '');
+    const sourceCommit = String(rec.source_commit || '');
+    const criteriaSha256 = String(rec.criteria_sha256 || '');
+    const artifactDigest = String(rec.artifact_digest || '');
+    const level = String(rec.verification_level || '');
+    const producer = String(rec.producer_principal || '');
+    const verifier = String(rec.verifier_principal || '');
+    const verdict = String(rec.verdict || '');
+    const receiptType = String(rec.receipt_type || '');
+    const schemaVersion = Number(rec.schema_version || 0);
+    const expiresTs = Number(rec.expires_ts || rec.expires_at || 0);
+    const revoked = rec.revoked === true || Number(rec.revoked_ts || 0) > 0 || String(rec.state || '') === 'revoked';
+    const problems = [];
+    if (schemaVersion !== 1)
+        problems.push('schema_version must be 1');
+    if (!EVIDENCE_TYPES.has(receiptType))
+        problems.push('invalid receipt_type');
+    if (!EVIDENCE_HEX40_OR_64.test(sourceCommit))
+        problems.push('source_commit must be 40 or 64 hex');
+    if (rec.target_sha && !EVIDENCE_HEX40_OR_64.test(String(rec.target_sha)))
+        problems.push('target_sha must be 40 or 64 hex');
+    if (!EVIDENCE_HEX64.test(criteriaSha256))
+        problems.push('criteria_sha256 must be 64 hex');
+    if (!EVIDENCE_HEX64.test(artifactDigest))
+        problems.push('artifact_digest must be 64 hex');
+    if (!EVIDENCE_HEX64.test(digest))
+        problems.push('digest must be 64 hex');
+    if (digest && artifactDigest && digest !== artifactDigest)
+        problems.push('digest must equal artifact_digest');
+    if (!EVIDENCE_LEVELS.has(level))
+        problems.push('invalid verification_level');
+    if (!producer.trim())
+        problems.push('producer_principal required');
+    if (!EVIDENCE_VERDICTS.has(verdict))
+        problems.push('invalid verdict');
+    if (level === 'producer_reported' && verdict === 'pass')
+        problems.push('producer_reported cannot pass');
+    if (level && level !== 'producer_reported') {
+        if (!verifier.trim())
+            problems.push('verifier_principal required for attested receipts');
+        else if (verifier === producer)
+            problems.push('verifier_principal must be independent of producer_principal');
+    }
+    let state = 'valid';
+    let reason = '';
+    if (problems.length) {
+        state = 'unknown';
+        reason = problems.join('; ');
+    }
+    else if (revoked) {
+        state = 'revoked';
+        reason = `revoked${rec.revoked_by ? ` by ${String(rec.revoked_by)}` : ''}`;
+    }
+    else if (expiresTs > 0 && nowMs > expiresTs) {
+        state = 'expired';
+        reason = `expired at ${new Date(expiresTs).toISOString()}`;
+    }
+    else {
+        reason = 'verified';
+    }
+    let freshness = 'fresh';
+    if (state === 'revoked')
+        freshness = 'revoked';
+    else if (state === 'expired')
+        freshness = 'expired';
+    else if (state === 'unknown')
+        freshness = 'unknown';
+    else if (expiresTs > 0) {
+        const left = Math.max(0, expiresTs - nowMs);
+        freshness = left >= 3600000 ? `expires in ${Math.round(left / 3600000)}h` : `expires in ${Math.round(left / 60000)}m`;
+    }
+    const canPass = state === 'valid' && verdict === 'pass'
+        && (level === 'independently_read' || level === 'service_attested');
+    return {
+        digest,
+        receiptType,
+        schemaVersion,
+        sourceCommit,
+        targetSha: String(rec.target_sha || ''),
+        criteriaSha256,
+        artifactDigest,
+        verificationLevel: level,
+        producerPrincipal: producer,
+        verifierPrincipal: verifier,
+        verdict,
+        checks: rec.checks,
+        scope: String(rec.scope || ''),
+        window: String(rec.window || ''),
+        state,
+        canPass,
+        fresh: state === 'valid',
+        freshness,
+        reason,
+        expiresTs,
+        revoked,
+        record: rec,
+    };
+}
+export function collectEvidenceViews(records, nowMs = Date.now()) {
+    const list = Array.isArray(records) ? records : [];
+    return list.map((r) => classifyEvidence(r, nowMs));
+}

@@ -93,3 +93,139 @@ test('layoutMissionDag handles cycles with bounded width, deduplicates edges, an
   const clipped = clipDisplayWidth('中文标题非常长用于验证节点框不会溢出到下一列', 20);
   assert.ok(clipped.endsWith('…') && clipped.length <= 12);
 });
+
+import { missionDagKey } from '../dist/lib/mission-dag.js';
+
+const C40 = 'c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190';
+const C64 = 'c'.repeat(64);
+const D64 = 'd'.repeat(64);
+
+function reportBody(narrative, receipt, extra = {}) {
+  return JSON.stringify({ v: 1, status: 'ok', narrative, ...(receipt ? { receipt } : {}), ...extra });
+}
+
+test('Relay #155399 scheduled future verdict renders waiting, not fail', () => {
+  const narrative = [
+    '**状态：全部 8647 soak 编排定时器均已 armed，node00 live 槽未被触碰。下一门禁为 23:05:30/23:10 CST 的旧终判与 8647 bringup。**',
+    '- `rss_ratio_max = 1.2363`，远超 1.10 阈值；sawtooth 仍在，23:05:30 旧终判预期 FAIL。',
+  ].join('\n');
+  const msgs = [
+    { id: 154804, kind: 'task', from: 'opencode', reply_to: 0, ts: 1000, body: '8647 soak window coordination' },
+    { id: 155399, kind: 'report', from: 'opencode', reply_to: 154804, ts: 2000, body: reportBody(narrative) },
+  ];
+  const cdn = buildMissionDags(msgs, [])[0];
+  const node = cdn.nodes.find((n) => n.msgId === 155399);
+  assert.equal(node.verdict, 'waiting', '#155399 expected future FAIL must render waiting');
+  assert.equal(cdn.status, 'waiting');
+  assert.notEqual(cdn.status, 'blocked');
+});
+
+test('receipt verdict drives gates; producer_reported never passes and prose fallback is labeled inferred', () => {
+  const base = [
+    { id: 1000, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' },
+  ];
+  const attested = reportBody('CDN 8647 baton-e2e+cf 回放通过', {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', checks: ['baton-e2e:pass'],
+  });
+  const okTrack = buildMissionDags([...base, { id: 1001, kind: 'report', from: 'e2e', reply_to: 1000, ts: 2000, body: attested }], [])[0];
+  assert.equal(okTrack.nodes.find((n) => n.msgId === 1001).verdict, 'ok');
+  assert.equal(okTrack.nodes.find((n) => n.msgId === 1001).verdictSource, 'receipt');
+  assert.equal(okTrack.nodes.find((n) => n.msgId === 1001).evidenceDigest, D64);
+  assert.equal(okTrack.stages[3].state, 'done');
+  assert.match(okTrack.stages[3].detail, /independently_read receipt dddddddd/);
+
+  const producer = reportBody('CDN 8647 baton-e2e+cf PASS', {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'producer_reported', producer_principal: 'e2e',
+    verdict: 'pass',
+  });
+  const prodTrack = buildMissionDags([...base, { id: 1002, kind: 'report', from: 'e2e', reply_to: 1000, ts: 2000, body: producer }], [])[0];
+  const prodNode = prodTrack.nodes.find((n) => n.msgId === 1002);
+  assert.notEqual(prodNode.verdict, 'ok', 'producer_reported must never render PASS');
+  assert.equal(prodTrack.stages[3].state, 'active');
+  assert.match(prodTrack.stages[3].detail, /producer-reported/);
+
+  // Prose-only fallback (no receipt) is explicitly labeled inferred.
+  const prose = reportBody('CDN 8647 baton-e2e+cf 回放通过，smq_mirror 12h 验收通过', null);
+  const proseTrack = buildMissionDags([...base, { id: 1003, kind: 'report', from: 'e2e', reply_to: 1000, ts: 2000, body: prose }], [])[0];
+  assert.equal(proseTrack.nodes.find((n) => n.msgId === 1003).verdictSource, 'inferred');
+  assert.match(proseTrack.stages[3].detail, /inferred/);
+  assert.match(proseTrack.stages[4].detail, /inferred/);
+});
+
+test('unbound receipt fails closed to inferred prose and body_cut previews render unknown', () => {
+  const base = [
+    { id: 1100, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' },
+  ];
+  const unbound = reportBody('CDN 8647 baton-e2e PASS source_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', {
+    receipt_type: 'gate_dev', schema_version: 1, source_commit: C40,
+    criteria_sha256: C64, artifact_digest: D64,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass',
+  });
+  const unboundTrack = buildMissionDags([...base, { id: 1101, kind: 'report', from: 'e2e', reply_to: 1100, ts: 2000, body: unbound }], [])[0];
+  const n1 = unboundTrack.nodes.find((n) => n.msgId === 1101);
+  assert.equal(n1.verdictSource, 'inferred');
+  assert.equal(unboundTrack.stages[3].state, 'done');
+  assert.match(unboundTrack.stages[3].detail, /inferred/);
+
+  const cut = {
+    id: 1102, kind: 'report', from: 'e2e', reply_to: 1100, ts: 3000,
+    body_cut: true, body_bytes: 9000,
+    body: reportBody('CDN 8647 baton-e2e FAIL 硬门禁 FAIL rss_ratio 超标', null),
+  };
+  const cutTrack = buildMissionDags([...base, cut], [])[0];
+  const n2 = cutTrack.nodes.find((n) => n.msgId === 1102);
+  assert.equal(n2.verdict, 'unknown', 'body_cut preview must not infer fail before hydration');
+  assert.equal(n2.verdictSource, 'unknown');
+  assert.equal(cutTrack.stages[3].state, 'pending');
+  assert.equal(cutTrack.stages[4].state, 'pending');
+
+  // Hydration failure keeps the node unknown and never fabricates a gate verdict.
+  const failedHydration = {
+    id: 1103, kind: 'report', from: 'e2e', reply_to: 1100, ts: 3100,
+    body_cut: true, hydration_failed: true,
+    body: reportBody('CDN 8647 baton-e2e PASS 硬门禁 FAIL', null),
+  };
+  const hydTrack = buildMissionDags([...base, failedHydration], [])[0];
+  const n3 = hydTrack.nodes.find((n) => n.msgId === 1103);
+  assert.equal(n3.verdict, 'unknown', 'failed hydration must render unknown');
+  assert.equal(n3.verdictSource, 'unknown');
+});
+
+test('bounded DAG window flags truncation, keeps total count, and preserves parent edges', () => {
+  const msgs = [{ id: 100, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' }];
+  for (let i = 1; i <= 13; i++) {
+    msgs.push({
+      id: 100 + i, kind: 'report', from: 'fd', reply_to: 99 + i, ts: 1000 + i,
+      body: reportBody(`CDN 8647 step ${i}`, null),
+    });
+  }
+  const cdn = buildMissionDags(msgs, [])[0];
+  assert.equal(cdn.truncated, true);
+  assert.equal(cdn.totalNodes, 14);
+  assert.ok(cdn.nodes.length <= 24, 'window stays bounded');
+  // Last 12 nodes are 102..113; parent of 102 is 101, preserved via parent closure.
+  assert.ok(cdn.nodes.some((n) => n.msgId === 101), 'missing parent must be pulled into bounded window');
+  assert.ok(cdn.edges.some((e) => e.from === 101 && e.to === 102), 'parent edge 101->102 must be preserved');
+  const first = cdn.nodes.find((n) => n.msgId === 101);
+  assert.deepEqual(first.parents, [100], 'out-of-window parent ref stays preserved on node');
+});
+
+test('missionDagKey changes when only a node verdict changes (verdict-change repaint)', () => {
+  const mk = (narrative) => buildMissionDags([
+    { id: 1200, kind: 'task', from: 'ops', reply_to: 0, ts: 1000, body: 'auto-plan CDN jitter' },
+    { id: 1201, kind: 'report', from: 'e2e', reply_to: 1200, ts: 2000, body: reportBody(narrative, null) },
+  ], []);
+  const passTracks = mk('CDN 8647 baton-e2e+cf 回放通过');
+  const failTracks = mk('CDN 8647 baton-e2e+cf 硬门禁 FAIL');
+  assert.equal(passTracks[0].nodes.length, failTracks[0].nodes.length);
+  assert.equal(passTracks[0].latestMsgId, failTracks[0].latestMsgId);
+  assert.notEqual(passTracks[0].nodes[1].verdict, failTracks[0].nodes[1].verdict);
+  assert.notEqual(missionDagKey(passTracks), missionDagKey(failTracks));
+  assert.equal(missionDagKey(passTracks), missionDagKey(mk('CDN 8647 baton-e2e+cf 回放通过')));
+});

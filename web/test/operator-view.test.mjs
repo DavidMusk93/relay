@@ -124,3 +124,51 @@ test('collectAsyncWakeups surfaces active relay-wait and fan-in watchers and cle
   assert.equal(wakeups[0].kind, 'relay-wait');
   assert.match(wakeups[0].schedule, /after 120s/);
 });
+
+import { classifyEvidence, collectEvidenceViews } from '../dist/lib/operator-view.js';
+
+const EV_COMMIT = 'c26aa711dc52b4d5f3d9f2c1b7a6e5d4c3b2a190';
+const EV_CRIT = 'e'.repeat(64);
+const EV_DIGEST = 'f'.repeat(64);
+
+test('classifyEvidence models valid, unknown, expired, and revoked evidence states', () => {
+  const base = {
+    digest: EV_DIGEST, receipt_type: 'gate_release', schema_version: 1,
+    source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
+    verification_level: 'independently_read', producer_principal: 'e2e',
+    verifier_principal: 'verifier-svc', verdict: 'pass', scope: 'smq_mirror',
+    expires_ts: 2_000_000,
+  };
+  const valid = classifyEvidence(base, 1_000_000);
+  assert.equal(valid.state, 'valid');
+  assert.equal(valid.canPass, true);
+  assert.match(valid.freshness, /expires in/);
+
+  const expired = classifyEvidence(base, 3_000_000);
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.canPass, false);
+
+  const revoked = classifyEvidence({ ...base, revoked: true, revoked_by: 'lead' }, 1_000_000);
+  assert.equal(revoked.state, 'revoked');
+  assert.match(revoked.reason, /revoked by lead/);
+  assert.equal(revoked.canPass, false);
+
+  const unknown = classifyEvidence({ ...base, schema_version: 2, artifact_digest: 'not-hex' }, 1_000_000);
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.canPass, false);
+  assert.match(unknown.reason, /schema_version/);
+});
+
+test('producer_reported evidence cannot pass and views expose principals and digests', () => {
+  const views = collectEvidenceViews([{
+    digest: EV_DIGEST, receipt_type: 'test', schema_version: 1,
+    source_commit: EV_COMMIT, criteria_sha256: EV_CRIT, artifact_digest: EV_DIGEST,
+    verification_level: 'producer_reported', producer_principal: 'e2e', verdict: 'pass',
+  }], 1000);
+  assert.equal(views.length, 1);
+  assert.equal(views[0].state, 'unknown');
+  assert.equal(views[0].canPass, false);
+  assert.equal(views[0].producerPrincipal, 'e2e');
+  assert.equal(views[0].digest, EV_DIGEST);
+  assert.equal(views[0].criteriaSha256, EV_CRIT);
+});
