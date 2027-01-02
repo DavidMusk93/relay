@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import ssl
 import subprocess
 import time
@@ -28,6 +29,12 @@ KEY = os.environ.get("RELAY_KEY", "/etc/relay/pki/ops.key")
 FROM_AGENT = os.environ.get("RELAY_TODO_FROM", "ops")
 REPO_ROOT = Path(os.environ.get("RELAY_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
 STATE_FILE = Path(os.environ.get("RELAY_TODO_STATE", str(REPO_ROOT / ".tmp" / "todo-scheduler-seen.json")))
+MSG_CACHE_FILE = Path(
+    os.environ.get("RELAY_TODO_MSG_CACHE", str(REPO_ROOT / ".tmp" / "todo-scheduler-msg-cache.json"))
+)
+MAX_CACHED_MSGS = int(os.environ.get("RELAY_TODO_MAX_CACHED_MSGS", "500"))
+MAX_HYDRATE_FETCHES = int(os.environ.get("RELAY_TODO_MAX_HYDRATE_FETCHES", "80"))
+MAX_PARENT_HOPS = int(os.environ.get("RELAY_TODO_MAX_PARENT_HOPS", "6"))
 COOLDOWN_SECS = int(os.environ.get("RELAY_TODO_COOLDOWN_SECS", "900"))
 MAX_DISPATCHES_PER_TODO = int(os.environ.get("RELAY_TODO_MAX_DISPATCHES", "2"))
 MAX_PER_TICK = int(os.environ.get("RELAY_TODO_MAX_PER_TICK", "6"))
@@ -36,12 +43,13 @@ STATE_LIMIT = int(os.environ.get("RELAY_TODO_STATE_LIMIT", "200"))
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 CATEGORY_RANK = {
     "permission": 0,
-    "continuation": 1,
-    "e2e": 2,
-    "ci_mr": 3,
-    "seed_rollout": 4,
-    "context_drift": 5,
-    "knowledge": 6,
+    "contract": 1,
+    "continuation": 2,
+    "e2e": 3,
+    "ci_mr": 4,
+    "seed_rollout": 5,
+    "context_drift": 6,
+    "knowledge": 7,
 }
 SKIP_CATEGORIES = {"review_sla"}
 SPILLOVER_CATEGORIES = {"context_drift", "knowledge"}
@@ -68,6 +76,142 @@ def _http_json(method: str, path: str, body: dict[str, Any] | None = None) -> di
     )
     with opener.open(req, timeout=15) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{256,}")
+
+
+def _compact_for_cache(msg: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(msg)
+    clean["body_cut"] = False
+    body = clean.get("body")
+    if isinstance(body, str) and "data:image/" in body:
+        clean["body"] = _DATA_URI_RE.sub("data:image/stripped;base64,...", body)
+    return clean
+
+
+def _fetch_single_message(mid: int) -> dict[str, Any] | None:
+    res = _http_json("GET", f"/v1/messages/{mid}?single=1")
+    arr = res.get("messages") or []
+    if arr and isinstance(arr[0], dict):
+        return arr[0]
+    return None
+
+
+def load_msg_cache(path: Path = MSG_CACHE_FILE) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict) and isinstance(v.get("id"), int)}
+    except Exception:
+        return {}
+
+
+def save_msg_cache(cache: dict[str, dict[str, Any]], path: Path = MSG_CACHE_FILE, max_entries: int = MAX_CACHED_MSGS) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    items = sorted(cache.items(), key=lambda kv: int(kv[1].get("id") or 0))
+    if len(items) > max_entries:
+        items = items[-max_entries:]
+    trimmed = {k: v for k, v in items}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(trimmed, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def hydrate_state_messages(
+    state: dict[str, Any],
+    fetch_single: Any,
+    cache: dict[str, dict[str, Any]],
+    max_parent_hops: int = MAX_PARENT_HOPS,
+    max_fetches: int = MAX_HYDRATE_FETCHES,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Hydrate `body_cut` previews and missing `reply_to` parent chains.
+
+    `/v1/state` truncates long bodies (`body_cut: true`) and trims older roots
+    from its payload. `web/src/lib/todo.ts` treats `body_cut: true` as unknown
+    and drops threads whose root is missing (`midThreadOrphan`), so the
+    scheduler must hydrate full bodies and parent roots just like Relay FE.
+    """
+    raw_msgs = state.get("messages") or []
+    by_id: dict[int, dict[str, Any]] = {}
+    for m in raw_msgs:
+        if isinstance(m, dict) and isinstance(m.get("id"), int):
+            by_id[int(m["id"])] = dict(m)
+
+    stats = {"hydrated_cut": 0, "hydrated_parents": 0, "cache_hits": 0, "fetches": 0, "errors": 0}
+
+    # 1. Hydrate body_cut previews in the canonical state window.
+    for mid in sorted(by_id.keys()):
+        m = by_id[mid]
+        if not m.get("body_cut"):
+            continue
+        cached = cache.get(str(mid))
+        if cached and not cached.get("body_cut") and isinstance(cached.get("body"), str):
+            m["body"] = cached["body"]
+            m["body_cut"] = False
+            stats["hydrated_cut"] += 1
+            stats["cache_hits"] += 1
+            continue
+        if stats["fetches"] >= max_fetches:
+            continue
+        try:
+            full = fetch_single(mid)
+            stats["fetches"] += 1
+            if isinstance(full, dict) and isinstance(full.get("body"), str):
+                clean = _compact_for_cache(full)
+                m["body"] = clean["body"]
+                m["body_cut"] = False
+                cache[str(mid)] = clean
+                stats["hydrated_cut"] += 1
+        except Exception:
+            stats["errors"] += 1
+
+    # 2. Hydrate dangling reply_to parent chains so extractAutoTodos resolves
+    #    true thread roots instead of dropping active threads as midThreadOrphan.
+    frontier = {
+        int(m.get("reply_to") or 0)
+        for m in by_id.values()
+        if int(m.get("reply_to") or 0) > 0 and int(m.get("reply_to") or 0) not in by_id
+    }
+    for _ in range(max(0, max_parent_hops)):
+        if not frontier:
+            break
+        nxt: set[int] = set()
+        for pid in sorted(frontier):
+            if pid in by_id:
+                continue
+            cached = cache.get(str(pid))
+            pm: dict[str, Any] | None = None
+            if cached and not cached.get("body_cut"):
+                pm = dict(cached)
+                stats["cache_hits"] += 1
+            elif stats["fetches"] < max_fetches:
+                try:
+                    full = fetch_single(pid)
+                    stats["fetches"] += 1
+                    if isinstance(full, dict) and isinstance(full.get("id"), int):
+                        pm = _compact_for_cache(full)
+                        cache[str(pid)] = dict(pm)
+                except Exception:
+                    stats["errors"] += 1
+            if pm is not None:
+                # Messages absent from live /v1/state are never actively running/queued.
+                if str(pm.get("state") or "").lower() in ("running", "queued"):
+                    pm["state"] = "done"
+                pm["body_cut"] = False
+                by_id[pid] = pm
+                stats["hydrated_parents"] += 1
+                prt = int(pm.get("reply_to") or 0)
+                if prt > 0 and prt not in by_id:
+                    nxt.add(prt)
+        frontier = nxt
+
+    hydrated_state = dict(state)
+    hydrated_state["messages"] = [by_id[k] for k in sorted(by_id.keys())]
+    return hydrated_state, stats
 
 
 def evaluate_todos(state: dict[str, Any], repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
@@ -382,6 +526,10 @@ def main() -> int:
 
     pulse = _http_json("GET", "/v1/pulse")
     state = _http_json("GET", f"/v1/state?limit={STATE_LIMIT}")
+    msg_cache = load_msg_cache()
+    state, hydrate_stats = hydrate_state_messages(state, _fetch_single_message, msg_cache)
+    if hydrate_stats["fetches"] > 0:
+        save_msg_cache(msg_cache)
     harvest_todo_feedback(state, REPO_ROOT)
     todos = evaluate_todos(state, REPO_ROOT)
     idle_slots = compute_idle_slots(pulse)

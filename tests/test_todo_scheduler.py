@@ -296,6 +296,75 @@ class TodoSchedulerTest(unittest.TestCase):
         plan = MOD.plan_todo_dispatches(failed_todo, idle, set(), seen, now_ts=10000.0)
         self.assertEqual([p["todo"]["id"] for p in plan], ["107638:continuation"])
 
+    def test_hydrate_state_messages_fetches_body_cut_and_parent_chains_with_cache(self) -> None:
+        store = {
+            100: {"id": 100, "kind": "task", "from": "lead", "to": ["@opencode"], "reply_to": 0, "state": "running", "body": "@opencode root task"},
+            150: {"id": 150, "kind": "task", "from": "opencode", "to": ["@e2e"], "reply_to": 100, "state": "done", "body": "@e2e child task"},
+            200: {"id": 200, "kind": "report", "from": "e2e", "to": ["#byte-devops"], "reply_to": 150, "state": "done", "body": "full body with ```relay-contract\n- [ ] item-a — pending\n```"},
+        }
+        calls: list[int] = []
+
+        def fake_fetch(mid: int) -> dict | None:
+            calls.append(mid)
+            return dict(store[mid]) if mid in store else None
+
+        raw_state = {
+            "window_from": 100,
+            "messages": [
+                {"id": 200, "kind": "report", "from": "e2e", "to": ["#byte-devops"], "reply_to": 150, "state": "done", "body": "truncated...", "body_cut": True},
+            ],
+        }
+        cache: dict[str, dict] = {}
+        hydrated, stats = MOD.hydrate_state_messages(raw_state, fake_fetch, cache)
+        self.assertEqual(calls, [200, 150, 100])
+        self.assertEqual(stats["hydrated_cut"], 1)
+        self.assertEqual(stats["hydrated_parents"], 2)
+        self.assertEqual(stats["fetches"], 3)
+        by_id = {m["id"]: m for m in hydrated["messages"]}
+        self.assertEqual(sorted(by_id.keys()), [100, 150, 200])
+        self.assertFalse(by_id[200]["body_cut"])
+        self.assertIn("relay-contract", by_id[200]["body"])
+        # Cached parent absent from /v1/state must not resurrect stale running state.
+        self.assertEqual(by_id[100]["state"], "done")
+
+        # Second tick uses cache with zero HTTP fetches.
+        calls.clear()
+        hydrated2, stats2 = MOD.hydrate_state_messages(raw_state, fake_fetch, cache)
+        self.assertEqual(calls, [])
+        self.assertEqual(stats2["fetches"], 0)
+        self.assertEqual(stats2["cache_hits"], 3)
+        self.assertEqual([m["id"] for m in hydrated2["messages"]], [100, 150, 200])
+
+    def test_contract_category_ranks_ahead_of_knowledge(self) -> None:
+        todos = [
+            {
+                "id": "100:knowledge",
+                "rootId": 100,
+                "refMsgId": 101,
+                "category": "knowledge",
+                "priority": "P0",
+                "agent": "flowkit",
+                "suggestedPrompt": "@flowkit knowledge",
+                "lifecycle": "open",
+                "ts": 200,
+            },
+            {
+                "id": "200:contract",
+                "rootId": 200,
+                "refMsgId": 201,
+                "category": "contract",
+                "priority": "P0",
+                "agent": "opencode",
+                "suggestedPrompt": "@opencode close contract",
+                "lifecycle": "open",
+                "ts": 100,
+            },
+        ]
+        plan = MOD.plan_todo_dispatches(
+            todos, {"flowkit": 1, "opencode": 1}, set(), {}, now_ts=1000.0, max_per_tick=1
+        )
+        self.assertEqual([p["todo"]["id"] for p in plan], ["200:contract"])
+
 
 if __name__ == "__main__":
     unittest.main()
