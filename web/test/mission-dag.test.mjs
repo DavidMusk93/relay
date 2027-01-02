@@ -418,3 +418,76 @@ test('receipt verdict mapping, binding mismatches, and gate failure branches', (
   })))], [])[0];
   assert.equal(trScope.stages[3].state, 'done');
 });
+
+test('buildMissionDags prefers real rl-feedback-delivery auto-study snapshot with findings and SOTA decision', () => {
+  const snapshot = {
+    schema_version: 1,
+    tracks: [
+      {
+        topic: 'lvs-stream-event-time-sla',
+        title: 'LVS stream event-time SLA',
+        status: 'converged',
+        owner: 'flowkit-agent',
+        outcome: 'pass',
+        record_count: 17,
+        metric_count: 9,
+        decision: 'Iteration 3 converged on seed: 70.33% vs 70.43% (gap 0.10pp).',
+        next_action: 'No merge until user GO.',
+        score: {
+          total: 100,
+          max: 100,
+          grade: 'A',
+          components: [{ id: 'plan', label: 'auto-plan', weight: 15, earned: 15, deductions: [] }],
+        },
+        findings: [],
+        nodes: [
+          { id: 1, kind: 'plan', author: 'flowkit', summary: 'Initial plan', parents: [], supersedes: 0 },
+          { id: 8, kind: 'convergence', author: 'flowkit', summary: 'Converged 70.33%', parents: [1], supersedes: 0, go_no_go: 'GO' },
+        ],
+      },
+      {
+        topic: 'cdn-cpu-mem-jitter',
+        title: 'CDN CPU/Mem hourly jitter',
+        status: 'experimenting',
+        owner: 'opencode',
+        outcome: 'fail',
+        record_count: 76,
+        metric_count: 47,
+        decision: 'NO-GO on exp-boundary-pacing-cpu: 40.4 GiB > 16 GiB.',
+        next_action: 'Joint Mem+CPU Pareto SOTA convergence.',
+        score: {
+          total: 84,
+          max: 100,
+          grade: 'B',
+          components: [{ id: 'metrics', label: 'measured metrics', weight: 20, earned: 16, deductions: ['16 metrics failed'] }],
+        },
+        findings: [
+          { id: 'topic.metrics.failed', severity: 'error', title: 'A measured metric failed its threshold', detail: '16 metric rows failed.' },
+        ],
+        nodes: [
+          { id: 1, kind: 'hypothesis', author: 'opencode', summary: 'Pacing hypothesis', parents: [], supersedes: 0 },
+          { id: 2, kind: 'experiment', author: 'opencode', summary: 'NO-GO pacing=50', parents: [1], supersedes: 0, go_no_go: 'NO-GO' },
+        ],
+      },
+    ],
+  };
+
+  const tracks = buildMissionDags([], [], snapshot);
+  const lvs = tracks.find((t) => t.id === 'lvs-stream-event-time-sla');
+  const cdn = tracks.find((t) => t.id === 'cdn-jitter');
+  const cube = tracks.find((t) => t.id === 'cube-delivery');
+
+  assert.equal(lvs.dataSource, 'rl-delivery');
+  assert.equal(lvs.status, 'converged');
+  assert.equal(lvs.score.grade, 'A');
+  assert.ok(lvs.sotaDecision.includes('70.33%'));
+
+  assert.equal(cdn.dataSource, 'rl-delivery');
+  assert.equal(cdn.status, 'blocked');
+  assert.equal(cdn.score.grade, 'B');
+  assert.equal(cdn.findings[0].severity, 'error');
+  assert.ok(cdn.sotaDecision.includes('NO-GO'));
+
+  assert.equal(cube.dataSource, 'task-fallback');
+  assert.equal(cube.findings[0].id, 'ledger.missing');
+});

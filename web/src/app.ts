@@ -4603,10 +4603,46 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
   }
 
   let lastDagKey = '';
+  let deliveryDagsSnapshot: any = null;
+  let deliveryDagsFetchedAt = 0;
+  let deliveryDagsBackoffUntil = 0;
+  let deliveryDagsFetching = false;
+  let deliveryDagsPendingForce = false;
+  function refreshDeliveryDags(force = false) {
+    if (deliveryDagsFetching) {
+      if (force) deliveryDagsPendingForce = true;
+      return;
+    }
+    const now = Date.now();
+    if (!force && now < deliveryDagsBackoffUntil) return;
+    if (!force && deliveryDagsFetchedAt && now - deliveryDagsFetchedAt < 45000) return;
+    deliveryDagsFetching = true;
+    fetch(`${base}/delivery-dags.json`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.tracks)) {
+          deliveryDagsFetchedAt = Date.now();
+          deliveryDagsBackoffUntil = 0;
+          deliveryDagsSnapshot = d;
+          if (view === 'dag') renderMissionDagView(false);
+        } else {
+          deliveryDagsBackoffUntil = Date.now() + 30000;
+        }
+      })
+      .catch(() => { deliveryDagsBackoffUntil = Date.now() + 30000; })
+      .finally(() => {
+        deliveryDagsFetching = false;
+        if (deliveryDagsPendingForce) {
+          deliveryDagsPendingForce = false;
+          refreshDeliveryDags(true);
+        }
+      });
+  }
   function renderMissionDagView(force = false) {
     const tl = $('timeline');
     if (!tl) return;
-    const tracks = buildMissionDags(state.messages || [], state.live_progress || []);
+    refreshDeliveryDags(force);
+    const tracks = buildMissionDags(state.messages || [], state.live_progress || [], deliveryDagsSnapshot);
     const dagKey = missionDagKey(tracks);
     if (!force && dagKey === lastDagKey) return;
     lastDagKey = dagKey;
@@ -4625,12 +4661,49 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
       pending: '○',
     };
 
-    const cardsHtml = tracks.map((tr) => `
+    const cardsHtml = tracks.map((tr) => {
+      const isRealLedger = tr.dataSource === 'rl-delivery';
+      const rawGrade = String(tr.score?.grade || '').trim().toLowerCase();
+      const gradeCls = ['a', 'b', 'c', 'd', 'f'].includes(rawGrade) ? rawGrade : 'x';
+      const scoreBadge = (tr.score && typeof tr.score.total === 'number' && typeof tr.score.max === 'number')
+        ? `<span class="mdag-score gr-${gradeCls}">Grade ${esc(tr.score.grade || '?')} · ${Number(tr.score.total) || 0}/${Number(tr.score.max) || 100}</span>`
+        : '';
+      const srcBadge = isRealLedger
+        ? `<span class="mdag-src real">RL-DELIVERY LEDGER</span>`
+        : `<span class="mdag-src fallback">TASK FALLBACK (NO LEDGER)</span>`;
+      const findings = Array.isArray(tr.findings) ? tr.findings : [];
+      const findingsHtml = findings.length
+        ? `<div class="mdag-findings" role="region" aria-label="Failures and stuck gates">
+            <div class="mdag-findings-hd">${findings.some((f) => f.severity === 'error') ? '✗ Stuck / Gate Failures' : '! Warnings / Missing Data'} (${findings.length})</div>
+            ${findings.slice(0, 6).map((f) => {
+              const sev = f.severity === 'error' ? 'error' : 'warn';
+              return `<div class="mdag-finding sev-${sev}">
+              <span class="mdag-f-ic">${sev === 'error' ? '✗' : '!'}</span>
+              <div class="mdag-f-body"><strong>${esc(f.title || '')}</strong><span>${esc(f.detail || '')}</span></div>
+            </div>`;
+            }).join('')}
+          </div>`
+        : '';
+      const sotaOk = String(tr.status || '').toLowerCase() === 'converged' && String(tr.outcome || '').toLowerCase() === 'pass';
+      const sotaClass = sotaOk ? 'sota-ok' : 'sota-pending';
+      const sotaTitle = sotaOk
+        ? '✓ SOTA Practice (Converged)'
+        : '⚠ No SOTA Converged Yet — Current Decision';
+      const sotaHtml = (tr.sotaDecision || tr.nextAction)
+        ? `<div class="mdag-sota ${sotaClass}">
+            <div class="mdag-sota-hd">${sotaTitle}</div>
+            ${tr.sotaDecision ? `<div class="mdag-sota-dec">${esc(tr.sotaDecision)}</div>` : ''}
+            ${tr.nextAction ? `<div class="mdag-sota-next"><strong>Next:</strong> ${esc(tr.nextAction)}</div>` : ''}
+          </div>`
+        : '';
+      return `
       <section class="mdag-card st-${esc(tr.status)}" data-track="${esc(tr.id)}">
         <header class="mdag-hd">
           <div class="mdag-hd-main">
             <div class="mdag-title-row">
               <h2 class="mdag-h2">${esc(tr.title)}</h2>
+              ${srcBadge}
+              ${scoreBadge}
               <span class="mdag-status st-${esc(tr.status)}">${esc(statusLabel[tr.status] || tr.status)}</span>
               ${tr.docUrl ? `<a class="mdag-doc-link" href="${esc(tr.docUrl)}" target="_blank" rel="noopener noreferrer">Doc ↗</a>` : ''}
             </div>
@@ -4644,8 +4717,10 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
         <div class="mdag-diag">
           <span class="mdag-diag-lbl">auto-study</span>
           <span class="mdag-diag-txt">${esc(tr.diagnosis)}</span>
-          <span class="mdag-diag-meta">${tr.truncated ? `window ${tr.nodes.length}/${tr.totalNodes} · ` : ''}${tr.mrCount} MR · ${tr.commitCount} SHA · ${tr.tlaDesignCount} TLA/Design${tr.agents.length ? ' · ' + esc(tr.agents.map(a => '@' + a).join(' ')) : ''}</span>
+          <span class="mdag-diag-meta">${isRealLedger ? `${Number(tr.recordCount) || 0} records · ${Number(tr.metricCount) || 0} metrics · ` : ''}${tr.truncated ? `window ${tr.nodes.length}/${tr.totalNodes} · ` : ''}${tr.mrCount} MR · ${tr.commitCount} SHA · ${tr.tlaDesignCount} TLA/Design${tr.agents.length ? ' · ' + esc(tr.agents.map(a => '@' + a).join(' ')) : ''}</span>
         </div>
+        ${sotaHtml}
+        ${findingsHtml}
         <div class="mdag-stages" role="list" aria-label="${esc(tr.title)} delivery stages">
           ${tr.stages.map((st) => `<div class="mdag-stage s-${esc(st.state)}" role="listitem" title="${esc(st.detail)}" aria-label="${esc(`${st.label}: ${st.state} — ${st.detail}`)}">
             <span class="mdag-stage-ic" aria-hidden="true">${stageIcon[st.state] || '○'}</span>
@@ -4653,7 +4728,8 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
           </div>`).join('')}
         </div>
         ${renderMissionDagSvg(tr)}
-      </section>`).join('');
+      </section>`;
+    }).join('');
 
     tl.innerHTML = `<div class="mdag-shell">
       <div class="mdag-top">

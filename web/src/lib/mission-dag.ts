@@ -58,11 +58,79 @@ export interface MissionTrackDef {
   seedIds: number[];
 }
 
+export interface DeliveryScoreComponent {
+  id: string;
+  label: string;
+  weight: number;
+  earned: number;
+  deductions: string[];
+}
+
+export interface DeliveryScore {
+  total: number;
+  max: number;
+  grade: string;
+  components: DeliveryScoreComponent[];
+}
+
+export interface DeliveryFinding {
+  id: string;
+  severity: 'error' | 'warn' | string;
+  title: string;
+  detail: string;
+}
+
+export interface DeliveryDagNodeRaw {
+  id: number;
+  kind: string;
+  author?: string;
+  recorded_at?: string;
+  branch?: string;
+  commit_sha?: string;
+  go_no_go?: string;
+  summary?: string;
+  parents?: number[];
+  supersedes?: number;
+}
+
+export interface DeliveryDagTrack {
+  topic: string;
+  title: string;
+  status: string;
+  owner?: string;
+  outcome: string;
+  generated_at_unix_ms?: number;
+  updated_at?: string;
+  record_count?: number;
+  metric_count?: number;
+  decision?: string;
+  next_action?: string;
+  score?: DeliveryScore;
+  findings?: DeliveryFinding[];
+  recommendations?: string[];
+  nodes?: DeliveryDagNodeRaw[];
+  source?: string;
+}
+
+export interface DeliveryDagSnapshot {
+  schema_version?: number;
+  tracks: DeliveryDagTrack[];
+}
+
 export interface MissionTrackView {
   id: string;
   title: string;
   subtitle: string;
   docUrl?: string;
+  dataSource: 'rl-delivery' | 'task-fallback';
+  outcome?: 'pass' | 'fail' | 'blocked' | 'unknown';
+  score?: DeliveryScore;
+  findings: DeliveryFinding[];
+  sotaDecision?: string;
+  nextAction?: string;
+  recordCount?: number;
+  metricCount?: number;
+  updatedAt?: string;
   status: 'running' | 'waiting' | 'blocked' | 'converged' | 'quiet';
   diagnosis: string;
   latestHeadline: string;
@@ -686,13 +754,171 @@ function primaryTrackForMessage(m: any, rootId: number): string | null {
   return null;
 }
 
+const TOPIC_TO_TRACK_ID: Record<string, string> = {
+  'cdn-cpu-mem-jitter': 'cdn-jitter',
+  'cdn-jitter': 'cdn-jitter',
+  'cube-delivery': 'cube-delivery',
+  'query-selection-cache': 'query-selection-cache',
+};
+
+function mapDeliveryNodeKind(kind: string): DagNodeKind {
+  const k = String(kind || '').toLowerCase();
+  if (k === 'plan') return 'plan';
+  if (k === 'tla_update') return 'tla_update';
+  if (k === 'design_update') return 'design_update';
+  if (k === 'experiment') return 'experiment';
+  if (k === 'convergence' || k === 'decision' || k === 'hypothesis') return 'decision';
+  return 'experiment';
+}
+
+function mapDeliveryNodeVerdict(n: DeliveryDagNodeRaw): DagVerdict {
+  const gng = String(n.go_no_go || '').toLowerCase();
+  const sum = String(n.summary || '').toLowerCase();
+  if (/no-?go|\bfail(?:ed|ure)?\b|rejected/.test(gng) || /\bno-?go\b/.test(sum)) return 'fail';
+  if (/warn|partial|defer|pending/.test(gng)) return 'warn';
+  if (/\bgo\b|\bpass\b|converged|merged/.test(gng) || n.kind === 'convergence') return 'ok';
+  return 'ok';
+}
+
+function buildDeliveryTrackView(
+  dt: DeliveryDagTrack,
+  base: MissionTrackView | null,
+): MissionTrackView {
+  const trackId = TOPIC_TO_TRACK_ID[dt.topic] || dt.topic;
+  const rawNodes = Array.isArray(dt.nodes) ? dt.nodes : [];
+  const agents = new Set<string>(base ? base.agents : []);
+  if (dt.owner) agents.add(dt.owner.replace(/^@/, ''));
+  const commits = new Set<string>();
+
+  const nodes: MissionDagNode[] = rawNodes.map((rn) => {
+    const ag = String(rn.author || dt.owner || 'agent').replace(/^@/, '');
+    if (ag) agents.add(ag);
+    if (rn.commit_sha) commits.add(rn.commit_sha);
+    const metrics: string[] = [];
+    if (rn.go_no_go) metrics.push(rn.go_no_go.toUpperCase().slice(0, 12));
+    if (rn.commit_sha) metrics.push(rn.commit_sha.slice(0, 8));
+    if (rn.branch) metrics.push(rn.branch.slice(0, 18));
+    return {
+      id: Number(rn.id),
+      msgId: base ? base.latestMsgId : 0,
+      taskId: base ? base.latestTaskId : 0,
+      kind: mapDeliveryNodeKind(rn.kind),
+      agent: ag || 'agent',
+      title: cleanHeadline(String(rn.summary || rn.kind || ''), 62),
+      verdict: mapDeliveryNodeVerdict(rn),
+      verdictSource: 'receipt',
+      sourceCommit: rn.commit_sha || undefined,
+      metrics: metrics.slice(0, 3),
+      parents: Array.isArray(rn.parents) ? rn.parents.map(Number).filter((p) => Number.isFinite(p)) : [],
+      supersedes: Number(rn.supersedes || 0) || 0,
+      ts: rn.recorded_at ? Date.parse(rn.recorded_at) || 0 : 0,
+    };
+  });
+
+  const idSet = new Set(nodes.map((n) => n.id));
+  const edgePrio: Record<MissionDagEdge['relation'], number> = { feeds: 1, blocks: 2, supersedes: 3 };
+  const edgeMap = new Map<string, MissionDagEdge>();
+  const addEdge = (from: number, to: number, relation: MissionDagEdge['relation']) => {
+    if (from === to || !idSet.has(from) || !idSet.has(to)) return;
+    const k = `${from}->${to}`;
+    const prev = edgeMap.get(k);
+    if (!prev || edgePrio[relation] > edgePrio[prev.relation]) {
+      edgeMap.set(k, { from, to, relation });
+    }
+  };
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.supersedes && idSet.has(n.supersedes)) addEdge(n.supersedes, n.id, 'supersedes');
+    if (n.parents.length) {
+      for (const p of n.parents) addEdge(p, n.id, n.verdict === 'fail' ? 'blocks' : 'feeds');
+    } else if (i > 0 && !n.supersedes) {
+      addEdge(nodes[i - 1].id, n.id, n.verdict === 'fail' ? 'blocks' : 'feeds');
+    }
+  }
+  const edges = [...edgeMap.values()];
+
+  const comps = dt.score?.components || [];
+  const stageKeys: RlStage['key'][] = ['plan', 'dev', 'dag', 'gate_dev', 'gate_release', 'mr_sync'];
+  const stages: RlStage[] = comps.length
+    ? comps.slice(0, 6).map((c, idx) => {
+        const full = c.weight > 0 && c.earned >= c.weight;
+        const zero = c.weight > 0 && c.earned === 0;
+        const st: StageState = full ? 'done' : zero ? 'failed' : c.deductions.length ? 'warn' : 'active';
+        const ded = c.deductions.length ? ` — ${c.deductions[0]}` : '';
+        return {
+          key: stageKeys[idx] || 'dag',
+          label: `${idx + 1}. ${c.id} (${c.earned}/${c.weight})`,
+          state: st,
+          detail: `${c.label}${ded}`,
+        };
+      })
+    : (base ? base.stages : []);
+
+  const findings: DeliveryFinding[] = Array.isArray(dt.findings) ? dt.findings : [];
+  const hasErrors = findings.some((f) => f.severity === 'error');
+  const outNorm = String(dt.outcome || 'unknown').toLowerCase();
+  const outcome: MissionTrackView['outcome'] = outNorm === 'pass' || outNorm === 'fail' || outNorm === 'blocked' ? outNorm : 'unknown';
+  const statusNorm = String(dt.status || '').toLowerCase();
+  const status: MissionTrackView['status'] = (base && base.liveCount > 0)
+    ? 'running'
+    : (outcome === 'fail' || outcome === 'blocked' || hasErrors)
+      ? 'blocked'
+      : (statusNorm === 'converged' && outcome === 'pass')
+        ? 'converged'
+        : 'waiting';
+
+  const errCount = findings.filter((f) => f.severity === 'error').length;
+  const warnCount = findings.filter((f) => f.severity !== 'error').length;
+  const diagnosis = status === 'converged'
+    ? `Converged (${dt.score ? `Grade ${dt.score.grade} ${dt.score.total}/${dt.score.max}` : 'PASS'}) — SOTA practice recorded`
+    : `${errCount} error(s), ${warnCount} warning(s) · status=${dt.status || 'unknown'} · ${dt.score ? `Grade ${dt.score.grade} ${dt.score.total}/${dt.score.max}` : 'not converged'}`;
+
+  const tlaDesignCount = nodes.filter((n) => n.kind === 'tla_update' || n.kind === 'design_update' || n.supersedes !== 0).length;
+
+  return {
+    id: trackId,
+    title: base ? base.title : dt.title,
+    subtitle: `${dt.topic} · SQLite3 / auto-study ledger (${dt.source || 'live'})`,
+    docUrl: base?.docUrl,
+    dataSource: 'rl-delivery',
+    outcome,
+    score: dt.score,
+    findings,
+    sotaDecision: dt.decision || '',
+    nextAction: dt.next_action || '',
+    recordCount: dt.record_count ?? rawNodes.length,
+    metricCount: dt.metric_count ?? 0,
+    updatedAt: dt.updated_at || '',
+    status,
+    diagnosis,
+    latestHeadline: dt.decision || (nodes[nodes.length - 1]?.title || dt.title),
+    latestMsgId: base ? base.latestMsgId : 0,
+    latestTaskId: base ? base.latestTaskId : 0,
+    latestTs: dt.generated_at_unix_ms || (base ? base.latestTs : 0),
+    agents: [...agents].sort(),
+    liveCount: base ? base.liveCount : 0,
+    waitingCount: base ? base.waitingCount : 0,
+    mrCount: base ? base.mrCount : 0,
+    commitCount: Math.max(commits.size, base ? base.commitCount : 0),
+    tlaDesignCount,
+    totalNodes: dt.record_count ?? nodes.length,
+    truncated: (dt.record_count ?? nodes.length) > nodes.length,
+    stages,
+    nodes,
+    edges,
+  };
+}
+
 /**
- * Synthesize WYSIWYG Mission Progress & Flat Optimization Flow DAGs directly
- * from live Relay messages and `live_progress`.
+ * Synthesize WYSIWYG Mission Progress & Flat Optimization Flow DAGs.
+ * Prefers real `skill:rl-feedback-delivery` SQLite3 / `auto-study` snapshots
+ * when available, falling back to Relay message telemetry with an explicit
+ * missing-ledger warning for tracks not yet recording `auto-study` data.
  */
 export function buildMissionDags(
   messages: readonly any[],
   liveProgress: readonly any[] = [],
+  deliverySnapshot?: DeliveryDagSnapshot | null,
 ): MissionTrackView[] {
   const list = [...(Array.isArray(messages) ? messages : [])]
     .filter((m) => m && Number(m.id) > 0 && m.kind !== 'progress' && m.kind !== 'control' && m.kind !== 'status' && m.kind !== 'feedback')
@@ -724,7 +950,7 @@ export function buildMissionDags(
     if (tid && msgsByTrack.has(tid)) msgsByTrack.get(tid)!.push(m);
   }
 
-  return MISSION_TRACKS.map((def) => {
+  const baseTracks: MissionTrackView[] = MISSION_TRACKS.map((def) => {
     const trackMsgs = msgsByTrack.get(def.id) || [];
     const agents = new Set<string>();
     const mrs = new Set<string>();
@@ -890,6 +1116,18 @@ export function buildMissionDags(
       title: def.title,
       subtitle: def.subtitle,
       docUrl: def.docUrl,
+      dataSource: 'task-fallback' as const,
+      outcome: 'unknown' as const,
+      findings: [
+        {
+          id: 'ledger.missing',
+          severity: 'warn',
+          title: 'No rl-feedback-delivery SQLite3 / auto-study ledger yet',
+          detail: 'Showing fallback Relay task telemetry only — record plan, experiments, metrics, and convergence in SQLite3 + auto-study.',
+        },
+      ],
+      sotaDecision: '',
+      nextAction: '',
       status,
       diagnosis,
       latestHeadline: latest ? latest.title : 'No recent activity in state window',
@@ -909,6 +1147,27 @@ export function buildMissionDags(
       edges,
     };
   });
+
+  const snapTracks = Array.isArray(deliverySnapshot?.tracks) ? deliverySnapshot!.tracks : [];
+  if (!snapTracks.length) return baseTracks;
+
+  const trackById = new Map<string, MissionTrackView>();
+  for (const t of baseTracks) trackById.set(t.id, t);
+  const out: MissionTrackView[] = [];
+  const consumed = new Set<string>();
+
+  // Put real rl-feedback-delivery tracks FIRST (real SQLite3/auto-study data),
+  // merging with known track metadata/docUrl when applicable.
+  for (const dt of snapTracks) {
+    const mappedId = TOPIC_TO_TRACK_ID[dt.topic] || dt.topic;
+    const base = trackById.get(mappedId) || null;
+    if (base) consumed.add(base.id);
+    out.push(buildDeliveryTrackView(dt, base));
+  }
+  for (const t of baseTracks) {
+    if (!consumed.has(t.id)) out.push(t);
+  }
+  return out;
 }
 
 function fnv1a(str: string): string {
@@ -932,7 +1191,10 @@ export function missionDagKey(tracks: readonly MissionTrackView[]): string {
     const edges = t.edges.map((e) => `${e.from}>${e.to}:${e.relation}`).join(';');
     const stages = t.stages.map((s) => `${s.key}:${s.state}:${s.detail}`).join(';');
     return [
-      t.id, t.status, t.latestMsgId, t.latestTs, t.liveCount, t.waitingCount,
+      t.id, t.dataSource, t.outcome || '', t.score ? `${t.score.grade}:${t.score.total}` : '',
+      t.findings.map((f) => `${f.severity}:${f.title}`).join(';'),
+      t.sotaDecision || '', t.nextAction || '',
+      t.status, t.latestMsgId, t.latestTs, t.liveCount, t.waitingCount,
       t.mrCount, t.commitCount, t.tlaDesignCount, t.totalNodes, t.truncated ? 1 : 0,
       nodes, edges, stages,
     ].join('|');
