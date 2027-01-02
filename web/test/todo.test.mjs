@@ -631,6 +631,35 @@ test('selectTodoMessages scopes Auto-Todo to the canonical server window and dro
   assert.equal(selectTodoMessages(all, [], 0).length, all.length);
 });
 
+test('selectTodoMessages with exact serverWindowIds ignores cached history even when one ancient pinned message drags window_from back', () => {
+  const ancientPinned = { id: 137071, kind: 'msg', from: 'flowkit', to: ['#byte-devops'], reply_to: 0, ts: 1000, body: 'pinned notice' };
+  const cachedGhostThread = [
+    { id: 153659, kind: 'task', from: 'lead', to: ['@se'], reply_to: 0, ts: 2000, body: '@se old task' },
+    {
+      id: 154168, kind: 'report', from: 'se', to: ['#byte-devops'], reply_to: 153659, ts: 2500,
+      body: JSON.stringify({ v: 1, status: 'ok', narrative: 'old report', notes: [] }) +
+        '\n```relay-contract\n- [ ] old-ghost-item — pending\n```',
+    },
+  ];
+  const liveRoot = { id: 152778, kind: 'task', from: 'lead', to: ['@opencode'], reply_to: 0, ts: 1500, body: '@opencode active root' };
+  const liveReply = {
+    id: 158298, kind: 'report', from: 'e2e', to: ['#byte-devops'], reply_to: 152778, ts: 9000,
+    body: JSON.stringify({ v: 1, status: 'ok', narrative: 'active report', notes: [] }) +
+      '\n```relay-contract\n- [ ] real-open-item — pending\n```',
+  };
+  const all = [ancientPinned, liveRoot, ...cachedGhostThread, liveReply];
+  // Without serverWindowIds, window_from=137071 leaks the cached ghost thread #153659.
+  const leaky = selectTodoMessages(all, [], 137071);
+  assert.ok(leaky.some(m => m.id === 153659));
+  // With exact serverWindowIds (only #137071 and #158298 are in /v1/state), #153659 is dropped
+  // while #152778 (cached root of in-window #158298) is preserved!
+  const exact = selectTodoMessages(all, [], 137071, new Set([137071, 158298]));
+  assert.deepEqual(exact.map(m => m.id), [137071, 152778, 158298]);
+  const todos = extractAutoTodos(exact, [], new Set());
+  assert.ok(todos.some(t => t.id === '152778:contract'), 'keeps real in-window contract todo');
+  assert.ok(!todos.some(t => t.id.startsWith('153659:')), 'drops out-of-window cached ghost todo');
+});
+
 test('mergeTrackedTodos collapses chained scheduler todos onto the original root (no mitosis)', () => {
   const now = Date.now();
   const rep = (id, replyTo, ts, status = 'ok') => ({

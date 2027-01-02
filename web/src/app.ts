@@ -3916,7 +3916,12 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
     // scheduler / completion gate (`window_from`), not the browser's accumulated
     // cache/delta history: out-of-window threads cannot be acted on and used to
     // pile up as never-closing Todos in the UI.
-    const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number((state as any).window_from || 0));
+    const todoMessages = selectTodoMessages(
+      state.messages || [],
+      state.live_progress || [],
+      Number((state as any).window_from || 0),
+      serverWindowIds.size ? serverWindowIds : null,
+    );
     if (todoMessages.length) {
       const todoIdSet = new Set(todoMessages.map((m: any) => Number(m.id)));
       const lpIdSet = new Set((state.live_progress || []).map((lp: any) => Number(lp?.task_id || 0)));
@@ -6292,8 +6297,22 @@ import { buildMissionDags, renderMissionDagSvg, missionDagKey } from './lib/miss
     const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
     $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
   }
+  const serverWindowIds = new Set<number>();
   function renderState(s) {
-    if (s && s.delta) s = mergeStateDelta(state, s);
+    const rawServerMsgs = Array.isArray(s && s.messages) ? s.messages : [];
+    const isDelta = !!(s && s.delta);
+    if (!isDelta) {
+      serverWindowIds.clear();
+      for (const m of rawServerMsgs) if (m && m.id) serverWindowIds.add(Number(m.id));
+    } else {
+      for (const m of rawServerMsgs) if (m && m.id) serverWindowIds.add(Number(m.id));
+      if (serverWindowIds.size > 300) {
+        const trimmed = [...serverWindowIds].sort((a, b) => a - b).slice(-300);
+        serverWindowIds.clear();
+        for (const id of trimmed) serverWindowIds.add(id);
+      }
+    }
+    if (isDelta) s = mergeStateDelta(state, s);
     browserCache.putMessages(s.messages || []);
     const mergedMap = new Map<number, any>(browserCache.msgMem);
     for (const [id, pm] of pinned.entries()) mergedMap.set(id, pm);

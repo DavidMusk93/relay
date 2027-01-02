@@ -314,10 +314,16 @@ export function detectPendingContinuation(narrative: string): { pending: boolean
  * and reply chain) stays so root titles and relay-contract ledgers resolve.
  * A missing/zero windowFrom keeps the legacy all-messages behavior.
  */
-export function selectTodoMessages(messages: any[], liveProgress: any[], windowFrom: number): any[] {
+export function selectTodoMessages(
+  messages: any[],
+  liveProgress: any[],
+  windowFrom: number,
+  serverWindowIds?: Set<number> | null,
+): any[] {
   const list = Array.isArray(messages) ? messages : [];
   const floor = Number(windowFrom || 0);
-  if (!(floor > 0) || !list.length) return list;
+  const useExactSet = !!(serverWindowIds && serverWindowIds.size > 0);
+  if ((!useExactSet && !(floor > 0)) || !list.length) return list;
   const byId = new Map<number, any>();
   for (const m of list) if (m && m.id) byId.set(Number(m.id), m);
   const rootOf = (m: any): number => {
@@ -342,7 +348,8 @@ export function selectTodoMessages(messages: any[], liveProgress: any[], windowF
   for (const m of list) {
     if (!m || !m.id) continue;
     const id = Number(m.id);
-    if (id >= floor || activeIds.has(id)) keepRoots.add(rootOf(m));
+    const inWindow = useExactSet ? serverWindowIds!.has(id) : (id >= floor);
+    if (inWindow || activeIds.has(id)) keepRoots.add(rootOf(m));
   }
   return list.filter((m) => {
     if (!m || !m.id) return false;

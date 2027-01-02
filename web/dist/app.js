@@ -6,7 +6,7 @@ import { parseProgress, merge, parseEvents, phaseOf, signalBars, summarizeActivi
 import { cleanTargets, subjectOf, handoffChainLabel, queueAgentDisplay, selectVisibleReplies, progressStructKey, extractSubJobThread, expandActiveJobs, buildTaskGraph, computeBusEdges, computeAdaptiveRunBodyHeight, shouldRenderRunOutput, RUN_LAZY_INITIAL, RUN_LAZY_STEP, computeRunWindowStart, resolveDispatchDuplex, isInternalNoiseMessage, filterSignalThreads, signalToggleLabel, summarizeTaskBoardCard, computeAgentWorkingSlots, latestNewsId, selectAttentionItems, NavHistory } from './lib/view.js?v=5da3895c';
 import { RelayBrowserCache, mergeMessagesWithCache, mergeStateDelta } from './lib/cache.js?v=25773e57';
 import { UxTelemetry, AutoUiMetrics } from './lib/telemetry.js?v=181d4a31';
-import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=56fc25a3';
+import { extractAutoTodos, mergeTrackedTodos, detectPendingContinuation, selectTodoMessages } from './lib/todo.js?v=4b519b8d';
 import { applyMarkdownAction, compareSortText, markdownTableText } from './lib/interact.js?v=162a24eb';
 import { planOrderedNotifications, planRaftEventSync, computeCommittedEventCursor, raftEventNotificationTarget, shouldToastInAppCompletion, NOTIFY_JOB_COOLDOWN_MS, contentClaimLive, prunePersistedClaims, reportSignal, operatorPresent, notificationContentKey } from './lib/notify.js?v=de6515b0';
 import { foregroundResume, nextPollDelay } from './lib/poll.js?v=d6337f4a';
@@ -4489,7 +4489,7 @@ function renderQueueRail(unreadNow) {
     // scheduler / completion gate (`window_from`), not the browser's accumulated
     // cache/delta history: out-of-window threads cannot be acted on and used to
     // pile up as never-closing Todos in the UI.
-    const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number(state.window_from || 0));
+    const todoMessages = selectTodoMessages(state.messages || [], state.live_progress || [], Number(state.window_from || 0), serverWindowIds.size ? serverWindowIds : null);
     if (todoMessages.length) {
         const todoIdSet = new Set(todoMessages.map((m) => Number(m.id)));
         const lpIdSet = new Set((state.live_progress || []).map((lp) => Number(lp?.task_id || 0)));
@@ -7164,8 +7164,28 @@ function updateClusterText() {
     const scopeLabel = scope.group ? `in #${esc(scope.group.name)}` : 'online';
     $('clusterTxt').innerHTML = `<b>${online}</b>/${esc(scope.members.length)}<span class="hide-sm"> ${scopeLabel} · ${esc(c.role || '–')}</span>`;
 }
+const serverWindowIds = new Set();
 function renderState(s) {
-    if (s && s.delta)
+    const rawServerMsgs = Array.isArray(s && s.messages) ? s.messages : [];
+    const isDelta = !!(s && s.delta);
+    if (!isDelta) {
+        serverWindowIds.clear();
+        for (const m of rawServerMsgs)
+            if (m && m.id)
+                serverWindowIds.add(Number(m.id));
+    }
+    else {
+        for (const m of rawServerMsgs)
+            if (m && m.id)
+                serverWindowIds.add(Number(m.id));
+        if (serverWindowIds.size > 300) {
+            const trimmed = [...serverWindowIds].sort((a, b) => a - b).slice(-300);
+            serverWindowIds.clear();
+            for (const id of trimmed)
+                serverWindowIds.add(id);
+        }
+    }
+    if (isDelta)
         s = mergeStateDelta(state, s);
     browserCache.putMessages(s.messages || []);
     const mergedMap = new Map(browserCache.msgMem);

@@ -294,10 +294,11 @@ export function detectPendingContinuation(narrative) {
  * and reply chain) stays so root titles and relay-contract ledgers resolve.
  * A missing/zero windowFrom keeps the legacy all-messages behavior.
  */
-export function selectTodoMessages(messages, liveProgress, windowFrom) {
+export function selectTodoMessages(messages, liveProgress, windowFrom, serverWindowIds) {
     const list = Array.isArray(messages) ? messages : [];
     const floor = Number(windowFrom || 0);
-    if (!(floor > 0) || !list.length)
+    const useExactSet = !!(serverWindowIds && serverWindowIds.size > 0);
+    if ((!useExactSet && !(floor > 0)) || !list.length)
         return list;
     const byId = new Map();
     for (const m of list)
@@ -329,7 +330,8 @@ export function selectTodoMessages(messages, liveProgress, windowFrom) {
         if (!m || !m.id)
             continue;
         const id = Number(m.id);
-        if (id >= floor || activeIds.has(id))
+        const inWindow = useExactSet ? serverWindowIds.has(id) : (id >= floor);
+        if (inWindow || activeIds.has(id))
             keepRoots.add(rootOf(m));
     }
     return list.filter((m) => {
