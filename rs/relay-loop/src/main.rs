@@ -1367,6 +1367,7 @@ fn report_json_with_diff(
     let unwrapped = unwrap_nested_report_json(&result.output);
     let output = unwrapped.trim();
     let billing_detail = provider_billing_detail(result);
+    let auth_detail = provider_auth_detail(result);
     let (status, chip, narrative): (&str, String, String) = if result.cancelled {
         if output.is_empty() {
             ("stopped", "stopped by operator".into(), String::new())
@@ -1392,6 +1393,23 @@ fn report_json_with_diff(
             format!("{}\n\n{}", output, provider_billing_narrative(name, detail, true))
         };
         ("error", format!("agent {} blocked: provider billing error ({})", name, why), narrative)
+    } else if let Some(detail) = auth_detail.as_deref() {
+        let why = one_line(detail, 180);
+        let blocker = format!(
+            "Provider authentication expired (`401 Unauthorized`): `{}`.\n\n\
+             ```relay-blocker\n\
+             owner: operator\n\
+             kind: auth\n\
+             summary: Refresh runner login on host (e.g. `traex login`), then re-run this task.\n\
+             ```",
+            why
+        );
+        let narrative = if output.is_empty() {
+            blocker
+        } else {
+            format!("{}\n\n{}", output, blocker)
+        };
+        ("error", format!("agent {} blocked: provider auth expired (401) — run traex login on host", name), narrative)
     } else if !result.succeeded && !output.is_empty() {
         let why = if !result.error_detail.trim().is_empty() {
             one_line(result.error_detail.trim(), 140)
@@ -2045,11 +2063,39 @@ fn provider_billing_detail(res: &RunResult) -> Option<String> {
     }
 }
 
+/// Provider authentication failure (HTTP 401 / expired login / forbidden key):
+/// retries and L1 code review bounces cannot fix it; route straight to an
+/// operator auth blocker instead of wasting `@opencode` review slots.
+fn is_provider_auth_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("401 unauthorized")
+        || low.contains("status 401")
+        || low.contains("http 401")
+        || low.contains("forbidden_api_key")
+        || low.contains("invalid_api_key")
+        || low.contains("get_detail_param returned status 401")
+}
+
+/// Auth failure detail carried by a failed run, preferring `stderr_tail` when
+/// `error_detail` is generic (`runner exited with status 1`).
+fn provider_auth_detail(res: &RunResult) -> Option<String> {
+    if is_provider_auth_error(&res.error_detail) {
+        Some(res.error_detail.trim().to_string())
+    } else if is_provider_auth_error(&res.stderr_tail) {
+        Some(res.stderr_tail.trim().to_string())
+    } else {
+        None
+    }
+}
+
 /// Output-derived task side effects (dispatch, feedback, contract items, waits)
-/// are only parsed for a non-cancelled turn with no provider billing failure.
-/// Preamble-only text from a rejected 402 turn must not trigger mutations.
+/// are only parsed for a non-cancelled turn with no provider billing/auth failure.
+/// Preamble-only text from a rejected 401/402 turn must not trigger mutations.
 fn output_side_effects_allowed(res: &RunResult) -> bool {
-    !res.cancelled && !res.output.trim().is_empty() && provider_billing_detail(res).is_none()
+    !res.cancelled
+        && !res.output.trim().is_empty()
+        && provider_billing_detail(res).is_none()
+        && provider_auth_detail(res).is_none()
 }
 
 /// A terminal failure event in the runner stream (for example a pi-json
@@ -4859,10 +4905,10 @@ fn escalation_target_tiered(
     {
         return None;
     }
-    // A provider billing rejection is not a reviewable execution defect: it is
-    // routed to an operator blocker by the task loop and must not open a new
-    // L1/SOTA review loop.
-    if provider_billing_detail(res).is_some() {
+    // A provider billing or auth rejection (401/402) is not a reviewable
+    // execution defect: it is routed to an operator blocker and must not open
+    // a wasted L1/SOTA review loop.
+    if provider_billing_detail(res).is_some() || provider_auth_detail(res).is_some() {
         return None;
     }
     if cfg.agent_tier == "sota" || t.kind == "review" {

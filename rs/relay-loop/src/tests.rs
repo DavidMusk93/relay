@@ -136,6 +136,45 @@ fn output_shaping_matches_shared_cross_runtime_golden_fixture() {
     }
 }
 
+#[test]
+fn provider_auth_401_emits_operator_blocker_and_suppresses_review_escalation() {
+    let mut cfg = Config::default();
+    cfg.name = "gw".into();
+    cfg.l1_review_agent = "opencode".into();
+    cfg.escalation_agent = "opencode".into();
+    let t = Task {
+        id: 159364,
+        from: "lead".into(),
+        body: "test".into(),
+        kind: "task".into(),
+        reply_to: 159278,
+        depth: 0,
+        chain: vec![],
+        cancel: Arc::new(CancelHandle::new()),
+    };
+    let res = RunResult {
+        output: String::new(),
+        succeeded: false,
+        timed_out: false,
+        cancelled: false,
+        spawn_error: None,
+        error_detail: "runner exited with status 1".into(),
+        stderr_tail: "ERROR failed to refresh models before get_model_info: unexpected status 401 Unauthorized: Trae get_detail_param returned status 401 Unauthorized".into(),
+        trace_tail: String::new(),
+    };
+
+    assert!(provider_auth_detail(&res).is_some(), "must classify Trae 401 as provider auth failure");
+    assert!(!output_side_effects_allowed(&res), "401 turn must suppress side effects");
+    assert_eq!(
+        escalation_target(&cfg, &t, &["gw".into()], &res, false),
+        None,
+        "#159368 regression: 401 auth failure must NOT escalate an L1 review to @opencode"
+    );
+    let rep = report_json_with_diff("gw", &res, &[], None, &[]);
+    assert!(rep.contains("provider auth expired (401)"), "report chip must surface 401 auth expiry: {}", rep);
+    assert!(rep.contains("traex login"), "report narrative must include traex login remediation");
+}
+
 fn parse_golden_cases(raw: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut pos = 0;
