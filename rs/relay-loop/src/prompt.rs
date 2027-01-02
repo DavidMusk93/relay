@@ -34,6 +34,73 @@ Explore rules: stay strictly within the branch micro-budget; test one clear hypo
 for performance analysis, collect profile evidence first (do not write code prematurely), deduplicate against in-flight/recent teammate fixes via `relay-history`/`nmem`/git log, and output an enumerated table sorted by profile-grounded expected speedup with explicit trade-offs so the operator can select items (e.g. `fix 2, 3`); \
 report measurable metrics, trade-offs, and verification receipts so the oracle can compare branches.";
 
+/// Compact Brendan Gregg style Performance Prompts playbook appended AFTER the
+/// cache-pinned preamble only when a task involves CPU/memory/latency/jitter/bench
+/// optimization (zero overhead for non-perf tasks; never perturbs KV cache prefix).
+pub(crate) const PERF_PROMPT_ADDENDUM: &str = "\
+Performance-Prompt protocol (`skill:performance-prompts` + `skill:rl-feedback-delivery` + `skill:auto-bench`): \
+(0) Profile first (flamegraph / perf / eBPF / USE metrics / `auto-bench` baseline) BEFORE editing product code. \
+(1) Deduplicate against in-flight or undeployed teammate fixes (`relay-history`, `nmem`, `git log`, open MRs). \
+(2) Output an enumerated candidate table sorted by profile-grounded expected speedup with explicit trade-offs/risks; iterate on a dedicated experiment branch (one hypothesis per A/B `auto-bench` run) and open a single complete MR only after terminal SOTA convergence. \
+(3) Plausible prose without exact root-cause hotspot attribution and reproducible A/B numbers is invalid.";
+
+/// Detect performance/profiling/benchmark tasks so `PERF_PROMPT_ADDENDUM` is
+/// injected automatically without bloating routine non-performance prompts.
+pub(crate) fn is_perf_prompt_task(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    const ASCII_SIGNALS: &[&str] = &[
+        "flamegraph",
+        "performance-prompts",
+        "performance prompts",
+        "auto-bench",
+        "auto_bench",
+        "pareto",
+        "jitter",
+        "hotspot",
+        "speedup",
+        "p99",
+        "p95",
+        "ebpf",
+        "cpu/mem",
+        "cpu & mem",
+        "rss",
+        "throughput",
+        "latency",
+        "benchmark",
+        "profiling",
+        "perf stat",
+        "perf record",
+        "selection-cache",
+        "selection_cache",
+        "sota",
+    ];
+    if ASCII_SIGNALS.iter().any(|kw| low.contains(kw)) {
+        return true;
+    }
+    const ZH_SIGNALS: &[&str] = &[
+        "性能优化",
+        "性能分析",
+        "火焰图",
+        "内存抖动",
+        "抖动",
+        "热点",
+        "基准测试",
+        "吞吐",
+        "延迟优化",
+    ];
+    ZH_SIGNALS.iter().any(|kw| prompt.contains(kw))
+}
+
+/// Decorate a task prompt with `PERF_PROMPT_ADDENDUM` when it targets
+/// performance optimization, keeping the cache-pinned preamble invariant.
+pub(crate) fn decorate_task_prompt(prompt: &str) -> String {
+    if is_perf_prompt_task(prompt) && !prompt.contains("Performance-Prompt protocol") {
+        format!("{}\n\n{}", PERF_PROMPT_ADDENDUM, prompt)
+    } else {
+        prompt.to_string()
+    }
+}
+
 /// Build a progressive preamble: stable cache-pinned core + kind/role-scoped addendum.
 pub(crate) fn progressive_preamble(cfg: &Config, task_kind: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -80,7 +147,8 @@ pub(crate) fn full_preamble(cfg: &Config) -> String {
 
 pub(crate) fn build_agy_prompt(cfg: &Config, prompt: &str) -> String {
     let pre = full_preamble(cfg);
-    if pre.is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
+    let body = decorate_task_prompt(prompt);
+    if pre.is_empty() { body } else { format!("{}\n\n{}", pre, body) }
 }
 
 /// Deterministic context compiler: packs high-signal headers (`diff_hash`,
@@ -257,5 +325,30 @@ mod tests {
         assert!(out.contains("diff_hash=abc123def456"));
         assert!(out.contains("tla-ts: 494 distinct states, 0 errors"));
         assert!(out.contains("...[context trimmed to budget]"));
+    }
+
+    #[test]
+    fn perf_prompt_detector_scopes_playbook_to_perf_tasks_without_perturbing_preamble() {
+        let cfg = Config::default();
+        let routine = "Fix a typo in README.md and run md-lint check";
+        assert!(!is_perf_prompt_task(routine));
+        assert_eq!(decorate_task_prompt(routine), routine);
+
+        let perf_en = "Investigate CDN CPU/Mem jitter and run auto-bench Pareto SOTA on dedicated branch";
+        assert!(is_perf_prompt_task(perf_en));
+        let dec_en = decorate_task_prompt(perf_en);
+        assert!(dec_en.starts_with(PERF_PROMPT_ADDENDUM));
+        assert!(dec_en.ends_with(perf_en));
+        // Idempotent: calling twice does not double-inject.
+        assert_eq!(decorate_task_prompt(&dec_en), dec_en);
+
+        let perf_zh = "分析热点火焰图，优化延迟并做内存抖动基准测试";
+        assert!(is_perf_prompt_task(perf_zh));
+
+        // Cache-pinned preamble prefix stays byte-identical before the perf addendum.
+        let full = build_agy_prompt(&cfg, perf_en);
+        let pre = full_preamble(&cfg);
+        assert!(full.starts_with(&pre));
+        assert!(full.contains(PERF_PROMPT_ADDENDUM));
     }
 }

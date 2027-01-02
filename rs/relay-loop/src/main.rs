@@ -34,8 +34,8 @@ use budget::{
     record_thread_usage, rotate_session, rotation_due, usage_telemetry_note, write_budget,
 };
 use prompt::{
-    build_agy_prompt, full_preamble, mark_seeded, preamble_due, preamble_hash, seed_path,
-    seeded_revision, short_revision,
+    build_agy_prompt, decorate_task_prompt, full_preamble, mark_seeded, preamble_due,
+    preamble_hash, seed_path, seeded_revision, short_revision,
 };
 use runner::{Flavor, StreamState, format_progress_delta, human_tokens, trace_tail, one_line};
 use worktree::TaskWorktree;
@@ -2685,12 +2685,12 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
                 let pre = full_preamble(cfg);
                 if !pre.is_empty() { cmd.arg("--append-system-prompt").arg(&pre); }
             }
-            cmd.arg("--").arg(prompt);
+            cmd.arg("--").arg(decorate_task_prompt(prompt));
             (cmd, None)
         }
         Flavor::ClaudeJson => {
             let mut cmd = Command::new(runner_bin(cfg));
-            cmd.arg("-p").arg(prompt);
+            cmd.arg("-p").arg(decorate_task_prompt(prompt));
             cmd.arg("--output-format").arg("stream-json");
             cmd.arg("--verbose").arg("--include-partial-messages");
             if !cfg.model.is_empty() { cmd.arg("--model").arg(&cfg.model); }
@@ -2737,10 +2737,11 @@ fn build_command(cfg: &Config, session_key: &str, resume_sid: Option<&str>, prom
                     if !dir.trim().is_empty() { cmd.arg("--add-dir").arg(dir.trim()); }
                 }
             }
+            let decorated = decorate_task_prompt(prompt);
             let text = if preamble_due(cfg, session_key) {
                 let pre = full_preamble(cfg);
-                if pre.trim().is_empty() { prompt.to_string() } else { format!("{}\n\n{}", pre, prompt) }
-            } else { prompt.to_string() };
+                if pre.trim().is_empty() { decorated } else { format!("{}\n\n{}", pre, decorated) }
+            } else { decorated };
             if text.len() > STDIN_PROMPT_BYTES {
                 // `traex exec ... -` reads the prompt from stdin.
                 cmd.arg("-");
