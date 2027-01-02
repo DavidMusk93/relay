@@ -75,6 +75,7 @@ install_local() {
   # The web root is the built tree: index.html, style.css, app.js, lib/*.js.
   install -d -m 0755 /opt/relay/web.new
   cp -a "$ROOT/web/dist/." /opt/relay/web.new/
+  [ -f /opt/relay/web/delivery-dags.json ] && cp -a /opt/relay/web/delivery-dags.json /opt/relay/web.new/delivery-dags.json || true
   rm -rf /opt/relay/web.old && { [ -d /opt/relay/web ] && mv /opt/relay/web /opt/relay/web.old || true; }
   mv /opt/relay/web.new /opt/relay/web && chmod -R a+rX /opt/relay/web
   install -m 0644 "$HERE/relayd.service" /etc/systemd/system/relayd.service
@@ -98,7 +99,7 @@ install_remote() {
   scp -q -o BatchMode=yes "$HERE/run-relayd.sh" "$host:/opt/relay/bin/run-relayd.sh.new"
   ssh -o BatchMode=yes "$host" "rm -rf /opt/relay/web.new && install -d -m 0755 /opt/relay/web.new"
   scp -q -r -o BatchMode=yes "$ROOT/web/dist/." "$host:/opt/relay/web.new/"
-  ssh -o BatchMode=yes "$host" "rm -rf /opt/relay/web.old; { [ -d /opt/relay/web ] && mv /opt/relay/web /opt/relay/web.old || true; }; mv /opt/relay/web.new /opt/relay/web; chmod -R a+rX /opt/relay/web"
+  ssh -o BatchMode=yes "$host" "[ -f /opt/relay/web/delivery-dags.json ] && cp -a /opt/relay/web/delivery-dags.json /opt/relay/web.new/delivery-dags.json || true; rm -rf /opt/relay/web.old; { [ -d /opt/relay/web ] && mv /opt/relay/web /opt/relay/web.old || true; }; mv /opt/relay/web.new /opt/relay/web; chmod -R a+rX /opt/relay/web"
   scp -q -o BatchMode=yes "$HERE/relayd.service" "$host:/etc/systemd/system/relayd.service"
   scp -q -o BatchMode=yes "$PKI/ca.crt" "$host:/etc/relay/pki/ca.crt"
   for f in node-$id.crt node-$id.key node-$id-api.crt node-$id-api.key; do
